@@ -1,0 +1,47 @@
+# Temporal Software Factory
+
+A local-first software factory for a solo operator that turns tickets, PRs, and schedules into verified, human-reviewed merged code across multiple target codebases.
+
+## Language
+
+### Tasks and runs
+
+**Task**:
+A kind of work the factory performs, defined once and executed many times across a ticket, a PR, or a codebase (for example: implement, automated review, rework, explore, ratchet).
+_Avoid_: job, workflow, action (as names for a factory **Task**)
+
+**Trigger**:
+The event that starts a **Run**: a change in the **Ticket tracker** or **Git host**, a clock in the **Orchestrator**, or the completion of another **Run**.
+
+**Run**:
+One execution of a **Task** on one **Runner**, from its **Trigger** to its finish, treated as a black box. A **Run** never waits for a human; it ends, and a human's later change to the **Ticket tracker** or **Git host** starts a new **Run**.
+_Avoid_: session
+
+**Runner**:
+The disposable execution environment on which a **Run** executes, leaving no durable state behind once the **Run** finishes. A **Run**'s only durable memory of earlier **Runs** lives in the **Ticket tracker**, the **Git host**, and the **Orchestrator**.
+_Avoid_: server, host, box, compute, sandbox
+
+**Brake**:
+A quality gate—an automated deterministic check, a cold automated review **Run**, or human PR review—that bounds the throughput and quality of automated **Triggers**.
+
+### Services
+
+**Ticket tracker**:
+The service where tickets live and the factory's primary human interface, where the operator schedules work, converses with agents in comments, and triggers **Runs** through ticket changes.
+_Avoid_: issue tracker, ticket manager, project board
+
+**Ticket source**:
+Anything outside the factory that creates tickets in the **Ticket tracker** (for example: a monitor, an error tracker, or a scheduled scan).
+_Avoid_: data source, trigger source, intake
+
+**Git host**:
+The service where branches, pull requests, and code reviews live.
+_Avoid_: code host, forge, repo
+
+**Orchestrator**:
+The durable execution component that receives **Triggers**, starts **Runs** on **Runners**, and serves as the sole authoritative record of which **Runs** are queued, in flight, or finished.
+_Avoid_: dispatcher, scheduler, control plane
+
+**Observability platform**:
+The optional service where **Runners** send logs, agent traces, and status so the operator can inspect what happened inside each **Run**.
+_Avoid_: observability, logs, monitoring, dashboard
