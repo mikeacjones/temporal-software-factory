@@ -26,7 +26,7 @@ The disposable execution environment on which a **Run** executes, leaving no dur
 _Avoid_: server, host, box, compute, sandbox
 
 **Brake**:
-A quality gate—an automated deterministic check, a cold automated review **Run**, or human PR review—that bounds the throughput and quality of automated **Triggers**.
+A quality gate—an automated deterministic check **Run**, a cold automated review **Run**, or human PR review—that bounds the throughput and quality of automated **Triggers**.
 
 ### Services
 
