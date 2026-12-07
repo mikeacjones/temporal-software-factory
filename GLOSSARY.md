@@ -10,6 +10,10 @@ A local-first software factory for a solo operator that turns tickets, PRs, and 
 A kind of work the factory performs, defined once and executed many times across a ticket, a PR, or a codebase (for example: implement, automated review, rework, explore, ratchet).
 _Avoid_: job, workflow, action (as names for a factory **Task**)
 
+**Work item**:
+A single tracked unit of work—such as a ticket together with its resulting pull request, a standalone pull request, or a planning ticket—whose active lifecycle is serialized by the **Orchestrator**.
+_Avoid_: issue, story, case
+
 **Trigger**:
 The event that starts a **Run**: a change in the **Ticket tracker** or **Git host**, a clock in the **Orchestrator**, or the completion of another **Run**.
 
