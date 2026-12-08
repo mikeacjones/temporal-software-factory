@@ -1,17 +1,21 @@
 # Temporal Software Factory
 
-A local-first software factory for a solo operator that turns tickets, PRs, and schedules into verified, human-reviewed merged code across multiple target codebases.
+A local-first software factory for a solo operator that turns greenfield ideas, tickets, PRs, and schedules into verified, human-reviewed merged code across multiple **Projects**.
 
 ## Language
 
 ### Tasks and runs
 
+**Project**:
+A software effort managed by the factory, spanning one or more repositories on the **Git host** (for example, a private working repository paired with a clean public release repository), or beginning at greenfield inception before any repository exists.
+_Avoid_: workspace, product
+
 **Task**:
-A kind of work the factory performs, defined once and executed many times across a ticket, a PR, or a codebase (for example: implement, automated review, rework, explore, ratchet).
+A kind of work the factory performs, defined once and executed many times across a ticket, a PR, or a **Project** (for example: implement, check, automated review, rework, explore, ratchet).
 _Avoid_: job, workflow, action (as names for a factory **Task**)
 
 **Work item**:
-A single tracked unit of work—such as a ticket together with its resulting pull request, a standalone pull request, or a planning ticket—whose active lifecycle is serialized by the **Orchestrator**.
+A single tracked unit of work within a **Project**—such as a ticket together with its resulting pull request, a standalone pull request, a planning ticket, or a greenfield **Project** inception—whose active lifecycle is serialized by the **Orchestrator**.
 _Avoid_: issue, story, case
 
 **Trigger**:
