@@ -11,6 +11,8 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::time::{civil_from_days, days_from_civil, days_in_month};
+
 pub const DEFAULT_DAILY_RETENTION: usize = 14;
 pub const DEFAULT_WEEKLY_RETENTION: usize = 4;
 
@@ -47,13 +49,12 @@ pub struct BackupDate {
 
 impl BackupDate {
     pub fn new(year: i32, month: u8, day: u8) -> Result<Self, BackupError> {
-        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        let Some(max_day) = days_in_month(i64::from(year), month) else {
             return Err(BackupError::InvalidDate(format!(
                 "{year:04}-{month:02}-{day:02}"
             )));
-        }
-        let max_day = days_in_month(year, month);
-        if day > max_day {
+        };
+        if day == 0 || day > max_day {
             return Err(BackupError::InvalidDate(format!(
                 "{year:04}-{month:02}-{day:02}"
             )));
@@ -85,51 +86,21 @@ impl BackupDate {
         Self::new(year, month, day).ok()
     }
 
-    /// Days since Unix epoch `1970-01-01` (Howard Hinnant's civil-from-days algorithm).
+    /// Days since Unix epoch `1970-01-01` (Howard Hinnant's civil-to-days algorithm).
     pub fn days_since_epoch(self) -> i64 {
-        let y = i64::from(self.year) - i64::from(self.month <= 2);
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = (y - era * 400) as u64;
-        let m = u64::from(self.month);
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(self.day) - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + (doe as i64) - 719_468
+        days_from_civil(i64::from(self.year), self.month, self.day)
+            .expect("BackupDate is always a valid calendar date")
     }
 
     /// Inverse of [`days_since_epoch`] (Howard Hinnant's civil-from-days algorithm).
     pub fn from_days_since_epoch(z: i64) -> Self {
-        let z = z + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-        let y = (yoe as i64) + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = (y + i64::from(m <= 2)) as i32;
-        Self {
-            year,
-            month: m as u8,
-            day: d as u8,
-        }
+        let (year, month, day) = civil_from_days(z);
+        Self { year, month, day }
     }
 
     /// Monday-aligned week index (`1970-01-01` was Thursday, offset `+3`).
     pub fn week_bucket(self) -> i64 {
         (self.days_since_epoch() + 3).div_euclid(7)
-    }
-}
-
-fn days_in_month(year: i32, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-            if leap { 29 } else { 28 }
-        }
-        _ => 0,
     }
 }
 

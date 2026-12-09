@@ -532,6 +532,11 @@ impl WorkItemState {
             } => {
                 self.issue_body_sha256 = issue_body_sha256;
                 self.has_tsf_ready_label = true;
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    effects.push(WorkItemEffect::RemoveLabels {
+                        labels: one_label(WorkItemLabel::TsfPaused),
+                    });
+                }
                 if open_blockers > 0 {
                     self.phase = WorkItemPhase::BlockedOnDependencies { open_blockers };
                     effects.push(WorkItemEffect::UpdatePinnedComment {
@@ -545,35 +550,40 @@ impl WorkItemState {
             WorkItemEvent::BlockerClosed {
                 reason,
                 remaining_open_blockers,
-            } => match reason {
-                BlockerCloseReason::Completed => {
-                    if remaining_open_blockers == 0 && self.has_tsf_ready_label {
-                        if matches!(
-                            self.phase,
-                            WorkItemPhase::BlockedOnDependencies { .. } | WorkItemPhase::Idle
-                        ) {
-                            self.start_task(WorkItemTask::Implement, None, &mut effects);
+            } => {
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    return effects;
+                }
+                match reason {
+                    BlockerCloseReason::Completed => {
+                        if remaining_open_blockers == 0 && self.has_tsf_ready_label {
+                            if matches!(
+                                self.phase,
+                                WorkItemPhase::BlockedOnDependencies { .. } | WorkItemPhase::Idle
+                            ) {
+                                self.start_task(WorkItemTask::Implement, None, &mut effects);
+                            }
+                        } else if remaining_open_blockers > 0 {
+                            self.phase = WorkItemPhase::BlockedOnDependencies {
+                                open_blockers: remaining_open_blockers,
+                            };
                         }
-                    } else if remaining_open_blockers > 0 {
-                        self.phase = WorkItemPhase::BlockedOnDependencies {
-                            open_blockers: remaining_open_blockers,
+                    }
+                    BlockerCloseReason::NotPlanned | BlockerCloseReason::Duplicate => {
+                        self.phase = WorkItemPhase::Halted {
+                            fault: FaultCode::NeedsClarification,
+                            resume_task: Some(WorkItemTask::Implement),
                         };
+                        effects.push(WorkItemEffect::EscalateLoud {
+                            mention: self.config.operator_login.clone(),
+                            labels: one_label(WorkItemLabel::NeedsHuman),
+                            message: format!(
+                                "blocking issue closed as {reason:?}; human confirmation required"
+                            ),
+                        });
                     }
                 }
-                BlockerCloseReason::NotPlanned | BlockerCloseReason::Duplicate => {
-                    self.phase = WorkItemPhase::Halted {
-                        fault: FaultCode::NeedsClarification,
-                        resume_task: Some(WorkItemTask::Implement),
-                    };
-                    effects.push(WorkItemEffect::EscalateLoud {
-                        mention: self.config.operator_login.clone(),
-                        labels: one_label(WorkItemLabel::NeedsHuman),
-                        message: format!(
-                            "blocking issue closed as {reason:?}; human confirmation required"
-                        ),
-                    });
-                }
-            },
+            }
 
             WorkItemEvent::PrUpdated {
                 head_sha,
@@ -585,6 +595,10 @@ impl WorkItemState {
                 self.head_sha = Some(head_sha.clone());
                 self.base_sha = Some(base_sha);
                 self.pr_is_draft = is_draft;
+
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    return effects;
+                }
 
                 // Cancel superseded in-flight Check / Adversarial / AutomatedReview immediately
                 if sha_changed
@@ -617,6 +631,9 @@ impl WorkItemState {
 
             WorkItemEvent::PrMarkedReadyForReview => {
                 self.pr_is_draft = false;
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    return effects;
+                }
                 if self.config.kind == WorkItemKind::PrReview
                     && self.active_run_seq.is_none()
                     && let Some(sha) = self.head_sha.clone()
@@ -634,6 +651,9 @@ impl WorkItemState {
                     self.start_task(resume_task, None, &mut effects);
                 } else if label == "tsf:review" {
                     self.has_tsf_review_label = true;
+                    if self.phase == WorkItemPhase::PausedByOperator {
+                        return effects;
+                    }
                     if self.active_run_seq.is_none() && self.head_sha.is_some() {
                         self.start_task(WorkItemTask::AutomatedReview, None, &mut effects);
                     }
@@ -644,6 +664,9 @@ impl WorkItemState {
                 changes_requested,
                 approved,
             } => {
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    return effects;
+                }
                 effects.push(WorkItemEffect::CancelTimer {
                     timer: WorkItemTimer::HumanReviewStall,
                 });
@@ -699,6 +722,13 @@ impl WorkItemState {
 
             WorkItemEvent::ImplementFinished(outcome) => {
                 self.active_run_seq = None;
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    if let ImplementOutcome::CodeChange { head_sha, base_sha } = outcome {
+                        self.head_sha = Some(head_sha);
+                        self.base_sha = Some(base_sha);
+                    }
+                    return effects;
+                }
                 match outcome {
                     ImplementOutcome::CodeChange { head_sha, base_sha } => {
                         self.consecutive_runner_faults = 0;
@@ -725,6 +755,9 @@ impl WorkItemState {
 
             WorkItemEvent::CheckFinished(outcome) => {
                 self.active_run_seq = None;
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    return effects;
+                }
                 match outcome {
                     CheckOutcome::Passed => {
                         self.consecutive_runner_faults = 0;
@@ -760,6 +793,9 @@ impl WorkItemState {
 
             WorkItemEvent::AdversarialFinished(outcome) => {
                 self.active_run_seq = None;
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    return effects;
+                }
                 match outcome {
                     BrakeOutcome::Passed => {
                         self.consecutive_runner_faults = 0;
@@ -800,6 +836,9 @@ impl WorkItemState {
 
             WorkItemEvent::AutomatedReviewFinished(outcome) => {
                 self.active_run_seq = None;
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    return effects;
+                }
                 match outcome {
                     BrakeOutcome::Passed => {
                         self.consecutive_runner_faults = 0;
@@ -861,6 +900,13 @@ impl WorkItemState {
 
             WorkItemEvent::ReworkFinished(outcome) => {
                 self.active_run_seq = None;
+                if self.phase == WorkItemPhase::PausedByOperator {
+                    if let ReworkOutcome::CodeChange { head_sha, base_sha } = outcome {
+                        self.head_sha = Some(head_sha);
+                        self.base_sha = Some(base_sha);
+                    }
+                    return effects;
+                }
                 match outcome {
                     ReworkOutcome::CodeChange { head_sha, base_sha } => {
                         self.consecutive_runner_faults = 0;

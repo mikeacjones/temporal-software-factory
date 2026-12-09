@@ -3828,6 +3828,7 @@ dependencies = [
  "http",
  "libc",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

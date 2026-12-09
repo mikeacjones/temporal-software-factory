@@ -34,6 +34,8 @@ pub enum FailureBucket {
     RunnerFault,
     TaskFailure,
     PolicyStop,
+    /// Daemon- and schedule-level operational faults from Spec §2.4's "Global Ops" row,
+    /// modeled as a dedicated bucket alongside ADR-0003/ADR-0007's four task-level buckets.
     GlobalOps,
 }
 

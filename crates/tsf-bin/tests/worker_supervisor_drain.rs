@@ -16,10 +16,14 @@ use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
     RunnerStepExecutor,
 };
-use tsf_adapters::github::{OpsFaultClass, OpsFaultReport};
+use tsf_adapters::github::OpsFaultReport;
+use tsf_adapters::harness::contracts::VERIFIED_CLI_VERSIONS_FILENAME;
 use tsf_bin::worker::{
     WorkerSupervisorConfig, register_tsf_search_attributes, run_worker_supervisor,
+    verify_cli_contracts_if_drifted,
 };
+use tsf_policy::fault::FaultCode;
+use tsf_policy::id::RunId;
 use tsf_workflows::activities::PublishRunEffectsInput;
 use tsf_workflows::coordinator::CapacityCoordinatorWorkflow;
 use tsf_workflows::run::{RunTaskKind, RunWorkflow, RunWorkflowInput};
@@ -97,9 +101,12 @@ impl RunnerStepExecutor for BlockingUntilCancelExecutor {
             self.saw_deadline_expired.store(expired, Ordering::SeqCst);
             if expired {
                 Err(ActivityError::Application(Box::new(
-                    ApplicationFailure::non_retryable(
+                    ApplicationFailure::builder(
                         "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline",
-                    ),
+                    )
+                    .type_name(FaultCode::RunnerReaped.as_str().to_string())
+                    .non_retryable(true)
+                    .build(),
                 )))
             } else {
                 Err(ActivityError::Cancelled { details: None })
@@ -150,6 +157,7 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
         build_id: "0.1.0+testbuild001".into(),
         namespace: "factory".into(),
         state_dir: dir.path().to_path_buf(),
+        verify_cli_contracts_on_startup: true,
         contracts_dir: None,
         runner_graceful_shutdown_period: Duration::from_secs(30),
         orchestrator_graceful_shutdown_period: Duration::from_secs(15),
@@ -194,11 +202,12 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
         );
 
         // Start a RunWorkflow targeting runner-linux and holding a coordinator lease
+        let drain_run_id = RunId::from_parts(1_765_280_000_000, 1);
         let run_handle = client
             .start_workflow(
                 RunWorkflow::run,
                 RunWorkflowInput {
-                    run_id: "01JDRAINTEST00000000000001".into(),
+                    run_id: drain_run_id,
                     workitem_id: Some("workitem/mikeacjones/demo/issue/1".into()),
                     project_id: "demo".into(),
                     task_kind: RunTaskKind::RunnerStep {
@@ -208,11 +217,8 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
                     coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                     timing: WorkflowTimingConfig::fast_test(),
                 },
-                WorkflowStartOptions::new(
-                    ORCHESTRATOR_TASK_QUEUE,
-                    "run/01jdraintest00000000000001",
-                )
-                .build(),
+                WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, drain_run_id.workflow_id())
+                    .build(),
             )
             .await
             .expect("start RunWorkflow");
@@ -276,7 +282,7 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
 
         let published = published_runs.lock().unwrap();
         assert_eq!(published.len(), 1);
-        assert_eq!(published[0].run_id, "01JDRAINTEST00000000000001");
+        assert_eq!(published[0].run_id, drain_run_id);
         assert!(published[0].succeeded);
     });
 
@@ -338,6 +344,7 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
         build_id: "0.1.0+testbuild002".into(),
         namespace: "factory".into(),
         state_dir: dir.path().to_path_buf(),
+        verify_cli_contracts_on_startup: true,
         contracts_dir: None,
         // Tight Stage-A deadline (600ms) to exercise deadline-expiry disambiguation quickly
         runner_graceful_shutdown_period: Duration::from_millis(600),
@@ -355,11 +362,12 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
     let driver = tokio::spawn(async move {
         ready_rx.await.expect("supervisor ready");
 
+        let stalled_run_id = RunId::from_parts(1_765_280_000_000, 2);
         let run_handle = client
             .start_workflow(
                 RunWorkflow::run,
                 RunWorkflowInput {
-                    run_id: "01JDRAINSTALLED00000000001".into(),
+                    run_id: stalled_run_id,
                     workitem_id: Some("workitem/mikeacjones/demo/issue/2".into()),
                     project_id: "demo".into(),
                     task_kind: RunTaskKind::RunnerStep {
@@ -369,11 +377,8 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
                     coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                     timing: WorkflowTimingConfig::fast_test(),
                 },
-                WorkflowStartOptions::new(
-                    ORCHESTRATOR_TASK_QUEUE,
-                    "run/01jdrainstalled00000000001",
-                )
-                .build(),
+                WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, stalled_run_id.workflow_id())
+                    .build(),
             )
             .await
             .expect("start RunWorkflow");
@@ -430,10 +435,35 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
         assert!(
             ops_reports
                 .iter()
-                .any(|r| r.class == OpsFaultClass::DrainStalled),
+                .any(|r| r.fault_code == FaultCode::DrainStalled),
             "DrainStalled ops alert must be filed when Stage-A deadline expires"
         );
     }
 
     env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_startup_contract_verification_runs_with_builtin_fixtures_from_tmp_cwd() {
+    let dir = TempDir::new().unwrap();
+    let original_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir("/tmp").expect("chdir /tmp");
+
+    let first_run = verify_cli_contracts_if_drifted(dir.path(), None, None).await;
+    let second_run = verify_cli_contracts_if_drifted(dir.path(), None, None).await;
+
+    std::env::set_current_dir(original_cwd).expect("restore cwd");
+
+    assert!(
+        first_run.expect("first startup verification must pass using built-in embedded fixtures"),
+        "expected cli_contracts_reverified=true on unverified state_dir with contracts_dir=None"
+    );
+    assert!(
+        dir.path().join(VERIFIED_CLI_VERSIONS_FILENAME).exists(),
+        "verified-cli-versions.json must be persisted after built-in contract verification"
+    );
+    assert!(
+        !second_run.expect("second startup check must succeed"),
+        "subsequent startup with matching CLI versions should report UpToDate (false)"
+    );
 }

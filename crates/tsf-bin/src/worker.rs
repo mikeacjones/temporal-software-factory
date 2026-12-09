@@ -1,13 +1,13 @@
 //! Single-process `tokio::task::LocalSet` multi-worker supervisor (`orchestrator`,
-//! `runner-linux`, `runner-macos`), Temporal control-plane reconciliation,
+//! `runner-linux`, `runner-macos`), Temporal Orchestrator reconciliation,
 //! `200ms x 25` `AutoUpgrade` self-promotion, and two-stage `40m` phased drain
 //! (ADR-0002, ADR-0008, Spec §1.2).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use temporalio_client::schedules::{
     CreateScheduleOptions, ScheduleAction, ScheduleError, ScheduleOverlapPolicy, ScheduleSpec,
@@ -32,12 +32,13 @@ use tokio::task::LocalSet;
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
 };
-use tsf_adapters::backup::BackupDate;
-use tsf_adapters::github::{OpsFaultClass, OpsFaultReport};
+use tsf_adapters::github::OpsFaultReport;
 use tsf_adapters::harness::contracts::{
     CliVersionDriftStatus, VerifiedCliVersions, check_cli_version_drift, detect_cli_version,
-    save_verified_cli_versions, verify_golden_contracts,
+    save_verified_cli_versions, verify_golden_contracts_from_opt_dir,
 };
+use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
+use tsf_policy::fault::FaultCode;
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, RunHotBackupsInput};
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -116,7 +117,11 @@ pub struct WorkerSupervisorConfig {
     pub build_id: String,
     pub namespace: String,
     pub state_dir: PathBuf,
-    /// When `Some`, checks CLI binary version drift on startup and verifies golden contracts if changed.
+    /// When `true` (default in production), checks CLI binary version drift on startup and runs
+    /// golden contract verification against `contracts_dir` or built-in embedded fixtures.
+    pub verify_cli_contracts_on_startup: bool,
+    /// Optional on-disk override directory for golden contract fixtures (`None` uses compile-time
+    /// embedded fixtures so startup verification never skips under `launchd` with CWD `/`).
     pub contracts_dir: Option<PathBuf>,
     pub runner_graceful_shutdown_period: Duration,
     pub orchestrator_graceful_shutdown_period: Duration,
@@ -135,7 +140,8 @@ impl WorkerSupervisorConfig {
             build_id,
             namespace,
             state_dir,
-            contracts_dir: Some(PathBuf::from("testdata/contracts")),
+            verify_cli_contracts_on_startup: true,
+            contracts_dir: None,
             runner_graceful_shutdown_period: DEFAULT_RUNNER_GRACEFUL_SHUTDOWN,
             orchestrator_graceful_shutdown_period: DEFAULT_ORCHESTRATOR_GRACEFUL_SHUTDOWN,
             reap_grace_period: DEFAULT_REAP_GRACE_PERIOD,
@@ -313,49 +319,48 @@ pub async fn ensure_coordinator_started_and_clear_drain(
     Ok(())
 }
 
-/// Idempotently ensure the `sched/_factory/hot-backups` daily Temporal Schedule exists
-/// with `ScheduleOverlapPolicy::Skip` and `catchup_window = 2h` (`7200s`).
-pub async fn ensure_hot_backups_schedule(
+/// Shared idempotent helper reconciling a factory-owned Temporal Schedule
+/// (`ScheduleOverlapPolicy::Skip`, `catchup_window = 2h`).
+async fn ensure_factory_schedule(
     client: &Client,
-    state_dir: &std::path::Path,
+    schedule_id: &str,
+    input: ScheduledTriggerInput,
+    cron: &str,
+    jitter: Option<Duration>,
+    note: &str,
 ) -> Result<(), WorkerSupervisorError> {
     let action = ScheduleAction::start_workflow(
         ScheduledTriggerWorkflow::run,
-        ScheduledTriggerInput {
-            schedule_name: "hot-backups".into(),
-            project_id: "_factory".into(),
-            task_kind: ScheduledTaskKind::HotBackups(RunHotBackupsInput {
-                state_dir: state_dir.display().to_string(),
-                date_ymd: None,
-                daily_retention: None,
-                weekly_retention: None,
-            }),
-            timing: WorkflowTimingConfig::production(),
-        },
+        input,
         ORCHESTRATOR_TASK_QUEUE,
-        HOT_BACKUPS_SCHEDULE_ID,
+        schedule_id,
     );
 
-    let spec = ScheduleSpec::builder()
-        .cron_strings(vec![HOT_BACKUPS_CRON.to_string()])
-        .jitter(SCHEDULE_JITTER)
-        .build();
+    let spec = match jitter {
+        Some(j) => ScheduleSpec::builder()
+            .cron_strings(vec![cron.to_string()])
+            .jitter(j)
+            .build(),
+        None => ScheduleSpec::builder()
+            .cron_strings(vec![cron.to_string()])
+            .build(),
+    };
 
     let opts = CreateScheduleOptions::builder()
         .action(action)
         .spec(spec)
         .overlap_policy(ScheduleOverlapPolicy::Skip)
-        .note("Daily VACUUM INTO hot backup of temporal.db, runs-ledger.db, host.toml, and projects.toml")
+        .note(note)
         .build();
 
-    let handle = match client.create_schedule(HOT_BACKUPS_SCHEDULE_ID, opts).await {
+    let handle = match client.create_schedule(schedule_id, opts).await {
         Ok(h) => h,
         Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => {
-            client.get_schedule_handle(HOT_BACKUPS_SCHEDULE_ID)
+            client.get_schedule_handle(schedule_id)
         }
         Err(err) => {
             return Err(WorkerSupervisorError::ScheduleReconcile {
-                schedule_id: HOT_BACKUPS_SCHEDULE_ID.into(),
+                schedule_id: schedule_id.into(),
                 message: err.to_string(),
             });
         }
@@ -372,18 +377,46 @@ pub async fn ensure_hot_backups_schedule(
         )
         .await
         .map_err(|err| WorkerSupervisorError::ScheduleReconcile {
-            schedule_id: HOT_BACKUPS_SCHEDULE_ID.into(),
+            schedule_id: schedule_id.into(),
             message: err.to_string(),
         })?;
 
     Ok(())
 }
 
+/// Idempotently ensure the `sched/_factory/hot-backups` daily Temporal Schedule exists
+/// with `ScheduleOverlapPolicy::Skip` and `catchup_window = 2h` (`7200s`).
+pub async fn ensure_hot_backups_schedule(
+    client: &Client,
+    state_dir: &Path,
+) -> Result<(), WorkerSupervisorError> {
+    ensure_factory_schedule(
+        client,
+        HOT_BACKUPS_SCHEDULE_ID,
+        ScheduledTriggerInput {
+            schedule_name: "hot-backups".into(),
+            project_id: "_factory".into(),
+            task_kind: ScheduledTaskKind::HotBackups(RunHotBackupsInput {
+                state_dir: state_dir.display().to_string(),
+                date_ymd: None,
+                daily_retention: None,
+                weekly_retention: None,
+            }),
+            timing: WorkflowTimingConfig::production(),
+        },
+        HOT_BACKUPS_CRON,
+        Some(SCHEDULE_JITTER),
+        "Daily VACUUM INTO hot backup of temporal.db, runs-ledger.db, host.toml, and projects.toml",
+    )
+    .await
+}
+
 /// Idempotently ensure the 3-minute `sched/_factory/webhook-replay` Temporal Schedule exists
 /// with `ScheduleOverlapPolicy::Skip` and `catchup_window = 2h` (`7200s`) (ADR-0004, Spec §1.2).
 pub async fn ensure_webhook_replay_schedule(client: &Client) -> Result<(), WorkerSupervisorError> {
-    let action = ScheduleAction::start_workflow(
-        ScheduledTriggerWorkflow::run,
+    ensure_factory_schedule(
+        client,
+        WEBHOOK_REPLAY_SCHEDULE_ID,
         ScheduledTriggerInput {
             schedule_name: "webhook-replay".into(),
             project_id: "_factory".into(),
@@ -393,62 +426,23 @@ pub async fn ensure_webhook_replay_schedule(client: &Client) -> Result<(), Worke
             }),
             timing: WorkflowTimingConfig::production(),
         },
-        ORCHESTRATOR_TASK_QUEUE,
-        WEBHOOK_REPLAY_SCHEDULE_ID,
-    );
-
-    let spec = ScheduleSpec::builder()
-        .cron_strings(vec![WEBHOOK_REPLAY_CRON.to_string()])
-        .build();
-
-    let opts = CreateScheduleOptions::builder()
-        .action(action)
-        .spec(spec)
-        .overlap_policy(ScheduleOverlapPolicy::Skip)
-        .note("Every 3 minutes poll GET /app/hook/deliveries and replay missed GitHub webhooks idempotently")
-        .build();
-
-    let handle = match client.create_schedule(WEBHOOK_REPLAY_SCHEDULE_ID, opts).await {
-        Ok(h) => h,
-        Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => {
-            client.get_schedule_handle(WEBHOOK_REPLAY_SCHEDULE_ID)
-        }
-        Err(err) => {
-            return Err(WorkerSupervisorError::ScheduleReconcile {
-                schedule_id: WEBHOOK_REPLAY_SCHEDULE_ID.into(),
-                message: err.to_string(),
-            });
-        }
-    };
-
-    handle
-        .update(
-            |u| {
-                u.set_catchup_window(SCHEDULE_CATCHUP_WINDOW);
-                u.set_overlap_policy(ScheduleOverlapPolicy::Skip);
-            },
-            Default::default(),
-        )
-        .await
-        .map_err(|err| WorkerSupervisorError::ScheduleReconcile {
-            schedule_id: WEBHOOK_REPLAY_SCHEDULE_ID.into(),
-            message: err.to_string(),
-        })?;
-
-    Ok(())
+        WEBHOOK_REPLAY_CRON,
+        None,
+        "Every 3 minutes poll GET /app/hook/deliveries and replay missed GitHub webhooks idempotently",
+    )
+    .await
 }
 
 /// Check installed CLI binary versions against `<state_dir>/verified-cli-versions.json`
 /// and run golden contract verification whenever versions drifted (Spec §1.2).
+///
+/// When `contracts_dir` is `None`, verifies against the compile-time embedded golden fixtures
+/// so `tsf worker` launched under `launchd` with CWD `/` NEVER silently skips verification.
 pub async fn verify_cli_contracts_if_drifted(
-    state_dir: &std::path::Path,
-    contracts_dir: &std::path::Path,
+    state_dir: &Path,
+    contracts_dir: Option<&Path>,
     ops_sink: Option<&Arc<dyn OpsAlertSink>>,
 ) -> Result<bool, WorkerSupervisorError> {
-    if !contracts_dir.exists() {
-        return Ok(false);
-    }
-
     let current_claude = detect_cli_version("claude").await.ok();
     let current_agy = detect_cli_version("agy").await.ok();
 
@@ -463,7 +457,7 @@ pub async fn verify_cli_contracts_if_drifted(
         CliVersionDriftStatus::UpToDate { .. } => Ok(false),
         CliVersionDriftStatus::NotVerified | CliVersionDriftStatus::UpgradeDetected { .. } => {
             tracing::info!("CLI binary version drift detected; running golden contract check");
-            let report = verify_golden_contracts(contracts_dir);
+            let report = verify_golden_contracts_from_opt_dir(contracts_dir);
             if !report.passed() {
                 let detail = format!(
                     "startup CLI contract verification failed ({} check(s) failed)",
@@ -472,7 +466,7 @@ pub async fn verify_cli_contracts_if_drifted(
                 if let Some(sink) = ops_sink {
                     let _ = sink
                         .report_ops_fault(OpsFaultReport {
-                            class: OpsFaultClass::DoctorContractFailed,
+                            fault_code: FaultCode::DoctorContractFailed,
                             summary: "tsf worker startup CLI contract verification failed".into(),
                             detail: detail.clone(),
                             occurred_at_utc: current_utc_rfc3339(),
@@ -485,7 +479,7 @@ pub async fn verify_cli_contracts_if_drifted(
             let state = VerifiedCliVersions {
                 claude_version: current_claude,
                 agy_version: current_agy,
-                verified_at_epoch_secs: current_epoch_secs(),
+                verified_at_epoch_secs: current_unix_secs(),
                 golden_passed: true,
                 live_verified: false,
             };
@@ -509,9 +503,13 @@ pub async fn run_worker_supervisor(
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<WorkerShutdownReport, WorkerSupervisorError> {
     // 1. Check CLI binary version drift and verify golden contracts if needed.
-    let cli_contracts_reverified = if let Some(contracts_dir) = &cfg.contracts_dir {
-        verify_cli_contracts_if_drifted(&cfg.state_dir, contracts_dir, cfg.ops_sink.as_ref())
-            .await?
+    let cli_contracts_reverified = if cfg.verify_cli_contracts_on_startup {
+        verify_cli_contracts_if_drifted(
+            &cfg.state_dir,
+            cfg.contracts_dir.as_deref(),
+            cfg.ops_sink.as_ref(),
+        )
+        .await?
     } else {
         false
     };
@@ -714,7 +712,7 @@ pub async fn run_worker_supervisor(
                     if let Some(sink) = &cfg.ops_sink {
                         let _ = sink
                             .report_ops_fault(OpsFaultReport {
-                                class: OpsFaultClass::DrainStalled,
+                                fault_code: FaultCode::DrainStalled,
                                 summary: format!(
                                     "Stage-A runner drain exceeded {:?}; reaping stalled Runner activities",
                                     cfg.runner_graceful_shutdown_period
@@ -820,21 +818,4 @@ pub fn spawn_unix_shutdown_listener() -> oneshot::Receiver<()> {
         let _ = tx.send(());
     });
     rx
-}
-
-fn current_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn current_utc_rfc3339() -> String {
-    let secs = current_epoch_secs();
-    let date = BackupDate::from_days_since_epoch((secs as i64).div_euclid(86_400));
-    let rem = secs % 86_400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    let s = rem % 60;
-    format!("{}T{:02}:{:02}:{:02}Z", date.format_ymd(), h, m, s)
 }

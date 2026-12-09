@@ -2,16 +2,17 @@
 //! and verified CLI binary version drift checks (spec §1.5, §3.1).
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 use thiserror::Error;
 use tsf_adapters::harness::contracts::{
     CliVersionDriftStatus, ContractCheckResult, ContractVerificationReport, LiveProbeOptions,
     VerifiedCliVersions, check_cli_version_drift, detect_cli_version, save_verified_cli_versions,
-    verify_golden_contracts, verify_live_contracts,
+    verify_golden_contracts_from_opt_dir, verify_live_contracts,
 };
 use tsf_adapters::host_checks::{CheckStatus, DEFAULT_SWAG_WEBHOOK_URL};
+use tsf_adapters::keychain::default_state_dir;
+use tsf_adapters::time::current_unix_secs;
 use tsf_policy::fault::FaultCode;
 
 use crate::doctor_host::{
@@ -51,14 +52,23 @@ pub struct DoctorArgs {
     #[arg(long)]
     pub check_upgrade: bool,
 
-    /// Path to golden CLI contract fixtures directory.
-    #[arg(long, default_value = "testdata/contracts")]
-    pub contracts_dir: PathBuf,
+    /// Optional path to on-disk golden CLI contract fixtures directory
+    /// (defaults to built-in compile-time embedded fixtures when omitted).
+    #[arg(long)]
+    pub contracts_dir: Option<PathBuf>,
 
-    /// State directory for `tsf.keychain-db`, `host.toml`, and `verified-cli-versions.json`
+    /// State directory for `tsf.keychain-db`, `host.toml`, `temporal.db`, and `verified-cli-versions.json`
     /// (defaults to `~/Library/Application Support/tsf`).
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
+
+    /// Explicit Temporal gRPC endpoint address to probe (defaults to `temporal.toml` `[profile.factory]` or `127.0.0.1:7333`).
+    #[arg(long)]
+    pub temporal_address: Option<String>,
+
+    /// Override path to `temporal.toml` for resolving `[profile.factory]` address.
+    #[arg(long)]
+    pub temporal_config_path: Option<PathBuf>,
 
     /// Path to Homebrew `softnet` binary (defaults to `/opt/homebrew/opt/softnet/bin/softnet`).
     #[arg(long)]
@@ -106,33 +116,18 @@ pub struct DoctorArgs {
     pub json: bool,
 }
 
-fn default_state_dir() -> Option<PathBuf> {
-    if let Ok(override_dir) = std::env::var("TSF_STATE_DIR")
-        && !override_dir.trim().is_empty()
-    {
-        return Some(PathBuf::from(override_dir));
-    }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/tsf"))
-}
-
-fn current_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Execute `tsf doctor` checks and emit a human-readable or JSON report.
 pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
     let run_contracts = args.verify_contracts || args.check_upgrade;
-    let run_host = args.verify_host || !run_contracts;
+    let run_host = args.verify_host || args.verify_live || !run_contracts;
 
     let host_opts = HostDoctorOptions {
         state_dir: args.state_dir.clone(),
         softnet_path: args.softnet_path.clone(),
         gh_bin: args.gh_bin.clone(),
         ssd_floor_gib: args.ssd_floor_gib,
+        temporal_address: args.temporal_address.clone(),
+        temporal_config_path: args.temporal_config_path.clone(),
         verify_live: args.verify_live,
         github_api_base_url: args.github_api_base_url.clone(),
         swag_webhook_url: args.swag_webhook_url.clone(),
@@ -143,7 +138,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
         return Ok(run_host_doctor(host_opts).await?);
     }
 
-    let state_dir = args.state_dir.clone().or_else(default_state_dir);
+    let state_dir = args.state_dir.clone().or_else(|| default_state_dir().ok());
 
     let mut report = ContractVerificationReport {
         checks: Vec::new(),
@@ -151,7 +146,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
     };
 
     if args.verify_contracts {
-        let golden = verify_golden_contracts(&args.contracts_dir);
+        let golden = verify_golden_contracts_from_opt_dir(args.contracts_dir.as_deref());
         let golden_passed = golden.passed();
         report.merge(golden);
 
@@ -185,7 +180,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
             let state = VerifiedCliVersions {
                 claude_version: detected_claude,
                 agy_version: detected_agy,
-                verified_at_epoch_secs: current_epoch_secs(),
+                verified_at_epoch_secs: current_unix_secs(),
                 golden_passed,
                 live_verified,
             };

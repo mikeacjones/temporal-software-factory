@@ -8,7 +8,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use temporalio_client::{Client, NamespacedClient as _};
 use thiserror::Error;
 use tsf_activities::webhook::{
-    FileProjectsProvider, GitHubWebhookReplayer, TemporalWebhookDispatcher, WebhookProcessor,
+    FileProjectsProvider, GitHubWebhookReplayer, TemporalTriggerClient, WebhookProcessor,
 };
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, ReporterOpsAlertSink,
@@ -89,7 +89,7 @@ pub enum Commands {
     /// Run the always-up dual-listener GitHub webhook (:7335) and operator UI/health (:7334) daemon.
     Ingress(IngressArgs),
 
-    /// Control-plane operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`).
+    /// Orchestrator operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`, `deploy`, `drain`).
     Ctl {
         #[command(subcommand)]
         command: CtlCommands,
@@ -140,9 +140,10 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
 
-    /// Golden CLI contract fixtures directory checked on startup when CLI binary versions drifted.
-    #[arg(long, default_value = "testdata/contracts")]
-    pub contracts_dir: PathBuf,
+    /// Optional on-disk golden CLI contract fixtures directory checked on startup when CLI binary
+    /// versions drifted (defaults to built-in compile-time embedded fixtures when omitted).
+    #[arg(long)]
+    pub contracts_dir: Option<PathBuf>,
 
     /// Override Stage-A runner graceful shutdown window in seconds (default: `2400` = 40m).
     #[arg(long)]
@@ -300,11 +301,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         build_webhook_replayer(&state_dir, client.clone(), ops_sink.clone());
 
     let mut cfg = WorkerSupervisorConfig::production(build_id, namespace, state_dir);
-    cfg.contracts_dir = if args.contracts_dir.exists() {
-        Some(args.contracts_dir)
-    } else {
-        None
-    };
+    cfg.contracts_dir = args.contracts_dir;
     if let Some(secs) = args.drain_timeout_secs {
         cfg.runner_graceful_shutdown_period = Duration::from_secs(secs);
     }
@@ -360,8 +357,8 @@ fn build_webhook_replayer(
         RunsLedger::open(state_dir.join("runs-ledger.db")).ok()?,
     ));
     let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
-    let dispatcher = Arc::new(TemporalWebhookDispatcher::new(client));
-    let processor = Arc::new(WebhookProcessor::new(ledger, projects, dispatcher));
+    let trigger_client = Arc::new(TemporalTriggerClient::new(client));
+    let processor = Arc::new(WebhookProcessor::new(ledger, projects, trigger_client));
     let mut replayer = GitHubWebhookReplayer::new(gh, processor);
     if let Some(sink) = ops_sink {
         replayer = replayer.with_ops_sink(sink);
