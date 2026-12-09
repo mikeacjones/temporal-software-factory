@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tsf_policy::config::GitHubAppConfig;
-use tsf_policy::fault::{FaultCode, FaultContext, classify_fault};
+use tsf_policy::fault::{CheckRunConclusion, FaultCode, FaultContext, classify_fault};
 use zeroize::Zeroizing;
 
 use crate::keychain::{KeychainError, SecretStore};
@@ -230,6 +230,80 @@ struct IssueListItem {
 #[derive(Debug, Deserialize)]
 struct CreatedIssueResponse {
     number: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueCommentItem {
+    id: u64,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatedCommentResponse {
+    id: u64,
+}
+
+/// Request payload for `POST /repos/{owner}/{repo}/check-runs` (Spec §2.1 #2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCheckRunRequest {
+    pub name: String,
+    pub head_sha: String,
+    pub status: String,
+    pub conclusion: Option<CheckRunConclusion>,
+    pub external_id: Option<String>,
+    pub output_title: String,
+    pub output_summary: String,
+    pub output_text: Option<String>,
+}
+
+/// Response returned after creating a GitHub Check Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRunResponse {
+    pub id: u64,
+    #[serde(default)]
+    pub html_url: Option<String>,
+}
+
+/// Hidden HTML marker identifying the single quiet pinned status comment on an issue/PR (Spec §2.1).
+pub fn pinned_status_comment_marker(workitem_id: &str) -> String {
+    format!("<!-- tsf-status-comment: workitem={workitem_id} -->")
+}
+
+/// Object-safe seam for publishing live GitHub Check Runs, quiet pinned status comments,
+/// loud escalation comments, and Work item labels (Spec §2.1 #2, §2.4).
+pub trait CheckPublishSurface: Send + Sync {
+    fn create_check_run<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        req: &'a CreateCheckRunRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckRunResponse, GitHubError>> + Send + 'a>>;
+
+    fn upsert_pinned_status_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        workitem_id: &'a str,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>>;
+
+    fn create_escalation_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
+
+    fn add_labels<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
 }
 
 struct CachedInstallationToken {
@@ -719,6 +793,173 @@ impl HumanSurface for GitHubAppClient {
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
                 .json(&payload)
+                .send()
+                .await?;
+            let _ = check_github_response(resp, now_secs).await?;
+            Ok(())
+        })
+    }
+}
+
+impl CheckPublishSurface for GitHubAppClient {
+    fn create_check_run<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        req: &'a CreateCheckRunRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CheckRunResponse, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("checks", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+
+            let mut output_obj = serde_json::json!({
+                "title": req.output_title,
+                "summary": req.output_summary,
+            });
+            if let Some(text) = &req.output_text {
+                output_obj["text"] = serde_json::Value::String(text.clone());
+            }
+
+            let mut payload = serde_json::json!({
+                "name": req.name,
+                "head_sha": req.head_sha,
+                "status": req.status,
+                "output": output_obj,
+            });
+            if let Some(conclusion) = req.conclusion {
+                payload["conclusion"] = serde_json::Value::String(conclusion.as_str().to_string());
+            }
+            if let Some(ext_id) = &req.external_id {
+                payload["external_id"] = serde_json::Value::String(ext_id.clone());
+            }
+
+            let resp = self
+                .http
+                .post(format!(
+                    "{}/repos/{owner}/{repo}/check-runs",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .json(&payload)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let created: CheckRunResponse = resp.json().await?;
+            Ok(created)
+        })
+    }
+
+    fn upsert_pinned_status_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        workitem_id: &'a str,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+
+            let marker = pinned_status_comment_marker(workitem_id);
+            let full_body = if body.contains(&marker) {
+                body.to_string()
+            } else {
+                format!("{marker}\n\n{body}")
+            };
+
+            let list_resp = self
+                .http
+                .get(format!(
+                    "{}/repos/{owner}/{repo}/issues/{issue_number}/comments",
+                    self.api_base_url
+                ))
+                .query(&[("per_page", "100")])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let list_resp = check_github_response(list_resp, now_secs).await?;
+            let comments: Vec<IssueCommentItem> = list_resp.json().await?;
+
+            if let Some(existing) = comments
+                .into_iter()
+                .find(|c| c.body.as_deref().is_some_and(|b| b.contains(&marker)))
+            {
+                let patch_resp = self
+                    .http
+                    .patch(format!(
+                        "{}/repos/{owner}/{repo}/issues/comments/{}",
+                        self.api_base_url, existing.id
+                    ))
+                    .bearer_auth(token.as_str())
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                    .json(&serde_json::json!({ "body": full_body }))
+                    .send()
+                    .await?;
+                let _ = check_github_response(patch_resp, now_secs).await?;
+                return Ok(existing.id);
+            }
+
+            let post_resp = self
+                .http
+                .post(format!(
+                    "{}/repos/{owner}/{repo}/issues/{issue_number}/comments",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .json(&serde_json::json!({ "body": full_body }))
+                .send()
+                .await?;
+            let post_resp = check_github_response(post_resp, now_secs).await?;
+            let created: CreatedCommentResponse = post_resp.json().await?;
+            Ok(created.id)
+        })
+    }
+
+    fn create_escalation_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        self.create_issue_comment(owner, repo, issue_number, body)
+    }
+
+    fn add_labels<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            if labels.is_empty() {
+                return Ok(());
+            }
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+
+            let resp = self
+                .http
+                .post(format!(
+                    "{}/repos/{owner}/{repo}/issues/{issue_number}/labels",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .json(&serde_json::json!({ "labels": labels }))
                 .send()
                 .await?;
             let _ = check_github_response(resp, now_secs).await?;

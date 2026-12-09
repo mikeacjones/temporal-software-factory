@@ -287,6 +287,10 @@ pub enum RoutedWebhookDetail {
         linked_issue: Option<u64>,
         head_branch: Option<String>,
         head_sha: Option<String>,
+        #[serde(default)]
+        base_sha: Option<String>,
+        #[serde(default)]
+        is_draft: bool,
     },
     PullRequestReview {
         pr_number: u64,
@@ -305,6 +309,8 @@ pub enum RoutedWebhookDetail {
         check_name: Option<String>,
         head_branch: Option<String>,
         head_sha: Option<String>,
+        #[serde(default)]
+        base_sha: Option<String>,
         pr_number: Option<u64>,
         linked_issue: Option<u64>,
     },
@@ -473,6 +479,12 @@ pub fn route_github_webhook(
             )?;
             let head_branch = str_at(payload, &["pull_request", "head", "ref"]).map(str::to_string);
             let head_sha = str_at(payload, &["pull_request", "head", "sha"]).map(str::to_string);
+            let base_sha = str_at(payload, &["pull_request", "base", "sha"]).map(str::to_string);
+            let is_draft = payload
+                .get("pull_request")
+                .and_then(|p| p.get("draft"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let pr_body = str_at(payload, &["pull_request", "body"]);
             let linked_issue = extract_factory_issue_number(head_branch.as_deref(), pr_body);
 
@@ -507,6 +519,8 @@ pub fn route_github_webhook(
                 linked_issue,
                 head_branch,
                 head_sha,
+                base_sha,
+                is_draft,
             };
             let payload_summary = render_summary(&detail);
 
@@ -746,7 +760,7 @@ pub fn route_github_webhook(
                 });
             }
 
-            let (check_name, head_branch, head_sha, pr_number, pr_head_ref) =
+            let (check_name, head_branch, head_sha, base_sha, pr_number, pr_head_ref) =
                 if event_type == "check_run" {
                     let name = str_at(payload, &["check_run", "name"]).map(str::to_string);
                     let branch = str_at(payload, &["check_run", "check_suite", "head_branch"])
@@ -762,7 +776,12 @@ pub fn route_github_webhook(
                         .and_then(|p| p.get("head"))
                         .and_then(|h| h.get("ref"))
                         .and_then(Value::as_str);
-                    (name, branch, sha, pr_num, pr_ref)
+                    let b_sha = first_pr
+                        .and_then(|p| p.get("base"))
+                        .and_then(|b| b.get("sha"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    (name, branch, sha, b_sha, pr_num, pr_ref)
                 } else {
                     let branch =
                         str_at(payload, &["check_suite", "head_branch"]).map(str::to_string);
@@ -777,7 +796,12 @@ pub fn route_github_webhook(
                         .and_then(|p| p.get("head"))
                         .and_then(|h| h.get("ref"))
                         .and_then(Value::as_str);
-                    (None, branch, sha, pr_num, pr_ref)
+                    let b_sha = first_pr
+                        .and_then(|p| p.get("base"))
+                        .and_then(|b| b.get("sha"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    (None, branch, sha, b_sha, pr_num, pr_ref)
                 };
 
             let linked_issue = extract_factory_issue_number(head_branch.as_deref(), None)
@@ -811,6 +835,7 @@ pub fn route_github_webhook(
                 check_name,
                 head_branch,
                 head_sha,
+                base_sha,
                 pr_number,
                 linked_issue,
             };
