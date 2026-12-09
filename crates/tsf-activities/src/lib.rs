@@ -1,14 +1,104 @@
 //! Temporal activity implementations bound to `tsf-workflows` activity contracts
 //! via `#[activity(definition = ...)]` (ADR-0010).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
+use tsf_adapters::github::{HumanSurface, Notifier, OpsFaultClass, OpsFaultReport, OpsFaultReporter};
+use tsf_workflows::activities::{
+    PublishRunEffectsInput, PublishRunEffectsOutput, ReplayMissedWebhooksInput,
+    ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
+};
+
+/// Object-safe async sink for surfacing global operational faults (`tsf:ops`).
+pub trait OpsAlertSink: Send + Sync {
+    fn report_ops_fault<'a>(
+        &'a self,
+        report: OpsFaultReport,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+/// Adapter wiring [`OpsFaultReporter`] into [`OpsAlertSink`].
+pub struct ReporterOpsAlertSink<H, N> {
+    reporter: OpsFaultReporter<H, N>,
+}
+
+impl<H: HumanSurface + 'static, N: Notifier + 'static> ReporterOpsAlertSink<H, N> {
+    pub fn new(reporter: OpsFaultReporter<H, N>) -> Self {
+        Self { reporter }
+    }
+}
+
+impl<H: HumanSurface + 'static, N: Notifier + 'static> OpsAlertSink for ReporterOpsAlertSink<H, N> {
+    fn report_ops_fault<'a>(
+        &'a self,
+        report: OpsFaultReport,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.reporter
+                .report_fault(&report)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Injectable execution hook for `RunnerActivitiesImpl::run_step` so host
+/// integration tests can run deterministic long-lived / heartbeating steps
+/// while observing `ActivityContext` cancellation and `drain_deadline_expired`.
+pub trait RunnerStepExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        ctx: ActivityContext,
+        input: String,
+        drain_deadline_expired: Arc<AtomicBool>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ActivityError>> + Send + 'a>>;
+}
 
 /// Concrete activity handler implementing `tsf_workflows::activities::RunnerActivities`.
-#[derive(Debug, Default, Clone)]
-pub struct RunnerActivitiesImpl;
+#[derive(Clone)]
+pub struct RunnerActivitiesImpl {
+    drain_deadline_expired: Arc<AtomicBool>,
+    executor: Option<Arc<dyn RunnerStepExecutor>>,
+}
+
+impl Default for RunnerActivitiesImpl {
+    fn default() -> Self {
+        Self {
+            drain_deadline_expired: Arc::new(AtomicBool::new(false)),
+            executor: None,
+        }
+    }
+}
+
+impl RunnerActivitiesImpl {
+    /// Construct a Runner activity handler sharing the supervisor's Stage-A drain deadline flag.
+    pub fn with_drain_flag(drain_deadline_expired: Arc<AtomicBool>) -> Self {
+        Self {
+            drain_deadline_expired,
+            executor: None,
+        }
+    }
+
+    /// Attach a custom step executor (primarily for deterministic host integration tests).
+    pub fn with_executor(mut self, executor: Arc<dyn RunnerStepExecutor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    /// Inspect whether the Stage-A `40m` drain deadline has expired.
+    pub fn is_drain_deadline_expired(&self) -> bool {
+        self.drain_deadline_expired.load(Ordering::SeqCst)
+    }
+}
 
 #[activities]
 impl RunnerActivitiesImpl {
@@ -18,7 +108,194 @@ impl RunnerActivitiesImpl {
         ctx: ActivityContext,
         input: String,
     ) -> Result<String, ActivityError> {
-        let _ = ctx.is_cancelled();
+        if let Some(exec) = &self.executor {
+            return exec
+                .execute(ctx, input, self.drain_deadline_expired.clone())
+                .await;
+        }
+
+        if ctx.is_cancelled() {
+            if self.drain_deadline_expired.load(Ordering::SeqCst) {
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(
+                        "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
+                    ),
+                )));
+            }
+            return Err(ActivityError::Cancelled { details: None });
+        }
+
         Ok(format!("ok({input})"))
     }
+}
+
+/// Optional observer invoked whenever `OrchestratorActivitiesImpl::publish_run_effects` executes.
+pub type PublishObserver = Arc<dyn Fn(&PublishRunEffectsInput) + Send + Sync>;
+
+/// Concrete activity handler implementing `tsf_workflows::activities::OrchestratorActivities`.
+#[derive(Default, Clone)]
+pub struct OrchestratorActivitiesImpl {
+    observer: Option<PublishObserver>,
+}
+
+impl OrchestratorActivitiesImpl {
+    pub fn with_observer(observer: PublishObserver) -> Self {
+        Self {
+            observer: Some(observer),
+        }
+    }
+}
+
+#[activities]
+impl OrchestratorActivitiesImpl {
+    #[activity(definition = tsf_workflows::activities::PublishRunEffects)]
+    pub async fn publish_run_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishRunEffectsInput,
+    ) -> Result<PublishRunEffectsOutput, ActivityError> {
+        if let Some(obs) = &self.observer {
+            obs(&input);
+        }
+        tracing::info!(
+            run_id = %input.run_id,
+            project_id = %input.project_id,
+            succeeded = input.succeeded,
+            reaped_on_drain = input.reaped_on_drain,
+            "published run effects"
+        );
+        Ok(PublishRunEffectsOutput {
+            run_id: input.run_id,
+            published: true,
+            summary: input.runner_outcome,
+        })
+    }
+}
+
+/// Injectable handler for `MaintenanceActivitiesImpl::replay_missed_webhooks` (ticket #27 seam).
+pub trait WebhookReplayExecutor: Send + Sync {
+    fn replay<'a>(
+        &'a self,
+        input: ReplayMissedWebhooksInput,
+    ) -> Pin<Box<dyn Future<Output = Result<ReplayMissedWebhooksOutput, ActivityError>> + Send + 'a>>;
+}
+
+/// Concrete activity handler implementing `tsf_workflows::activities::MaintenanceActivities`.
+#[derive(Default, Clone)]
+pub struct MaintenanceActivitiesImpl {
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    webhook_replayer: Option<Arc<dyn WebhookReplayExecutor>>,
+}
+
+impl MaintenanceActivitiesImpl {
+    pub fn with_ops_sink(ops_sink: Arc<dyn OpsAlertSink>) -> Self {
+        Self {
+            ops_sink: Some(ops_sink),
+            webhook_replayer: None,
+        }
+    }
+
+    pub fn with_webhook_replayer(mut self, replayer: Arc<dyn WebhookReplayExecutor>) -> Self {
+        self.webhook_replayer = Some(replayer);
+        self
+    }
+}
+
+#[activities]
+impl MaintenanceActivitiesImpl {
+    #[activity(definition = tsf_workflows::activities::RunHotBackups)]
+    pub async fn run_hot_backups(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RunHotBackupsInput,
+    ) -> Result<RunHotBackupsOutput, ActivityError> {
+        let mut cfg = HotBackupConfig::for_state_dir(&input.state_dir);
+        if let Some(daily) = input.daily_retention {
+            cfg.daily_retention = daily;
+        }
+        if let Some(weekly) = input.weekly_retention {
+            cfg.weekly_retention = weekly;
+        }
+
+        let date = match &input.date_ymd {
+            Some(raw) => BackupDate::parse_ymd(raw).ok_or_else(|| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "invalid backup date '{raw}'"
+                ))))
+            })?,
+            None => BackupDate::today_utc(),
+        };
+
+        let result = tokio::task::spawn_blocking(move || run_hot_backups(&cfg, date))
+            .await
+            .map_err(|join_err| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "backup task panicked: {join_err}"
+                ))))
+            })?;
+
+        match result {
+            Ok(report) => Ok(RunHotBackupsOutput {
+                date_ymd: report.date_ymd,
+                snapshot_dir: report.snapshot_dir.display().to_string(),
+                temporal_db_backed_up: report.temporal_db_backed_up,
+                runs_ledger_db_backed_up: report.runs_ledger_db_backed_up,
+                copied_configs: report.copied_configs,
+                pruned_dirs: report.pruned_dirs,
+            }),
+            Err(err) => {
+                let err_msg = err.to_string();
+                tracing::error!(error = %err_msg, "hot backup failed; raising BackupFailed ops alert");
+                if let Some(sink) = &self.ops_sink {
+                    let fault_report = OpsFaultReport {
+                        class: OpsFaultClass::BackupFailed,
+                        summary: format!(
+                            "Daily SQLite hot backup failed for '{}'",
+                            input.state_dir
+                        ),
+                        detail: err_msg.clone(),
+                        occurred_at_utc: current_utc_rfc3339(),
+                    };
+                    if let Err(report_err) = sink.report_ops_fault(fault_report).await {
+                        tracing::warn!(
+                            error = %report_err,
+                            "failed to deliver BackupFailed tsf:ops alert"
+                        );
+                    }
+                }
+                Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(format!("BackupFailed: {err_msg}")),
+                )))
+            }
+        }
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReplayMissedWebhooks)]
+    pub async fn replay_missed_webhooks(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReplayMissedWebhooksInput,
+    ) -> Result<ReplayMissedWebhooksOutput, ActivityError> {
+        if let Some(replayer) = &self.webhook_replayer {
+            return replayer.replay(input).await;
+        }
+        Ok(ReplayMissedWebhooksOutput {
+            scanned: 0,
+            replayed: 0,
+            deduplicated: 0,
+        })
+    }
+}
+
+fn current_utc_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let date = BackupDate::from_days_since_epoch((secs as i64).div_euclid(86_400));
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{}T{:02}:{:02}:{:02}Z", date.format_ymd(), h, m, s)
 }

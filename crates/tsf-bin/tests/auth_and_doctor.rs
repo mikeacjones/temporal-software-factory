@@ -233,3 +233,47 @@ exit 2
     let agy_report: Value = serde_json::from_slice(&out_agy_probe.stdout).unwrap();
     assert_eq!(agy_report["agy_probe_ok"], Value::Bool(true));
 }
+
+#[test]
+fn auth_bootstrap_install_launch_agents_writes_three_plists_to_isolated_dir() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    let agents_dir = dir.path().join("LaunchAgents");
+    let logs_dir = dir.path().join("Logs");
+
+    let out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--install-launch-agents",
+            "--launch-agents-dir",
+            agents_dir.to_str().unwrap(),
+            "--logs-dir",
+            logs_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("tsf auth bootstrap --install-launch-agents failed to spawn");
+    assert!(
+        out.status.success(),
+        "install-launch-agents failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let installed = report["launch_agents_installed"]
+        .as_array()
+        .expect("launch_agents_installed array");
+    assert_eq!(installed.len(), 3);
+    assert!(agents_dir.join("com.mikeacjones.tsf.temporal.plist").exists());
+    assert!(agents_dir.join("com.mikeacjones.tsf.worker.plist").exists());
+    assert!(agents_dir.join("com.mikeacjones.tsf.ingress.plist").exists());
+
+    let worker_plist =
+        fs::read_to_string(agents_dir.join("com.mikeacjones.tsf.worker.plist")).unwrap();
+    assert!(worker_plist.contains("<integer>2700</integer>"));
+    assert!(!worker_plist.contains("EnableTransactions"));
+}

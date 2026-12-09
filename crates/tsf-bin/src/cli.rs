@@ -1,13 +1,23 @@
 //! Unified `tsf` CLI command structure and dispatch.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use temporalio_client::NamespacedClient as _;
 use thiserror::Error;
+use tsf_activities::{
+    MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, ReporterOpsAlertSink,
+    RunnerActivitiesImpl,
+};
+use tsf_adapters::github::{GitHubAppClient, NoopNotifier, OpsFaultReporter, TerminalNotifier};
+use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
 
 use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
 use crate::build_id::current_build_id;
+use crate::ctl_deploy::{DeployArgs, DeployError, DrainArgs, run_ctl_deploy, run_ctl_drain};
 use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::replay::{
@@ -15,6 +25,10 @@ use crate::replay::{
 };
 use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::worker::{
+    WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor,
+    spawn_unix_shutdown_listener,
+};
 
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -41,6 +55,12 @@ pub enum CliError {
 
     #[error("{0}")]
     Runs(#[from] RunsCliError),
+
+    #[error("{0}")]
+    Worker(#[from] WorkerSupervisorError),
+
+    #[error("{0}")]
+    Deploy(#[from] DeployError),
 
     #[error("{0}")]
     Unsupported(String),
@@ -104,6 +124,22 @@ pub struct WorkerArgs {
     /// Explicit Temporal namespace (defaults to profile namespace or `factory`).
     #[arg(long)]
     pub namespace: Option<String>,
+
+    /// Host state directory (`~/Library/Application Support/tsf`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Golden CLI contract fixtures directory checked on startup when CLI binary versions drifted.
+    #[arg(long, default_value = "testdata/contracts")]
+    pub contracts_dir: PathBuf,
+
+    /// Override Stage-A runner graceful shutdown window in seconds (default: `2400` = 40m).
+    #[arg(long)]
+    pub drain_timeout_secs: Option<u64>,
+
+    /// Disable polling `runner-macos` queue (useful when `macos_slots = 0`).
+    #[arg(long)]
+    pub disable_runner_macos: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,6 +158,12 @@ pub enum CtlCommands {
 
     /// Inspect and full-text search persisted Runs in `runs-ledger.db` (`list`, `show`, `search`).
     Runs(RunsArgs),
+
+    /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
+    Deploy(DeployArgs),
+
+    /// Cleanly quiesce `tsf worker` via `launchctl bootout` for Temporal SQLite maintenance.
+    Drain(DrainArgs),
 }
 
 #[derive(Debug, Args)]
@@ -188,9 +230,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 
 async fn run_worker(args: WorkerArgs) -> Result<(), CliError> {
     if !args.verify_replay {
-        return Err(CliError::Unsupported(
-            "tsf worker daemon mode is implemented in ticket #26; pass --verify-replay for offline/live replay verification".into(),
-        ));
+        return run_worker_daemon(args).await;
     }
 
     let files = if !args.history_files.is_empty() {
@@ -220,6 +260,91 @@ async fn run_worker(args: WorkerArgs) -> Result<(), CliError> {
 
     println!("replay verified: {verified} workflow history(ies) passed");
     Ok(())
+}
+
+async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
+    let build_id = current_build_id()?;
+    let state_dir = match args.state_dir {
+        Some(dir) => dir,
+        None => default_state_dir().map_err(|e| CliError::Unsupported(e.to_string()))?,
+    };
+    let client = connect_temporal_client(
+        args.address.as_deref(),
+        args.namespace.as_deref(),
+        &args.profile,
+    )
+    .await?;
+    let namespace = client.namespace();
+
+    let ops_sink = build_ops_alert_sink(&state_dir);
+
+    let mut cfg = WorkerSupervisorConfig::production(build_id, namespace, state_dir);
+    cfg.contracts_dir = if args.contracts_dir.exists() {
+        Some(args.contracts_dir)
+    } else {
+        None
+    };
+    if let Some(secs) = args.drain_timeout_secs {
+        cfg.runner_graceful_shutdown_period = Duration::from_secs(secs);
+    }
+    if args.disable_runner_macos {
+        cfg.enable_runner_macos = false;
+    }
+    cfg.ops_sink = ops_sink.clone();
+
+    let runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone());
+    let orch_impl = OrchestratorActivitiesImpl::default();
+    let maint_impl = match ops_sink {
+        Some(sink) => MaintenanceActivitiesImpl::with_ops_sink(sink),
+        None => MaintenanceActivitiesImpl::default(),
+    };
+
+    let shutdown_rx = spawn_unix_shutdown_listener();
+    let report = run_worker_supervisor(
+        client,
+        cfg,
+        orch_impl,
+        maint_impl,
+        runner_impl,
+        None,
+        shutdown_rx,
+    )
+    .await?;
+
+    tracing::info!(
+        build_id = %report.promoted_build_id,
+        drain_stalled = report.drain_stalled,
+        "tsf worker exited cleanly"
+    );
+    Ok(())
+}
+
+fn build_ops_alert_sink(state_dir: &std::path::Path) -> Option<Arc<dyn OpsAlertSink>> {
+    let host_toml = state_dir.join("host.toml");
+    let raw = std::fs::read_to_string(&host_toml).ok()?;
+    let host_cfg = HostConfig::from_toml_str(&raw).ok()?;
+    if host_cfg.github.apps.is_empty() {
+        return None;
+    }
+    let kc = Arc::new(FactoryKeychain::in_dir(state_dir));
+    let gh = GitHubAppClient::new(host_cfg.github.apps, kc).ok()?;
+    let ops_repo = host_cfg.observability.ops_repo;
+    let desktop = host_cfg.observability.desktop_notifications;
+    if desktop {
+        Some(Arc::new(ReporterOpsAlertSink::new(OpsFaultReporter::new(
+            ops_repo,
+            true,
+            gh,
+            TerminalNotifier::default(),
+        ))))
+    } else {
+        Some(Arc::new(ReporterOpsAlertSink::new(OpsFaultReporter::new(
+            ops_repo,
+            false,
+            gh,
+            NoopNotifier,
+        ))))
+    }
 }
 
 async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
@@ -253,6 +378,21 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
             Ok(())
         }
         CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
+        CtlCommands::Deploy(args) => {
+            let report = run_ctl_deploy(args)?;
+            println!(
+                "deployed {} (codesigned={}, service={})",
+                report.target_bin.display(),
+                report.codesigned,
+                report.service_target
+            );
+            Ok(())
+        }
+        CtlCommands::Drain(args) => {
+            let report = run_ctl_drain(args)?;
+            println!("drained {}", report.service_target);
+            Ok(())
+        }
     }
 }
 
