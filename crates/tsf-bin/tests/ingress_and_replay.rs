@@ -17,8 +17,8 @@ use temporalio_sdk::testing::{
 use tokio::sync::oneshot;
 use tower::ServiceExt as _;
 use tsf_activities::webhook::{
-    GitHubWebhookReplayer, StaticProjectsProvider, TemporalWebhookDispatcher, WebhookDispatcher,
-    WebhookProcessor,
+    GitHubWebhookReplayer, StaticProjectsProvider, TemporalTriggerClient, WebhookProcessor,
+    WebhookTriggerClient,
 };
 use tsf_activities::{
     MaintenanceActivitiesImpl, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
@@ -30,6 +30,7 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::host_checks::{CheckStatus, check_swag_webhook_reachability};
 use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::time::current_utc_rfc3339;
 use tsf_bin::ingress::{
     IngressRuntimeConfig, UiListenerState, WebhookListenerState, build_ui_router,
     build_webhook_router, run_ingress_servers,
@@ -89,11 +90,11 @@ role = "primary"
 }
 
 #[derive(Default)]
-struct MockDispatcher {
+struct MockTriggerClient {
     dispatches: Mutex<Vec<(WorkItemWorkflowInput, WorkItemSignal)>>,
 }
 
-impl WebhookDispatcher for MockDispatcher {
+impl WebhookTriggerClient for MockTriggerClient {
     fn signal_with_start_workitem<'a>(
         &'a self,
         input: WorkItemWorkflowInput,
@@ -127,11 +128,11 @@ fn req_with_peer(
 #[tokio::test]
 async fn webhook_listener_enforces_peer_ip_raw_hmac_before_json_dedupe_and_404_isolation() {
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
-    let dispatcher = Arc::new(MockDispatcher::default());
+    let trigger_client = Arc::new(MockTriggerClient::default());
     let processor = Arc::new(WebhookProcessor::new(
         ledger,
         Arc::new(StaticProjectsProvider::new(sample_projects())),
-        dispatcher.clone(),
+        trigger_client.clone(),
     ));
 
     let secret = b"webhook-secret-mikeacjones";
@@ -213,9 +214,9 @@ async fn webhook_listener_enforces_peer_ip_raw_hmac_before_json_dedupe_and_404_i
         .await
         .unwrap();
     assert_eq!(resp1.status(), StatusCode::ACCEPTED);
-    assert_eq!(dispatcher.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(trigger_client.dispatches.lock().unwrap().len(), 1);
     assert_eq!(
-        dispatcher.dispatches.lock().unwrap()[0].0.workitem_id,
+        trigger_client.dispatches.lock().unwrap()[0].0.workitem_id,
         "workitem/mikeacjones/demo-repo/issue/10"
     );
 
@@ -235,7 +236,7 @@ async fn webhook_listener_enforces_peer_ip_raw_hmac_before_json_dedupe_and_404_i
         .await
         .unwrap();
     assert_eq!(resp_dup.status(), StatusCode::OK);
-    assert_eq!(dispatcher.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(trigger_client.dispatches.lock().unwrap().len(), 1);
 
     // 5. Paused/unenrolled repo is quietly dropped (202, zero dispatches)
     let paused_body = br#"{"action":"opened","repository":{"name":"paused-repo","owner":{"login":"mikeacjones"}},"issue":{"number":3}}"#;
@@ -256,7 +257,7 @@ async fn webhook_listener_enforces_peer_ip_raw_hmac_before_json_dedupe_and_404_i
         .await
         .unwrap();
     assert_eq!(resp_paused.status(), StatusCode::ACCEPTED);
-    assert_eq!(dispatcher.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(trigger_client.dispatches.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -361,14 +362,14 @@ async fn live_dual_listener_dispatches_signal_with_start_replays_idempotently_an
     let ledger = Arc::new(Mutex::new(
         RunsLedger::open(dir.path().join("runs-ledger.db")).unwrap(),
     ));
-    let dispatcher = Arc::new(
-        TemporalWebhookDispatcher::new(client.clone())
+    let trigger_client = Arc::new(
+        TemporalTriggerClient::new(client.clone())
             .with_timing(WorkflowTimingConfig::fast_test()),
     );
     let processor = Arc::new(WebhookProcessor::new(
         ledger.clone(),
         Arc::new(StaticProjectsProvider::new(sample_projects())),
-        dispatcher,
+        trigger_client,
     ));
 
     // Build mock delivery log containing BOTH the live delivery and a missed delivery
@@ -662,11 +663,11 @@ async fn live_dual_listener_dispatches_signal_with_start_replays_idempotently_an
 async fn startup_reconciliation_replays_missed_delivery_and_doctor_verify_live_probes_swag() {
     let dir = TempDir::new().unwrap();
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
-    let dispatcher = Arc::new(MockDispatcher::default());
+    let trigger_client = Arc::new(MockTriggerClient::default());
     let processor = Arc::new(WebhookProcessor::new(
         ledger,
         Arc::new(StaticProjectsProvider::new(sample_projects())),
-        dispatcher.clone(),
+        trigger_client.clone(),
     ));
 
     let now_rfc3339 = current_utc_rfc3339();
@@ -729,14 +730,14 @@ async fn startup_reconciliation_replays_missed_delivery_and_doctor_verify_live_p
 
     // Wait briefly for startup reconciliation task to replay the missed delivery
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while dispatcher.dispatches.lock().unwrap().is_empty()
+    while trigger_client.dispatches.lock().unwrap().is_empty()
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(dispatcher.dispatches.lock().unwrap().len(), 1);
+    assert_eq!(trigger_client.dispatches.lock().unwrap().len(), 1);
     assert_eq!(
-        dispatcher.dispatches.lock().unwrap()[0].0.workitem_id,
+        trigger_client.dispatches.lock().unwrap()[0].0.workitem_id,
         "workitem/mikeacjones/demo-repo/issue/88"
     );
 
@@ -770,22 +771,4 @@ async fn startup_reconciliation_replays_missed_delivery_and_doctor_verify_live_p
 
     let _ = shutdown_tx.send(());
     let _ = bound.server_task.await;
-}
-
-fn current_utc_rfc3339() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use tsf_adapters::backup::BackupDate;
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let date = BackupDate::from_days_since_epoch((secs as i64).div_euclid(86_400));
-    let rem = secs % 86_400;
-    format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        date.format_ymd(),
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
 }

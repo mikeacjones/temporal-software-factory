@@ -495,3 +495,143 @@ fn routes_check_run_and_check_suite_rerequested_to_factory_issue_or_standalone_p
         }
     );
 }
+
+#[test]
+fn drops_all_webhooks_from_passive_public_release_repo_without_colliding_with_primary() {
+    let projects = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "spokenshelf"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "audiobookshelf-ios"
+role = "primary"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "SpokenShelf"
+role = "public_release"
+
+[projects.public_sanitization]
+include_paths = ["SpokenShelf/**", "project.yml"]
+public_owned_paths = ["LICENSE", "README.md"]
+forbidden_patterns = ["audiobookshelf-ios", ".tsf.toml"]
+public_pages_urls = ["https://mikeacjones.github.io/SpokenShelf/"]
+ingest_public_issues = true
+"#,
+    )
+    .expect("valid spokenshelf projects.toml");
+
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "issues",
+            json!({
+                "action": "opened",
+                "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 1, "body": "Public user report" },
+                "sender": { "login": "public-user" }
+            }),
+        ),
+        (
+            "pull_request",
+            json!({
+                "action": "opened",
+                "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+                "pull_request": {
+                    "number": 2,
+                    "body": "<!-- tsf-workitem: issue/1 -->",
+                    "head": { "ref": "tsf/issue-1-collision", "sha": "abc123" }
+                },
+                "sender": { "login": "public-user" }
+            }),
+        ),
+        (
+            "issue_comment",
+            json!({
+                "action": "created",
+                "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 1, "body": "Public report" },
+                "comment": { "id": 10, "body": "/tsf retry", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+        (
+            "pull_request_review",
+            json!({
+                "action": "submitted",
+                "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+                "review": { "id": 20, "state": "changes_requested" },
+                "pull_request": { "number": 2, "head": { "ref": "tsf/issue-1-collision" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+        (
+            "check_run",
+            json!({
+                "action": "rerequested",
+                "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+                "check_run": {
+                    "name": "tsf/check",
+                    "head_sha": "abc123",
+                    "check_suite": { "head_branch": "tsf/issue-1-collision" },
+                    "pull_requests": [{ "number": 2, "head": { "ref": "tsf/issue-1-collision" } }]
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+        (
+            "check_suite",
+            json!({
+                "action": "rerequested",
+                "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+                "check_suite": {
+                    "head_branch": "tsf/issue-1-collision",
+                    "head_sha": "abc123",
+                    "pull_requests": [{ "number": 2, "head": { "ref": "tsf/issue-1-collision" } }]
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+    ];
+
+    for (event_type, payload) in cases {
+        let decision =
+            route_github_webhook(event_type, &payload, &projects, DEFAULT_OPERATOR_LOGIN).unwrap();
+        assert_eq!(
+            decision,
+            WebhookRouteDecision::Drop {
+                reason: WebhookDropReason::PassivePublicReleaseRepo,
+            },
+            "expected SpokenShelf {event_type} webhook to be quietly dropped"
+        );
+    }
+
+    // Confirm primary repo issue #1 still routes cleanly to audiobookshelf-ios
+    let primary_issue = json!({
+        "action": "opened",
+        "repository": { "name": "audiobookshelf-ios", "owner": { "login": "mikeacjones" } },
+        "issue": { "number": 1, "body": "Primary ticket" },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook("issues", &primary_issue, &projects, DEFAULT_OPERATOR_LOGIN).unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(
+                d.workflow_id,
+                "workitem/mikeacjones/audiobookshelf-ios/issue/1"
+            );
+        }
+        other => panic!("expected primary repo issue to dispatch, got {other:?}"),
+    }
+}

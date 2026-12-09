@@ -16,12 +16,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tsf_adapters::github::{
-    GitHubAppClient, GitHubError, HumanSurface, Notifier, NotifyError, OpsFaultClass,
-    OpsFaultOutcome, OpsFaultReport, OpsFaultReporter, OpsIssueSummary, TerminalNotifier,
-    TokenScope, compute_retry_delay, mint_app_jwt, parse_rfc3339_utc_secs,
+    GitHubAppClient, GitHubError, HumanSurface, Notifier, NotifyError, OpsFaultOutcome,
+    OpsFaultReport, OpsFaultReporter, OpsIssueSummary, TerminalNotifier, TokenScope,
+    compute_retry_delay, mint_app_jwt, parse_rfc3339_utc_secs,
 };
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_policy::config::GitHubAppConfig;
+use tsf_policy::fault::FaultCode;
 
 fn generate_test_rsa_keypair() -> (Vec<u8>, Vec<u8>) {
     let dir = TempDir::new().unwrap();
@@ -362,7 +363,7 @@ async fn per_owner_client_caches_downscoped_tokens_and_maps_rate_limits() {
     );
     let first = reporter
         .report_fault(&OpsFaultReport {
-            class: OpsFaultClass::BackupFailed,
+            fault_code: FaultCode::BackupFailed,
             summary: "VACUUM INTO failed".into(),
             detail: "disk busy".into(),
             occurred_at_utc: "2026-12-09T18:15:00Z".into(),
@@ -378,7 +379,7 @@ async fn per_owner_client_caches_downscoped_tokens_and_maps_rate_limits() {
     );
     let second = reporter
         .report_fault(&OpsFaultReport {
-            class: OpsFaultClass::BackupFailed,
+            fault_code: FaultCode::BackupFailed,
             summary: "VACUUM INTO failed again".into(),
             detail: "disk busy 2".into(),
             occurred_at_utc: "2026-12-09T18:20:00Z".into(),
@@ -479,7 +480,7 @@ async fn ops_fault_reporter_deduplicates_per_class_and_respects_desktop_alert_ma
     // 1. First AuthFailed creates a new issue AND sends a desktop alert
     let r1 = reporter
         .report_fault(&OpsFaultReport {
-            class: OpsFaultClass::AuthFailed,
+            fault_code: FaultCode::AuthFailed,
             summary: "GitHub App JWT rejected".into(),
             detail: "HTTP 401 from /app".into(),
             occurred_at_utc: "2026-12-09T18:00:00Z".into(),
@@ -497,7 +498,7 @@ async fn ops_fault_reporter_deduplicates_per_class_and_respects_desktop_alert_ma
     // 2. Second AuthFailed deduplicates into a comment on issue #100 (no duplicate issue)
     let r2 = reporter
         .report_fault(&OpsFaultReport {
-            class: OpsFaultClass::AuthFailed,
+            fault_code: FaultCode::AuthFailed,
             summary: "GitHub App JWT still failing".into(),
             detail: "HTTP 401 retry".into(),
             occurred_at_utc: "2026-12-09T18:05:00Z".into(),
@@ -514,22 +515,22 @@ async fn ops_fault_reporter_deduplicates_per_class_and_respects_desktop_alert_ma
     assert_eq!(surface.issues.lock().unwrap().len(), 1);
     assert_eq!(surface.comments.lock().unwrap().len(), 1);
 
-    // 3. Distinct classes (DiskFloorRefused, DrainStalled, DoctorContractFailed, IngressReplayFailed, BackupFailed)
+    // 3. Distinct fault codes (DiskFloorRefused, DrainStalled, DoctorContractFailed, IngressReplayFailed, BackupFailed)
     // each get their own deduplicated issue; IngressReplayFailed & BackupFailed skip desktop alerts per spec §2.4.
     let classes_and_alerts = [
-        (OpsFaultClass::DiskFloorRefused, true),
-        (OpsFaultClass::DrainStalled, true),
-        (OpsFaultClass::DoctorContractFailed, true),
-        (OpsFaultClass::IngressReplayFailed, false),
-        (OpsFaultClass::BackupFailed, false),
+        (FaultCode::DiskFloorRefused, true),
+        (FaultCode::DrainStalled, true),
+        (FaultCode::DoctorContractFailed, true),
+        (FaultCode::IngressReplayFailed, false),
+        (FaultCode::BackupFailed, false),
     ];
 
     let mut expected_notifications = 2usize; // 2 AuthFailed calls above
-    for (idx, (class, expect_alert)) in classes_and_alerts.iter().enumerate() {
+    for (idx, (fault_code, expect_alert)) in classes_and_alerts.iter().enumerate() {
         let outcome = reporter
             .report_fault(&OpsFaultReport {
-                class: *class,
-                summary: format!("fault {}", class.code()),
+                fault_code: *fault_code,
+                summary: format!("fault {}", fault_code.as_str()),
                 detail: "diagnostic context".into(),
                 occurred_at_utc: "2026-12-09T18:10:00Z".into(),
             })

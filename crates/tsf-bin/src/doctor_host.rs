@@ -4,16 +4,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
-    check_agy_credentials, check_free_ssd_floor, check_gh_auth_status, check_github_app_health,
-    check_keychain_read, check_softnet_suid, check_swag_webhook_reachability,
+    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB,
+    DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials, check_free_ssd_floor,
+    check_gh_auth_status, check_github_app_health, check_keychain_read, check_softnet_suid,
+    check_swag_webhook_reachability, check_temporal_endpoint, check_temporal_sqlite_wal,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
+use tsf_adapters::time::current_unix_secs;
 use tsf_policy::config::{ConfigError, HostConfig};
 
 use crate::auth::DEFAULT_SSH_SIGNING_ACCOUNT;
@@ -39,6 +41,8 @@ pub struct HostDoctorOptions {
     pub softnet_path: Option<PathBuf>,
     pub gh_bin: Option<PathBuf>,
     pub ssd_floor_gib: Option<u64>,
+    pub temporal_address: Option<String>,
+    pub temporal_config_path: Option<PathBuf>,
     pub verify_live: bool,
     pub github_api_base_url: Option<String>,
     pub swag_webhook_url: String,
@@ -111,19 +115,28 @@ pub async fn collect_host_checks(
         Path::new("/")
     };
 
+    let temporal_profile = host_cfg
+        .as_ref()
+        .map(|c| c.temporal.profile.as_str())
+        .unwrap_or("factory");
+    let temporal_addr = resolve_temporal_address(
+        args.temporal_address.as_deref(),
+        args.temporal_config_path.as_deref(),
+        temporal_profile,
+    );
+
     let mut results = vec![
         check_keychain_read(&kc, ssh_account),
         check_softnet_suid(&softnet_path),
         check_free_ssd_floor(ssd_probe_path, ssd_floor_gib),
         check_agy_credentials(&state_dir),
         check_gh_auth_status(&gh_bin),
+        check_temporal_sqlite_wal(&state_dir.join("temporal.db")),
+        check_temporal_endpoint(&temporal_addr, Duration::from_secs(5)).await,
     ];
 
     if args.verify_live {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_secs = current_unix_secs();
 
         match &host_cfg {
             Some(cfg) if !cfg.github.apps.is_empty() => {
@@ -189,4 +202,45 @@ fn load_host_config_if_present(state_dir: &Path) -> Result<Option<HostConfig>, D
     }
     let raw = fs::read_to_string(&path)?;
     Ok(Some(HostConfig::from_toml_str(&raw)?))
+}
+
+fn resolve_temporal_address(
+    explicit: Option<&str>,
+    temporal_config_path: Option<&Path>,
+    profile: &str,
+) -> String {
+    if let Some(addr) = explicit {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let config_path = temporal_config_path.map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("temporalio")
+                .join("temporal.toml")
+        })
+    });
+
+    if let Some(path) = config_path
+        && let Ok(raw) = fs::read_to_string(path)
+        && let Ok(table) = toml::from_str::<toml::Table>(&raw)
+        && let Some(addr) = table
+            .get("profile")
+            .and_then(|v| v.as_table())
+            .and_then(|profiles| profiles.get(profile))
+            .and_then(|v| v.as_table())
+            .and_then(|prof| prof.get("address"))
+            .and_then(|v| v.as_str())
+    {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    DEFAULT_TEMPORAL_ADDR.to_string()
 }

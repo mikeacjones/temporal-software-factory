@@ -36,6 +36,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 temporalio-sdk = { version = "1.4.0", features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }

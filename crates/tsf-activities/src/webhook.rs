@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::Value;
 use temporalio_client::{Client, WorkflowStartOptions};
@@ -14,10 +14,12 @@ use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use thiserror::Error;
 use tsf_adapters::github::{
-    OpsFaultClass, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
+    GitHubError, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
 };
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
+use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
 use tsf_policy::config::ProjectsConfig;
+use tsf_policy::fault::FaultCode;
 use tsf_policy::webhook::{
     WebhookDropReason, WebhookRouteDecision, WebhookRouteError, route_github_webhook,
 };
@@ -26,7 +28,7 @@ use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksO
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
-use crate::{OpsAlertSink, WebhookReplayExecutor, current_utc_rfc3339};
+use crate::{OpsAlertSink, WebhookReplayExecutor};
 
 /// Deduplication retention window for `webhook_deliveries` (`7 days` in milliseconds, Spec §1.6).
 pub const WEBHOOK_DELIVERY_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -84,8 +86,8 @@ impl ProjectsProvider for FileProjectsProvider {
     }
 }
 
-/// Trait seam for dispatching routed triggers into Temporal `WorkItemWorkflow` via `signal_with_start`.
-pub trait WebhookDispatcher: Send + Sync {
+/// Trait seam for delivering routed Triggers into Temporal `WorkItemWorkflow` via `signal_with_start`.
+pub trait WebhookTriggerClient: Send + Sync {
     fn signal_with_start_workitem<'a>(
         &'a self,
         input: WorkItemWorkflowInput,
@@ -93,14 +95,14 @@ pub trait WebhookDispatcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
-/// Live Temporal `signal_with_start_workflow` dispatcher targeting `WorkItemWorkflow` on `orchestrator`.
+/// Live Temporal `signal_with_start_workflow` Trigger client targeting `WorkItemWorkflow` on `orchestrator`.
 #[derive(Clone)]
-pub struct TemporalWebhookDispatcher {
+pub struct TemporalTriggerClient {
     client: Client,
     timing: WorkflowTimingConfig,
 }
 
-impl TemporalWebhookDispatcher {
+impl TemporalTriggerClient {
     pub fn new(client: Client) -> Self {
         Self {
             client,
@@ -114,7 +116,7 @@ impl TemporalWebhookDispatcher {
     }
 }
 
-impl WebhookDispatcher for TemporalWebhookDispatcher {
+impl WebhookTriggerClient for TemporalTriggerClient {
     fn signal_with_start_workitem<'a>(
         &'a self,
         mut input: WorkItemWorkflowInput,
@@ -186,7 +188,7 @@ pub enum WebhookProcessError {
 pub struct WebhookProcessor {
     ledger: Arc<Mutex<RunsLedger>>,
     projects: Arc<dyn ProjectsProvider>,
-    dispatcher: Arc<dyn WebhookDispatcher>,
+    trigger_client: Arc<dyn WebhookTriggerClient>,
     operator_login: String,
 }
 
@@ -194,12 +196,12 @@ impl WebhookProcessor {
     pub fn new(
         ledger: Arc<Mutex<RunsLedger>>,
         projects: Arc<dyn ProjectsProvider>,
-        dispatcher: Arc<dyn WebhookDispatcher>,
+        trigger_client: Arc<dyn WebhookTriggerClient>,
     ) -> Self {
         Self {
             ledger,
             projects,
-            dispatcher,
+            trigger_client,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
         }
     }
@@ -287,7 +289,7 @@ impl WebhookProcessor {
                 };
 
                 if let Err(message) = self
-                    .dispatcher
+                    .trigger_client
                     .signal_with_start_workitem(input, signal)
                     .await
                 {
@@ -360,6 +362,8 @@ impl GitHubWebhookReplayer {
         let mut replayed = 0u64;
         let mut deduplicated = 0u64;
         let mut errors = Vec::new();
+        let mut max_retry_after: Option<Duration> = None;
+        let mut has_non_rate_limit_error = false;
 
         for owner in owners {
             let summaries = match self
@@ -369,6 +373,13 @@ impl GitHubWebhookReplayer {
             {
                 Ok(list) => list,
                 Err(err) => {
+                    if let GitHubError::RateLimited { retry_after, .. } = &err {
+                        max_retry_after = Some(
+                            max_retry_after.map_or(*retry_after, |prev| prev.max(*retry_after)),
+                        );
+                    } else {
+                        has_non_rate_limit_error = true;
+                    }
                     errors.push(format!("owner '{owner}' list_hook_deliveries failed: {err}"));
                     continue;
                 }
@@ -395,6 +406,7 @@ impl GitHubWebhookReplayer {
                     }
                     Ok(false) => {}
                     Err(err) => {
+                        has_non_rate_limit_error = true;
                         errors.push(format!(
                             "owner '{owner}' ledger check for '{}' failed: {err}",
                             summary.guid
@@ -410,6 +422,14 @@ impl GitHubWebhookReplayer {
                 {
                     Ok(d) => d,
                     Err(err) => {
+                        if let GitHubError::RateLimited { retry_after, .. } = &err {
+                            max_retry_after = Some(
+                                max_retry_after
+                                    .map_or(*retry_after, |prev| prev.max(*retry_after)),
+                            );
+                        } else {
+                            has_non_rate_limit_error = true;
+                        }
                         errors.push(format!(
                             "owner '{owner}' get_hook_delivery({}) failed: {err}",
                             summary.id
@@ -441,6 +461,7 @@ impl GitHubWebhookReplayer {
                         | WebhookProcessOutcome::Dropped { .. },
                     ) => {}
                     Err(err) => {
+                        has_non_rate_limit_error = true;
                         errors.push(format!(
                             "owner '{owner}' replay dispatch for '{}' failed: {err}",
                             summary.guid
@@ -452,27 +473,44 @@ impl GitHubWebhookReplayer {
 
         if !errors.is_empty() {
             let detail = errors.join("\n");
-            tracing::error!(errors = %detail, "missed webhook replay encountered errors");
-            if let Some(sink) = &self.ops_sink {
-                let report = OpsFaultReport {
-                    class: OpsFaultClass::IngressReplayFailed,
-                    summary: format!(
-                        "Missed-webhook replay failed with {} error(s)",
-                        errors.len()
-                    ),
-                    detail: detail.clone(),
-                    occurred_at_utc: current_utc_rfc3339(),
-                };
-                if let Err(report_err) = sink.report_ops_fault(report).await {
-                    tracing::warn!(
-                        error = %report_err,
-                        "failed to deliver IngressReplayFailed tsf:ops alert"
-                    );
+            if has_non_rate_limit_error {
+                tracing::error!(errors = %detail, "missed webhook replay encountered errors");
+                if let Some(sink) = &self.ops_sink {
+                    let report = OpsFaultReport {
+                        fault_code: FaultCode::IngressReplayFailed,
+                        summary: format!(
+                            "Missed-webhook replay failed with {} error(s)",
+                            errors.len()
+                        ),
+                        detail: detail.clone(),
+                        occurred_at_utc: current_utc_rfc3339(),
+                    };
+                    if let Err(report_err) = sink.report_ops_fault(report).await {
+                        tracing::warn!(
+                            error = %report_err,
+                            "failed to deliver IngressReplayFailed tsf:ops alert"
+                        );
+                    }
                 }
+            } else {
+                tracing::warn!(
+                    retry_after = ?max_retry_after,
+                    errors = %detail,
+                    "missed webhook replay rate limited by GitHub; deferring retry via next_retry_delay"
+                );
             }
-            return Err(ActivityError::Application(Box::new(
-                ApplicationFailure::new(format!("IngressReplayFailed: {detail}")),
-            )));
+
+            let failure = if let Some(retry_after) = max_retry_after {
+                ApplicationFailure::builder(format!("IngressReplayFailed: {detail}"))
+                    .type_name(FaultCode::UpstreamOverloaded.as_str().to_string())
+                    .next_retry_delay(retry_after)
+                    .build()
+            } else {
+                ApplicationFailure::builder(format!("IngressReplayFailed: {detail}"))
+                    .type_name(FaultCode::IngressReplayFailed.as_str().to_string())
+                    .build()
+            };
+            return Err(ActivityError::Application(Box::new(failure)));
         }
 
         Ok(ReplayMissedWebhooksOutput {
@@ -490,11 +528,7 @@ impl WebhookReplayExecutor for GitHubWebhookReplayer {
     ) -> Pin<Box<dyn Future<Output = Result<ReplayMissedWebhooksOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            self.replay_at(input, now_secs).await
+            self.replay_at(input, current_unix_secs()).await
         })
     }
 }

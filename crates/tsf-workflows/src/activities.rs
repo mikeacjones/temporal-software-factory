@@ -5,11 +5,12 @@
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
+use tsf_policy::id::RunId;
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishRunEffectsInput {
-    pub run_id: String,
+    pub run_id: RunId,
     pub workitem_id: Option<String>,
     pub project_id: String,
     pub runner_outcome: String,
@@ -20,7 +21,7 @@ pub struct PublishRunEffectsInput {
 /// Output from `OrchestratorActivities::publish_run_effects`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishRunEffectsOutput {
-    pub run_id: String,
+    pub run_id: RunId,
     pub published: bool,
     pub summary: String,
 }

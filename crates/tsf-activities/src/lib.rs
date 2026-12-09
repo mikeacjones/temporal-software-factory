@@ -7,17 +7,45 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
-use tsf_adapters::github::{HumanSurface, Notifier, OpsFaultClass, OpsFaultReport, OpsFaultReporter};
+use tsf_adapters::github::{
+    GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
+};
+use tsf_adapters::time::current_utc_rfc3339;
+use tsf_policy::fault::FaultCode;
 use tsf_workflows::activities::{
     PublishRunEffectsInput, PublishRunEffectsOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
+
+/// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
+/// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
+/// `ApplicationFailure::next_retry_delay` (ADR-0004, ADR-0010, Spec §1.3).
+pub fn github_error_to_activity_error(context: &str, err: GitHubError) -> ActivityError {
+    match err {
+        GitHubError::RateLimited {
+            status,
+            retry_after,
+            message,
+        } => ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!(
+                "{context}: GitHub rate limited (HTTP {status}), retry after {retry_after:?}: {message}"
+            ))
+            .type_name(FaultCode::UpstreamOverloaded.as_str().to_string())
+            .next_retry_delay(retry_after)
+            .build(),
+        )),
+        other => ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!("{context}: {other}"))
+                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                .build(),
+        )),
+    }
+}
 
 /// Object-safe async sink for surfacing global operational faults (`tsf:ops`).
 pub trait OpsAlertSink: Send + Sync {
@@ -119,9 +147,12 @@ impl RunnerActivitiesImpl {
         if ctx.is_cancelled() {
             if self.drain_deadline_expired.load(Ordering::SeqCst) {
                 return Err(ActivityError::Application(Box::new(
-                    ApplicationFailure::non_retryable(
+                    ApplicationFailure::builder(
                         "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
-                    ),
+                    )
+                    .type_name(FaultCode::RunnerReaped.as_str().to_string())
+                    .non_retryable(true)
+                    .build(),
                 )));
             }
             return Err(ActivityError::Cancelled { details: None });
@@ -250,7 +281,7 @@ impl MaintenanceActivitiesImpl {
                 tracing::error!(error = %err_msg, "hot backup failed; raising BackupFailed ops alert");
                 if let Some(sink) = &self.ops_sink {
                     let fault_report = OpsFaultReport {
-                        class: OpsFaultClass::BackupFailed,
+                        fault_code: FaultCode::BackupFailed,
                         summary: format!(
                             "Daily SQLite hot backup failed for '{}'",
                             input.state_dir
@@ -266,7 +297,10 @@ impl MaintenanceActivitiesImpl {
                     }
                 }
                 Err(ActivityError::Application(Box::new(
-                    ApplicationFailure::non_retryable(format!("BackupFailed: {err_msg}")),
+                    ApplicationFailure::builder(format!("BackupFailed: {err_msg}"))
+                        .type_name(FaultCode::BackupFailed.as_str().to_string())
+                        .non_retryable(true)
+                        .build(),
                 )))
             }
         }
@@ -287,17 +321,4 @@ impl MaintenanceActivitiesImpl {
             deduplicated: 0,
         })
     }
-}
-
-fn current_utc_rfc3339() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let date = BackupDate::from_days_since_epoch((secs as i64).div_euclid(86_400));
-    let rem = secs % 86_400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    let s = rem % 60;
-    format!("{}T{:02}:{:02}:{:02}Z", date.format_ymd(), h, m, s)
 }

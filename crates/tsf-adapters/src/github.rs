@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use http::HeaderMap;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -17,9 +17,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tsf_policy::config::GitHubAppConfig;
+use tsf_policy::fault::{FaultCode, FaultContext, classify_fault};
 use zeroize::Zeroizing;
 
 use crate::keychain::{KeychainError, SecretStore};
+use crate::time::current_unix_secs;
 
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const DEFAULT_TERMINAL_NOTIFIER_BIN: &str = "/opt/homebrew/bin/terminal-notifier";
@@ -554,117 +556,23 @@ pub fn compute_retry_delay(status: u16, headers: &HeaderMap, now_secs: u64) -> O
 }
 
 /// Parse an ISO-8601 / RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into Unix epoch seconds
-/// without depending on `chrono`.
+/// using the shared zero-`chrono` parser in [`crate::time`].
 pub fn parse_rfc3339_utc_secs(input: &str) -> Result<u64, GitHubError> {
-    let trimmed = input.trim();
-    let without_z = trimmed
-        .strip_suffix('Z')
-        .or_else(|| trimmed.strip_suffix('z'))
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-
-    let (date_part, time_part_full) = without_z
-        .split_once('T')
-        .or_else(|| without_z.split_once('t'))
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-
-    let time_part = time_part_full.split('.').next().unwrap_or(time_part_full);
-
-    let mut d = date_part.split('-');
-    let year: i64 = d
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-    let month: u32 = d
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-    let day: u32 = d
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(GitHubError::InvalidTimestamp(input.to_string()));
-    }
-
-    let mut t = time_part.split(':');
-    let hour: u64 = t
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-    let minute: u64 = t
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-    let second: u64 = t
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
-    if t.next().is_some() || hour > 23 || minute > 59 || second > 60 {
-        return Err(GitHubError::InvalidTimestamp(input.to_string()));
-    }
-
-    let days = days_from_civil(year, month, day);
-    if days < 0 {
-        return Err(GitHubError::InvalidTimestamp(input.to_string()));
-    }
-    Ok((days as u64) * 86_400 + hour * 3_600 + minute * 60 + second)
+    crate::time::parse_rfc3339_utc_secs(input)
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))
 }
 
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+/// Hidden HTML marker stamped in `tsf:ops` issue bodies for deterministic per-fault deduplication.
+pub fn ops_fault_dedupe_marker(code: FaultCode) -> String {
+    format!("<!-- tsf-ops-fault:{} -->", code.as_str())
 }
 
-/// Global operational fault classes routed to deduplicated `tsf:ops` issues (spec §2.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OpsFaultClass {
-    AuthFailed,
-    DiskFloorRefused,
-    DrainStalled,
-    DoctorContractFailed,
-    IngressReplayFailed,
-    BackupFailed,
-    ContractParseFailed,
-    AutonomyDemoted,
-}
-
-impl OpsFaultClass {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::AuthFailed => "AuthFailed",
-            Self::DiskFloorRefused => "DiskFloorRefused",
-            Self::DrainStalled => "DrainStalled",
-            Self::DoctorContractFailed => "DoctorContractFailed",
-            Self::IngressReplayFailed => "IngressReplayFailed",
-            Self::BackupFailed => "BackupFailed",
-            Self::ContractParseFailed => "ContractParseFailed",
-            Self::AutonomyDemoted => "AutonomyDemoted",
-        }
-    }
-
-    /// Whether this operational fault class triggers a `terminal-notifier` desktop alert per spec §2.4.
-    pub fn requires_desktop_alert(self) -> bool {
-        matches!(
-            self,
-            Self::AuthFailed
-                | Self::DiskFloorRefused
-                | Self::DrainStalled
-                | Self::DoctorContractFailed
-                | Self::ContractParseFailed
-                | Self::AutonomyDemoted
-        )
-    }
-
-    /// Hidden HTML marker stamped in `tsf:ops` issue bodies for deterministic per-class deduplication.
-    pub fn dedupe_marker(self) -> String {
-        format!("<!-- tsf-ops-fault:{} -->", self.code())
-    }
+/// Whether `code` triggers a `terminal-notifier` desktop alert according to `tsf-policy`
+/// (`Spec §2.4`, `ADR-0007`, `ADR-0010`).
+pub fn ops_fault_requires_desktop_alert(code: FaultCode) -> bool {
+    classify_fault(code, &FaultContext::default())
+        .global_ops
+        .send_terminal_notifier
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -676,7 +584,7 @@ pub struct OpsIssueSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpsFaultReport {
-    pub class: OpsFaultClass,
+    pub fault_code: FaultCode,
     pub summary: String,
     pub detail: String,
     pub occurred_at_utc: String,
@@ -906,7 +814,8 @@ impl<H: HumanSurface, N: Notifier> OpsFaultReporter<H, N> {
 
     pub async fn report_fault(&self, report: &OpsFaultReport) -> Result<OpsFaultOutcome, GitHubError> {
         let (owner, repo) = split_repo_slug(&self.ops_repo)?;
-        let marker = report.class.dedupe_marker();
+        let code = report.fault_code.as_str();
+        let marker = ops_fault_dedupe_marker(report.fault_code);
         let open_issues = self
             .surface
             .list_open_ops_issues(owner, repo, OPS_ISSUE_LABEL)
@@ -917,14 +826,14 @@ impl<H: HumanSurface, N: Notifier> OpsFaultReporter<H, N> {
             .find(|issue| issue.body.contains(&marker));
 
         let desktop_notified =
-            if self.desktop_notifications && report.class.requires_desktop_alert() {
+            if self.desktop_notifications && ops_fault_requires_desktop_alert(report.fault_code) {
                 match self
                     .notifier
-                    .notify("Temporal Software Factory", report.class.code(), &report.summary)
+                    .notify("Temporal Software Factory", code, &report.summary)
                 {
                     Ok(()) => true,
                     Err(err) => {
-                        tracing::warn!("desktop notification failed for {}: {err}", report.class.code());
+                        tracing::warn!("desktop notification failed for {code}: {err}");
                         false
                     }
                 }
@@ -934,11 +843,8 @@ impl<H: HumanSurface, N: Notifier> OpsFaultReporter<H, N> {
 
         if let Some(issue) = existing {
             let comment = format!(
-                "### Operational Fault Recurrence (`{}`)\n\n- **Occurred at**: `{}`\n- **Summary**: {}\n\n```\n{}\n```\n",
-                report.class.code(),
-                report.occurred_at_utc,
-                report.summary,
-                report.detail
+                "### Operational Fault Recurrence (`{code}`)\n\n- **Occurred at**: `{}`\n- **Summary**: {}\n\n```\n{}\n```\n",
+                report.occurred_at_utc, report.summary, report.detail
             );
             self.surface
                 .create_issue_comment(owner, repo, issue.number, &comment)
@@ -948,13 +854,10 @@ impl<H: HumanSurface, N: Notifier> OpsFaultReporter<H, N> {
                 desktop_notified,
             })
         } else {
-            let title = format!("[tsf:ops] {}: {}", report.class.code(), report.summary);
+            let title = format!("[tsf:ops] {code}: {}", report.summary);
             let body = format!(
-                "{marker}\n\n## Operational Fault: `{}`\n\n- **Occurred at**: `{}`\n- **Summary**: {}\n\n### Details\n\n```\n{}\n```\n",
-                report.class.code(),
-                report.occurred_at_utc,
-                report.summary,
-                report.detail
+                "{marker}\n\n## Operational Fault: `{code}`\n\n- **Occurred at**: `{}`\n- **Summary**: {}\n\n### Details\n\n```\n{}\n```\n",
+                report.occurred_at_utc, report.summary, report.detail
             );
             let labels = vec![OPS_ISSUE_LABEL.to_string()];
             let issue_number = self
@@ -1003,11 +906,4 @@ async fn check_github_response(
         status: status_u16,
         message: body_text,
     })
-}
-
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
