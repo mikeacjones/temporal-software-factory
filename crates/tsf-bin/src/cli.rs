@@ -8,7 +8,7 @@ use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_jso
 
 use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
 use crate::build_id::current_build_id;
-use crate::doctor_host::{DoctorArgs, DoctorHostError, run_host_doctor};
+use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
@@ -36,7 +36,7 @@ pub enum CliError {
     Auth(#[from] AuthError),
 
     #[error("{0}")]
-    Doctor(#[from] DoctorHostError),
+    Doctor(#[from] DoctorError),
 
     #[error("{0}")]
     Unsupported(String),
@@ -66,7 +66,8 @@ pub enum Commands {
         command: AuthCommands,
     },
 
-    /// Verify host readiness (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI, agy auth).
+    /// Verify host readiness (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI),
+    /// dual-CLI wire contracts, and CLI binary upgrades.
     Doctor(DoctorArgs),
 }
 
@@ -174,7 +175,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Auth { command } => match command {
             AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
         },
-        Commands::Doctor(args) => Ok(run_host_doctor(args).await?),
+        Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
     }
 }
 

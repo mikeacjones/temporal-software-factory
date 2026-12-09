@@ -469,8 +469,8 @@ if command -v curl >/dev/null 2>&1; then
 fi
 
 printf '\n'
-say "Running tsf doctor --verify-live..."
-local DOCTOR_FLAGS=(--state-dir "$TSF_STATE_DIR" --verify-live)
+say "Running tsf doctor --verify-host --verify-contracts --verify-live..."
+local DOCTOR_FLAGS=(--state-dir "$TSF_STATE_DIR" --verify-host --verify-live)
 if "$TSF_BIN" doctor --help 2>&1 | grep -q -- '--verify-contracts'; then
   DOCTOR_FLAGS+=(--verify-contracts)
 fi
