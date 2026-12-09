@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::Args;
 use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
@@ -34,39 +33,19 @@ pub enum DoctorHostError {
     ChecksFailed { failed: usize },
 }
 
-#[derive(Debug, Args)]
-pub struct DoctorArgs {
-    /// Override host state directory (defaults to `~/Library/Application Support/tsf`).
-    #[arg(long)]
+#[derive(Debug, Clone)]
+pub struct HostDoctorOptions {
     pub state_dir: Option<PathBuf>,
-
-    /// Path to Homebrew `softnet` binary (defaults to `/opt/homebrew/opt/softnet/bin/softnet`).
-    #[arg(long)]
     pub softnet_path: Option<PathBuf>,
-
-    /// Path to `gh` CLI executable (defaults to `/opt/homebrew/bin/gh`).
-    #[arg(long)]
     pub gh_bin: Option<PathBuf>,
-
-    /// Override minimum free SSD floor in GiB (defaults to `host.toml` or `80`).
-    #[arg(long)]
     pub ssd_floor_gib: Option<u64>,
-
-    /// Also run live network probes (GitHub App JWT + installation health).
-    #[arg(long)]
     pub verify_live: bool,
-
-    /// Optional GitHub API base URL override (primarily for tests).
-    #[arg(long, hide = true)]
     pub github_api_base_url: Option<String>,
-
-    /// Emit machine-readable JSON array of check results.
-    #[arg(long)]
     pub json: bool,
 }
 
 /// Run host readiness checks and print either JSON or a human-readable summary.
-pub async fn run_host_doctor(args: DoctorArgs) -> Result<(), DoctorHostError> {
+pub async fn run_host_doctor(args: HostDoctorOptions) -> Result<(), DoctorHostError> {
     let checks = collect_host_checks(&args).await?;
 
     if args.json {
@@ -96,7 +75,9 @@ pub async fn run_host_doctor(args: DoctorArgs) -> Result<(), DoctorHostError> {
 }
 
 /// Execute all host readiness checks and return structured results.
-pub async fn collect_host_checks(args: &DoctorArgs) -> Result<Vec<HostCheckResult>, DoctorHostError> {
+pub async fn collect_host_checks(
+    args: &HostDoctorOptions,
+) -> Result<Vec<HostCheckResult>, DoctorHostError> {
     let state_dir = match &args.state_dir {
         Some(dir) => dir.clone(),
         None => default_state_dir()?,

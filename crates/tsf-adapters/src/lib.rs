@@ -4,6 +4,7 @@
 
 pub mod crypto;
 pub mod github;
+pub mod harness;
 pub mod host_checks;
 pub mod keychain;
 pub mod signing;

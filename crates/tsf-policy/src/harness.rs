@@ -1,0 +1,781 @@
+//! Pure dual-CLI harness routing, quota reserve policy, headless command builders,
+//! and normalized Run result / failure types (spec §1.5, ADR-0006).
+//!
+//! Strictly zero-I/O and deterministic (`BTreeMap`/`BTreeSet` only, ADR-0010).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::config::CapacityHostConfig;
+use crate::fault::{FailureBucket, FailureClassification, FaultCode};
+
+/// Default autocompact token threshold for native 1M-context `claude` runs (ADR-0006).
+pub const CLAUDE_DEFAULT_AUTOCOMPACT_TOKENS: u32 = 400_000;
+
+/// Default `AGY_CLI_AUTO_COMPACT_OVERRIDE` value for native 1M-context `agy` runs (ADR-0006).
+pub const AGY_DEFAULT_AUTO_COMPACT_OVERRIDE: &str = "400K";
+
+/// Canonical `agy --settings` JSON payload disabling interactive prompts & G1 credits (ADR-0006).
+pub const AGY_HEADLESS_SETTINGS_JSON: &str = r#"{"artifactReviewPolicy":"always-proceed","useG1Credits":false,"showTips":false,"showFeedbackSurvey":false}"#;
+
+/// Environment variables that MUST NEVER be set inside disposable Runners (ADR-0006, ADR-0007).
+pub const FORBIDDEN_RUNNER_ENV_VARS: &[&str] = &[
+    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_LOGS_EXPORTER",
+    "OTEL_TRACES_EXPORTER",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+];
+
+/// Supported headless subscription CLI harnesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessKind {
+    Agy,
+    Claude,
+}
+
+impl HarnessKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+        }
+    }
+}
+
+impl fmt::Display for HarnessKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Model vendor family used to enforce cross-family cold Brakes (ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelFamily {
+    Gemini,
+    Claude,
+}
+
+/// Subscription quota pool tracked for routing and reserve enforcement (ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPool {
+    AgyGemini,
+    ClaudeMax,
+    Agy3p,
+}
+
+impl QuotaPool {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgyGemini => "agy:gemini",
+            Self::ClaudeMax => "claude:max",
+            Self::Agy3p => "agy:3p",
+        }
+    }
+}
+
+impl fmt::Display for QuotaPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reasoning effort passed via `--effort` (standardized on `High` across factory tiers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Default)]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    #[default]
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Vendor-neutral capability tier declared by a factory Task (spec §1.5, ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoutingTier {
+    Standard,
+    Heavy,
+    CrossFamilyBrake {
+        coded_by: ModelFamily,
+        heavy_origin: bool,
+    },
+}
+
+/// Concrete CLI + model + effort candidate in a tier fallback chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessCandidate {
+    pub harness: HarnessKind,
+    pub model: String,
+    pub effort: ReasoningEffort,
+    pub family: ModelFamily,
+    pub pool: QuotaPool,
+}
+
+impl HarnessCandidate {
+    fn new(
+        harness: HarnessKind,
+        model: &str,
+        effort: ReasoningEffort,
+        family: ModelFamily,
+        pool: QuotaPool,
+    ) -> Self {
+        Self {
+            harness,
+            model: model.to_string(),
+            effort,
+            family,
+            pool,
+        }
+    }
+}
+
+/// Per-window quota measurement from `agy usage --json` or Claude `rate_limit_event`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindowSnapshot {
+    pub id: String,
+    pub window: String,
+    pub remaining_fraction: f64,
+    pub resets_at_ms: Option<u64>,
+}
+
+/// Normalized quota state for one subscription pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaSnapshot {
+    pub pool: QuotaPool,
+    /// Minimum remaining fraction `[0.0, 1.0]` across windows in this pool, if known.
+    pub remaining_fraction: Option<f64>,
+    #[serde(default)]
+    pub windows: Vec<QuotaWindowSnapshot>,
+    /// True when the CLI explicitly rejected requests (`rate_limit_info.status == "rejected"`)
+    /// or remaining fraction has dropped to `<= 0.0`.
+    pub rejected: bool,
+    /// Earliest known quota reset timestamp in Unix epoch milliseconds.
+    pub resets_at_ms: Option<u64>,
+    /// Observation timestamp in Unix epoch milliseconds.
+    pub observed_at_ms: u64,
+}
+
+impl QuotaSnapshot {
+    /// Returns true if this pool has usable headroom at or above `reserve_pct` (`0..=100`).
+    pub fn has_headroom(&self, reserve_pct: u8) -> bool {
+        if self.rejected {
+            return false;
+        }
+        match self.remaining_fraction {
+            Some(frac) => {
+                if !frac.is_finite() || frac <= 0.0 {
+                    return false;
+                }
+                let threshold = f64::from(reserve_pct) / 100.0;
+                frac + 1e-9 >= threshold
+            }
+            None => true,
+        }
+    }
+}
+
+/// Configurable per-pool interactive quota reserves (ADR-0006 defaults: 15% / 0% / 0%).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaReserves {
+    pub agy_gemini_pct: u8,
+    pub claude_max_pct: u8,
+    pub agy_3p_pct: u8,
+}
+
+impl Default for QuotaReserves {
+    fn default() -> Self {
+        Self {
+            agy_gemini_pct: 15,
+            claude_max_pct: 0,
+            agy_3p_pct: 0,
+        }
+    }
+}
+
+impl From<&CapacityHostConfig> for QuotaReserves {
+    fn from(cfg: &CapacityHostConfig) -> Self {
+        Self {
+            agy_gemini_pct: cfg.reserve_pct_agy_gemini,
+            claude_max_pct: cfg.reserve_pct_claude_max,
+            agy_3p_pct: cfg.reserve_pct_agy_3p,
+        }
+    }
+}
+
+impl QuotaReserves {
+    pub const fn reserve_pct_for(&self, pool: QuotaPool) -> u8 {
+        match pool {
+            QuotaPool::AgyGemini => self.agy_gemini_pct,
+            QuotaPool::ClaudeMax => self.claude_max_pct,
+            QuotaPool::Agy3p => self.agy_3p_pct,
+        }
+    }
+}
+
+/// Current coordinator concurrency and quota snapshot state for deterministic routing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarnessAvailability {
+    pub agy_in_flight: u32,
+    pub claude_in_flight: u32,
+    pub max_concurrent_agy: u32,
+    pub max_concurrent_claude: u32,
+    pub quotas: BTreeMap<QuotaPool, QuotaSnapshot>,
+    pub reserves: QuotaReserves,
+}
+
+/// Reason why no candidate in a routing tier could be dispatched immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RoutingError {
+    #[error("all eligible harness quota pools are exhausted or below reserve")]
+    QuotaExhausted { earliest_reset_ms: Option<u64> },
+
+    #[error("all eligible harnesses are currently at concurrency capacity")]
+    ConcurrencySaturated,
+}
+
+impl RoutingError {
+    /// Map routing error into `(FailureBucket, FaultCode)` when it represents a PolicyStop.
+    pub const fn classification(&self) -> Option<(FailureBucket, FaultCode)> {
+        match self {
+            Self::QuotaExhausted { .. } => {
+                Some((FailureBucket::PolicyStop, FaultCode::QuotaExhausted))
+            }
+            Self::ConcurrencySaturated => None,
+        }
+    }
+}
+
+/// Enumerate the ordered fallback candidates for a capability tier (spec §1.5, ADR-0006).
+pub fn tier_candidates(tier: RoutingTier) -> Vec<HarnessCandidate> {
+    match tier {
+        RoutingTier::Standard => vec![
+            HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-neon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Claude,
+                "opus",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::ClaudeMax,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Agy,
+                "claude-opus-5-5-high",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::Agy3p,
+            ),
+        ],
+        RoutingTier::Heavy => vec![
+            HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-carbon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Claude,
+                "fable",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::ClaudeMax,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Claude,
+                "opus",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::ClaudeMax,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Agy,
+                "claude-opus-5-5-high",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::Agy3p,
+            ),
+        ],
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: false,
+        } => vec![
+            HarnessCandidate::new(
+                HarnessKind::Claude,
+                "opus",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::ClaudeMax,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Agy,
+                "claude-opus-5-5-high",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::Agy3p,
+            ),
+        ],
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: true,
+        } => vec![
+            HarnessCandidate::new(
+                HarnessKind::Claude,
+                "fable",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::ClaudeMax,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Claude,
+                "opus",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::ClaudeMax,
+            ),
+            HarnessCandidate::new(
+                HarnessKind::Agy,
+                "claude-opus-5-5-high",
+                ReasoningEffort::High,
+                ModelFamily::Claude,
+                QuotaPool::Agy3p,
+            ),
+        ],
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Claude,
+            heavy_origin: _,
+        } => vec![HarnessCandidate::new(
+            HarnessKind::Agy,
+            "gemini-4-carbon-high",
+            ReasoningEffort::High,
+            ModelFamily::Gemini,
+            QuotaPool::AgyGemini,
+        )],
+    }
+}
+
+/// Select the first eligible candidate in `tier` honoring concurrency caps and quota reserves.
+pub fn select_harness(
+    tier: RoutingTier,
+    availability: &HarnessAvailability,
+) -> Result<HarnessCandidate, RoutingError> {
+    let candidates = tier_candidates(tier);
+    let mut any_had_quota = false;
+    let mut earliest_reset_ms: Option<u64> = None;
+
+    for candidate in candidates {
+        let reserve_pct = availability.reserves.reserve_pct_for(candidate.pool);
+        let quota_ok = match availability.quotas.get(&candidate.pool) {
+            Some(snapshot) => {
+                let ok = snapshot.has_headroom(reserve_pct);
+                if !ok && let Some(reset) = snapshot.resets_at_ms {
+                    earliest_reset_ms = Some(match earliest_reset_ms {
+                        Some(current) => current.min(reset),
+                        None => reset,
+                    });
+                }
+                ok
+            }
+            None => true,
+        };
+
+        if !quota_ok {
+            continue;
+        }
+        any_had_quota = true;
+
+        let slot_ok = match candidate.harness {
+            HarnessKind::Agy => availability.agy_in_flight < availability.max_concurrent_agy,
+            HarnessKind::Claude => {
+                availability.claude_in_flight < availability.max_concurrent_claude
+            }
+        };
+        if slot_ok {
+            return Ok(candidate);
+        }
+    }
+
+    if any_had_quota {
+        Err(RoutingError::ConcurrencySaturated)
+    } else {
+        Err(RoutingError::QuotaExhausted { earliest_reset_ms })
+    }
+}
+
+/// Pure, deterministic description of a CLI subprocess invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env_set: BTreeMap<String, String>,
+    pub env_unset: BTreeSet<String>,
+}
+
+/// Parameters for building a headless `claude -p` invocation (spec §1.5, ADR-0006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeInvocationSpec {
+    /// Binary path/name (defaults to `"claude"`).
+    pub program: Option<String>,
+    pub model: String,
+    pub effort: ReasoningEffort,
+    pub autocompact_tokens: u32,
+    pub append_system_prompt_file: Option<String>,
+    pub mcp_config_path: Option<String>,
+    pub strict_mcp_config: bool,
+    pub settings_path: Option<String>,
+    pub json_schema: Option<String>,
+    pub plugin_dirs: Vec<String>,
+    pub prompt: String,
+    pub run_deadline_epoch: Option<u64>,
+    pub extra_env: BTreeMap<String, String>,
+}
+
+impl ClaudeInvocationSpec {
+    /// Construct a minimal headless `claude` spec with factory defaults (`--effort high`, `--autocompact 400000`).
+    pub fn new(model: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self {
+            program: None,
+            model: model.into(),
+            effort: ReasoningEffort::High,
+            autocompact_tokens: CLAUDE_DEFAULT_AUTOCOMPACT_TOKENS,
+            append_system_prompt_file: None,
+            mcp_config_path: None,
+            strict_mcp_config: true,
+            settings_path: None,
+            json_schema: None,
+            plugin_dirs: Vec::new(),
+            prompt: prompt.into(),
+            run_deadline_epoch: None,
+            extra_env: BTreeMap::new(),
+        }
+    }
+}
+
+/// Parameters for building a headless `agy` invocation (spec §1.5, ADR-0006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyInvocationSpec {
+    /// Binary path/name (defaults to `"agy"`).
+    pub program: Option<String>,
+    pub model: String,
+    pub effort: ReasoningEffort,
+    pub print_timeout_secs: u32,
+    pub log_file: Option<String>,
+    pub auto_compact_override: String,
+    pub json_schema_path: Option<String>,
+    pub prompt: String,
+    pub run_deadline_epoch: Option<u64>,
+    pub extra_env: BTreeMap<String, String>,
+}
+
+impl AgyInvocationSpec {
+    /// Construct a minimal headless `agy` spec with factory defaults (`--effort high`, `400K` compaction).
+    pub fn new(
+        model: impl Into<String>,
+        print_timeout_secs: u32,
+        prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            program: None,
+            model: model.into(),
+            effort: ReasoningEffort::High,
+            print_timeout_secs,
+            log_file: None,
+            auto_compact_override: AGY_DEFAULT_AUTO_COMPACT_OVERRIDE.to_string(),
+            json_schema_path: None,
+            prompt: prompt.into(),
+            run_deadline_epoch: None,
+            extra_env: BTreeMap::new(),
+        }
+    }
+}
+
+fn is_forbidden_runner_env(key: &str) -> bool {
+    FORBIDDEN_RUNNER_ENV_VARS.contains(&key)
+}
+
+/// Build the exact headless `claude -p` command specification (spec §1.5, ADR-0006).
+///
+/// Guarantees:
+/// - Never passes `--bare` (preserves Max OAuth and lifecycle hooks).
+/// - Passes `--autocompact` (default `400000`) and omits `CLAUDE_CODE_DISABLE_1M_CONTEXT`.
+/// - Unsets `CLAUDE_CODE_ENABLE_TELEMETRY` and all in-Runner `OTEL_*` variables.
+pub fn build_claude_command(spec: &ClaudeInvocationSpec) -> CommandSpec {
+    let mut args = vec![
+        "-p".to_string(),
+        "--verbose".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--include-hook-events".to_string(),
+        "--forward-subagent-text".to_string(),
+        "--dangerously-skip-permissions".to_string(),
+        "--permission-prompts".to_string(),
+        "none".to_string(),
+        "--setting-sources".to_string(),
+        "user,project,local".to_string(),
+        "--model".to_string(),
+        spec.model.clone(),
+        "--effort".to_string(),
+        spec.effort.as_str().to_string(),
+        "--autocompact".to_string(),
+        spec.autocompact_tokens.to_string(),
+        "--exclude-dynamic-system-prompt-sections".to_string(),
+    ];
+
+    if let Some(sys_prompt_file) = &spec.append_system_prompt_file {
+        args.push("--append-system-prompt-file".to_string());
+        args.push(sys_prompt_file.clone());
+    }
+
+    if let Some(mcp_config_path) = &spec.mcp_config_path {
+        if spec.strict_mcp_config {
+            args.push("--strict-mcp-config".to_string());
+        }
+        args.push("--mcp-config".to_string());
+        args.push(mcp_config_path.clone());
+    }
+
+    if let Some(settings_path) = &spec.settings_path {
+        args.push("--settings".to_string());
+        args.push(settings_path.clone());
+    }
+
+    if let Some(json_schema) = &spec.json_schema {
+        args.push("--json-schema".to_string());
+        args.push(json_schema.clone());
+    }
+
+    for plugin_dir in &spec.plugin_dirs {
+        args.push("--plugin-dir".to_string());
+        args.push(plugin_dir.clone());
+    }
+
+    args.push(spec.prompt.clone());
+
+    let mut env_set = BTreeMap::new();
+    for (k, v) in &spec.extra_env {
+        if !is_forbidden_runner_env(k) {
+            env_set.insert(k.clone(), v.clone());
+        }
+    }
+    env_set.insert(
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".to_string(),
+        "15000".to_string(),
+    );
+    env_set.insert("BASH_MAX_TIMEOUT_MS".to_string(), "300000".to_string());
+    env_set.insert("DISABLE_AUTOUPDATER".to_string(), "1".to_string());
+    if let Some(deadline) = spec.run_deadline_epoch {
+        env_set.insert("TSF_RUN_DEADLINE_EPOCH".to_string(), deadline.to_string());
+    }
+
+    let mut env_unset = BTreeSet::new();
+    for forbidden in FORBIDDEN_RUNNER_ENV_VARS {
+        env_unset.insert((*forbidden).to_string());
+    }
+
+    CommandSpec {
+        program: spec.program.clone().unwrap_or_else(|| "claude".to_string()),
+        args,
+        env_set,
+        env_unset,
+    }
+}
+
+/// Build the exact headless `agy` command specification (spec §1.5, ADR-0006).
+///
+/// Guarantees:
+/// - Always binds the prompt directly as `-p=<prompt>` (never bare `-p`, avoiding exit-`2`).
+/// - Sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` (default `400K`) and `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+/// - Explicitly unsets `DBUS_SESSION_BUS_ADDRESS` and all in-Runner `OTEL_*` / forbidden env vars.
+pub fn build_agy_command(spec: &AgyInvocationSpec) -> CommandSpec {
+    let mut args = vec![
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--dangerously-skip-permissions".to_string(),
+        "--print-timeout".to_string(),
+        spec.print_timeout_secs.to_string(),
+    ];
+
+    if let Some(log_file) = &spec.log_file {
+        args.push("--log-file".to_string());
+        args.push(log_file.clone());
+    }
+
+    args.push("--model".to_string());
+    args.push(spec.model.clone());
+    args.push("--effort".to_string());
+    args.push(spec.effort.as_str().to_string());
+    args.push("--settings".to_string());
+    args.push(AGY_HEADLESS_SETTINGS_JSON.to_string());
+
+    if let Some(json_schema_path) = &spec.json_schema_path {
+        args.push("--json-schema".to_string());
+        args.push(json_schema_path.clone());
+    }
+
+    // Critical wire invariant: `agy` parses `-p` as a string option; always attach `=<prompt>` directly.
+    args.push(format!("-p={}", spec.prompt));
+
+    let mut env_set = BTreeMap::new();
+    for (k, v) in &spec.extra_env {
+        if !is_forbidden_runner_env(k) && k != "DBUS_SESSION_BUS_ADDRESS" {
+            env_set.insert(k.clone(), v.clone());
+        }
+    }
+    env_set.insert(
+        "AGY_CLI_AUTO_COMPACT_OVERRIDE".to_string(),
+        spec.auto_compact_override.clone(),
+    );
+    env_set.insert(
+        "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+        "true".to_string(),
+    );
+    if let Some(deadline) = spec.run_deadline_epoch {
+        env_set.insert("TSF_RUN_DEADLINE_EPOCH".to_string(), deadline.to_string());
+    }
+
+    let mut env_unset = BTreeSet::new();
+    env_unset.insert("DBUS_SESSION_BUS_ADDRESS".to_string());
+    for forbidden in FORBIDDEN_RUNNER_ENV_VARS {
+        env_unset.insert((*forbidden).to_string());
+    }
+
+    CommandSpec {
+        program: spec.program.clone().unwrap_or_else(|| "agy".to_string()),
+        args,
+        env_set,
+        env_unset,
+    }
+}
+
+/// Token and cost accounting normalized across `claude` and `agy` runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub thinking_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Typed failure normalized from a CLI stream, hooks log, stderr, or exit status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessFailure {
+    pub bucket: FailureBucket,
+    pub fault_code: FaultCode,
+    pub message: String,
+    pub resets_at_ms: Option<u64>,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl HarnessFailure {
+    pub fn new(fault_code: FaultCode, message: impl Into<String>) -> Self {
+        Self {
+            bucket: fault_code.bucket(),
+            fault_code,
+            message: message.into(),
+            resets_at_ms: None,
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn with_bucket(
+        bucket: FailureBucket,
+        fault_code: FaultCode,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            bucket,
+            fault_code,
+            message: message.into(),
+            resets_at_ms: None,
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn with_resets_at_ms(mut self, resets_at_ms: Option<u64>) -> Self {
+        self.resets_at_ms = resets_at_ms;
+        self
+    }
+
+    pub fn with_retry_after_secs(mut self, retry_after_secs: Option<u64>) -> Self {
+        self.retry_after_secs = retry_after_secs;
+        self
+    }
+
+    pub const fn classification(&self) -> FailureClassification {
+        FailureClassification::new(self.bucket, self.fault_code)
+    }
+}
+
+/// Terminal outcome of a normalized headless CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HarnessOutcome {
+    Success,
+    Failure(HarnessFailure),
+}
+
+/// Unified CLI-agnostic Run result returned by `ClaudeHarness` and `AgyHarness` (ADR-0006).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarnessResult {
+    pub harness: HarnessKind,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    pub cli_version: Option<String>,
+    pub num_turns: u32,
+    pub duration_ms: Option<u64>,
+    pub response_text: String,
+    pub structured_output: Option<serde_json::Value>,
+    pub usage: UsageStats,
+    pub quota_snapshots: Vec<QuotaSnapshot>,
+    pub tool_calls: Vec<String>,
+    pub terminal_reason: Option<String>,
+    pub stop_termination_reason: Option<String>,
+    pub outcome: HarnessOutcome,
+}
+
+impl HarnessResult {
+    pub const fn is_success(&self) -> bool {
+        matches!(self.outcome, HarnessOutcome::Success)
+    }
+
+    pub fn failure(&self) -> Option<&HarnessFailure> {
+        match &self.outcome {
+            HarnessOutcome::Success => None,
+            HarnessOutcome::Failure(f) => Some(f),
+        }
+    }
+}
