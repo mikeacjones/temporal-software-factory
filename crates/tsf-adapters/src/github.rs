@@ -118,6 +118,72 @@ pub struct AppHealthInfo {
     pub token_expires_at_secs: u64,
 }
 
+/// Summary row returned by `GET /app/hook/deliveries` (ADR-0004 missed-delivery replay).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookDeliverySummary {
+    pub id: u64,
+    pub guid: String,
+    pub delivered_at: String,
+    #[serde(default)]
+    pub redelivery: bool,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub status_code: u16,
+    pub event: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    #[serde(default)]
+    pub repository_id: Option<u64>,
+}
+
+/// Captured webhook request envelope returned inside `GET /app/hook/deliveries/{delivery_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookDeliveryRequest {
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    pub payload: serde_json::Value,
+}
+
+/// Full delivery details returned by `GET /app/hook/deliveries/{delivery_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookDeliveryDetail {
+    pub id: u64,
+    pub guid: String,
+    pub delivered_at: String,
+    pub event: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub status_code: u16,
+    pub request: HookDeliveryRequest,
+}
+
+/// Object-safe seam for polling GitHub App webhook delivery logs (`GET /app/hook/deliveries`).
+pub trait WebhookDeliverySource: Send + Sync {
+    fn configured_owners(&self) -> Vec<String>;
+
+    fn list_hook_deliveries<'a>(
+        &'a self,
+        owner: &'a str,
+        per_page: u32,
+        now_secs: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<HookDeliverySummary>, GitHubError>> + Send + 'a>>;
+
+    fn get_hook_delivery<'a>(
+        &'a self,
+        owner: &'a str,
+        delivery_id: u64,
+        now_secs: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<HookDeliveryDetail, GitHubError>> + Send + 'a>>;
+}
+
 #[derive(Debug, Serialize)]
 struct GitHubAppJwtClaims {
     iat: u64,
@@ -342,6 +408,81 @@ impl GitHubAppClient {
             },
             installation_id: inst_info.id,
             token_expires_at_secs: expires_at_secs,
+        })
+    }
+
+    /// Return configured owner keys sorted deterministically.
+    pub fn owners(&self) -> Vec<String> {
+        let mut owners: Vec<String> = self.apps.keys().cloned().collect();
+        owners.sort();
+        owners
+    }
+
+    async fn mint_jwt_for_owner(&self, owner: &str, now_secs: u64) -> Result<String, GitHubError> {
+        let owner_key = owner.to_ascii_lowercase();
+        let app_cfg = self
+            .apps
+            .get(&owner_key)
+            .ok_or_else(|| GitHubError::UnknownOwner(owner.to_string()))?;
+        let pem = self
+            .secret_store
+            .read_secret(&app_cfg.private_key_keychain_account)?;
+        mint_app_jwt(app_cfg.app_id, pem.as_slice(), now_secs)
+    }
+}
+
+impl WebhookDeliverySource for GitHubAppClient {
+    fn configured_owners(&self) -> Vec<String> {
+        self.owners()
+    }
+
+    fn list_hook_deliveries<'a>(
+        &'a self,
+        owner: &'a str,
+        per_page: u32,
+        now_secs: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<HookDeliverySummary>, GitHubError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let jwt = self.mint_jwt_for_owner(owner, now_secs).await?;
+            let per_page_str = per_page.clamp(1, 100).to_string();
+            let resp = self
+                .http
+                .get(format!("{}/app/hook/deliveries", self.api_base_url))
+                .query(&[("per_page", per_page_str.as_str())])
+                .bearer_auth(&jwt)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let summaries: Vec<HookDeliverySummary> = resp.json().await?;
+            Ok(summaries)
+        })
+    }
+
+    fn get_hook_delivery<'a>(
+        &'a self,
+        owner: &'a str,
+        delivery_id: u64,
+        now_secs: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<HookDeliveryDetail, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let jwt = self.mint_jwt_for_owner(owner, now_secs).await?;
+            let resp = self
+                .http
+                .get(format!(
+                    "{}/app/hook/deliveries/{delivery_id}",
+                    self.api_base_url
+                ))
+                .bearer_auth(&jwt)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let detail: HookDeliveryDetail = resp.json().await?;
+            Ok(detail)
         })
     }
 }

@@ -157,6 +157,7 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
         coordinator_timing: WorkflowTimingConfig::fast_test(),
         enable_runner_macos: true,
         reconcile_hot_backups_schedule: true,
+        reconcile_webhook_replay_schedule: true,
         drain_deadline_expired: drain_flag,
         ops_sink: None,
     };
@@ -345,6 +346,7 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
         coordinator_timing: WorkflowTimingConfig::fast_test(),
         enable_runner_macos: false,
         reconcile_hot_backups_schedule: false,
+        reconcile_webhook_replay_schedule: false,
         drain_deadline_expired: drain_flag.clone(),
         ops_sink: Some(ops_sink.clone()),
     };

@@ -8,4 +8,5 @@ pub mod fault;
 pub mod harness;
 pub mod id;
 pub mod triage;
+pub mod webhook;
 pub mod workitem;

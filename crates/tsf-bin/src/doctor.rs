@@ -11,7 +11,7 @@ use tsf_adapters::harness::contracts::{
     VerifiedCliVersions, check_cli_version_drift, detect_cli_version, save_verified_cli_versions,
     verify_golden_contracts, verify_live_contracts,
 };
-use tsf_adapters::host_checks::CheckStatus;
+use tsf_adapters::host_checks::{CheckStatus, DEFAULT_SWAG_WEBHOOK_URL};
 use tsf_policy::fault::FaultCode;
 
 use crate::doctor_host::{
@@ -76,6 +76,11 @@ pub struct DoctorArgs {
     #[arg(long, hide = true)]
     pub github_api_base_url: Option<String>,
 
+    /// SWAG webhook endpoint URL probed under `--verify-live`
+    /// (`GET <origin>/` -> 404, unsigned `POST <url>` -> 401).
+    #[arg(long, default_value = DEFAULT_SWAG_WEBHOOK_URL)]
+    pub swag_webhook_url: String,
+
     /// Path or executable name for `claude` CLI.
     #[arg(long, default_value = "claude")]
     pub claude_bin: String,
@@ -130,6 +135,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
         ssd_floor_gib: args.ssd_floor_gib,
         verify_live: args.verify_live,
         github_api_base_url: args.github_api_base_url.clone(),
+        swag_webhook_url: args.swag_webhook_url.clone(),
         json: args.json,
     };
 

@@ -1,6 +1,8 @@
 //! Temporal activity implementations bound to `tsf-workflows` activity contracts
 //! via `#[activity(definition = ...)]` (ADR-0010).
 
+pub mod webhook;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

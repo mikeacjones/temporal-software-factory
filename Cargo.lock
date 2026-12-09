@@ -3778,14 +3778,17 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "temporalio-client",
  "temporalio-common",
  "temporalio-macros",
  "temporalio-sdk",
+ "thiserror",
  "tokio",
  "tracing",
  "tsf-adapters",
+ "tsf-policy",
  "tsf-workflows",
 ]
 
@@ -3819,9 +3822,12 @@ name = "tsf-bin"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "axum",
  "clap",
  "futures",
+ "http",
  "libc",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -3831,6 +3837,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "tsf-activities",
