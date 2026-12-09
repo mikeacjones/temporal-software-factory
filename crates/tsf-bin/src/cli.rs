@@ -6,7 +6,9 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use thiserror::Error;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
 
+use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
 use crate::build_id::current_build_id;
+use crate::doctor_host::{DoctorArgs, DoctorHostError, run_host_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
@@ -31,6 +33,12 @@ pub enum CliError {
     ExportHistory(#[from] ExportHistoryError),
 
     #[error("{0}")]
+    Auth(#[from] AuthError),
+
+    #[error("{0}")]
+    Doctor(#[from] DoctorHostError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -51,6 +59,15 @@ pub enum Commands {
         #[command(subcommand)]
         command: CtlCommands,
     },
+
+    /// Factory Keychain, local codesign, SSH signing, and credential bootstrap commands.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommands,
+    },
+
+    /// Verify host readiness (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI, agy auth).
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Args)]
@@ -154,6 +171,10 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Worker(args) => run_worker(args).await,
         Commands::Ctl { command } => run_ctl(command).await,
+        Commands::Auth { command } => match command {
+            AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
+        },
+        Commands::Doctor(args) => Ok(run_host_doctor(args).await?),
     }
 }
 
