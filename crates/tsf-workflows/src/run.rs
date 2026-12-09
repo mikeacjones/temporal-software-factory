@@ -87,6 +87,8 @@ pub struct RunAgentTaskInput {
     pub head_sha: Option<String>,
     pub system_prompt: String,
     pub prompt: String,
+    #[serde(default)]
+    pub context_markdown: Option<String>,
     #[serde(default = "default_linux_standard")]
     pub pool: RunnerPool,
     #[serde(default)]
@@ -525,6 +527,7 @@ impl RunWorkflow {
                     head_sha: req.head_sha.clone(),
                     system_prompt: req.system_prompt.clone(),
                     prompt: req.prompt.clone(),
+                    context_markdown: req.context_markdown.clone(),
                     pool: req.pool,
                     timeout_minutes: req.timeout_minutes,
                     extra_refspecs: req.extra_refspecs.clone(),

@@ -137,6 +137,7 @@ impl WebhookTriggerClient for TemporalTriggerClient {
             if let Some(coord) = &self.coordinator_workflow_id {
                 input.coordinator_workflow_id = Some(coord.clone());
                 input.enable_check_execution = true;
+                input.enable_implement_execution = true;
             }
             let workflow_id = input.workitem_id.clone();
             self.client
@@ -297,69 +298,115 @@ impl WebhookProcessor {
                     .map(|p| p.max_concurrent_workitems)
                     .unwrap_or(2);
 
-                let (pr_number, issue_number, head_sha, base_sha, head_branch, is_draft, check_name) =
-                    match &routed.detail {
-                        RoutedWebhookDetail::Issue { issue_number } => (
-                            None,
-                            Some(*issue_number),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        ),
-                        RoutedWebhookDetail::PullRequest {
-                            pr_number,
-                            linked_issue,
-                            head_branch,
-                            head_sha,
-                            base_sha,
-                            is_draft,
-                        } => (
-                            Some(*pr_number),
-                            *linked_issue,
-                            head_sha.clone(),
-                            base_sha.clone(),
-                            head_branch.clone(),
-                            Some(*is_draft),
-                            None,
-                        ),
-                        RoutedWebhookDetail::PullRequestReview {
-                            pr_number,
-                            linked_issue,
-                            ..
-                        } => (Some(*pr_number), *linked_issue, None, None, None, None, None),
-                        RoutedWebhookDetail::IssueComment {
-                            issue_number,
-                            is_pr_comment,
-                            linked_issue,
-                            ..
-                        } => (
-                            is_pr_comment.then_some(*issue_number),
-                            linked_issue.or((!is_pr_comment).then_some(*issue_number)),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        ),
-                        RoutedWebhookDetail::CheckRerequested {
-                            check_name,
-                            head_branch,
-                            head_sha,
-                            base_sha,
-                            pr_number,
-                            linked_issue,
-                        } => (
-                            *pr_number,
-                            *linked_issue,
-                            head_sha.clone(),
-                            base_sha.clone(),
-                            head_branch.clone(),
-                            None,
-                            check_name.clone(),
-                        ),
-                    };
+                let (
+                    pr_number,
+                    issue_number,
+                    head_sha,
+                    base_sha,
+                    head_branch,
+                    is_draft,
+                    check_name,
+                    label,
+                    has_tsf_ready_label,
+                    issue_body_sha256,
+                    comment_body,
+                ) = match &routed.detail {
+                    RoutedWebhookDetail::Issue {
+                        issue_number,
+                        label,
+                        has_tsf_ready_label,
+                        issue_body_sha256,
+                    } => (
+                        None,
+                        Some(*issue_number),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        label.clone(),
+                        Some(*has_tsf_ready_label),
+                        issue_body_sha256.clone(),
+                        None,
+                    ),
+                    RoutedWebhookDetail::PullRequest {
+                        pr_number,
+                        linked_issue,
+                        head_branch,
+                        head_sha,
+                        base_sha,
+                        is_draft,
+                    } => (
+                        Some(*pr_number),
+                        *linked_issue,
+                        head_sha.clone(),
+                        base_sha.clone(),
+                        head_branch.clone(),
+                        Some(*is_draft),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    RoutedWebhookDetail::PullRequestReview {
+                        pr_number,
+                        linked_issue,
+                        ..
+                    } => (
+                        Some(*pr_number),
+                        *linked_issue,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    RoutedWebhookDetail::IssueComment {
+                        issue_number,
+                        is_pr_comment,
+                        linked_issue,
+                        issue_body_sha256,
+                        comment_body,
+                        ..
+                    } => (
+                        is_pr_comment.then_some(*issue_number),
+                        linked_issue.or((!is_pr_comment).then_some(*issue_number)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        issue_body_sha256.clone(),
+                        comment_body.clone(),
+                    ),
+                    RoutedWebhookDetail::CheckRerequested {
+                        check_name,
+                        head_branch,
+                        head_sha,
+                        base_sha,
+                        pr_number,
+                        linked_issue,
+                    } => (
+                        *pr_number,
+                        *linked_issue,
+                        head_sha.clone(),
+                        base_sha.clone(),
+                        head_branch.clone(),
+                        None,
+                        check_name.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                };
 
                 let by_human = routed
                     .sender
@@ -375,9 +422,13 @@ impl WebhookProcessor {
                     timing: WorkflowTimingConfig::default(),
                     coordinator_workflow_id: None,
                     enable_check_execution: false,
+                    enable_implement_execution: false,
                     autonomy_mode,
                     default_pool: RunnerPool::LinuxStandard,
                     max_project_workitems,
+                    operator_login: self.operator_login.clone(),
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
                 };
                 let signal = WorkItemSignal {
                     delivery_id: delivery.delivery_guid.clone(),
@@ -393,6 +444,10 @@ impl WebhookProcessor {
                     is_draft,
                     check_name,
                     by_human,
+                    label,
+                    has_tsf_ready_label,
+                    issue_body_sha256,
+                    comment_body,
                 };
 
                 if let Err(message) = self

@@ -174,7 +174,10 @@ fn routes_issues_events_to_primary_issue_workflow_and_acknowledges_ping() {
                 assert_eq!(d.repo, "demo-primary");
                 assert_eq!(d.workitem_kind, WorkItemKind::Delivery);
                 assert_eq!(d.action.as_deref(), Some(action));
-                assert_eq!(d.detail, RoutedWebhookDetail::Issue { issue_number: 17 });
+                assert!(matches!(
+                    d.detail,
+                    RoutedWebhookDetail::Issue { issue_number: 17, .. }
+                ));
             }
             other => panic!("expected Dispatch for issues.{action}, got {other:?}"),
         }
@@ -353,7 +356,7 @@ fn routes_issue_comment_slash_commands_strictly_for_mikeacjones_and_resolves_fac
         WebhookRouteDecision::Dispatch(d) => {
             assert_eq!(d.workflow_id, "workitem/mikeacjones/demo-primary/issue/15");
             assert_eq!(d.workitem_kind, WorkItemKind::Delivery);
-            assert_eq!(
+            assert!(matches!(
                 d.detail,
                 RoutedWebhookDetail::IssueComment {
                     issue_number: 33,
@@ -361,10 +364,12 @@ fn routes_issue_comment_slash_commands_strictly_for_mikeacjones_and_resolves_fac
                     is_pr_comment: true,
                     linked_issue: Some(15),
                     slash_command: Some(SlashCommand::Rework {
-                        instructions: Some("tighten CIDR validation".into()),
+                        instructions: Some(ref instr),
                     }),
-                }
-            );
+                    is_bot_author: false,
+                    ..
+                } if instr == "tighten CIDR validation"
+            ));
         }
         other => panic!("expected authorized /tsf rework dispatch, got {other:?}"),
     }
