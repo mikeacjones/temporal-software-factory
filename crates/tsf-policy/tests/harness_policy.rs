@@ -414,7 +414,7 @@ fn build_agy_command_binds_prompt_directly_to_p_and_enforces_400k_and_dbus_unset
         cmd.args
             .contains(&"--dangerously-skip-permissions".to_string())
     );
-    assert_eq!(pairs("--print-timeout"), vec!["1500"]);
+    assert_eq!(pairs("--print-timeout"), vec!["1500s"]);
     assert_eq!(pairs("--log-file"), vec!["/run/agy-cli.log"]);
     assert_eq!(pairs("--model"), vec!["gemini-4-neon-high"]);
     assert_eq!(pairs("--effort"), vec!["high"]);

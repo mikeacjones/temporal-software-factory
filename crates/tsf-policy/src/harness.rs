@@ -624,7 +624,7 @@ pub fn build_agy_command(spec: &AgyInvocationSpec) -> CommandSpec {
         "stream-json".to_string(),
         "--dangerously-skip-permissions".to_string(),
         "--print-timeout".to_string(),
-        spec.print_timeout_secs.to_string(),
+        format!("{}s", spec.print_timeout_secs),
     ];
 
     if let Some(log_file) = &spec.log_file {

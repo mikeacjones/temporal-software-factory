@@ -79,6 +79,30 @@ pub struct LaunchAgentSpec {
     pub environment_variables: BTreeMap<String, String>,
 }
 
+fn default_daemon_env() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let mut path_parts = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        path_parts.push(home_path.join(".local/bin").display().to_string());
+        env.insert(
+            "TEMPORAL_CONFIG_FILE".to_string(),
+            home_path
+                .join(".config/temporalio/temporal.toml")
+                .display()
+                .to_string(),
+        );
+    }
+    path_parts.extend([
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ]);
+    env.insert("PATH".to_string(), path_parts.join(":"));
+    env
+}
+
 impl LaunchAgentSpec {
     /// Local `temporal server start-dev` LaunchAgent with SQLite WAL/`FULL`/`fullfsync`
     /// durability and isolated `127.0.0.1:7333` / `:8333` / `:9333` ports (ADR-0002).
@@ -143,7 +167,7 @@ impl LaunchAgentSpec {
             abandon_process_group: Some(false),
             standard_out_path: cfg.logs_dir.join("worker.out.log"),
             standard_error_path: cfg.logs_dir.join("worker.err.log"),
-            environment_variables: BTreeMap::new(),
+            environment_variables: default_daemon_env(),
         }
     }
 
@@ -166,7 +190,7 @@ impl LaunchAgentSpec {
             abandon_process_group: None,
             standard_out_path: cfg.logs_dir.join("ingress.out.log"),
             standard_error_path: cfg.logs_dir.join("ingress.err.log"),
-            environment_variables: BTreeMap::new(),
+            environment_variables: default_daemon_env(),
         }
     }
 

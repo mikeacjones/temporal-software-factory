@@ -582,10 +582,20 @@ fn capture_agy_credentials(
         .join(".gemini")
         .join("antigravity-cli")
         .join("antigravity-oauth-token");
-    let default_scope_src = home
+    let xdg_scope_src = home
         .join(".config")
         .join("antigravity")
         .join("credential-user-scope");
+    let macos_scope_src = home
+        .join("Library")
+        .join("Application Support")
+        .join("antigravity")
+        .join("credential-user-scope");
+    let default_scope_src = if xdg_scope_src.is_file() || !macos_scope_src.is_file() {
+        xdg_scope_src
+    } else {
+        macos_scope_src
+    };
 
     let token_src = token_src.unwrap_or(&default_token_src);
     let scope_src = scope_src.unwrap_or(&default_scope_src);

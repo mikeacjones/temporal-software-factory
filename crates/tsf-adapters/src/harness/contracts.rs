@@ -862,6 +862,10 @@ fn check_policy_command_builders_and_routing() -> ContractCheckResult {
 
     let agy_cmd = build_agy_command(&AgyInvocationSpec::new("gemini-4-neon-high", 60, "hello"));
     if agy_cmd.args.iter().any(|a| a == "-p")
+        || !agy_cmd
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--print-timeout" && w[1] == "60s")
         || agy_cmd.args.last().map(String::as_str) != Some("-p=hello")
         || agy_cmd
             .env_set
@@ -873,7 +877,7 @@ fn check_policy_command_builders_and_routing() -> ContractCheckResult {
         return ContractCheckResult::fail(
             name,
             FaultCode::DoctorContractFailed,
-            "agy command builder violated -p=<prompt> / 400K / DBUS_SESSION_BUS_ADDRESS invariants",
+            "agy command builder violated -p=<prompt> / --print-timeout <N>s / 400K / DBUS_SESSION_BUS_ADDRESS invariants",
         );
     }
 
@@ -982,8 +986,18 @@ async fn run_live_claude_probe(
     prompt: &str,
 ) -> ContractCheckResult {
     let name = "live/claude-1turn-probe";
+    let empty_mcp_path = workdir.join("probe-mcp.json");
+    if let Err(err) = std::fs::write(&empty_mcp_path, r#"{"mcpServers":{}}"#) {
+        return ContractCheckResult::fail(
+            name,
+            FaultCode::DoctorContractFailed,
+            format!("failed to write empty MCP config for claude live probe: {err}"),
+        );
+    }
     let mut spec = ClaudeInvocationSpec::new(&opts.claude_model, prompt);
     spec.program = Some(opts.claude_bin.clone());
+    spec.mcp_config_path = Some(empty_mcp_path.display().to_string());
+    spec.strict_mcp_config = true;
     spec.json_schema = Some(schema_json.to_string());
     let cmd_spec = build_claude_command(&spec);
 
