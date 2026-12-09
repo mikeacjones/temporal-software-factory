@@ -431,3 +431,99 @@ fn bare_mirror_rejects_path_traversal_in_owner_or_repo() {
         tmp.path().join("mirrors").join("mikeacjones__temporal-sdk-zig.git")
     );
 }
+
+#[test]
+fn sibling_submodules_pinning_same_commit_are_both_populated() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let remotes = tmp.path().join("remotes");
+    fs::create_dir_all(&remotes).unwrap();
+
+    // Shared submodule repo with 1 commit
+    let shared_remote = remotes.join("shared.git");
+    init_bare_repo(&shared_remote);
+    let shared_work = tmp.path().join("shared_work");
+    fs::create_dir_all(&shared_work).unwrap();
+    git(&shared_work, &["init", "-b", "main"]);
+    fs::write(shared_work.join("lib.txt"), "shared-lib-v1\n").unwrap();
+    git(&shared_work, &["add", "."]);
+    git(&shared_work, &["commit", "-m", "shared v1"]);
+    let shared_sha = git(&shared_work, &["rev-parse", "HEAD"]);
+    git(&shared_work, &["remote", "add", "origin", shared_remote.to_str().unwrap()]);
+    git(&shared_work, &["push", "origin", "main"]);
+
+    // Parent repo pinning the EXACT same submodule URL & commit SHA at TWO sibling paths
+    let app_remote = remotes.join("dupapp.git");
+    init_bare_repo(&app_remote);
+    let app_work = tmp.path().join("dupapp_work");
+    fs::create_dir_all(&app_work).unwrap();
+    git(&app_work, &["init", "-b", "main"]);
+    git(
+        &app_work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            shared_remote.to_str().unwrap(),
+            "libs/first",
+        ],
+    );
+    git(
+        &app_work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            shared_remote.to_str().unwrap(),
+            "libs/second",
+        ],
+    );
+    git(&app_work, &["commit", "-m", "add two sibling submodules at same SHA"]);
+    let app_sha = git(&app_work, &["rev-parse", "HEAD"]);
+    git(&app_work, &["remote", "add", "origin", app_remote.to_str().unwrap()]);
+    git(&app_work, &["push", "origin", "main"]);
+
+    let store = BareMirrorStore::in_state_dir(&state_dir);
+    store
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "dupapp".into(),
+            remote_url: app_remote.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: None,
+        })
+        .expect("sync dupapp");
+
+    let mut tar_bytes = Vec::new();
+    let summary = store
+        .stream_checkout_tar(
+            &CheckoutStreamRequest {
+                owner: "mikeacjones".into(),
+                repo: "dupapp".into(),
+                commit_sha: app_sha,
+                extra_shas: vec![],
+                workspace_dir_name: None,
+                remote_url: Some(app_remote.to_str().unwrap().into()),
+            },
+            &mut tar_bytes,
+        )
+        .expect("stream checkout tar");
+    assert_eq!(summary.populated_submodules.len(), 2);
+
+    let extracted = tmp.path().join("extracted");
+    extract_tar_bytes(&tar_bytes, &extracted);
+    let repo_dir = extracted.join("dupapp");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("libs/first/lib.txt")).unwrap(),
+        "shared-lib-v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("libs/second/lib.txt")).unwrap(),
+        "shared-lib-v1\n"
+    );
+    assert_eq!(git(&repo_dir.join("libs/first"), &["rev-parse", "HEAD"]), shared_sha);
+    assert_eq!(git(&repo_dir.join("libs/second"), &["rev-parse", "HEAD"]), shared_sha);
+}

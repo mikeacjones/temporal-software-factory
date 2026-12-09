@@ -14,6 +14,7 @@ pub mod keychain;
 pub mod launchd;
 pub mod ledger;
 pub mod mcp_broker;
+pub mod process;
 pub mod reaper;
 pub mod runner;
 pub mod signing;

@@ -3,8 +3,11 @@
 //! `tsf-activities` binds implementations via `#[activity(definition = ...)]`
 //! using the marker structs re-exported from this module (ADR-0010).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
+use tsf_policy::capacity::CliSlotKind;
 use tsf_policy::config::RunnerPool;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
@@ -127,6 +130,32 @@ pub struct ReapOrphanRunOutput {
     pub detail: String,
 }
 
+/// One paginated context entry forwarded from `FetchWorkitemContext` into `HostMcpBroker`
+/// (`get_context`, Spec §1.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerContextItemDto {
+    pub id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub unresolved: bool,
+}
+
+/// Replay-safe supplemental context snapshot forwarded into `ExecuteAgentRun` so `HostMcpBroker`
+/// serves real `issue_comments`, `pr_threads`, `commits`, `pr_prose`, and `check_logs` (Spec §1.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerContextSnapshot {
+    #[serde(default)]
+    pub issue_comments: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub pr_threads: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub commits: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub pr_prose: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub check_logs: BTreeMap<String, String>,
+}
+
 /// Input to `RunnerActivities::execute_agent_run` (`maximum_attempts = 1` on `runner-linux` / `runner-macos`,
 /// Spec §1.5, ADR-0006, ADR-0011).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +190,12 @@ pub struct ExecuteAgentRunInput {
     pub agy_in_flight: u32,
     #[serde(default)]
     pub claude_in_flight: u32,
+    /// Coordinator-enforced CLI slot granted for this Run (`None` on legacy pre-fix histories).
+    #[serde(default)]
+    pub granted_cli_slot: Option<CliSlotKind>,
+    /// Pre-loaded Work item context slices served by `HostMcpBroker::{get_context, get_check_log}`.
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
 }
 
 /// Structured outcome returned by `RunnerActivities::execute_agent_run` after atomically
@@ -336,6 +371,8 @@ pub struct FetchWorkItemContextOutput {
     pub included_discoveries: usize,
     #[serde(default)]
     pub stripped_bot_comments: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
 }
 
 /// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_implement_effects`.
@@ -383,6 +420,14 @@ pub enum ImplementEffectKind {
         reason: String,
     },
     QuotaResumed,
+    StallReminder {
+        #[serde(default)]
+        pr_number: Option<u64>,
+        #[serde(default)]
+        head_sha: Option<String>,
+        operator_login: String,
+        stall_secs: u64,
+    },
     Fault {
         fault_code: FaultCode,
         message: String,

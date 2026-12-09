@@ -28,6 +28,13 @@ pub enum GitAuth {
     HttpsBearerToken(Zeroizing<String>),
 }
 
+impl GitAuth {
+    /// Construct a zeroized HTTPS bearer token credential for git clone/fetch/push.
+    pub fn https_bearer_token(token: impl Into<String>) -> Self {
+        Self::HttpsBearerToken(Zeroizing::new(token.into()))
+    }
+}
+
 impl std::fmt::Debug for GitAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -187,10 +194,12 @@ impl BareMirrorStore {
         let mut submodules = Vec::new();
         let mut visited = BTreeSet::new();
         self.sync_submodules_recursive(
-            &mirror_path,
-            &req.remote_url,
-            &head_sha,
-            "",
+            &SubmoduleNode {
+                mirror: &mirror_path,
+                remote_url: &req.remote_url,
+                commit_sha: &head_sha,
+                prefix: "",
+            },
             &req.auth,
             &mut visited,
             &mut submodules,
@@ -278,14 +287,16 @@ impl BareMirrorStore {
         materialize_clean_checkout(&mirror_path, &repo_dir, &commit_sha, &extra_resolved)?;
 
         let mut populated = Vec::new();
-        let mut visited = BTreeSet::new();
+        let mut active_stack = BTreeSet::new();
         self.populate_submodules_recursive(
-            &mirror_path,
-            &parent_remote_url,
-            &commit_sha,
+            &SubmoduleNode {
+                mirror: &mirror_path,
+                remote_url: &parent_remote_url,
+                commit_sha: &commit_sha,
+                prefix: "",
+            },
             &repo_dir,
-            "",
-            &mut visited,
+            &mut active_stack,
             &mut populated,
         )?;
 
@@ -298,19 +309,15 @@ impl BareMirrorStore {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sync_submodules_recursive(
         &self,
-        parent_mirror: &Path,
-        parent_remote_url: &str,
-        parent_commit_sha: &str,
-        prefix: &str,
+        parent: &SubmoduleNode<'_>,
         auth: &GitAuth,
         visited: &mut BTreeSet<(PathBuf, String)>,
         out: &mut Vec<SyncedSubmodule>,
     ) -> Result<(), GitMirrorError> {
         let Some(gitmodules_bytes) =
-            read_blob_from_git_dir(parent_mirror, parent_commit_sha, ".gitmodules")?
+            read_blob_from_git_dir(parent.mirror, parent.commit_sha, ".gitmodules")?
         else {
             return Ok(());
         };
@@ -320,7 +327,7 @@ impl BareMirrorStore {
             return Ok(());
         }
 
-        let gitlinks = list_gitlinks_at_commit(parent_mirror, parent_commit_sha)?;
+        let gitlinks = list_gitlinks_at_commit(parent.mirror, parent.commit_sha)?;
         let submodules_dir = self.mirrors_dir.join("_submodules");
         ensure_dir_0700(&submodules_dir)?;
 
@@ -329,7 +336,7 @@ impl BareMirrorStore {
             let Some(pinned_sha) = gitlinks.get(&entry.path) else {
                 continue;
             };
-            let resolved_url = resolve_submodule_url(parent_remote_url, &entry.url);
+            let resolved_url = resolve_submodule_url(parent.remote_url, &entry.url);
             let sub_mirror = self.submodule_mirror_path(&resolved_url);
             if !visited.insert((sub_mirror.clone(), pinned_sha.clone())) {
                 continue;
@@ -341,7 +348,7 @@ impl BareMirrorStore {
                 sync_bare_mirror(&sub_mirror, &resolved_url, auth, &extra)?;
             }
 
-            let display_path = join_display_path(prefix, &entry.path);
+            let display_path = join_display_path(parent.prefix, &entry.path);
             out.push(SyncedSubmodule {
                 path: display_path.clone(),
                 url: entry.url,
@@ -351,10 +358,12 @@ impl BareMirrorStore {
             });
 
             self.sync_submodules_recursive(
-                &sub_mirror,
-                &resolved_url,
-                pinned_sha,
-                &display_path,
+                &SubmoduleNode {
+                    mirror: &sub_mirror,
+                    remote_url: &resolved_url,
+                    commit_sha: pinned_sha,
+                    prefix: &display_path,
+                },
                 auth,
                 visited,
                 out,
@@ -364,19 +373,15 @@ impl BareMirrorStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn populate_submodules_recursive(
         &self,
-        parent_mirror: &Path,
-        parent_remote_url: &str,
-        parent_commit_sha: &str,
+        parent: &SubmoduleNode<'_>,
         parent_checkout_dir: &Path,
-        prefix: &str,
-        visited: &mut BTreeSet<(PathBuf, String)>,
+        active_stack: &mut BTreeSet<(PathBuf, String)>,
         out: &mut Vec<PopulatedSubmodule>,
     ) -> Result<(), GitMirrorError> {
         let Some(gitmodules_bytes) =
-            read_blob_from_git_dir(parent_mirror, parent_commit_sha, ".gitmodules")?
+            read_blob_from_git_dir(parent.mirror, parent.commit_sha, ".gitmodules")?
         else {
             return Ok(());
         };
@@ -386,14 +391,14 @@ impl BareMirrorStore {
             return Ok(());
         }
 
-        let gitlinks = list_gitlinks_at_commit(parent_mirror, parent_commit_sha)?;
+        let gitlinks = list_gitlinks_at_commit(parent.mirror, parent.commit_sha)?;
 
         for entry in entries {
             validate_relative_submodule_path(&entry.path)?;
             let Some(pinned_sha) = gitlinks.get(&entry.path) else {
                 continue;
             };
-            let resolved_url = resolve_submodule_url(parent_remote_url, &entry.url);
+            let resolved_url = resolve_submodule_url(parent.remote_url, &entry.url);
             let sub_mirror = self.submodule_mirror_path(&resolved_url);
             if !sub_mirror.exists() {
                 return Err(GitMirrorError::SubmoduleMirrorNotFound {
@@ -401,34 +406,50 @@ impl BareMirrorStore {
                     path: sub_mirror,
                 });
             }
-            if !visited.insert((sub_mirror.clone(), pinned_sha.clone())) {
+            let stack_key = (sub_mirror.clone(), pinned_sha.clone());
+            // Scope cycle detection to the active recursion stack so sibling submodule paths
+            // pinning the exact same commit SHA are ALL populated while true cycles still terminate.
+            if !active_stack.insert(stack_key.clone()) {
                 continue;
             }
 
             let sub_dir = parent_checkout_dir.join(&entry.path);
-            fs::create_dir_all(&sub_dir)?;
-            materialize_clean_checkout(&sub_mirror, &sub_dir, pinned_sha, &[])?;
+            let step_res = (|| -> Result<(), GitMirrorError> {
+                fs::create_dir_all(&sub_dir)?;
+                materialize_clean_checkout(&sub_mirror, &sub_dir, pinned_sha, &[])?;
 
-            let display_path = join_display_path(prefix, &entry.path);
-            out.push(PopulatedSubmodule {
-                path: display_path.clone(),
-                resolved_url: resolved_url.clone(),
-                commit_sha: pinned_sha.clone(),
-            });
+                let display_path = join_display_path(parent.prefix, &entry.path);
+                out.push(PopulatedSubmodule {
+                    path: display_path.clone(),
+                    resolved_url: resolved_url.clone(),
+                    commit_sha: pinned_sha.clone(),
+                });
 
-            self.populate_submodules_recursive(
-                &sub_mirror,
-                &resolved_url,
-                pinned_sha,
-                &sub_dir,
-                &display_path,
-                visited,
-                out,
-            )?;
+                self.populate_submodules_recursive(
+                    &SubmoduleNode {
+                        mirror: &sub_mirror,
+                        remote_url: &resolved_url,
+                        commit_sha: pinned_sha,
+                        prefix: &display_path,
+                    },
+                    &sub_dir,
+                    active_stack,
+                    out,
+                )
+            })();
+            active_stack.remove(&stack_key);
+            step_res?;
         }
 
         Ok(())
     }
+}
+
+struct SubmoduleNode<'a> {
+    mirror: &'a Path,
+    remote_url: &'a str,
+    commit_sha: &'a str,
+    prefix: &'a str,
 }
 
 /// Read a file directly from any local git repository (bare or non-bare) at `<rev>:<file_path>`.

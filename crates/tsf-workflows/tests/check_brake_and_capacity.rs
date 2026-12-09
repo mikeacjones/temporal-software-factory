@@ -428,6 +428,8 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         operator_login: "mikeacjones".into(),
                         base_branch: "main".into(),
                         branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     pr_signal("d-1", "opened", "sha-slow-1", "sha-green-base"),
