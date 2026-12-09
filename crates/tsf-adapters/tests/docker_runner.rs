@@ -335,3 +335,58 @@ async fn orbstack_live_egress_guard_cgroup_caps_and_bare_mirror_streaming() {
         .expect("cleanup disposable test container");
     test_result
 }
+
+#[tokio::test]
+async fn isolated_process_group_spawn_assigns_distinct_pgid_and_graceful_deadline_yield() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tsf_adapters::process::{
+        DeadlineYieldOptions, SpawnedProcessInfo, current_process_group_id,
+        run_child_with_deadline_yield_opts,
+    };
+    use tsf_adapters::runner::Runner;
+
+    // Verify DockerRunner is object-safe behind `Arc<dyn Runner>` (ADR-0005).
+    let runner_trait_obj: Arc<dyn Runner> = DockerRunner::new(DockerRunnerConfig::default()).into();
+    assert!(!runner_trait_obj.image().is_empty());
+
+    let own_pid = std::process::id() as i32;
+    let own_pgid = current_process_group_id();
+    let captured: Arc<Mutex<Option<SpawnedProcessInfo>>> = Arc::new(Mutex::new(None));
+    let captured_cb = Arc::clone(&captured);
+
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", "trap 'echo CAUGHT_INT; exit 0' INT; echo READY; sleep 30"]);
+
+    let outcome = run_child_with_deadline_yield_opts(
+        cmd,
+        DeadlineYieldOptions {
+            deadline_budget: Duration::from_millis(200),
+            sigint_grace: Duration::from_secs(2),
+            on_spawn: Some(Box::new(move |info| {
+                *captured_cb.lock().unwrap() = Some(info);
+            })),
+            on_sigint: None,
+            on_sigterm: None,
+        },
+    )
+    .await
+    .expect("run child with isolated pgid");
+
+    let info = captured
+        .lock()
+        .unwrap()
+        .expect("on_spawn must report child pgid");
+    assert_eq!(info.pid, info.pgid);
+    assert_ne!(info.pgid, own_pid);
+    assert_ne!(info.pgid, own_pgid);
+    assert_eq!(outcome.spawned_pgid, Some(info.pgid));
+    assert!(outcome.deadline_exceeded);
+    assert!(outcome.sent_sigint);
+    assert!(!outcome.sent_sigterm);
+    assert!(
+        outcome.stdout.contains("CAUGHT_INT"),
+        "expected child to trap SIGINT cleanly, got: {}",
+        outcome.stdout
+    );
+}

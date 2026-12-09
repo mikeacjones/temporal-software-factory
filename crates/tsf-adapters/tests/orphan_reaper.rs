@@ -446,3 +446,39 @@ fn real_bare_mirror_staging_refs_and_active_run_lease_files_roundtrip() {
     let active_dir = write_active_run_lease(tmp.path(), &lease).expect("write lease.json");
     assert!(active_dir.join("lease.json").exists());
 }
+
+#[test]
+fn verify_and_kill_refuses_to_kill_own_pid_or_pgid() {
+    let run_id = RunId::from_parts(1_765_300_000_000, 99);
+    let own_pid = std::process::id() as i32;
+    let own_pgid = unsafe { libc::getpgrp() };
+    let boot = "BOOT-SELF".to_string();
+
+    for dangerous_pgid in [0, -1, 1, own_pid, own_pgid] {
+        let lease = ActiveRunLease {
+            run_id,
+            pgid: dangerous_pgid,
+            boot_session_uuid: boot.clone(),
+            pbi_start_tvsec: 1_765_300_000,
+            runner_kind: "docker".into(),
+            runner_id: run_id.runner_name(),
+            created_at_ms: 1_765_300_000_000,
+        };
+        let mut kill_invoked = false;
+        let decision = verify_and_kill_process_group(
+            &lease,
+            &boot,
+            |_| Ok(Some(1_765_300_000)),
+            |_| {
+                kill_invoked = true;
+                Ok(())
+            },
+        )
+        .expect("self-kill guard should return Ok(SkippedInvalidPgid)");
+        assert!(
+            !kill_invoked,
+            "reaper MUST NEVER invoke killpg on pgid={dangerous_pgid} (own_pid={own_pid}, own_pgid={own_pgid})"
+        );
+        assert_eq!(decision, PidKillDecision::SkippedInvalidPgid);
+    }
+}

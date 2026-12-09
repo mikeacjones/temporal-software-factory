@@ -4,9 +4,6 @@
 //! drain (ADR-0003, ADR-0005, ADR-0008, Spec §1.2).
 
 use std::collections::BTreeMap;
-use std::future::{Future, poll_fn};
-use std::pin::pin;
-use std::task::Poll;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +20,7 @@ use tsf_policy::id::RunId;
 
 use crate::WorkflowTimingConfig;
 use crate::run::RunWorkflow;
+use crate::select::{RaceOutcome, race_biased};
 
 /// Input for starting `CapacityCoordinatorWorkflow` (`coordinator/mac-studio`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,31 +112,6 @@ pub struct CapacityCoordinatorWorkflow {
     shutdown_requested: bool,
     admission: CapacityAdmissionState,
     pending_grants: Vec<RunId>,
-}
-
-enum RaceOutcome<A, B> {
-    First(A),
-    Second(B),
-}
-
-/// Deterministic, biased future race (always polls `first` before `second`) so
-/// `detect_nondeterministic_futures(true)` is strictly satisfied without pulling `futures`.
-async fn race_biased<F1: Future, F2: Future>(
-    first: F1,
-    second: F2,
-) -> RaceOutcome<F1::Output, F2::Output> {
-    let mut first = pin!(first);
-    let mut second = pin!(second);
-    poll_fn(|cx| {
-        if let Poll::Ready(a) = first.as_mut().poll(cx) {
-            return Poll::Ready(RaceOutcome::First(a));
-        }
-        if let Poll::Ready(b) = second.as_mut().poll(cx) {
-            return Poll::Ready(RaceOutcome::Second(b));
-        }
-        Poll::Pending
-    })
-    .await
 }
 
 impl CapacityCoordinatorWorkflow {
