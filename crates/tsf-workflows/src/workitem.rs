@@ -11,15 +11,9 @@ use tsf_policy::workitem::WorkItemKind;
 
 use crate::WorkflowTimingConfig;
 
-/// Canonical Workflow ID for an issue-backed Work item (`workitem/<owner>/<repo>/issue/<n>`).
-pub fn workitem_issue_workflow_id(owner: &str, repo: &str, issue_number: u64) -> String {
-    format!("workitem/{owner}/{repo}/issue/{issue_number}")
-}
-
-/// Canonical Workflow ID for a standalone human PR Work item (`workitem/<owner>/<repo>/pr/<m>`).
-pub fn workitem_pr_workflow_id(owner: &str, repo: &str, pr_number: u64) -> String {
-    format!("workitem/{owner}/{repo}/pr/{pr_number}")
-}
+/// Canonical Workflow ID helpers (`workitem/<owner>/<repo>/issue/<n>` and `/pr/<m>`),
+/// defined once in `tsf_policy::webhook` and re-exported here.
+pub use tsf_policy::webhook::{workitem_issue_workflow_id, workitem_pr_workflow_id};
 
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

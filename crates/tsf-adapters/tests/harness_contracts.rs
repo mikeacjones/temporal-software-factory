@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use tsf_adapters::harness::contracts::{
     CliVersionDriftStatus, LiveProbeOptions, VerifiedCliVersions, check_cli_version_drift,
     detect_cli_version, load_verified_cli_versions, save_verified_cli_versions,
-    verify_golden_contracts, verify_live_contracts,
+    verify_golden_contracts, verify_golden_contracts_builtin, verify_live_contracts,
 };
 use tsf_policy::harness::HarnessKind;
 
@@ -49,6 +49,25 @@ fn verify_golden_contracts_passes_checked_in_suite_and_fails_on_corrupt_fixture(
         "corrupt golden fixture must fail verification"
     );
     assert!(bad_report.failed_count() >= 1);
+}
+
+#[test]
+fn verify_golden_contracts_builtin_passes_without_disk_fixtures() {
+    let report = verify_golden_contracts_builtin();
+    assert!(
+        report.passed(),
+        "builtin golden contract suite failed: {:#?}",
+        report
+            .checks
+            .iter()
+            .filter(|c| !c.passed)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.checks.len() >= 10,
+        "expected comprehensive check coverage, got {}",
+        report.checks.len()
+    );
 }
 
 #[test]

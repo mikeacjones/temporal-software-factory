@@ -31,8 +31,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tsf_activities::webhook::{
-    FileProjectsProvider, GitHubWebhookReplayer, IncomingWebhookDelivery,
-    TemporalWebhookDispatcher, WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
+    FileProjectsProvider, GitHubWebhookReplayer, IncomingWebhookDelivery, TemporalTriggerClient,
+    WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
 use tsf_adapters::crypto::verify_webhook_signature_across_secrets;
@@ -321,8 +321,8 @@ pub async fn run_ingress_daemon(
         state_dir.join("runs-ledger.db"),
     )?));
     let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
-    let dispatcher = Arc::new(TemporalWebhookDispatcher::new(temporal_client));
-    let processor = Arc::new(WebhookProcessor::new(ledger, projects, dispatcher));
+    let trigger_client = Arc::new(TemporalTriggerClient::new(temporal_client));
+    let processor = Arc::new(WebhookProcessor::new(ledger, projects, trigger_client));
 
     let startup_replayer = if !args.skip_startup_replay && !host_cfg.github.apps.is_empty() {
         let gh_client = Arc::new(GitHubAppClient::new(host_cfg.github.apps.clone(), kc)?);

@@ -266,6 +266,7 @@ pub enum WebhookRouteError {
 #[serde(rename_all = "snake_case")]
 pub enum WebhookDropReason {
     UnenrolledOrPausedRepo,
+    PassivePublicReleaseRepo,
     IgnoredStandaloneReviewComment,
     UnsupportedEvent { event_type: String },
     IgnoredAction { event_type: String, action: String },
@@ -373,6 +374,12 @@ pub fn route_github_webhook(
             reason: WebhookDropReason::UnenrolledOrPausedRepo,
         });
     };
+
+    if enrolled_repo.role == RepoRole::PublicRelease {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        });
+    }
 
     let primary_repo = find_primary_repo(project);
     let source_repo = format!("{}/{}", enrolled_repo.owner, enrolled_repo.name);

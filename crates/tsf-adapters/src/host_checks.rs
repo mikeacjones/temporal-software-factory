@@ -10,7 +10,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
 
 use crate::github::GitHubAppClient;
 use crate::keychain::FactoryKeychain;
@@ -19,6 +21,7 @@ pub const DEFAULT_SOFTNET_PATH: &str = "/opt/homebrew/opt/softnet/bin/softnet";
 pub const DEFAULT_GH_BIN: &str = "/opt/homebrew/bin/gh";
 pub const DEFAULT_SSD_FLOOR_GIB: u64 = 80;
 pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "https://tsf-hooks.example.com/webhooks/github";
+pub const DEFAULT_TEMPORAL_ADDR: &str = "127.0.0.1:7333";
 pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,4 +436,92 @@ fn derive_origin_root_url(webhook_url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}://{authority}/", &trimmed[..scheme_end]))
+}
+
+/// Verify that `temporal.db` exists and has SQLite `PRAGMA journal_mode == wal` (Spec §3.1).
+pub fn check_temporal_sqlite_wal(db_path: &Path) -> HostCheckResult {
+    if !db_path.exists() {
+        return HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Fail,
+            detail: format!("temporal.db missing at '{}'", db_path.display()),
+        };
+    }
+
+    let conn = match Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return HostCheckResult {
+                name: "temporal_db_wal".into(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to open '{}' read-only: {err}", db_path.display()),
+            };
+        }
+    };
+
+    match conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0)) {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Pass,
+            detail: format!("'{}' journal_mode=wal", db_path.display()),
+        },
+        Ok(mode) => HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "'{}' journal_mode={mode}; expected wal",
+                db_path.display()
+            ),
+        },
+        Err(err) => HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "failed to query PRAGMA journal_mode on '{}': {err}",
+                db_path.display()
+            ),
+        },
+    }
+}
+
+/// Probe Temporal gRPC TCP reachability (`127.0.0.1:7333` or configured address) (Spec §3.1).
+pub async fn check_temporal_endpoint(addr: &str, timeout: Duration) -> HostCheckResult {
+    let trimmed = addr.trim();
+    let host_port = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+
+    if host_port.is_empty() {
+        return HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Fail,
+            detail: "Temporal endpoint address is empty".into(),
+        };
+    }
+
+    match tokio::time::timeout(timeout, TcpStream::connect(host_port)).await {
+        Ok(Ok(_stream)) => HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Pass,
+            detail: format!("Temporal gRPC endpoint '{host_port}' reachable"),
+        },
+        Ok(Err(err)) => HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Fail,
+            detail: format!("Temporal gRPC endpoint '{host_port}' unreachable: {err}"),
+        },
+        Err(_) => HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "Temporal gRPC endpoint '{host_port}' timed out after {:?}",
+                timeout
+            ),
+        },
+    }
 }

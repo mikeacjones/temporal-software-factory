@@ -13,6 +13,7 @@ use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::{
     SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
 };
+use tsf_policy::id::RunId;
 
 use crate::WorkflowTimingConfig;
 
@@ -26,7 +27,7 @@ pub struct CoordinatorInput {
 /// A single active Runner capacity lease held by an in-flight `run/<ulid>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveLease {
-    pub run_id: String,
+    pub run_id: RunId,
     pub pool: String,
     #[serde(default)]
     pub workitem_id: Option<String>,
@@ -38,7 +39,7 @@ pub struct ActiveLease {
 pub struct CoordinatorStatus {
     pub draining: bool,
     pub drain_generation: u64,
-    pub active_leases: BTreeMap<String, ActiveLease>,
+    pub active_leases: BTreeMap<RunId, ActiveLease>,
     pub total_acquired: u64,
     pub total_released: u64,
 }
@@ -49,7 +50,7 @@ pub struct CoordinatorStatus {
 pub struct CapacityCoordinatorWorkflow {
     draining: bool,
     drain_generation: u64,
-    active_leases: BTreeMap<String, ActiveLease>,
+    active_leases: BTreeMap<RunId, ActiveLease>,
     total_acquired: u64,
     total_released: u64,
     shutdown_requested: bool,
@@ -138,13 +139,13 @@ impl CapacityCoordinatorWorkflow {
     /// Record an active Runner capacity lease for `lease.run_id`.
     #[signal(name = "acquire_lease")]
     pub fn acquire_lease(&mut self, _ctx: &mut SyncWorkflowContext<Self>, lease: ActiveLease) {
-        self.active_leases.insert(lease.run_id.clone(), lease);
+        self.active_leases.insert(lease.run_id, lease);
         self.total_acquired = self.total_acquired.saturating_add(1);
     }
 
     /// Release an active Runner capacity lease for `run_id`.
     #[signal(name = "release_lease")]
-    pub fn release_lease(&mut self, _ctx: &mut SyncWorkflowContext<Self>, run_id: String) {
+    pub fn release_lease(&mut self, _ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
         if self.active_leases.remove(&run_id).is_some() {
             self.total_released = self.total_released.saturating_add(1);
         }

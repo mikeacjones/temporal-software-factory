@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
+use temporalio_workflow::common::error::IncomingError;
 use temporalio_workflow::{
-    ActivityOptions, RetryPolicy, SignalWorkflowOptions, WorkflowContext, WorkflowResult,
+    ActivityExecutionError, ActivityOptions, RetryPolicy, SignalWorkflowOptions, WorkflowContext,
+    WorkflowResult,
 };
+use tsf_policy::fault::FaultCode;
+use tsf_policy::id::RunId;
 
 use crate::activities::{
     MaintenanceActivities, OrchestratorActivities, PublishRunEffectsInput,
@@ -32,7 +36,7 @@ pub enum RunTaskKind {
 /// Input to `RunWorkflow` (`run/<ulid>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunWorkflowInput {
-    pub run_id: String,
+    pub run_id: RunId,
     #[serde(default)]
     pub workitem_id: Option<String>,
     pub project_id: String,
@@ -46,7 +50,7 @@ pub struct RunWorkflowInput {
 /// Terminal outcome returned by `RunWorkflow` (`run/<ulid>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunWorkflowOutput {
-    pub run_id: String,
+    pub run_id: RunId,
     pub succeeded: bool,
     pub effects_published: bool,
     pub lease_released: bool,
@@ -75,7 +79,7 @@ impl RunWorkflow {
                 // 1. Acquire lease on CapacityCoordinatorWorkflow if configured.
                 if let Some(coord_id) = &input.coordinator_workflow_id {
                     let lease = ActiveLease {
-                        run_id: input.run_id.clone(),
+                        run_id: input.run_id,
                         pool: task_queue.clone(),
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
@@ -107,8 +111,10 @@ impl RunWorkflow {
                         Ok(out) => (true, false, Some(out.clone()), None, out),
                         Err(err) => {
                             let msg = format_error_chain(&err);
-                            let reaped =
-                                msg.contains("RunnerReaped") || msg.contains("DrainStalled");
+                            let reaped = matches!(
+                                classify_activity_fault_code(&err),
+                                Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
+                            );
                             (false, reaped, None, Some(msg.clone()), msg)
                         }
                     };
@@ -123,7 +129,7 @@ impl RunWorkflow {
                     .execute_activity(
                         OrchestratorActivities::publish_run_effects,
                         PublishRunEffectsInput {
-                            run_id: input.run_id.clone(),
+                            run_id: input.run_id,
                             workitem_id: input.workitem_id.clone(),
                             project_id: input.project_id.clone(),
                             runner_outcome: outcome_label,
@@ -141,7 +147,7 @@ impl RunWorkflow {
                         .external_workflow(coord_id.clone(), None)
                         .signal(
                             CapacityCoordinatorWorkflow::release_lease,
-                            input.run_id.clone(),
+                            input.run_id,
                             SignalWorkflowOptions::default(),
                         )
                         .await;
@@ -204,6 +210,20 @@ impl RunWorkflow {
             }
         }
     }
+}
+
+fn classify_activity_fault_code(err: &ActivityExecutionError) -> Option<FaultCode> {
+    let mut current = err.cause();
+    while let Some(incoming) = current {
+        if let IncomingError::Application(app_err) = incoming
+            && let Some(type_name) = app_err.type_name()
+            && let Ok(code) = type_name.parse::<FaultCode>()
+        {
+            return Some(code);
+        }
+        current = incoming.cause();
+    }
+    None
 }
 
 fn format_error_chain(err: &dyn std::error::Error) -> String {

@@ -454,26 +454,71 @@ else
 fi
 pause "Press Enter for final Temporal profile & tsf doctor verification"
 
-# ── Stage 8: Temporal Profile, LaunchAgents & Live tsf doctor ─────────────
-stage "Finalize: Temporal profile, LaunchAgents & tsf doctor"
-say "Writing ~/.config/temporalio/temporal.toml [profile.factory]..."
-"$TSF_BIN" auth bootstrap --state-dir "$TSF_STATE_DIR" --write-temporal-profile
+# ── Stage 8: Temporal Profile, Ledger, LaunchAgents, Reconcile & Live tsf doctor ──
+stage "Finalize: Temporal profile, runs-ledger.db, LaunchAgents & tsf doctor"
+local LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
+local GUI_DOMAIN
+GUI_DOMAIN="gui/$(id -u)"
 
-step "If LaunchAgents (com.mikeacjones.tsf.{temporal,ingress,worker}) are installed, load them with launchctl bootstrap."
-step "Probing live SWAG HTTPS webhook endpoint (expect 404 on GET / and 401 on unsigned POST /webhooks/github)..."
-if command -v curl >/dev/null 2>&1; then
-  local GET_CODE POST_CODE
-  GET_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "https://tsf-hooks.example.com/" 2>/dev/null || echo "000")"
-  POST_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X POST "https://tsf-hooks.example.com/webhooks/github" -d '{}' 2>/dev/null || echo "000")"
-  note "  SWAG probe: GET / -> HTTP $GET_CODE (expect 404), unsigned POST /webhooks/github -> HTTP $POST_CODE (expect 401 once tsf ingress is running)"
+say "Writing ~/.config/temporalio/temporal.toml [profile.factory], initializing runs-ledger.db,"
+say "and installing com.mikeacjones.tsf.{temporal,ingress,worker} LaunchAgents..."
+"$TSF_BIN" auth bootstrap \
+  --state-dir "$TSF_STATE_DIR" \
+  --bin-path "$TSF_BIN" \
+  --write-temporal-profile \
+  --init-ledger \
+  --install-launch-agents \
+  --launch-agents-dir "$LAUNCH_AGENTS_DIR"
+say "✓ Wrote temporal.toml, initialized runs-ledger.db, and installed 3 LaunchAgent plists"
+
+if confirm "Load/kickstart com.mikeacjones.tsf.{temporal,ingress,worker} LaunchAgents and reconcile Temporal now?"; then
+  local label plist
+  # 1. Start Temporal first so --reconcile-temporal can register Tsf* Search Attributes & 30d retention
+  label="com.mikeacjones.tsf.temporal"
+  plist="$LAUNCH_AGENTS_DIR/${label}.plist"
+  if launchctl print "${GUI_DOMAIN}/${label}" >/dev/null 2>&1; then
+    launchctl kickstart -k "${GUI_DOMAIN}/${label}"
+  else
+    launchctl bootstrap "$GUI_DOMAIN" "$plist"
+  fi
+  say "Waiting for Temporal server on 127.0.0.1:7333..."
+  local attempt=0
+  while [[ "$attempt" -lt 20 ]]; do
+    if nc -z 127.0.0.1 7333 >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+    attempt=$((attempt + 1))
+  done
+
+  say "Reconciling Temporal 'factory' namespace (30d retention + Tsf* Search Attributes)..."
+  if "$TSF_BIN" auth bootstrap \
+    --state-dir "$TSF_STATE_DIR" \
+    --reconcile-temporal; then
+    say "✓ Reconciled Temporal namespace retention (30d) and registered Tsf* Search Attributes"
+  else
+    warn "Temporal reconciliation failed; re-run once Temporal is healthy on 127.0.0.1:7333"
+    SKIPPED+=("$TSF_BIN auth bootstrap --state-dir \"$TSF_STATE_DIR\" --reconcile-temporal")
+  fi
+
+  # 2. Load/kickstart tsf ingress and tsf worker
+  for label in com.mikeacjones.tsf.ingress com.mikeacjones.tsf.worker; do
+    plist="$LAUNCH_AGENTS_DIR/${label}.plist"
+    if launchctl print "${GUI_DOMAIN}/${label}" >/dev/null 2>&1; then
+      launchctl kickstart -k "${GUI_DOMAIN}/${label}"
+    else
+      launchctl bootstrap "$GUI_DOMAIN" "$plist"
+    fi
+    say "✓ Loaded ${label}"
+  done
+else
+  SKIPPED+=("Load LaunchAgents with launchctl bootstrap $GUI_DOMAIN $LAUNCH_AGENTS_DIR/com.mikeacjones.tsf.{temporal,ingress,worker}.plist")
+  SKIPPED+=("$TSF_BIN auth bootstrap --state-dir \"$TSF_STATE_DIR\" --reconcile-temporal")
 fi
 
 printf '\n'
-say "Running tsf doctor --verify-host --verify-contracts --verify-live..."
-local DOCTOR_FLAGS=(--state-dir "$TSF_STATE_DIR" --verify-host --verify-live)
-if "$TSF_BIN" doctor --help 2>&1 | grep -q -- '--verify-contracts'; then
-  DOCTOR_FLAGS+=(--verify-contracts)
-fi
+say "Running tsf doctor --verify-contracts --verify-live (verifies contracts, host, Temporal WAL/:7333, GitHub App & SWAG)..."
+local DOCTOR_FLAGS=(--state-dir "$TSF_STATE_DIR" --verify-contracts --verify-live)
 if "$TSF_BIN" doctor "${DOCTOR_FLAGS[@]}"; then
   say "✓ tsf doctor passed!"
 else

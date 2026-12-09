@@ -13,8 +13,9 @@ use tokio::task::LocalSet;
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
 };
-use tsf_adapters::github::{OpsFaultClass, OpsFaultReport};
+use tsf_adapters::github::OpsFaultReport;
 use tsf_adapters::ledger::RunsLedger;
+use tsf_policy::fault::FaultCode;
 use tsf_workflows::activities::RunHotBackupsInput;
 use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::scheduled::{
@@ -132,7 +133,7 @@ async fn scheduled_hot_backups_succeeds_and_surfaces_backup_failed_ops_alert_on_
             assert!(good_state.join("backups/2026-12-09/host.toml").exists());
             assert!(sink.reports.lock().unwrap().is_empty());
 
-            // 2. Missing DB fails activity and files OpsFaultClass::BackupFailed alert
+            // 2. Missing DB fails activity and files FaultCode::BackupFailed alert
             let fail_handle = client
                 .start_workflow(
                     ScheduledTriggerWorkflow::run,
@@ -162,7 +163,7 @@ async fn scheduled_hot_backups_succeeds_and_surfaces_backup_failed_ops_alert_on_
             {
                 let reports = sink.reports.lock().unwrap();
                 assert_eq!(reports.len(), 1);
-                assert_eq!(reports[0].class, OpsFaultClass::BackupFailed);
+                assert_eq!(reports[0].fault_code, FaultCode::BackupFailed);
                 assert!(reports[0].detail.contains("temporal.db"));
             }
 

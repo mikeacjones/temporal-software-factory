@@ -1,12 +1,15 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
+use rusqlite::Connection;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tsf_adapters::host_checks::{
     CheckStatus, GIB_BYTES, check_agy_credentials, check_free_ssd_floor, check_gh_auth_status,
-    check_keychain_read, check_softnet_suid, evaluate_softnet_permissions, evaluate_ssd_floor,
-    free_bytes_at,
+    check_keychain_read, check_softnet_suid, check_temporal_endpoint, check_temporal_sqlite_wal,
+    evaluate_softnet_permissions, evaluate_ssd_floor, free_bytes_at,
 };
 use tsf_adapters::keychain::FactoryKeychain;
 
@@ -117,4 +120,63 @@ fn keychain_read_check_verifies_isolated_temp_keychain() {
     .unwrap();
     let res = check_keychain_read(&kc, "github-ssh-signing-ed25519");
     assert_eq!(res.status, CheckStatus::Pass, "detail: {}", res.detail);
+}
+
+#[test]
+fn temporal_sqlite_wal_check_verifies_missing_non_wal_and_wal_dbs() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("temporal.db");
+
+    // Missing DB -> Fail
+    let missing = check_temporal_sqlite_wal(&db_path);
+    assert_eq!(missing.name, "temporal_db_wal");
+    assert_eq!(missing.status, CheckStatus::Fail);
+
+    // Non-WAL (DELETE mode) DB -> Fail
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);", [])
+            .unwrap();
+    }
+    let non_wal = check_temporal_sqlite_wal(&db_path);
+    assert_eq!(non_wal.status, CheckStatus::Fail);
+    assert!(
+        non_wal.detail.contains("delete"),
+        "expected non-WAL detail, got: {}",
+        non_wal.detail
+    );
+
+    // WAL mode DB -> Pass
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+    let wal = check_temporal_sqlite_wal(&db_path);
+    assert_eq!(wal.status, CheckStatus::Pass, "detail: {}", wal.detail);
+}
+
+#[tokio::test]
+async fn temporal_endpoint_check_probes_tcp_reachability() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Live listener -> Pass (both bare host:port and http://host:port)
+    let pass_bare = check_temporal_endpoint(&addr.to_string(), Duration::from_secs(2)).await;
+    assert_eq!(pass_bare.name, "temporal_grpc_endpoint");
+    assert_eq!(pass_bare.status, CheckStatus::Pass, "detail: {}", pass_bare.detail);
+
+    let pass_url = check_temporal_endpoint(&format!("http://{addr}"), Duration::from_secs(2)).await;
+    assert_eq!(pass_url.status, CheckStatus::Pass, "detail: {}", pass_url.detail);
+
+    // Drop listener so port is closed -> Fail
+    drop(listener);
+    let fail = check_temporal_endpoint(&addr.to_string(), Duration::from_secs(2)).await;
+    assert_eq!(fail.status, CheckStatus::Fail);
 }

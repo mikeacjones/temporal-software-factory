@@ -1,7 +1,9 @@
 use std::fs;
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::TempDir;
 use tsf_policy::config::HostConfig;
@@ -144,7 +146,18 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
     assert!(temporal_raw.contains("[profile.factory]"));
     assert!(temporal_raw.contains("127.0.0.1:7333"));
 
-    // 4. `tsf doctor` runs against the isolated state_dir and produces JSON report
+    // 4. `tsf doctor` runs against the isolated state_dir (with WAL temporal.db & live TCP listener)
+    let temporal_db = state_dir.join("temporal.db");
+    {
+        let conn = Connection::open(&temporal_db).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+    let temporal_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let temporal_addr = temporal_listener.local_addr().unwrap().to_string();
+
     let fake_gh = dir.path().join("gh-ok");
     fs::write(&fake_gh, "#!/bin/sh\necho 'Logged in to github.com as mikeacjones'\nexit 0\n")
         .unwrap();
@@ -165,12 +178,14 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
             fake_gh.to_str().unwrap(),
             "--ssd-floor-gib",
             "1",
+            "--temporal-address",
+            &temporal_addr,
             "--json",
         ])
         .output()
         .unwrap();
 
-    // softnet is non-root in tempdir so doctor exits non-zero, while keychain/ssd/gh/agy pass!
+    // softnet is non-root in tempdir so doctor exits non-zero, while keychain/ssd/gh/agy/temporal pass!
     assert!(!doctor_out.status.success());
     let checks: Vec<Value> =
         serde_json::from_slice(&doctor_out.stdout).expect("doctor --json must output JSON array");
@@ -185,7 +200,10 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
     assert_eq!(status_of("free_ssd_floor"), "pass");
     assert_eq!(status_of("agy_credentials"), "pass");
     assert_eq!(status_of("gh_auth_status"), "pass");
+    assert_eq!(status_of("temporal_db_wal"), "pass");
+    assert_eq!(status_of("temporal_grpc_endpoint"), "pass");
     assert_eq!(status_of("softnet_suid"), "fail");
+    drop(temporal_listener);
 
     // 5. Verify `agy usage --json` probe unsets DBUS_SESSION_BUS_ADDRESS
     let fake_agy = dir.path().join("fake-agy");
@@ -276,4 +294,43 @@ fn auth_bootstrap_install_launch_agents_writes_three_plists_to_isolated_dir() {
         fs::read_to_string(agents_dir.join("com.mikeacjones.tsf.worker.plist")).unwrap();
     assert!(worker_plist.contains("<integer>2700</integer>"));
     assert!(!worker_plist.contains("EnableTransactions"));
+}
+
+#[test]
+fn auth_bootstrap_init_ledger_creates_0600_wal_runs_ledger_db() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+
+    let out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--init-ledger",
+            "--json",
+        ])
+        .output()
+        .expect("tsf auth bootstrap --init-ledger failed to spawn");
+    assert!(
+        out.status.success(),
+        "init-ledger failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(report["runs_ledger_initialized"], Value::Bool(true));
+
+    let ledger_path = state_dir.join("runs-ledger.db");
+    assert!(ledger_path.exists());
+    assert_eq!(
+        fs::metadata(&ledger_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let conn = Connection::open(&ledger_path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
 }

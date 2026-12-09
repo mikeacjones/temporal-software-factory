@@ -828,3 +828,158 @@ fn blocker_wakeup_superseded_sha_cancellation_and_autonomy_circuit_breakers_work
         false
     ));
 }
+
+#[test]
+fn tsf_pause_halts_all_automated_triggers_until_tsf_retry_or_tsf_ready() {
+    let t = 10 * HOUR_MS;
+
+    // 1. Delivery Work item paused via `/tsf pause`
+    let mut sm = WorkItemState::new(delivery_config(), "body-1".into());
+    sm.apply(
+        t,
+        WorkItemEvent::TicketReady {
+            issue_body_sha256: "body-1".into(),
+            open_blockers: 0,
+        },
+    );
+    sm.apply(
+        t + 1_000,
+        WorkItemEvent::ImplementFinished(ImplementOutcome::CodeChange {
+            head_sha: "sha-1".into(),
+            base_sha: "main-1".into(),
+        }),
+    );
+
+    let pause_effects = sm.apply(
+        t + 2_000,
+        WorkItemEvent::SlashCommandComment {
+            author: "mikeacjones".into(),
+            body: "/tsf pause".into(),
+        },
+    );
+    assert_eq!(sm.phase(), &WorkItemPhase::PausedByOperator);
+    assert!(pause_effects.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::CancelActiveRun { .. }
+    )));
+    assert!(pause_effects.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::ApplyLabels { labels } if labels.contains(&WorkItemLabel::TsfPaused)
+    )));
+
+    // Automated Triggers while paused must be ignored and keep PausedByOperator
+    let pr_upd = sm.apply(
+        t + 3_000,
+        WorkItemEvent::PrUpdated {
+            head_sha: "sha-2".into(),
+            base_sha: "main-1".into(),
+            is_draft: false,
+            by_human: true,
+        },
+    );
+    assert!(pr_upd.is_empty(), "PrUpdated must not emit effects while paused: {pr_upd:?}");
+    assert_eq!(sm.phase(), &WorkItemPhase::PausedByOperator);
+
+    let blocker_done = sm.apply(
+        t + 4_000,
+        WorkItemEvent::BlockerClosed {
+            reason: BlockerCloseReason::Completed,
+            remaining_open_blockers: 0,
+        },
+    );
+    assert!(blocker_done.is_empty(), "BlockerClosed(Completed) must be ignored while paused");
+    assert_eq!(sm.phase(), &WorkItemPhase::PausedByOperator);
+
+    let blocker_np = sm.apply(
+        t + 5_000,
+        WorkItemEvent::BlockerClosed {
+            reason: BlockerCloseReason::NotPlanned,
+            remaining_open_blockers: 0,
+        },
+    );
+    assert!(blocker_np.is_empty(), "BlockerClosed(NotPlanned) must be ignored while paused");
+    assert_eq!(sm.phase(), &WorkItemPhase::PausedByOperator);
+
+    let review_label = sm.apply(
+        t + 6_000,
+        WorkItemEvent::LabelAdded {
+            label: "tsf:review".into(),
+        },
+    );
+    assert!(review_label.is_empty(), "LabelAdded(tsf:review) must be ignored while paused");
+    assert_eq!(sm.phase(), &WorkItemPhase::PausedByOperator);
+
+    let human_review = sm.apply(
+        t + 7_000,
+        WorkItemEvent::HumanReviewSubmitted {
+            changes_requested: true,
+            approved: false,
+        },
+    );
+    assert!(human_review.is_empty(), "HumanReviewSubmitted must be ignored while paused");
+    assert_eq!(sm.phase(), &WorkItemPhase::PausedByOperator);
+
+    // `/tsf retry` resumes execution cleanly and removes tsf:paused
+    let retry_effects = sm.apply(
+        t + 8_000,
+        WorkItemEvent::SlashCommandComment {
+            author: "mikeacjones".into(),
+            body: "/tsf retry".into(),
+        },
+    );
+    assert!(retry_effects.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::RemoveLabels { labels } if labels.contains(&WorkItemLabel::TsfPaused)
+    )));
+    assert!(retry_effects.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::StartRun {
+            task: WorkItemTask::Check,
+            ..
+        }
+    )));
+    assert!(matches!(sm.phase(), WorkItemPhase::Running { task: WorkItemTask::Check, .. }));
+
+    // 2. Standalone PR Work item paused via `/tsf pause` blocks PrMarkedReadyForReview & resumes on tsf:ready
+    let mut pr_sm = WorkItemState::new(pr_review_config(), String::new());
+    pr_sm.apply(
+        t,
+        WorkItemEvent::PrUpdated {
+            head_sha: "pr-sha-1".into(),
+            base_sha: "main-1".into(),
+            is_draft: true,
+            by_human: true,
+        },
+    );
+    pr_sm.apply(
+        t + 1_000,
+        WorkItemEvent::SlashCommandComment {
+            author: "mikeacjones".into(),
+            body: "/tsf pause".into(),
+        },
+    );
+    assert_eq!(pr_sm.phase(), &WorkItemPhase::PausedByOperator);
+
+    let ready_for_review = pr_sm.apply(t + 2_000, WorkItemEvent::PrMarkedReadyForReview);
+    assert!(
+        ready_for_review.is_empty(),
+        "PrMarkedReadyForReview must be ignored while paused"
+    );
+    assert_eq!(pr_sm.phase(), &WorkItemPhase::PausedByOperator);
+
+    let resume_via_label = pr_sm.apply(
+        t + 3_000,
+        WorkItemEvent::LabelAdded {
+            label: "tsf:ready".into(),
+        },
+    );
+    assert!(resume_via_label.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::RemoveLabels { labels } if labels.contains(&WorkItemLabel::TsfPaused)
+    )));
+    assert!(resume_via_label.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::StartRun { .. }
+    )));
+    assert!(matches!(pr_sm.phase(), WorkItemPhase::Running { .. }));
+}
