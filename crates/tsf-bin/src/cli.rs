@@ -7,6 +7,7 @@ use thiserror::Error;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
 
 use crate::build_id::current_build_id;
+use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
@@ -31,6 +32,9 @@ pub enum CliError {
     ExportHistory(#[from] ExportHistoryError),
 
     #[error("{0}")]
+    Doctor(#[from] DoctorError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -51,6 +55,9 @@ pub enum Commands {
         #[command(subcommand)]
         command: CtlCommands,
     },
+
+    /// Verify host environment, dual-CLI wire contracts, and CLI binary upgrades.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Args)]
@@ -154,6 +161,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Worker(args) => run_worker(args).await,
         Commands::Ctl { command } => run_ctl(command).await,
+        Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
     }
 }
 

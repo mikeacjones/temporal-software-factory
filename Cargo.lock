@@ -3122,6 +3122,11 @@ name = "tsf-adapters"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
  "tsf-policy",
 ]
 

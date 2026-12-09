@@ -1,0 +1,218 @@
+//! `tsf doctor` subcommand — dual-CLI contract verification, live 1-turn probes,
+//! and verified CLI binary version drift checks (spec §1.5, §3.1).
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::Args;
+use thiserror::Error;
+use tsf_adapters::harness::contracts::{
+    CliVersionDriftStatus, ContractCheckResult, ContractVerificationReport, LiveProbeOptions,
+    VerifiedCliVersions, check_cli_version_drift, detect_cli_version, save_verified_cli_versions,
+    verify_golden_contracts, verify_live_contracts,
+};
+use tsf_policy::fault::FaultCode;
+
+#[derive(Debug, Error)]
+pub enum DoctorError {
+    #[error("failed to read/write doctor state: {0}")]
+    StateIo(#[from] std::io::Error),
+
+    #[error("contract verification failed ({failed} check(s) failed)")]
+    ContractFailed { failed: usize },
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Verify dual-CLI (`claude` & `agy`) golden wire contracts and invariants.
+    #[arg(long)]
+    pub verify_contracts: bool,
+
+    /// Run opt-in live 1-turn headless probes against installed `claude` and `agy` binaries.
+    #[arg(long = "verify-live", alias = "live")]
+    pub verify_live: bool,
+
+    /// Check whether installed CLI binary versions drifted since last contract verification.
+    #[arg(long)]
+    pub check_upgrade: bool,
+
+    /// Path to golden CLI contract fixtures directory.
+    #[arg(long, default_value = "testdata/contracts")]
+    pub contracts_dir: PathBuf,
+
+    /// State directory for `verified-cli-versions.json` (defaults to `~/Library/Application Support/tsf`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Path or executable name for `claude` CLI.
+    #[arg(long, default_value = "claude")]
+    pub claude_bin: String,
+
+    /// Path or executable name for `agy` CLI.
+    #[arg(long, default_value = "agy")]
+    pub agy_bin: String,
+
+    /// Model name used for opt-in live 1-turn `claude` probe.
+    #[arg(long, default_value = "sonnet")]
+    pub claude_model: String,
+
+    /// Model name used for opt-in live 1-turn `agy` probe.
+    #[arg(long, default_value = "gemini-4-neon-high")]
+    pub agy_model: String,
+
+    /// Per-probe timeout in seconds for `--verify-live`.
+    #[arg(long, default_value_t = 90)]
+    pub live_timeout_secs: u64,
+
+    /// Emit machine-readable JSON verification report to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn default_state_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var("TSF_STATE_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(override_dir));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/tsf"))
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Execute `tsf doctor` checks and emit a human-readable or JSON report.
+pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
+    let state_dir = args.state_dir.clone().or_else(default_state_dir);
+
+    let run_contracts = args.verify_contracts || args.verify_live || !args.check_upgrade;
+    let mut report = ContractVerificationReport {
+        checks: Vec::new(),
+        verified_versions: None,
+    };
+
+    if run_contracts {
+        let golden = verify_golden_contracts(&args.contracts_dir);
+        let golden_passed = golden.passed();
+        report.merge(golden);
+
+        let mut detected_claude: Option<String> = None;
+        let mut detected_agy: Option<String> = None;
+        let mut live_verified = false;
+
+        if args.verify_live {
+            let live = verify_live_contracts(&LiveProbeOptions {
+                claude_bin: args.claude_bin.clone(),
+                agy_bin: args.agy_bin.clone(),
+                claude_model: args.claude_model.clone(),
+                agy_model: args.agy_model.clone(),
+                timeout_secs: args.live_timeout_secs,
+                workdir: None,
+            })
+            .await;
+            live_verified = live.passed();
+            if let Some(vers) = &live.verified_versions {
+                detected_claude = vers.claude_version.clone();
+                detected_agy = vers.agy_version.clone();
+            }
+            report.merge(live);
+        } else if golden_passed {
+            // Best-effort binary version detection so startup checks detect CLI upgrades.
+            detected_claude = detect_cli_version(&args.claude_bin).await.ok();
+            detected_agy = detect_cli_version(&args.agy_bin).await.ok();
+        }
+
+        if report.passed() {
+            let state = VerifiedCliVersions {
+                claude_version: detected_claude,
+                agy_version: detected_agy,
+                verified_at_epoch_secs: current_epoch_secs(),
+                golden_passed,
+                live_verified,
+            };
+            if let Some(dir) = &state_dir {
+                save_verified_cli_versions(dir, &state)?;
+            }
+            report.verified_versions = Some(state);
+        }
+    }
+
+    if args.check_upgrade {
+        let current_claude = detect_cli_version(&args.claude_bin).await.ok();
+        let current_agy = detect_cli_version(&args.agy_bin).await.ok();
+        let check = match &state_dir {
+            Some(dir) => match check_cli_version_drift(
+                dir,
+                current_claude.as_deref(),
+                current_agy.as_deref(),
+            )? {
+                CliVersionDriftStatus::UpToDate { recorded } => ContractCheckResult::pass(
+                    "cli/version-drift",
+                    format!(
+                        "CLI versions match verified state (claude={:?}, agy={:?})",
+                        recorded.claude_version, recorded.agy_version
+                    ),
+                ),
+                CliVersionDriftStatus::NotVerified => ContractCheckResult::fail(
+                    "cli/version-drift",
+                    FaultCode::DoctorContractFailed,
+                    "no verified CLI contract state found; run `tsf doctor --verify-contracts`",
+                ),
+                CliVersionDriftStatus::UpgradeDetected { changes, .. } => {
+                    let summary = changes
+                        .iter()
+                        .map(|c| format!("{}: {:?} -> {:?}", c.harness, c.recorded, c.current))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ContractCheckResult::fail(
+                        "cli/version-drift",
+                        FaultCode::DoctorContractFailed,
+                        format!(
+                            "CLI binary upgrade detected ({summary}); re-run `tsf doctor --verify-contracts`"
+                        ),
+                    )
+                }
+            },
+            None => ContractCheckResult::fail(
+                "cli/version-drift",
+                FaultCode::DoctorContractFailed,
+                "cannot resolve state directory (pass --state-dir or set HOME)",
+            ),
+        };
+        report.checks.push(check);
+    }
+
+    if args.json {
+        let rendered =
+            serde_json::to_string_pretty(&report).expect("doctor report serialization cannot fail");
+        println!("{rendered}");
+    } else {
+        for check in &report.checks {
+            let status = if check.passed { "PASS" } else { "FAIL" };
+            if let Some(fault) = check.fault {
+                println!("[{status}] {} ({fault}): {}", check.name, check.detail);
+            } else {
+                println!("[{status}] {}: {}", check.name, check.detail);
+            }
+        }
+        if let Some(vers) = &report.verified_versions {
+            println!(
+                "verified CLI versions recorded: claude={:?} agy={:?} live_verified={}",
+                vers.claude_version, vers.agy_version, vers.live_verified
+            );
+        }
+    }
+
+    if report.passed() {
+        Ok(())
+    } else {
+        Err(DoctorError::ContractFailed {
+            failed: report.failed_count(),
+        })
+    }
+}
