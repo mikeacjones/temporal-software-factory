@@ -3,6 +3,7 @@
 //! Physically excludes `temporalio-sdk` and `temporalio-workflow` (ADR-0010).
 
 pub mod crypto;
+pub mod harness;
 
 // Re-export policy config error/types seam for downstream adapters.
 pub use tsf_policy::config::ConfigError;
