@@ -82,6 +82,60 @@ pub struct PublicSanitizationConfig {
     pub ingest_public_issues: bool,
 }
 
+/// Outcome of upserting a Project into `projects.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectUpsertOutcome {
+    Registered,
+    Updated,
+}
+
+impl ProjectRepoEntry {
+    /// Parse a strict `<owner>/<repo>` repository slug with the given role.
+    pub fn parse_slug(slug: &str, role: RepoRole) -> Result<Self, ConfigError> {
+        let trimmed = slug.trim();
+        let mut parts = trimmed.split('/');
+        let Some(owner) = parts.next() else {
+            return Err(ConfigError::validation(format!(
+                "invalid repository slug '{slug}'; expected '<owner>/<repo>'"
+            )));
+        };
+        let Some(name) = parts.next() else {
+            return Err(ConfigError::validation(format!(
+                "invalid repository slug '{slug}'; expected '<owner>/<repo>'"
+            )));
+        };
+        if parts.next().is_some()
+            || !is_valid_repo_segment(owner)
+            || !is_valid_repo_segment(name)
+        {
+            return Err(ConfigError::validation(format!(
+                "invalid repository slug '{slug}'; expected '<owner>/<repo>' with safe path segments"
+            )));
+        }
+        Ok(Self {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            role,
+        })
+    }
+
+    /// Return the canonical `<owner>/<repo>` string.
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 impl ProjectsConfig {
     /// Parse and validate `projects.toml` content.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
@@ -140,6 +194,49 @@ impl ProjectsConfig {
         }
         None
     }
+
+    /// Insert a new Project or replace an existing Project with the same `project_id`,
+    /// validating all registry invariants before mutating `self`.
+    pub fn upsert_project(
+        &mut self,
+        entry: ProjectEntry,
+    ) -> Result<ProjectUpsertOutcome, ConfigError> {
+        let mut candidate = self.clone();
+        let outcome = if let Some(existing) = candidate
+            .projects
+            .iter_mut()
+            .find(|p| p.project_id == entry.project_id)
+        {
+            *existing = entry;
+            ProjectUpsertOutcome::Updated
+        } else {
+            candidate.projects.push(entry);
+            ProjectUpsertOutcome::Registered
+        };
+        candidate.validate()?;
+        *self = candidate;
+        Ok(outcome)
+    }
+
+    /// Toggle `enabled` for an enrolled Project, returning its previous `enabled` state.
+    pub fn set_project_enabled(
+        &mut self,
+        project_id: &str,
+        enabled: bool,
+    ) -> Result<bool, ConfigError> {
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|p| p.project_id == project_id)
+            .ok_or_else(|| {
+                ConfigError::validation(format!(
+                    "project_id '{project_id}' is not enrolled in projects.toml"
+                ))
+            })?;
+        let previous = project.enabled;
+        project.enabled = enabled;
+        Ok(previous)
+    }
 }
 
 impl ProjectEntry {
@@ -164,7 +261,7 @@ impl ProjectEntry {
         }
 
         let mut primary_count = 0usize;
-        let mut has_public_release = false;
+        let mut public_release_count = 0usize;
 
         for repo in &self.repos {
             if repo.owner.trim().is_empty() || repo.name.trim().is_empty() {
@@ -186,7 +283,7 @@ impl ProjectEntry {
             match repo.role {
                 RepoRole::Primary => primary_count += 1,
                 RepoRole::CompanionWorking => {}
-                RepoRole::PublicRelease => has_public_release = true,
+                RepoRole::PublicRelease => public_release_count += 1,
             }
         }
 
@@ -197,7 +294,14 @@ impl ProjectEntry {
             )));
         }
 
-        if has_public_release {
+        if public_release_count > 1 {
+            return Err(ConfigError::validation(format!(
+                "project '{}' may attach at most 1 public_release repository (found {public_release_count})",
+                self.project_id
+            )));
+        }
+
+        if public_release_count == 1 {
             let sanitization = self.public_sanitization.as_ref().ok_or_else(|| {
                 ConfigError::validation(format!(
                     "project '{}' attaches a public_release repo and must define [projects.public_sanitization]",
