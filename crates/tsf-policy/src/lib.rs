@@ -8,6 +8,7 @@ pub mod config;
 pub mod fault;
 pub mod harness;
 pub mod id;
+pub mod mcp;
 pub mod rulesets;
 pub mod triage;
 pub mod webhook;
