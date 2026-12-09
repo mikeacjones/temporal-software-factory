@@ -460,10 +460,14 @@ async fn live_dual_listener_dispatches_signal_with_start_replays_idempotently_an
     let (worker_shutdown_tx, worker_shutdown_rx) = oneshot::channel();
     let mut worker_cfg =
         WorkerSupervisorConfig::production("0.1.0+ingresstest".into(), "factory".into(), dir.path().to_path_buf());
+    worker_cfg.cache_dir = dir.path().join("cache");
     worker_cfg.contracts_dir = None;
     worker_cfg.enable_runner_macos = false;
+    worker_cfg.reconcile_egress_guard_on_startup = false;
+    worker_cfg.reconcile_orphans_on_startup = false;
     worker_cfg.reconcile_hot_backups_schedule = false;
     worker_cfg.reconcile_webhook_replay_schedule = true;
+    worker_cfg.reconcile_orphans_schedule = false;
     worker_cfg.runner_graceful_shutdown_period = Duration::from_secs(10);
     worker_cfg.orchestrator_graceful_shutdown_period = Duration::from_secs(10);
     worker_cfg.coordinator_timing = WorkflowTimingConfig::fast_test();

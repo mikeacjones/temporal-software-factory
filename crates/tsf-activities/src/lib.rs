@@ -1,6 +1,8 @@
 //! Temporal activity implementations bound to `tsf-workflows` activity contracts
 //! via `#[activity(definition = ...)]` (ADR-0010).
 
+pub mod check;
+pub mod reaper;
 pub mod webhook;
 
 use std::future::Future;
@@ -17,10 +19,17 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::time::current_utc_rfc3339;
 use tsf_policy::fault::FaultCode;
+use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    PublishRunEffectsInput, PublishRunEffectsOutput, ReplayMissedWebhooksInput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, LookupBaseCheckCacheInput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
+
+use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
+use crate::reaper::OrphanReconcileExecutor;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
 /// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
@@ -98,6 +107,8 @@ pub trait RunnerStepExecutor: Send + Sync {
 pub struct RunnerActivitiesImpl {
     drain_deadline_expired: Arc<AtomicBool>,
     executor: Option<Arc<dyn RunnerStepExecutor>>,
+    check_executor: Option<Arc<dyn CheckRunExecutor>>,
+    reap_executor: Option<Arc<dyn ReapOrphanRunExecutor>>,
 }
 
 impl Default for RunnerActivitiesImpl {
@@ -105,6 +116,8 @@ impl Default for RunnerActivitiesImpl {
         Self {
             drain_deadline_expired: Arc::new(AtomicBool::new(false)),
             executor: None,
+            check_executor: None,
+            reap_executor: None,
         }
     }
 }
@@ -115,12 +128,26 @@ impl RunnerActivitiesImpl {
         Self {
             drain_deadline_expired,
             executor: None,
+            check_executor: None,
+            reap_executor: None,
         }
     }
 
     /// Attach a custom step executor (primarily for deterministic host integration tests).
     pub fn with_executor(mut self, executor: Arc<dyn RunnerStepExecutor>) -> Self {
         self.executor = Some(executor);
+        self
+    }
+
+    /// Attach a concrete `ExecuteCheckRun` executor (`OrbStackCheckRunExecutor` in production).
+    pub fn with_check_executor(mut self, check_executor: Arc<dyn CheckRunExecutor>) -> Self {
+        self.check_executor = Some(check_executor);
+        self
+    }
+
+    /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`OrbStackReapOrphanExecutor` in production).
+    pub fn with_reap_executor(mut self, reap_executor: Arc<dyn ReapOrphanRunExecutor>) -> Self {
+        self.reap_executor = Some(reap_executor);
         self
     }
 
@@ -160,6 +187,55 @@ impl RunnerActivitiesImpl {
 
         Ok(format!("ok({input})"))
     }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
+    pub async fn execute_check_run(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ExecuteCheckRunInput,
+    ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+        if let Some(exec) = &self.check_executor {
+            return exec
+                .execute_check(ctx, input, self.drain_deadline_expired.clone())
+                .await;
+        }
+
+        Ok(ExecuteCheckRunOutput {
+            run_id: input.run_id,
+            passed: false,
+            check_config_sha: String::new(),
+            flaky_reruns_allowed: 0,
+            failing_step: None,
+            exit_code: None,
+            raw_excerpt: "ExecuteCheckRun executor not configured on this worker".into(),
+            preflight_failure: None,
+            runner_failure: Some(RunnerFailureKind::StartFailed),
+            disk_floor_refused: None,
+            duration_ms: 0,
+            step_results: Vec::new(),
+            archive_path: None,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
+    pub async fn reap_and_classify_orphan_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReapOrphanRunInput,
+    ) -> Result<ReapOrphanRunOutput, ActivityError> {
+        if let Some(exec) = &self.reap_executor {
+            return exec.reap_and_classify(input).await;
+        }
+
+        Ok(ReapOrphanRunOutput {
+            run_id: input.run_id,
+            failure_kind: RunnerFailureKind::RunnerReaped,
+            container_removed: false,
+            detail: input.error_detail,
+        })
+    }
 }
 
 /// Optional observer invoked whenever `OrchestratorActivitiesImpl::publish_run_effects` executes.
@@ -169,13 +245,20 @@ pub type PublishObserver = Arc<dyn Fn(&PublishRunEffectsInput) + Send + Sync>;
 #[derive(Default, Clone)]
 pub struct OrchestratorActivitiesImpl {
     observer: Option<PublishObserver>,
+    check_publisher: Option<Arc<dyn CheckEffectsPublisher>>,
 }
 
 impl OrchestratorActivitiesImpl {
     pub fn with_observer(observer: PublishObserver) -> Self {
         Self {
             observer: Some(observer),
+            check_publisher: None,
         }
+    }
+
+    pub fn with_check_publisher(mut self, publisher: Arc<dyn CheckEffectsPublisher>) -> Self {
+        self.check_publisher = Some(publisher);
+        self
     }
 }
 
@@ -203,6 +286,36 @@ impl OrchestratorActivitiesImpl {
             summary: input.runner_outcome,
         })
     }
+
+    #[activity(definition = tsf_workflows::activities::LookupBaseCheckCache)]
+    pub async fn lookup_base_check_cache(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: LookupBaseCheckCacheInput,
+    ) -> Result<Option<BaseCheckResult>, ActivityError> {
+        if let Some(pub_impl) = &self.check_publisher {
+            return pub_impl.lookup_base_check_cache(input).await;
+        }
+        Ok(None)
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
+    pub async fn publish_check_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishCheckEffectsInput,
+    ) -> Result<PublishCheckEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.check_publisher {
+            return pub_impl.publish_check_effects(input).await;
+        }
+        Ok(PublishCheckEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: None,
+            ledger_recorded: false,
+            base_cache_written: false,
+            pinned_comment_id: None,
+        })
+    }
 }
 
 /// Injectable handler for `MaintenanceActivitiesImpl::replay_missed_webhooks` (ticket #27 seam).
@@ -218,6 +331,7 @@ pub trait WebhookReplayExecutor: Send + Sync {
 pub struct MaintenanceActivitiesImpl {
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     webhook_replayer: Option<Arc<dyn WebhookReplayExecutor>>,
+    orphan_reconciler: Option<Arc<dyn OrphanReconcileExecutor>>,
 }
 
 impl MaintenanceActivitiesImpl {
@@ -225,11 +339,17 @@ impl MaintenanceActivitiesImpl {
         Self {
             ops_sink: Some(ops_sink),
             webhook_replayer: None,
+            orphan_reconciler: None,
         }
     }
 
     pub fn with_webhook_replayer(mut self, replayer: Arc<dyn WebhookReplayExecutor>) -> Self {
         self.webhook_replayer = Some(replayer);
+        self
+    }
+
+    pub fn with_orphan_reconciler(mut self, reconciler: Arc<dyn OrphanReconcileExecutor>) -> Self {
+        self.orphan_reconciler = Some(reconciler);
         self
     }
 }
@@ -320,5 +440,17 @@ impl MaintenanceActivitiesImpl {
             replayed: 0,
             deduplicated: 0,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReconcileOrphanResources)]
+    pub async fn reconcile_orphan_resources(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReconcileOrphanResourcesInput,
+    ) -> Result<ReconcileOrphanResourcesOutput, ActivityError> {
+        if let Some(reconciler) = &self.orphan_reconciler {
+            return reconciler.reconcile(input).await;
+        }
+        Ok(ReconcileOrphanResourcesOutput::default())
     }
 }
