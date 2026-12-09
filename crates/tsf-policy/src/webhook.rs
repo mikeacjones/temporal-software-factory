@@ -13,6 +13,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::config::{ProjectEntry, ProjectsConfig, RepoRole};
+use crate::implement::compute_issue_body_sha256;
 use crate::workitem::{SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command};
 
 /// Canonical `workitem/<owner>/<repo>/issue/<n>` workflow ID format.
@@ -281,6 +282,12 @@ pub enum WebhookDropReason {
 pub enum RoutedWebhookDetail {
     Issue {
         issue_number: u64,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        has_tsf_ready_label: bool,
+        #[serde(default)]
+        issue_body_sha256: Option<String>,
     },
     PullRequest {
         pr_number: u64,
@@ -304,6 +311,12 @@ pub enum RoutedWebhookDetail {
         is_pr_comment: bool,
         linked_issue: Option<u64>,
         slash_command: Option<SlashCommand>,
+        #[serde(default)]
+        issue_body_sha256: Option<String>,
+        #[serde(default)]
+        comment_body: Option<String>,
+        #[serde(default)]
+        is_bot_author: bool,
     },
     CheckRerequested {
         check_name: Option<String>,
@@ -429,7 +442,32 @@ pub fn route_github_webhook(
                     field: "issue.number",
                 })?;
 
-            let detail = RoutedWebhookDetail::Issue { issue_number };
+            let label = str_at(payload, &["label", "name"]).map(str::to_string);
+            let labels_has_ready = payload
+                .get("issue")
+                .and_then(|i| i.get("labels"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|l| {
+                        l.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name == "tsf:ready")
+                    })
+                });
+            let has_tsf_ready_label = labels_has_ready
+                || (act == "labeled" && label.as_deref() == Some("tsf:ready"));
+            let issue_body_sha256 = payload
+                .get("issue")
+                .and_then(|i| i.get("body"))
+                .and_then(Value::as_str)
+                .map(compute_issue_body_sha256);
+
+            let detail = RoutedWebhookDetail::Issue {
+                issue_number,
+                label,
+                has_tsf_ready_label,
+                issue_body_sha256,
+            };
             let workflow_id =
                 workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
             let payload_summary = render_summary(&detail);
@@ -721,12 +759,20 @@ pub fn route_github_webhook(
                 )
             };
 
+            let issue_body_sha256 = issue_body.map(compute_issue_body_sha256);
+            let is_bot_author = comment_author.ends_with("[bot]")
+                || str_at(payload, &["comment", "user", "type"])
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Bot"));
+
             let detail = RoutedWebhookDetail::IssueComment {
                 issue_number,
                 comment_id,
                 is_pr_comment,
                 linked_issue,
                 slash_command,
+                issue_body_sha256,
+                comment_body: Some(comment_body.to_string()),
+                is_bot_author,
             };
             let payload_summary = render_summary(&detail);
 

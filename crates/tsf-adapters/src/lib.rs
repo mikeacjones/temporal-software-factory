@@ -6,6 +6,7 @@ pub mod backup;
 pub mod crypto;
 pub mod gh_rulesets;
 pub mod git_mirror;
+pub mod git_publish;
 pub mod github;
 pub mod harness;
 pub mod host_checks;
