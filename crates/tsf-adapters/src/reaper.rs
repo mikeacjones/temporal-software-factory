@@ -362,6 +362,18 @@ pub fn parse_tsf_runner_name(name: &str) -> Option<RunId> {
     rest.parse::<RunId>().ok()
 }
 
+/// Return `true` when `pgid` is invalid (`<= 1`) or matches the current process's own PID or PGID.
+///
+/// Prevents `OrphanReaper` from ever `SIGKILL`ing the live `tsf worker` daemon or its sibling Runs.
+pub fn is_forbidden_kill_pgid(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return true;
+    }
+    let own_pid = std::process::id() as i32;
+    let own_pgid = unsafe { libc::getpgrp() };
+    pgid == own_pid || pgid == own_pgid
+}
+
 /// Verify both `kern.bootsessionuuid` AND `pbi_start_tvsec` before invoking `killpg(pgid, SIGKILL)`.
 pub fn verify_and_kill_process_group<FStart, FKill>(
     lease: &ActiveRunLease,
@@ -373,7 +385,7 @@ where
     FStart: FnOnce(i32) -> Result<Option<u64>, String>,
     FKill: FnMut(i32) -> Result<(), String>,
 {
-    if lease.pgid <= 1 {
+    if is_forbidden_kill_pgid(lease.pgid) {
         return Ok(PidKillDecision::SkippedInvalidPgid);
     }
     if lease.boot_session_uuid != current_boot_uuid {
@@ -480,7 +492,7 @@ pub fn process_start_time_secs(_pid: i32) -> Result<Option<u64>, ReaperError> {
 
 /// Send `SIGKILL` to process group `pgid` via `libc::killpg`, ignoring `ESRCH`.
 pub fn send_sigkill_process_group(pgid: i32) -> Result<(), ReaperError> {
-    if pgid <= 1 {
+    if is_forbidden_kill_pgid(pgid) {
         return Ok(());
     }
     let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };

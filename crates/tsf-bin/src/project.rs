@@ -6,6 +6,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -16,7 +18,9 @@ use tsf_adapters::gh_rulesets::{
 use tsf_adapters::git_mirror::{
     BareMirrorStore, GitAuth, GitMirrorError, MirrorSyncRequest, read_blob_from_git_dir,
 };
-use tsf_adapters::keychain::{KeychainError, default_state_dir};
+use tsf_adapters::github::{GitHubAppClient, TokenScope};
+use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
+use tsf_adapters::time::current_unix_secs;
 use tsf_policy::config::{
     AutonomyMode, ConfigError, HostConfig, ProjectEntry, ProjectRepoEntry, ProjectUpsertOutcome,
     ProjectsConfig, PublicSanitizationConfig, RepoConfig, RepoRole, ScheduledTicketPolicy,
@@ -398,12 +402,19 @@ pub fn onboard_project(
                 submodules_synced: 0,
             }
         } else {
+            let auth = resolve_onboard_git_auth(
+                state_dir,
+                &remote_url,
+                &repo.owner,
+                &repo.name,
+                args.gh_bin.as_deref(),
+            );
             let sync = mirror_store
                 .sync_repo(&MirrorSyncRequest {
                     owner: repo.owner.clone(),
                     repo: repo.name.clone(),
                     remote_url: remote_url.clone(),
-                    auth: GitAuth::None,
+                    auth,
                     extra_refspecs: Vec::new(),
                     target_rev: None,
                 })
@@ -656,6 +667,105 @@ fn write_projects_config_atomic(
     Ok(())
 }
 
+/// Resolve HTTPS git credentials for `tsf ctl project onboard` mirror sync (Spec §1.4, #28).
+///
+/// - Local paths / `file://` URLs always use [`GitAuth::None`].
+/// - For HTTPS GitHub URLs, tries a configured [`GitHubAppClient`] `contents: read` installation
+///   token first, then falls back to `gh auth token`, and finally [`GitAuth::None`] for
+///   unauthenticated public repositories.
+pub fn resolve_onboard_git_auth(
+    state_dir: &Path,
+    remote_url: &str,
+    owner: &str,
+    repo: &str,
+    gh_bin: Option<&Path>,
+) -> GitAuth {
+    let trimmed = remote_url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return GitAuth::None;
+    }
+
+    // 1. Try minting a scoped `contents: read` GitHub App token if `host.toml` configures an app for `owner`.
+    if let Some(auth) = try_mint_app_read_token(state_dir, owner, repo) {
+        return auth;
+    }
+
+    // 2. Fall back to host `gh auth token` (operator CLI session) for private repos during onboarding.
+    if let Some(auth) = try_gh_auth_token(gh_bin) {
+        return auth;
+    }
+
+    // 3. Fall back cleanly to unauthenticated fetch for public repos.
+    GitAuth::None
+}
+
+fn try_mint_app_read_token(state_dir: &Path, owner: &str, repo: &str) -> Option<GitAuth> {
+    let raw = fs::read_to_string(state_dir.join("host.toml")).ok()?;
+    let cfg = HostConfig::from_toml_str(&raw).ok()?;
+    if !cfg.github.apps.contains_key(owner) {
+        return None;
+    }
+    let kc = Arc::new(FactoryKeychain::in_dir(state_dir));
+    let gh = GitHubAppClient::new(cfg.github.apps, kc).ok()?;
+    let scope = TokenScope::for_repo(repo).with_permission("contents", "read");
+    let owner_owned = owner.to_string();
+
+    // Execute async token minting safely whether or not a Tokio runtime is active on this thread.
+    let tok = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            rt.block_on(gh.installation_token(&owner_owned, &scope, current_unix_secs()))
+                .ok()
+        })
+        .join()
+        .ok()
+        .flatten()
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        rt.block_on(gh.installation_token(&owner_owned, &scope, current_unix_secs()))
+            .ok()
+    }?;
+    Some(GitAuth::HttpsBearerToken(tok))
+}
+
+fn try_gh_auth_token(gh_bin: Option<&Path>) -> Option<GitAuth> {
+    let candidates: Vec<PathBuf> = match gh_bin {
+        Some(p) => vec![p.to_path_buf()],
+        None => vec![
+            PathBuf::from("gh"),
+            PathBuf::from("/opt/homebrew/bin/gh"),
+            PathBuf::from("/usr/local/bin/gh"),
+        ],
+    };
+
+    for bin in candidates {
+        let Ok(out) = Command::new(&bin)
+            .args(["auth", "token"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .output()
+        else {
+            continue;
+        };
+        if out.status.success() {
+            let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !token.is_empty() {
+                return Some(GitAuth::https_bearer_token(token));
+            }
+        }
+        // Explicit `--gh-bin` failed: do not silently try another binary.
+        if gh_bin.is_some() {
+            break;
+        }
+    }
+    None
+}
+
 fn load_optional_host_app_ids(state_dir: &Path) -> BTreeMap<String, u64> {
     let path = state_dir.join("host.toml");
     let Ok(raw) = fs::read_to_string(path) else {
@@ -712,4 +822,71 @@ fn emit_toggle_report(report: &ToggleProjectReport, json: bool) -> Result<(), Pr
         println!("project '{}' is now {state}", report.project_id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_onboard_git_auth_uses_gh_auth_token_for_https_and_none_for_local() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mock_gh = tmp.path().join("mock-gh.sh");
+        fs::write(&mock_gh, "#!/bin/sh\necho ghp_mock_private_token_12345\n").unwrap();
+        fs::set_permissions(&mock_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Local file:// and filesystem paths always stay GitAuth::None
+        assert!(matches!(
+            resolve_onboard_git_auth(
+                &state_dir,
+                "file:///tmp/local.git",
+                "mikeacjones",
+                "private-repo",
+                Some(&mock_gh),
+            ),
+            GitAuth::None
+        ));
+        assert!(matches!(
+            resolve_onboard_git_auth(
+                &state_dir,
+                "/tmp/local.git",
+                "mikeacjones",
+                "private-repo",
+                Some(&mock_gh),
+            ),
+            GitAuth::None
+        ));
+
+        // 2. HTTPS GitHub remote resolves bearer token via `gh auth token`
+        match resolve_onboard_git_auth(
+            &state_dir,
+            "https://github.com/mikeacjones/private-repo.git",
+            "mikeacjones",
+            "private-repo",
+            Some(&mock_gh),
+        ) {
+            GitAuth::HttpsBearerToken(tok) => {
+                assert_eq!(tok.as_str(), "ghp_mock_private_token_12345");
+            }
+            GitAuth::None => panic!("expected HttpsBearerToken from mock gh auth token"),
+        }
+
+        // 3. Failing `gh` falls back cleanly to GitAuth::None for unauthenticated public repos
+        let failing_gh = tmp.path().join("fail-gh.sh");
+        fs::write(&failing_gh, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&failing_gh, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            resolve_onboard_git_auth(
+                &state_dir,
+                "https://github.com/mikeacjones/public-repo.git",
+                "mikeacjones",
+                "public-repo",
+                Some(&failing_gh),
+            ),
+            GitAuth::None
+        ));
+    }
 }

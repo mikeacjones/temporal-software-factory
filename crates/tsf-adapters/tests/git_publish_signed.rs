@@ -377,3 +377,115 @@ fn publish_staged_artifacts_creates_signed_orphan_branch_and_returns_rewritten_u
     );
     assert!(blob.contains("fake-png"));
 }
+
+#[test]
+fn second_push_onto_existing_branch_tip_does_not_duplicate_commits() {
+    let tmp = TempDir::new().unwrap();
+    let (remote_bare, work, base_sha, mirrors) = setup_remote_and_mirror(tmp.path());
+    let key = generate_ed25519_signing_key("tsf-test").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+    let mirror_path = mirrors.repo_mirror_path("mikeacjones", "demo").unwrap();
+
+    // First Run: commit 1 on top of base_sha -> push new branch.
+    fs::write(work.join("step1.txt"), "one\n").unwrap();
+    run_git(&work, &["add", "step1.txt"]);
+    run_git(&work, &["commit", "-m", "feat: first commit"]);
+    let bundle1 = tmp.path().join("run1.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle1.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    let first = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            mirror_path: mirror_path.clone(),
+            bundle_path: bundle1,
+            run_id: RunId::from_parts(1_765_400_300_000, 1),
+            base_sha: base_sha.clone(),
+            branch_name: "tsf/issue-77-multi-push".into(),
+            expected_remote_tip: None,
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_400_300,
+            immutable_globs: vec![],
+        },
+        &signer,
+    )
+    .expect("first push succeeds");
+    assert_eq!(first.signed_commit_count, 1);
+
+    // Second Run: check out the signed tip from remote, add commit 2, bundle from base_sha..HEAD,
+    // and push onto expected_remote_tip = Some(first.head_sha).
+    let work2 = tmp.path().join("work2");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-b",
+            "tsf/issue-77-multi-push",
+            remote_bare.to_str().unwrap(),
+            work2.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run_git(&work2, &["rev-parse", "HEAD"]), first.head_sha);
+    fs::write(work2.join("step2.txt"), "two\n").unwrap();
+    run_git(&work2, &["add", "step2.txt"]);
+    run_git(&work2, &["commit", "-m", "fix: second commit"]);
+
+    let bundle2 = tmp.path().join("run2.bundle");
+    run_git(
+        &work2,
+        &[
+            "bundle",
+            "create",
+            bundle2.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    let second = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            mirror_path,
+            bundle_path: bundle2,
+            run_id: RunId::from_parts(1_765_400_400_000, 2),
+            base_sha: base_sha.clone(),
+            branch_name: "tsf/issue-77-multi-push".into(),
+            expected_remote_tip: Some(first.head_sha.clone()),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_400_400,
+            immutable_globs: vec![],
+        },
+        &signer,
+    )
+    .expect("second push succeeds");
+
+    // Must sign ONLY the 1 new commit, and remote branch must have EXACTLY 2 commits ahead of base_sha!
+    assert_eq!(second.signed_commit_count, 1);
+    let count = run_git(
+        &remote_bare,
+        &[
+            "rev-list",
+            "--count",
+            &format!("{base_sha}..refs/heads/tsf/issue-77-multi-push"),
+        ],
+    );
+    assert_eq!(
+        count, "2",
+        "expected exactly 2 commits ahead of base_sha (no duplicated first commit)"
+    );
+    let parent = run_git(
+        &remote_bare,
+        &["rev-parse", "refs/heads/tsf/issue-77-multi-push^"],
+    );
+    assert_eq!(parent, first.head_sha);
+}

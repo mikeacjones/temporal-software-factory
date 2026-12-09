@@ -13,21 +13,21 @@ use temporalio_workflow::{
     WorkflowResult,
 };
 use tsf_policy::capacity::{
-    DEFAULT_MAX_PROJECT_WORKITEMS, LeasePriority, LeaseRequest, parse_runner_pool_name,
-    pool_ram_gib,
+    CliSlotKind, DEFAULT_MAX_PROJECT_WORKITEMS, LeasePriority, LeaseRequest,
+    parse_runner_pool_name, pool_ram_gib,
 };
 use tsf_policy::config::RunnerPool;
 use tsf_policy::fault::{FailureBucket, FaultCode};
-use tsf_policy::harness::{RoutingTier, UsageStats};
+use tsf_policy::harness::{RoutingTier, UsageStats, preferred_cli_slot};
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::AgentTaskRole;
 use tsf_policy::triage::RunnerFailureKind;
 
 use crate::activities::{
-    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    MaintenanceActivities, OrchestratorActivities, PublishRunEffectsInput, ReapOrphanRunInput,
-    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
-    RunnerActivities,
+    BrokerContextSnapshot, ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput,
+    ExecuteCheckRunOutput, MaintenanceActivities, OrchestratorActivities, PublishRunEffectsInput,
+    ReapOrphanRunInput, ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput,
+    RunHotBackupsInput, RunnerActivities,
 };
 use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
 use crate::{
@@ -103,6 +103,12 @@ pub struct RunAgentTaskInput {
     pub agy_in_flight: u32,
     #[serde(default)]
     pub claude_in_flight: u32,
+    /// Coordinator CLI slot requested for this Agent Run (`None` derives from `preferred_cli_slot(tier)`).
+    #[serde(default)]
+    pub cli_slot: Option<CliSlotKind>,
+    /// Supplemental Work item context forwarded to `HostMcpBroker::{get_context, get_check_log}`.
+    #[serde(default)]
+    pub broker_context: Box<BrokerContextSnapshot>,
     #[serde(default = "default_p3")]
     pub priority: LeasePriority,
     #[serde(default = "default_max_project_workitems")]
@@ -167,6 +173,186 @@ fn task_queue_for_pool(pool: RunnerPool) -> &'static str {
     match pool {
         RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy => RUNNER_LINUX_TASK_QUEUE,
         RunnerPool::MacosXcode => RUNNER_MACOS_TASK_QUEUE,
+    }
+}
+
+enum LeaseAcquireOutcome {
+    Acquired,
+    Cancelled,
+    SignalFailed(String),
+}
+
+/// Request a capacity lease from `CapacityCoordinatorWorkflow` and await `lease_granted`.
+///
+/// Explicitly handles `request_lease` signal failures (returning `SignalFailed` instead of hanging
+/// forever awaiting `lease_granted`), and cancels the waiter via a detached token if the Run is
+/// cancelled while queued.
+async fn acquire_coordinator_lease(
+    ctx: &mut WorkflowContext<RunWorkflow>,
+    coord_id: &str,
+    lease_req: LeaseRequest,
+) -> LeaseAcquireOutcome {
+    let run_id = lease_req.run_id;
+    let signal_res = ctx
+        .external_workflow(coord_id.to_string(), None)
+        .signal(
+            CapacityCoordinatorWorkflow::request_lease,
+            lease_req,
+            SignalWorkflowOptions::default(),
+        )
+        .await;
+
+    if let Err(err) = signal_res {
+        if ctx.cancellation_token().is_cancelled() {
+            return LeaseAcquireOutcome::Cancelled;
+        }
+        return LeaseAcquireOutcome::SignalFailed(format!(
+            "failed to signal coordinator '{coord_id}' request_lease: {err}"
+        ));
+    }
+
+    if ctx.wait_condition(|s| s.lease_granted).await.is_err() {
+        let detached = WorkflowCancellationToken::new();
+        let _ = ctx
+            .external_workflow(coord_id.to_string(), None)
+            .signal(
+                CapacityCoordinatorWorkflow::cancel_lease_request,
+                run_id,
+                SignalWorkflowOptions::builder()
+                    .cancellation_token(detached)
+                    .build(),
+            )
+            .await;
+        return LeaseAcquireOutcome::Cancelled;
+    }
+
+    LeaseAcquireOutcome::Acquired
+}
+
+/// Always release a held coordinator capacity lease using a detached cancellation token.
+async fn release_coordinator_lease(
+    ctx: &mut WorkflowContext<RunWorkflow>,
+    coordinator_workflow_id: Option<&str>,
+    run_id: RunId,
+) -> bool {
+    let Some(coord_id) = coordinator_workflow_id else {
+        return false;
+    };
+    let detached = WorkflowCancellationToken::new();
+    let _ = ctx
+        .external_workflow(coord_id.to_string(), None)
+        .signal(
+            CapacityCoordinatorWorkflow::release_lease,
+            run_id,
+            SignalWorkflowOptions::builder()
+                .cancellation_token(detached)
+                .build(),
+        )
+        .await;
+    true
+}
+
+/// Invoke `ReapAndClassifyOrphanRun` with a detached token after a Runner crash, OOM,
+/// heartbeat timeout, or Stage-A drain reap (ADR-0008).
+async fn reap_orphan_runner(
+    ctx: &mut WorkflowContext<RunWorkflow>,
+    runner_queue: &'static str,
+    run_id: RunId,
+    pool: RunnerPool,
+    error_detail: String,
+) -> RunnerFailureKind {
+    let detached = WorkflowCancellationToken::new();
+    let reap_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
+        .task_queue(runner_queue)
+        .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+        .cancellation_token(detached)
+        .build();
+
+    match ctx
+        .execute_activity(
+            RunnerActivities::reap_and_classify_orphan_run,
+            ReapOrphanRunInput {
+                run_id,
+                pool: Some(pool),
+                error_detail,
+            },
+            reap_opts,
+        )
+        .await
+    {
+        Ok(reap_out) => reap_out.failure_kind,
+        Err(_) => RunnerFailureKind::RunnerReaped,
+    }
+}
+
+fn synthetic_check_failure(
+    run_id: RunId,
+    failure_kind: RunnerFailureKind,
+    detail: String,
+) -> ExecuteCheckRunOutput {
+    ExecuteCheckRunOutput {
+        run_id,
+        passed: false,
+        check_config_sha: String::new(),
+        flaky_reruns_allowed: 0,
+        failing_step: None,
+        exit_code: None,
+        raw_excerpt: detail,
+        preflight_failure: None,
+        runner_failure: Some(failure_kind),
+        disk_floor_refused: None,
+        duration_ms: 0,
+        step_results: Vec::new(),
+        archive_path: None,
+        started_at_ms: 0,
+        finished_at_ms: 0,
+    }
+}
+
+fn synthetic_agent_failure(
+    run_id: RunId,
+    failure_kind: RunnerFailureKind,
+    detail: String,
+) -> ExecuteAgentRunOutput {
+    ExecuteAgentRunOutput {
+        run_id,
+        succeeded: false,
+        harness: None,
+        model: None,
+        proposal: None,
+        failure_bucket: Some(FailureBucket::RunnerFault),
+        fault_code: Some(failure_kind.fault_code()),
+        error_detail: Some(detail),
+        quota_exhausted_reset_ms: None,
+        runner_failure: Some(failure_kind),
+        disk_floor_refused: None,
+        bundle_path: None,
+        proposal_path: None,
+        transcript_path: None,
+        hooks_path: None,
+        manifest_path: None,
+        staged_artifact_ids: Vec::new(),
+        discoveries_recorded: 0,
+        num_turns: 0,
+        usage: UsageStats::default(),
+        duration_ms: 0,
+        started_at_ms: 0,
+        finished_at_ms: 0,
+    }
+}
+
+fn cancelled_before_lease_output(run_id: RunId) -> RunWorkflowOutput {
+    RunWorkflowOutput {
+        run_id,
+        succeeded: false,
+        effects_published: false,
+        lease_released: true,
+        reaped_on_drain: false,
+        runner_output: None,
+        error_summary: Some("cancelled while queued for capacity lease".into()),
+        check_outcome: None,
+        agent_outcome: None,
+        cancelled: true,
     }
 }
 
@@ -251,21 +437,12 @@ impl RunWorkflow {
                     .await?;
 
                 // 4. Always release capacity lease in `finally` path using a detached token.
-                let mut lease_released = false;
-                if let Some(coord_id) = &input.coordinator_workflow_id {
-                    let detached = WorkflowCancellationToken::new();
-                    let _ = ctx
-                        .external_workflow(coord_id.clone(), None)
-                        .signal(
-                            CapacityCoordinatorWorkflow::release_lease,
-                            input.run_id,
-                            SignalWorkflowOptions::builder()
-                                .cancellation_token(detached)
-                                .build(),
-                        )
-                        .await;
-                    lease_released = true;
-                }
+                let lease_released = release_coordinator_lease(
+                    ctx,
+                    input.coordinator_workflow_id.as_deref(),
+                    input.run_id,
+                )
+                .await;
 
                 Ok(RunWorkflowOutput {
                     run_id: input.run_id,
@@ -285,7 +462,7 @@ impl RunWorkflow {
                 let runner_queue = task_queue_for_pool(req.pool);
 
                 // 1. Request budgeted P1 lease (0 CLI slots) from CapacityCoordinatorWorkflow.
-                if let Some(coord_id) = &input.coordinator_workflow_id {
+                if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
                     let lease_req = LeaseRequest {
                         run_id: input.run_id,
                         pool: req.pool,
@@ -296,41 +473,29 @@ impl RunWorkflow {
                         priority: req.priority,
                         maintenance_barrier: false,
                     };
-                    let _ = ctx
-                        .external_workflow(coord_id.clone(), None)
-                        .signal(
-                            CapacityCoordinatorWorkflow::request_lease,
-                            lease_req,
-                            SignalWorkflowOptions::default(),
-                        )
-                        .await;
-
-                    if ctx.wait_condition(|s| s.lease_granted).await.is_err() {
-                        // Cancelled while waiting in the coordinator priority queue (superseded SHA!):
-                        // immediately remove our waiter / release any racing grant via detached token.
-                        let detached = WorkflowCancellationToken::new();
-                        let _ = ctx
-                            .external_workflow(coord_id.clone(), None)
-                            .signal(
-                                CapacityCoordinatorWorkflow::cancel_lease_request,
-                                input.run_id,
-                                SignalWorkflowOptions::builder()
-                                    .cancellation_token(detached)
-                                    .build(),
-                            )
-                            .await;
-                        return Ok(RunWorkflowOutput {
-                            run_id: input.run_id,
-                            succeeded: false,
-                            effects_published: false,
-                            lease_released: true,
-                            reaped_on_drain: false,
-                            runner_output: None,
-                            error_summary: Some("cancelled while queued for capacity lease".into()),
-                            check_outcome: None,
-                            agent_outcome: None,
-                            cancelled: true,
-                        });
+                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                        LeaseAcquireOutcome::Acquired => {}
+                        LeaseAcquireOutcome::Cancelled => {
+                            return Ok(cancelled_before_lease_output(input.run_id));
+                        }
+                        LeaseAcquireOutcome::SignalFailed(err_msg) => {
+                            return Ok(RunWorkflowOutput {
+                                run_id: input.run_id,
+                                succeeded: false,
+                                effects_published: false,
+                                lease_released: false,
+                                reaped_on_drain: false,
+                                runner_output: None,
+                                error_summary: Some(err_msg.clone()),
+                                check_outcome: Some(synthetic_check_failure(
+                                    input.run_id,
+                                    RunnerFailureKind::StartFailed,
+                                    err_msg,
+                                )),
+                                agent_outcome: None,
+                                cancelled: false,
+                            });
+                        }
                     }
                 }
 
@@ -369,8 +534,7 @@ impl RunWorkflow {
                             (ok, false, false, Some(out), None)
                         }
                         Err(err) => {
-                            let is_wf_cancelled = ctx.cancellation_token().is_cancelled();
-                            if is_wf_cancelled {
+                            if ctx.cancellation_token().is_cancelled() {
                                 (
                                     false,
                                     false,
@@ -384,70 +548,28 @@ impl RunWorkflow {
                                     classify_activity_fault_code(&err),
                                     Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
                                 );
-                                // Invoke ReapAndClassifyOrphanRun with detached token to inspect OOM & clean up.
-                                let detached = WorkflowCancellationToken::new();
-                                let reap_opts = ActivityOptions::with_start_to_close_timeout(
-                                    Duration::from_secs(30),
+                                let failure_kind = reap_orphan_runner(
+                                    ctx,
+                                    runner_queue,
+                                    input.run_id,
+                                    req.pool,
+                                    msg.clone(),
                                 )
-                                .task_queue(runner_queue)
-                                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
-                                .cancellation_token(detached)
-                                .build();
-
-                                let failure_kind = match ctx
-                                    .execute_activity(
-                                        RunnerActivities::reap_and_classify_orphan_run,
-                                        ReapOrphanRunInput {
-                                            run_id: input.run_id,
-                                            pool: Some(req.pool),
-                                            error_detail: msg.clone(),
-                                        },
-                                        reap_opts,
-                                    )
-                                    .await
-                                {
-                                    Ok(reap_out) => reap_out.failure_kind,
-                                    Err(_) => RunnerFailureKind::RunnerReaped,
-                                };
-
-                                let synth_out = ExecuteCheckRunOutput {
-                                    run_id: input.run_id,
-                                    passed: false,
-                                    check_config_sha: String::new(),
-                                    flaky_reruns_allowed: 0,
-                                    failing_step: None,
-                                    exit_code: None,
-                                    raw_excerpt: msg.clone(),
-                                    preflight_failure: None,
-                                    runner_failure: Some(failure_kind),
-                                    disk_floor_refused: None,
-                                    duration_ms: 0,
-                                    step_results: Vec::new(),
-                                    archive_path: None,
-                                    started_at_ms: 0,
-                                    finished_at_ms: 0,
-                                };
+                                .await;
+                                let synth_out =
+                                    synthetic_check_failure(input.run_id, failure_kind, msg.clone());
                                 (false, reaped, false, Some(synth_out), Some(msg))
                             }
                         }
                     };
 
                 // 3. ALWAYS release capacity lease in `finally` path using a detached token.
-                let mut lease_released = false;
-                if let Some(coord_id) = &input.coordinator_workflow_id {
-                    let detached = WorkflowCancellationToken::new();
-                    let _ = ctx
-                        .external_workflow(coord_id.clone(), None)
-                        .signal(
-                            CapacityCoordinatorWorkflow::release_lease,
-                            input.run_id,
-                            SignalWorkflowOptions::builder()
-                                .cancellation_token(detached)
-                                .build(),
-                        )
-                        .await;
-                    lease_released = true;
-                }
+                let lease_released = release_coordinator_lease(
+                    ctx,
+                    input.coordinator_workflow_id.as_deref(),
+                    input.run_id,
+                )
+                .await;
 
                 Ok(RunWorkflowOutput {
                     run_id: input.run_id,
@@ -465,52 +587,43 @@ impl RunWorkflow {
 
             RunTaskKind::Agent(req) => {
                 let runner_queue = task_queue_for_pool(req.pool);
+                let effective_cli_slot = req.cli_slot.unwrap_or_else(|| preferred_cli_slot(req.tier));
 
-                // 1. Acquire budgeted capacity lease from CapacityCoordinatorWorkflow when configured.
-                if let Some(coord_id) = &input.coordinator_workflow_id {
+                // 1. Acquire budgeted capacity + per-CLI slot lease from CapacityCoordinatorWorkflow.
+                if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
                     let lease_req = LeaseRequest {
                         run_id: input.run_id,
                         pool: req.pool,
-                        cli_slot: None,
+                        cli_slot: Some(effective_cli_slot),
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
                         max_project_workitems: req.max_project_workitems,
                         priority: req.priority,
                         maintenance_barrier: false,
                     };
-                    let _ = ctx
-                        .external_workflow(coord_id.clone(), None)
-                        .signal(
-                            CapacityCoordinatorWorkflow::request_lease,
-                            lease_req,
-                            SignalWorkflowOptions::default(),
-                        )
-                        .await;
-
-                    if ctx.wait_condition(|s| s.lease_granted).await.is_err() {
-                        let detached = WorkflowCancellationToken::new();
-                        let _ = ctx
-                            .external_workflow(coord_id.clone(), None)
-                            .signal(
-                                CapacityCoordinatorWorkflow::cancel_lease_request,
-                                input.run_id,
-                                SignalWorkflowOptions::builder()
-                                    .cancellation_token(detached)
-                                    .build(),
-                            )
-                            .await;
-                        return Ok(RunWorkflowOutput {
-                            run_id: input.run_id,
-                            succeeded: false,
-                            effects_published: false,
-                            lease_released: true,
-                            reaped_on_drain: false,
-                            runner_output: None,
-                            error_summary: Some("cancelled while queued for capacity lease".into()),
-                            check_outcome: None,
-                            agent_outcome: None,
-                            cancelled: true,
-                        });
+                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                        LeaseAcquireOutcome::Acquired => {}
+                        LeaseAcquireOutcome::Cancelled => {
+                            return Ok(cancelled_before_lease_output(input.run_id));
+                        }
+                        LeaseAcquireOutcome::SignalFailed(err_msg) => {
+                            return Ok(RunWorkflowOutput {
+                                run_id: input.run_id,
+                                succeeded: false,
+                                effects_published: false,
+                                lease_released: false,
+                                reaped_on_drain: false,
+                                runner_output: None,
+                                error_summary: Some(err_msg.clone()),
+                                check_outcome: None,
+                                agent_outcome: Some(synthetic_agent_failure(
+                                    input.run_id,
+                                    RunnerFailureKind::StartFailed,
+                                    err_msg,
+                                )),
+                                cancelled: false,
+                            });
+                        }
                     }
                 }
 
@@ -535,6 +648,8 @@ impl RunWorkflow {
                     max_screenshots: req.max_screenshots,
                     agy_in_flight: req.agy_in_flight,
                     claude_in_flight: req.claude_in_flight,
+                    granted_cli_slot: Some(effective_cli_slot),
+                    broker_context: *req.broker_context,
                 };
 
                 let agent_opts =
@@ -571,79 +686,28 @@ impl RunWorkflow {
                                     classify_activity_fault_code(&err),
                                     Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
                                 );
-                                // Route crashes/OOMs/heartbeat timeouts to `ReapAndClassifyOrphanRun`.
-                                let detached = WorkflowCancellationToken::new();
-                                let reap_opts = ActivityOptions::with_start_to_close_timeout(
-                                    Duration::from_secs(30),
+                                let failure_kind = reap_orphan_runner(
+                                    ctx,
+                                    runner_queue,
+                                    input.run_id,
+                                    req.pool,
+                                    msg.clone(),
                                 )
-                                .task_queue(runner_queue)
-                                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
-                                .cancellation_token(detached)
-                                .build();
-
-                                let failure_kind = match ctx
-                                    .execute_activity(
-                                        RunnerActivities::reap_and_classify_orphan_run,
-                                        ReapOrphanRunInput {
-                                            run_id: input.run_id,
-                                            pool: Some(req.pool),
-                                            error_detail: msg.clone(),
-                                        },
-                                        reap_opts,
-                                    )
-                                    .await
-                                {
-                                    Ok(reap_out) => reap_out.failure_kind,
-                                    Err(_) => RunnerFailureKind::RunnerReaped,
-                                };
-                                let fault_code = failure_kind.fault_code();
-
-                                let synth = ExecuteAgentRunOutput {
-                                    run_id: input.run_id,
-                                    succeeded: false,
-                                    harness: None,
-                                    model: None,
-                                    proposal: None,
-                                    failure_bucket: Some(FailureBucket::RunnerFault),
-                                    fault_code: Some(fault_code),
-                                    error_detail: Some(msg.clone()),
-                                    quota_exhausted_reset_ms: None,
-                                    runner_failure: Some(failure_kind),
-                                    disk_floor_refused: None,
-                                    bundle_path: None,
-                                    proposal_path: None,
-                                    transcript_path: None,
-                                    hooks_path: None,
-                                    manifest_path: None,
-                                    staged_artifact_ids: Vec::new(),
-                                    discoveries_recorded: 0,
-                                    num_turns: 0,
-                                    usage: UsageStats::default(),
-                                    duration_ms: 0,
-                                    started_at_ms: 0,
-                                    finished_at_ms: 0,
-                                };
+                                .await;
+                                let synth =
+                                    synthetic_agent_failure(input.run_id, failure_kind, msg.clone());
                                 (false, reaped, false, Some(synth), Some(msg))
                             }
                         }
                     };
 
                 // 3. ALWAYS release capacity lease in `finally` path using a detached token.
-                let mut lease_released = false;
-                if let Some(coord_id) = &input.coordinator_workflow_id {
-                    let detached = WorkflowCancellationToken::new();
-                    let _ = ctx
-                        .external_workflow(coord_id.clone(), None)
-                        .signal(
-                            CapacityCoordinatorWorkflow::release_lease,
-                            input.run_id,
-                            SignalWorkflowOptions::builder()
-                                .cancellation_token(detached)
-                                .build(),
-                        )
-                        .await;
-                    lease_released = true;
-                }
+                let lease_released = release_coordinator_lease(
+                    ctx,
+                    input.coordinator_workflow_id.as_deref(),
+                    input.run_id,
+                )
+                .await;
 
                 Ok(RunWorkflowOutput {
                     run_id: input.run_id,

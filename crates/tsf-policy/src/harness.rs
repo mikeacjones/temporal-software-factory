@@ -9,6 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::capacity::CliSlotKind;
 use crate::config::CapacityHostConfig;
 use crate::fault::{FailureBucket, FailureClassification, FaultCode};
 
@@ -46,6 +47,13 @@ impl HarnessKind {
         match self {
             Self::Agy => "agy",
             Self::Claude => "claude",
+        }
+    }
+
+    pub const fn cli_slot(self) -> CliSlotKind {
+        match self {
+            Self::Agy => CliSlotKind::Agy,
+            Self::Claude => CliSlotKind::Claude,
         }
     }
 }
@@ -384,6 +392,16 @@ pub fn tier_candidates(tier: RoutingTier) -> Vec<HarnessCandidate> {
             QuotaPool::AgyGemini,
         )],
     }
+}
+
+/// Return the preferred coordinator [`CliSlotKind`] for a capability tier (first candidate in
+/// [`tier_candidates`], e.g. `Agy` for Gemini-first `Standard`/`Heavy` and `Claude` for
+/// Gemini-coded `CrossFamilyBrake`).
+pub fn preferred_cli_slot(tier: RoutingTier) -> CliSlotKind {
+    tier_candidates(tier)
+        .first()
+        .map(|c| c.harness.cli_slot())
+        .unwrap_or(CliSlotKind::Agy)
 }
 
 /// Select the first eligible candidate in `tier` honoring concurrency caps and quota reserves.

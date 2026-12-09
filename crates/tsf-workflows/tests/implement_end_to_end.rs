@@ -313,6 +313,7 @@ impl ScriptedImplementActivities {
             prompt_packet_md: format!("# Ticket #{}\n\n{body}", input.issue_number),
             included_discoveries: 1,
             stripped_bot_comments: 1,
+            broker_context: Default::default(),
         })
     }
 
@@ -496,6 +497,8 @@ fn delivery_input(issue_number: u64, timing: WorkflowTimingConfig) -> WorkItemWo
         operator_login: "mikeacjones".into(),
         base_branch: "main".into(),
         branch_prefix: "tsf/".into(),
+        continue_as_new_event_threshold: None,
+        carried_state: None,
     }
 }
 

@@ -150,6 +150,41 @@ fn proposal_role_lock_and_code_change_validation() {
         AgentTaskRole::AutomatedReview,
         &valid_code_change
     ));
+    // Spec §2.1 #11: Retro opens a tsf/retro-* PR (CodeChange) or submits a noop outcome.
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &valid_code_change
+    ));
+    let retro_noop_scout = RunProposal::ScoutReport(ScoutReportProposal {
+        status: ScoutStatus::Noop,
+        reason: Some("no regressions or churn found".into()),
+        tickets: vec![],
+        next_cursor_json: None,
+    });
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &retro_noop_scout
+    ));
+    let retro_noop_climb = RunProposal::ClimbOutcome(tsf_policy::mcp::ClimbOutcomeProposal {
+        status: tsf_policy::mcp::ClimbStatus::Noop,
+        hypothesis: "no improvements needed".into(),
+        reason: Some("metrics flat".into()),
+        code_change: None,
+    });
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &retro_noop_climb
+    ));
+    let retro_disallowed_explore = RunProposal::ExploreProposal(tsf_policy::mcp::ExploreProposal {
+        outcome: tsf_policy::mcp::ExploreOutcome::ReadyWithFindings,
+        close_reason: None,
+        findings_md: "explore".into(),
+        repro_cmd: None,
+    });
+    assert!(!is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &retro_disallowed_explore
+    ));
 
     let refs = extract_tsf_artifact_refs("See ![ui](tsf-artifact://abc123.png) and tsf-artifact://def456.webp.");
     assert!(refs.contains("abc123.png"));

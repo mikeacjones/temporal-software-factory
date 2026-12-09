@@ -518,7 +518,15 @@ pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunPro
         AgentTaskRole::Scout => matches!(proposal, RunProposal::ScoutReport(_)),
         AgentTaskRole::Retro => matches!(
             proposal,
-            RunProposal::ScoutReport(_) | RunProposal::ExploreProposal(_)
+            RunProposal::CodeChange(_)
+                | RunProposal::ClimbOutcome(ClimbOutcomeProposal {
+                    status: ClimbStatus::Noop,
+                    ..
+                })
+                | RunProposal::ScoutReport(ScoutReportProposal {
+                    status: ScoutStatus::Noop,
+                    ..
+                })
         ),
         AgentTaskRole::Inception => matches!(proposal, RunProposal::InceptionSlugs(_)),
         AgentTaskRole::Wayfinder => matches!(proposal, RunProposal::WayfinderTurn(_)),

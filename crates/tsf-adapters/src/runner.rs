@@ -4,17 +4,28 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::future::Future;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command as TokioCommand;
 use tsf_policy::config::{RunnerCache, RunnerPool};
+use tsf_policy::harness::CommandSpec;
 use tsf_policy::id::RunId;
+
+use crate::mcp_broker::{HostMcpBroker, McpRelaySession, RelayError};
+use crate::process::{
+    DeadlineSignalHook, DeadlineYieldOptions, DeadlineYieldOutcome, OnSpawnCallback,
+    run_child_in_isolated_pgid, run_child_with_deadline_yield_opts,
+};
 
 /// Default OrbStack Linux Runner container image (built from `docker/tsf-linux-runner.Dockerfile`).
 pub const DEFAULT_LINUX_RUNNER_IMAGE: &str = "tsf-linux-runner:spike";
@@ -288,6 +299,127 @@ pub fn verify_egress_guard_rules(ipv4_rules: &str, ipv6_rules: &str) -> EgressGu
             missing_rules: missing,
         }
     }
+}
+
+/// Specification for executing an agent CLI command inside a running disposable Runner
+/// with two-stage graceful deadline yield (`SIGINT` + grace -> `SIGTERM`, ADR-0006).
+#[derive(Debug, Clone)]
+pub struct RunnerCliExecRequest<'a> {
+    pub container_name: &'a str,
+    pub workdir: &'a str,
+    pub runner_home: &'a str,
+    pub cmd_spec: &'a CommandSpec,
+    pub override_guest_cli_script: Option<&'a str>,
+    pub deadline_budget: Duration,
+    pub sigint_grace: Duration,
+}
+
+/// Object-safe disposable Runner lifecycle seam (`DockerRunner` for OrbStack Linux,
+/// `TartRunner` for macOS/Xcode — ADR-0005, ADR-0010).
+///
+/// `tsf-activities` programs exclusively against this trait rather than coupling directly
+/// to concrete Docker/Tart CLI invocations or Unix process syscalls.
+pub trait Runner: Send + Sync {
+    /// Default image / base VM identifier configured on this Runner adapter.
+    fn image(&self) -> &str;
+
+    /// Reconcile host/VM egress isolation rules idempotently (Gate-0).
+    fn reconcile_egress_guard<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>>;
+
+    /// Verify Gate-0 egress isolation rules before starting a Run.
+    fn verify_egress_guard<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>>;
+
+    /// Start a detached disposable Runner matching `spec` and return its canonical `tsf-run-<ulid>` ID.
+    fn start_container<'a>(
+        &'a self,
+        spec: &'a DockerContainerSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>>;
+
+    /// Stream a bare-mirror checkout tar archive directly into `/workspace`.
+    fn stream_tar_to_workspace<'a>(
+        &'a self,
+        container_name: &'a str,
+        tar_bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>>;
+
+    /// Stream raw file bytes into `guest_path`, setting exact mode and optional `owner:group`.
+    fn stream_file_to_guest<'a>(
+        &'a self,
+        container_name: &'a str,
+        guest_path: &'a str,
+        bytes: &'a [u8],
+        mode: &'a str,
+        owner: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>>;
+
+    /// Stream a tar archive into an arbitrary guest directory.
+    fn stream_tar_to_path<'a>(
+        &'a self,
+        container_name: &'a str,
+        target_dir: &'a str,
+        tar_bytes: &'a [u8],
+        owner: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>>;
+
+    /// Read a file out of a running Runner, enforcing a hard `max_bytes` cap.
+    fn read_file_from_guest<'a>(
+        &'a self,
+        container_name: &'a str,
+        guest_path: &'a str,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>>;
+
+    /// Execute a shell command inside `container_name`, returning combined stdout+stderr and exit code.
+    fn exec_shell<'a>(
+        &'a self,
+        container_name: &'a str,
+        workdir: Option<&'a str>,
+        script: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>;
+
+    /// Execute a shell command in an isolated host process group (`process_group(0)`),
+    /// invoking `on_spawn` with the child's real `pgid` + `pbi_start_tvsec` for `lease.json`.
+    fn exec_shell_isolated<'a>(
+        &'a self,
+        container_name: &'a str,
+        workdir: Option<&'a str>,
+        script: &'a str,
+        on_spawn: Option<OnSpawnCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>;
+
+    /// Execute an agent CLI command inside the Runner in an isolated host process group
+    /// with two-stage graceful deadline yield (`SIGINT` + grace -> `SIGTERM`).
+    fn exec_cli_with_deadline<'a>(
+        &'a self,
+        req: RunnerCliExecRequest<'a>,
+        on_spawn: Option<OnSpawnCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>>;
+
+    /// Spawn the zero-port reverse-pipe `tsf-mcp-relay` session into the running Runner.
+    fn spawn_mcp_relay<'a>(
+        &'a self,
+        container_name: &'a str,
+        user: Option<&'a str>,
+        relay_guest_path: &'a str,
+        sock_path: &'a str,
+        broker: HostMcpBroker,
+    ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>>;
+
+    /// Inspect a Runner's `OOMKilled` flag and exit code.
+    fn inspect_oom<'a>(
+        &'a self,
+        container_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>>;
+
+    /// Force-remove a disposable Runner (`docker rm -f`), ignoring "No such container".
+    fn remove_container<'a>(
+        &'a self,
+        container_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>>;
 }
 
 /// OrbStack / Docker disposable Linux Runner adapter (ADR-0005).
@@ -609,6 +741,124 @@ impl DockerRunner {
         )))
     }
 
+    /// Execute a shell command inside `container_name` in an isolated host process group
+    /// (`CommandExt::process_group(0)`), notifying `on_spawn` with the child's real PGID.
+    pub async fn exec_shell_isolated(
+        &self,
+        container_name: &str,
+        workdir: Option<&str>,
+        script: &str,
+        on_spawn: Option<OnSpawnCallback>,
+    ) -> Result<ContainerExecOutput, RunnerError> {
+        let mut cmd = TokioCommand::new(&self.config.docker_bin);
+        cmd.arg("exec");
+        if let Some(wd) = workdir {
+            cmd.arg("-w").arg(wd);
+        }
+        cmd.arg(container_name).args(["sh", "-c", script]);
+
+        let output = run_child_in_isolated_pgid(cmd, on_spawn).await?;
+        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&stderr);
+        }
+
+        Ok(ContainerExecOutput {
+            exit_code: output.status.code(),
+            combined_output: combined,
+        })
+    }
+
+    /// Execute an agent CLI inside `container_name` as non-root `runner` in an isolated host
+    /// process group with two-stage graceful deadline yield (`SIGINT` + grace -> `SIGTERM`).
+    pub async fn exec_cli_with_deadline(
+        &self,
+        req: RunnerCliExecRequest<'_>,
+        on_spawn: Option<OnSpawnCallback>,
+    ) -> Result<DeadlineYieldOutcome, RunnerError> {
+        let mut docker_cmd = TokioCommand::new(&self.config.docker_bin);
+        docker_cmd
+            .args(["exec", "-u", "runner", "-w", req.workdir])
+            .args(["-e", &format!("HOME={}", req.runner_home)]);
+
+        for (k, v) in &req.cmd_spec.env_set {
+            docker_cmd.args(["-e", &format!("{k}={v}")]);
+        }
+
+        let unset_prefix = if req.cmd_spec.env_unset.is_empty() {
+            String::new()
+        } else {
+            let vars: Vec<&str> = req.cmd_spec.env_unset.iter().map(String::as_str).collect();
+            format!("unset {}; ", vars.join(" "))
+        };
+
+        let inner_script = if let Some(override_script) = req.override_guest_cli_script {
+            format!("echo $$ > /tmp/tsf-cli.pid; {unset_prefix}{override_script}")
+        } else {
+            let mut argv = vec![shell_single_quote(&req.cmd_spec.program)];
+            for arg in &req.cmd_spec.args {
+                argv.push(shell_single_quote(arg));
+            }
+            format!(
+                "echo $$ > /tmp/tsf-cli.pid; {unset_prefix}exec {}",
+                argv.join(" ")
+            )
+        };
+
+        docker_cmd
+            .arg(req.container_name)
+            .args(["bash", "-c", &inner_script]);
+
+        let docker_for_int = self.clone();
+        let cname_int = req.container_name.to_string();
+        let on_sigint: DeadlineSignalHook = Arc::new(move || {
+            let docker = docker_for_int.clone();
+            let cname = cname_int.clone();
+            Box::pin(async move {
+                let _ = docker
+                    .exec_shell(
+                        &cname,
+                        None,
+                        "if [ -f /tmp/tsf-cli.pid ]; then kill -INT \"$(cat /tmp/tsf-cli.pid)\" 2>/dev/null || true; fi",
+                    )
+                    .await;
+            })
+        });
+
+        let docker_for_term = self.clone();
+        let cname_term = req.container_name.to_string();
+        let on_sigterm: DeadlineSignalHook = Arc::new(move || {
+            let docker = docker_for_term.clone();
+            let cname = cname_term.clone();
+            Box::pin(async move {
+                let _ = docker
+                    .exec_shell(
+                        &cname,
+                        None,
+                        "if [ -f /tmp/tsf-cli.pid ]; then kill -TERM \"$(cat /tmp/tsf-cli.pid)\" 2>/dev/null || true; fi",
+                    )
+                    .await;
+            })
+        });
+
+        let outcome = run_child_with_deadline_yield_opts(
+            docker_cmd,
+            DeadlineYieldOptions {
+                deadline_budget: req.deadline_budget,
+                sigint_grace: req.sigint_grace,
+                on_spawn,
+                on_sigint: Some(on_sigint),
+                on_sigterm: Some(on_sigterm),
+            },
+        )
+        .await?;
+        Ok(outcome)
+    }
+
     /// Force-remove a disposable container (`docker rm -f <name>`), ignoring "No such container".
     pub async fn remove_container(&self, container_name: &str) -> Result<(), RunnerError> {
         let output = TokioCommand::new(&self.config.docker_bin)
@@ -628,6 +878,153 @@ impl DockerRunner {
         }
         Ok(())
     }
+}
+
+impl From<DockerRunner> for Arc<dyn Runner> {
+    fn from(runner: DockerRunner) -> Self {
+        Arc::new(runner)
+    }
+}
+
+impl Runner for DockerRunner {
+    fn image(&self) -> &str {
+        &self.config.image
+    }
+
+    fn reconcile_egress_guard<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+        Box::pin(async move { DockerRunner::reconcile_egress_guard(self).await })
+    }
+
+    fn verify_egress_guard<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>> {
+        Box::pin(async move { DockerRunner::verify_egress_guard(self).await })
+    }
+
+    fn start_container<'a>(
+        &'a self,
+        spec: &'a DockerContainerSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+        Box::pin(async move { DockerRunner::start_container(self, spec).await })
+    }
+
+    fn stream_tar_to_workspace<'a>(
+        &'a self,
+        container_name: &'a str,
+        tar_bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+        Box::pin(async move {
+            DockerRunner::stream_tar_to_workspace(self, container_name, tar_bytes).await
+        })
+    }
+
+    fn stream_file_to_guest<'a>(
+        &'a self,
+        container_name: &'a str,
+        guest_path: &'a str,
+        bytes: &'a [u8],
+        mode: &'a str,
+        owner: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+        Box::pin(async move {
+            DockerRunner::stream_file_to_guest(self, container_name, guest_path, bytes, mode, owner)
+                .await
+        })
+    }
+
+    fn stream_tar_to_path<'a>(
+        &'a self,
+        container_name: &'a str,
+        target_dir: &'a str,
+        tar_bytes: &'a [u8],
+        owner: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+        Box::pin(async move {
+            DockerRunner::stream_tar_to_path(self, container_name, target_dir, tar_bytes, owner)
+                .await
+        })
+    }
+
+    fn read_file_from_guest<'a>(
+        &'a self,
+        container_name: &'a str,
+        guest_path: &'a str,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+        Box::pin(async move {
+            DockerRunner::read_file_from_guest(self, container_name, guest_path, max_bytes).await
+        })
+    }
+
+    fn exec_shell<'a>(
+        &'a self,
+        container_name: &'a str,
+        workdir: Option<&'a str>,
+        script: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+        Box::pin(async move { DockerRunner::exec_shell(self, container_name, workdir, script).await })
+    }
+
+    fn exec_shell_isolated<'a>(
+        &'a self,
+        container_name: &'a str,
+        workdir: Option<&'a str>,
+        script: &'a str,
+        on_spawn: Option<OnSpawnCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+        Box::pin(async move {
+            DockerRunner::exec_shell_isolated(self, container_name, workdir, script, on_spawn).await
+        })
+    }
+
+    fn exec_cli_with_deadline<'a>(
+        &'a self,
+        req: RunnerCliExecRequest<'a>,
+        on_spawn: Option<OnSpawnCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
+        Box::pin(async move { DockerRunner::exec_cli_with_deadline(self, req, on_spawn).await })
+    }
+
+    fn spawn_mcp_relay<'a>(
+        &'a self,
+        container_name: &'a str,
+        user: Option<&'a str>,
+        relay_guest_path: &'a str,
+        sock_path: &'a str,
+        broker: HostMcpBroker,
+    ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+        Box::pin(async move {
+            McpRelaySession::spawn_docker_exec(
+                &self.config.docker_bin,
+                container_name,
+                user,
+                relay_guest_path,
+                sock_path,
+                broker,
+            )
+            .await
+        })
+    }
+
+    fn inspect_oom<'a>(
+        &'a self,
+        container_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+        Box::pin(async move { DockerRunner::inspect_oom(self, container_name).await })
+    }
+
+    fn remove_container<'a>(
+        &'a self,
+        container_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+        Box::pin(async move { DockerRunner::remove_container(self, container_name).await })
+    }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
 /// Persisted `runs/<ulid>/manifest.json` summary written atomically alongside `check.log.zst` (Spec §1.4).
