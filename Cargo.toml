@@ -27,6 +27,7 @@ tsf-activities = { path = "crates/tsf-activities" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 schemars = { version = "1.2", features = ["raw_value"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "macros", "server", "schemars"] }
 toml = "1.2"
 thiserror = "2.0"
 ulid = { version = "3.0", features = ["serde"] }

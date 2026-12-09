@@ -17,14 +17,17 @@ use tsf_policy::capacity::{
     pool_ram_gib,
 };
 use tsf_policy::config::RunnerPool;
-use tsf_policy::fault::FaultCode;
+use tsf_policy::fault::{FailureBucket, FaultCode};
+use tsf_policy::harness::{RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
+use tsf_policy::mcp::AgentTaskRole;
 use tsf_policy::triage::RunnerFailureKind;
 
 use crate::activities::{
-    ExecuteCheckRunInput, ExecuteCheckRunOutput, MaintenanceActivities, OrchestratorActivities,
-    PublishRunEffectsInput, ReapOrphanRunInput, ReconcileOrphanResourcesInput,
-    ReplayMissedWebhooksInput, RunHotBackupsInput, RunnerActivities,
+    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    MaintenanceActivities, OrchestratorActivities, PublishRunEffectsInput, ReapOrphanRunInput,
+    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+    RunnerActivities,
 };
 use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
 use crate::{
@@ -68,6 +71,42 @@ const fn default_max_project_workitems() -> u32 {
     DEFAULT_MAX_PROJECT_WORKITEMS
 }
 
+const fn default_p3() -> LeasePriority {
+    LeasePriority::P3
+}
+
+/// Input payload for executing a headless CLI Agent Run inside `RunWorkflow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAgentTaskInput {
+    pub owner: String,
+    pub repo: String,
+    pub role: AgentTaskRole,
+    pub tier: RoutingTier,
+    pub base_sha: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    pub system_prompt: String,
+    pub prompt: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub extra_refspecs: Vec<String>,
+    #[serde(default)]
+    pub immutable_globs: Vec<String>,
+    #[serde(default)]
+    pub max_screenshots: Option<u32>,
+    #[serde(default)]
+    pub agy_in_flight: u32,
+    #[serde(default)]
+    pub claude_in_flight: u32,
+    #[serde(default = "default_p3")]
+    pub priority: LeasePriority,
+    #[serde(default = "default_max_project_workitems")]
+    pub max_project_workitems: u32,
+}
+
 /// Concrete activity work performed by one `RunWorkflow` execution (`run/<ulid>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -77,6 +116,7 @@ pub enum RunTaskKind {
         payload: String,
     },
     Check(RunCheckTaskInput),
+    Agent(RunAgentTaskInput),
     HotBackups(RunHotBackupsInput),
     WebhookReplay(ReplayMissedWebhooksInput),
     ReconcileOrphans(ReconcileOrphanResourcesInput),
@@ -97,7 +137,7 @@ pub struct RunWorkflowInput {
 }
 
 /// Terminal outcome returned by `RunWorkflow` (`run/<ulid>`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunWorkflowOutput {
     pub run_id: RunId,
     pub succeeded: bool,
@@ -108,6 +148,8 @@ pub struct RunWorkflowOutput {
     pub error_summary: Option<String>,
     #[serde(default)]
     pub check_outcome: Option<ExecuteCheckRunOutput>,
+    #[serde(default)]
+    pub agent_outcome: Option<ExecuteAgentRunOutput>,
     #[serde(default)]
     pub cancelled: bool,
 }
@@ -232,6 +274,7 @@ impl RunWorkflow {
                     runner_output,
                     error_summary,
                     check_outcome: None,
+                    agent_outcome: None,
                     cancelled: false,
                 })
             }
@@ -283,6 +326,7 @@ impl RunWorkflow {
                             runner_output: None,
                             error_summary: Some("cancelled while queued for capacity lease".into()),
                             check_outcome: None,
+                            agent_outcome: None,
                             cancelled: true,
                         });
                     }
@@ -412,6 +456,202 @@ impl RunWorkflow {
                     runner_output: None,
                     error_summary,
                     check_outcome,
+                    agent_outcome: None,
+                    cancelled,
+                })
+            }
+
+            RunTaskKind::Agent(req) => {
+                let runner_queue = task_queue_for_pool(req.pool);
+
+                // 1. Acquire budgeted capacity lease from CapacityCoordinatorWorkflow when configured.
+                if let Some(coord_id) = &input.coordinator_workflow_id {
+                    let lease_req = LeaseRequest {
+                        run_id: input.run_id,
+                        pool: req.pool,
+                        cli_slot: None,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        max_project_workitems: req.max_project_workitems,
+                        priority: req.priority,
+                        maintenance_barrier: false,
+                    };
+                    let _ = ctx
+                        .external_workflow(coord_id.clone(), None)
+                        .signal(
+                            CapacityCoordinatorWorkflow::request_lease,
+                            lease_req,
+                            SignalWorkflowOptions::default(),
+                        )
+                        .await;
+
+                    if ctx.wait_condition(|s| s.lease_granted).await.is_err() {
+                        let detached = WorkflowCancellationToken::new();
+                        let _ = ctx
+                            .external_workflow(coord_id.clone(), None)
+                            .signal(
+                                CapacityCoordinatorWorkflow::cancel_lease_request,
+                                input.run_id,
+                                SignalWorkflowOptions::builder()
+                                    .cancellation_token(detached)
+                                    .build(),
+                            )
+                            .await;
+                        return Ok(RunWorkflowOutput {
+                            run_id: input.run_id,
+                            succeeded: false,
+                            effects_published: false,
+                            lease_released: true,
+                            reaped_on_drain: false,
+                            runner_output: None,
+                            error_summary: Some("cancelled while queued for capacity lease".into()),
+                            check_outcome: None,
+                            agent_outcome: None,
+                            cancelled: true,
+                        });
+                    }
+                }
+
+                // 2. Execute paid Agent Run (`maximum_attempts = 1`, `15s` heartbeat / `60s` timeout).
+                let agent_input = ExecuteAgentRunInput {
+                    run_id: input.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: req.owner.clone(),
+                    repo: req.repo.clone(),
+                    role: req.role,
+                    tier: req.tier,
+                    base_sha: req.base_sha.clone(),
+                    head_sha: req.head_sha.clone(),
+                    system_prompt: req.system_prompt.clone(),
+                    prompt: req.prompt.clone(),
+                    pool: req.pool,
+                    timeout_minutes: req.timeout_minutes,
+                    extra_refspecs: req.extra_refspecs.clone(),
+                    immutable_globs: req.immutable_globs.clone(),
+                    max_screenshots: req.max_screenshots,
+                    agy_in_flight: req.agy_in_flight,
+                    claude_in_flight: req.claude_in_flight,
+                };
+
+                let agent_opts =
+                    ActivityOptions::with_start_to_close_timeout(input.timing.run_timeout())
+                        .task_queue(runner_queue)
+                        .heartbeat_timeout(input.timing.heartbeat_timeout())
+                        .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                        .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+                        .build();
+
+                let agent_res = ctx
+                    .execute_activity(RunnerActivities::execute_agent_run, agent_input, agent_opts)
+                    .await;
+
+                let (succeeded, reaped_on_drain, cancelled, agent_outcome, error_summary) =
+                    match agent_res {
+                        Ok(out) => {
+                            let ok = out.succeeded;
+                            let err = out.error_detail.clone();
+                            (ok, false, false, Some(out), err)
+                        }
+                        Err(err) => {
+                            if ctx.cancellation_token().is_cancelled() {
+                                (
+                                    false,
+                                    false,
+                                    true,
+                                    None,
+                                    Some("cancelled before agent run completed".into()),
+                                )
+                            } else {
+                                let msg = format_error_chain(&err);
+                                let reaped = matches!(
+                                    classify_activity_fault_code(&err),
+                                    Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
+                                );
+                                // Route crashes/OOMs/heartbeat timeouts to `ReapAndClassifyOrphanRun`.
+                                let detached = WorkflowCancellationToken::new();
+                                let reap_opts = ActivityOptions::with_start_to_close_timeout(
+                                    Duration::from_secs(30),
+                                )
+                                .task_queue(runner_queue)
+                                .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                                .cancellation_token(detached)
+                                .build();
+
+                                let failure_kind = match ctx
+                                    .execute_activity(
+                                        RunnerActivities::reap_and_classify_orphan_run,
+                                        ReapOrphanRunInput {
+                                            run_id: input.run_id,
+                                            pool: Some(req.pool),
+                                            error_detail: msg.clone(),
+                                        },
+                                        reap_opts,
+                                    )
+                                    .await
+                                {
+                                    Ok(reap_out) => reap_out.failure_kind,
+                                    Err(_) => RunnerFailureKind::RunnerReaped,
+                                };
+                                let fault_code = failure_kind.fault_code();
+
+                                let synth = ExecuteAgentRunOutput {
+                                    run_id: input.run_id,
+                                    succeeded: false,
+                                    harness: None,
+                                    model: None,
+                                    proposal: None,
+                                    failure_bucket: Some(FailureBucket::RunnerFault),
+                                    fault_code: Some(fault_code),
+                                    error_detail: Some(msg.clone()),
+                                    quota_exhausted_reset_ms: None,
+                                    runner_failure: Some(failure_kind),
+                                    disk_floor_refused: None,
+                                    bundle_path: None,
+                                    proposal_path: None,
+                                    transcript_path: None,
+                                    hooks_path: None,
+                                    manifest_path: None,
+                                    staged_artifact_ids: Vec::new(),
+                                    discoveries_recorded: 0,
+                                    num_turns: 0,
+                                    usage: UsageStats::default(),
+                                    duration_ms: 0,
+                                    started_at_ms: 0,
+                                    finished_at_ms: 0,
+                                };
+                                (false, reaped, false, Some(synth), Some(msg))
+                            }
+                        }
+                    };
+
+                // 3. ALWAYS release capacity lease in `finally` path using a detached token.
+                let mut lease_released = false;
+                if let Some(coord_id) = &input.coordinator_workflow_id {
+                    let detached = WorkflowCancellationToken::new();
+                    let _ = ctx
+                        .external_workflow(coord_id.clone(), None)
+                        .signal(
+                            CapacityCoordinatorWorkflow::release_lease,
+                            input.run_id,
+                            SignalWorkflowOptions::builder()
+                                .cancellation_token(detached)
+                                .build(),
+                        )
+                        .await;
+                    lease_released = true;
+                }
+
+                Ok(RunWorkflowOutput {
+                    run_id: input.run_id,
+                    succeeded,
+                    effects_published: false,
+                    lease_released,
+                    reaped_on_drain,
+                    runner_output: None,
+                    error_summary,
+                    check_outcome: None,
+                    agent_outcome,
                     cancelled,
                 })
             }
@@ -435,6 +675,7 @@ impl RunWorkflow {
                     runner_output: Some(out.snapshot_dir),
                     error_summary: None,
                     check_outcome: None,
+                    agent_outcome: None,
                     cancelled: false,
                 })
             }
@@ -460,6 +701,7 @@ impl RunWorkflow {
                     )),
                     error_summary: None,
                     check_outcome: None,
+                    agent_outcome: None,
                     cancelled: false,
                 })
             }
@@ -491,6 +733,7 @@ impl RunWorkflow {
                     )),
                     error_summary: None,
                     check_outcome: None,
+                    agent_outcome: None,
                     cancelled: false,
                 })
             }
