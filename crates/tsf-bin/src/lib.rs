@@ -4,4 +4,5 @@ pub mod build_id;
 pub mod cli;
 pub mod history;
 pub mod replay;
+pub mod runs;
 pub mod temporal;

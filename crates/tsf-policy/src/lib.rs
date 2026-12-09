@@ -4,4 +4,7 @@
 //! and enforces `BTreeMap`/`BTreeSet`-only determinism bans via `clippy.toml`.
 
 pub mod config;
+pub mod fault;
 pub mod id;
+pub mod triage;
+pub mod workitem;
