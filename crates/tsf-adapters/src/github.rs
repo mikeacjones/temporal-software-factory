@@ -1,0 +1,872 @@
+//! Per-owner GitHub App client (`jsonwebtoken 12` `aws_lc_rs` RS256 + `reqwest 0.13` `rustls`),
+//! cached downscoped installation tokens, HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset`
+//! delay mapping, `HumanSurface`/`Notifier` trait seams, and deduplicated `OpsFaultReporter`
+//! (`tsf:ops` issues + optional `terminal-notifier` desktop alerts) (ADR-0004, ADR-0007).
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use http::HeaderMap;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::RwLock;
+use tsf_policy::config::GitHubAppConfig;
+use zeroize::Zeroizing;
+
+use crate::keychain::{KeychainError, SecretStore};
+
+pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
+pub const DEFAULT_TERMINAL_NOTIFIER_BIN: &str = "/opt/homebrew/bin/terminal-notifier";
+pub const OPS_ISSUE_LABEL: &str = "tsf:ops";
+pub const GITHUB_API_VERSION: &str = "2022-11-28";
+pub const TOKEN_REFRESH_MARGIN_SECS: u64 = 120;
+pub const DEFAULT_RATE_LIMIT_FALLBACK_SECS: u64 = 60;
+
+#[derive(Debug, Error)]
+pub enum GitHubError {
+    #[error("unknown GitHub App owner '{0}'")]
+    UnknownOwner(String),
+
+    #[error("keychain error: {0}")]
+    SecretStore(#[from] KeychainError),
+
+    #[error("JWT signing error: {0}")]
+    Jwt(#[from] jsonwebtoken::errors::Error),
+
+    #[error("HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+
+    #[error("GitHub rate limited (HTTP {status}), retry after {retry_after:?}: {message}")]
+    RateLimited {
+        status: u16,
+        retry_after: Duration,
+        message: String,
+    },
+
+    #[error("GitHub API error (HTTP {status}): {message}")]
+    Api { status: u16, message: String },
+
+    #[error("invalid RFC 3339 timestamp '{0}'")]
+    InvalidTimestamp(String),
+
+    #[error("invalid repository slug '{0}' (expected '<owner>/<repo>')")]
+    InvalidRepoSlug(String),
+}
+
+#[derive(Debug, Error)]
+pub enum NotifyError {
+    #[error("failed to execute notifier binary '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("notifier '{path}' exited with status {code}: {stderr}")]
+    NonZeroExit {
+        path: PathBuf,
+        code: i32,
+        stderr: String,
+    },
+}
+
+/// Downscoping specification for a GitHub App installation access token.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TokenScope {
+    pub repositories: Vec<String>,
+    pub permissions: BTreeMap<String, String>,
+}
+
+impl TokenScope {
+    pub fn installation_wide() -> Self {
+        Self {
+            repositories: Vec::new(),
+            permissions: BTreeMap::new(),
+        }
+    }
+
+    pub fn for_repo(repo: impl Into<String>) -> Self {
+        Self {
+            repositories: vec![repo.into()],
+            permissions: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_permission(
+        mut self,
+        permission: impl Into<String>,
+        access: impl Into<String>,
+    ) -> Self {
+        self.permissions.insert(permission.into(), access.into());
+        self
+    }
+}
+
+/// Result of verifying a configured per-owner GitHub App's JWT and installation health.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppHealthInfo {
+    pub owner: String,
+    pub app_id: u64,
+    pub app_slug: String,
+    pub installation_id: u64,
+    pub token_expires_at_secs: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct GitHubAppJwtClaims {
+    iat: u64,
+    exp: u64,
+    iss: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AccessTokenRequestBody<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repositories: &'a Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    permissions: &'a BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AccessTokenResponse {
+    token: String,
+    expires_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppResponse {
+    id: u64,
+    #[serde(default)]
+    slug: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallationResponse {
+    id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueListItem {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatedIssueResponse {
+    number: u64,
+}
+
+struct CachedInstallationToken {
+    token: Zeroizing<String>,
+    expires_at_secs: u64,
+}
+
+/// Per-owner GitHub App REST client using direct `reqwest 0.13` (`rustls`) + `jsonwebtoken 12` (`aws_lc_rs`).
+pub struct GitHubAppClient {
+    api_base_url: String,
+    apps: HashMap<String, GitHubAppConfig>,
+    secret_store: Arc<dyn SecretStore>,
+    http: reqwest::Client,
+    token_cache: RwLock<HashMap<(String, TokenScope), CachedInstallationToken>>,
+}
+
+impl GitHubAppClient {
+    pub fn new(
+        apps: BTreeMap<String, GitHubAppConfig>,
+        secret_store: Arc<dyn SecretStore>,
+    ) -> Result<Self, GitHubError> {
+        let http = reqwest::Client::builder()
+            .user_agent("tsf-factory/0.1")
+            .timeout(Duration::from_secs(30))
+            .build()?;
+
+        let normalized_apps = apps
+            .into_iter()
+            .map(|(owner, cfg)| (owner.to_ascii_lowercase(), cfg))
+            .collect();
+
+        Ok(Self {
+            api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_string(),
+            apps: normalized_apps,
+            secret_store,
+            http,
+            token_cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.api_base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Return a cached or freshly minted downscoped installation token for `owner`.
+    pub async fn installation_token(
+        &self,
+        owner: &str,
+        scope: &TokenScope,
+        now_secs: u64,
+    ) -> Result<Zeroizing<String>, GitHubError> {
+        let (token, _) = self
+            .installation_token_with_expiry(owner, scope, now_secs)
+            .await?;
+        Ok(token)
+    }
+
+    async fn installation_token_with_expiry(
+        &self,
+        owner: &str,
+        scope: &TokenScope,
+        now_secs: u64,
+    ) -> Result<(Zeroizing<String>, u64), GitHubError> {
+        let owner_key = owner.to_ascii_lowercase();
+        let app_cfg = self
+            .apps
+            .get(&owner_key)
+            .ok_or_else(|| GitHubError::UnknownOwner(owner.to_string()))?;
+
+        let cache_key = (owner_key.clone(), scope.clone());
+        {
+            let guard = self.token_cache.read().await;
+            if let Some(entry) = guard.get(&cache_key)
+                && now_secs.saturating_add(TOKEN_REFRESH_MARGIN_SECS) < entry.expires_at_secs
+            {
+                return Ok((entry.token.clone(), entry.expires_at_secs));
+            }
+        }
+
+        let pem = self
+            .secret_store
+            .read_secret(&app_cfg.private_key_keychain_account)?;
+        let jwt = mint_app_jwt(app_cfg.app_id, pem.as_slice(), now_secs)?;
+
+        let url = format!(
+            "{}/app/installations/{}/access_tokens",
+            self.api_base_url, app_cfg.installation_id
+        );
+        let body = AccessTokenRequestBody {
+            repositories: &scope.repositories,
+            permissions: &scope.permissions,
+        };
+
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&body)
+            .send()
+            .await?;
+
+        let resp = check_github_response(resp, now_secs).await?;
+        let parsed: AccessTokenResponse = resp.json().await?;
+        let expires_at_secs = parse_rfc3339_utc_secs(&parsed.expires_at)?;
+        let token = Zeroizing::new(parsed.token);
+
+        {
+            let mut guard = self.token_cache.write().await;
+            guard.insert(
+                cache_key,
+                CachedInstallationToken {
+                    token: token.clone(),
+                    expires_at_secs,
+                },
+            );
+        }
+
+        Ok((token, expires_at_secs))
+    }
+
+    /// Verify JWT authentication (`GET /app`), installation lookup
+    /// (`GET /app/installations/{id}`), and installation token minting for `owner`.
+    pub async fn verify_app_health(
+        &self,
+        owner: &str,
+        now_secs: u64,
+    ) -> Result<AppHealthInfo, GitHubError> {
+        let owner_key = owner.to_ascii_lowercase();
+        let app_cfg = self
+            .apps
+            .get(&owner_key)
+            .ok_or_else(|| GitHubError::UnknownOwner(owner.to_string()))?;
+
+        let pem = self
+            .secret_store
+            .read_secret(&app_cfg.private_key_keychain_account)?;
+        let jwt = mint_app_jwt(app_cfg.app_id, pem.as_slice(), now_secs)?;
+
+        let app_resp = self
+            .http
+            .get(format!("{}/app", self.api_base_url))
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let app_resp = check_github_response(app_resp, now_secs).await?;
+        let app_info: AppResponse = app_resp.json().await?;
+
+        let inst_resp = self
+            .http
+            .get(format!(
+                "{}/app/installations/{}",
+                self.api_base_url, app_cfg.installation_id
+            ))
+            .bearer_auth(&jwt)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let inst_resp = check_github_response(inst_resp, now_secs).await?;
+        let inst_info: InstallationResponse = inst_resp.json().await?;
+
+        let (_tok, expires_at_secs) = self
+            .installation_token_with_expiry(owner, &TokenScope::installation_wide(), now_secs)
+            .await?;
+
+        Ok(AppHealthInfo {
+            owner: owner.to_string(),
+            app_id: app_info.id,
+            app_slug: if app_info.slug.is_empty() {
+                app_cfg.app_slug.clone()
+            } else {
+                app_info.slug
+            },
+            installation_id: inst_info.id,
+            token_expires_at_secs: expires_at_secs,
+        })
+    }
+}
+
+/// Mint a GitHub App RS256 JWT (`iat = now - 60`, `exp = now + 540`, `iss = app_id`) via `aws_lc_rs`.
+pub fn mint_app_jwt(
+    app_id: u64,
+    private_key_pem: &[u8],
+    now_secs: u64,
+) -> Result<String, GitHubError> {
+    let claims = GitHubAppJwtClaims {
+        iat: now_secs.saturating_sub(60),
+        exp: now_secs.saturating_add(540),
+        iss: app_id.to_string(),
+    };
+    let key = EncodingKey::from_rsa_pem(private_key_pem)?;
+    let header = Header::new(Algorithm::RS256);
+    Ok(encode(&header, &claims, &key)?)
+}
+
+/// Map GitHub HTTP `403`/`429` `Retry-After` and `x-ratelimit-reset` headers into a deterministic
+/// retry delay suitable for Temporal `ApplicationFailure::next_retry_delay`.
+pub fn compute_retry_delay(status: u16, headers: &HeaderMap, now_secs: u64) -> Option<Duration> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+
+    if let Some(retry_after_raw) = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if let Ok(secs) = retry_after_raw.parse::<u64>() {
+            return Some(Duration::from_secs(secs.max(1)));
+        }
+        if let Ok(target_time) = httpdate::parse_http_date(retry_after_raw) {
+            let target_secs = target_time
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(now_secs);
+            return Some(Duration::from_secs(
+                target_secs.saturating_sub(now_secs).max(1),
+            ));
+        }
+    }
+
+    let remaining_zero = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        == Some("0");
+
+    if remaining_zero || status == 429 {
+        if let Some(reset_secs) = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            return Some(Duration::from_secs(
+                reset_secs.saturating_sub(now_secs).max(1),
+            ));
+        }
+        if status == 429 {
+            return Some(Duration::from_secs(DEFAULT_RATE_LIMIT_FALLBACK_SECS));
+        }
+    }
+
+    None
+}
+
+/// Parse an ISO-8601 / RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into Unix epoch seconds
+/// without depending on `chrono`.
+pub fn parse_rfc3339_utc_secs(input: &str) -> Result<u64, GitHubError> {
+    let trimmed = input.trim();
+    let without_z = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+
+    let (date_part, time_part_full) = without_z
+        .split_once('T')
+        .or_else(|| without_z.split_once('t'))
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+
+    let time_part = time_part_full.split('.').next().unwrap_or(time_part_full);
+
+    let mut d = date_part.split('-');
+    let year: i64 = d
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+    let month: u32 = d
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+    let day: u32 = d
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(GitHubError::InvalidTimestamp(input.to_string()));
+    }
+
+    let mut t = time_part.split(':');
+    let hour: u64 = t
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+    let minute: u64 = t
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+    let second: u64 = t
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| GitHubError::InvalidTimestamp(input.to_string()))?;
+    if t.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return Err(GitHubError::InvalidTimestamp(input.to_string()));
+    }
+
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return Err(GitHubError::InvalidTimestamp(input.to_string()));
+    }
+    Ok((days as u64) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Global operational fault classes routed to deduplicated `tsf:ops` issues (spec §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OpsFaultClass {
+    AuthFailed,
+    DiskFloorRefused,
+    DrainStalled,
+    DoctorContractFailed,
+    IngressReplayFailed,
+    BackupFailed,
+    ContractParseFailed,
+    AutonomyDemoted,
+}
+
+impl OpsFaultClass {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::AuthFailed => "AuthFailed",
+            Self::DiskFloorRefused => "DiskFloorRefused",
+            Self::DrainStalled => "DrainStalled",
+            Self::DoctorContractFailed => "DoctorContractFailed",
+            Self::IngressReplayFailed => "IngressReplayFailed",
+            Self::BackupFailed => "BackupFailed",
+            Self::ContractParseFailed => "ContractParseFailed",
+            Self::AutonomyDemoted => "AutonomyDemoted",
+        }
+    }
+
+    /// Whether this operational fault class triggers a `terminal-notifier` desktop alert per spec §2.4.
+    pub fn requires_desktop_alert(self) -> bool {
+        matches!(
+            self,
+            Self::AuthFailed
+                | Self::DiskFloorRefused
+                | Self::DrainStalled
+                | Self::DoctorContractFailed
+                | Self::ContractParseFailed
+                | Self::AutonomyDemoted
+        )
+    }
+
+    /// Hidden HTML marker stamped in `tsf:ops` issue bodies for deterministic per-class deduplication.
+    pub fn dedupe_marker(self) -> String {
+        format!("<!-- tsf-ops-fault:{} -->", self.code())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsIssueSummary {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpsFaultReport {
+    pub class: OpsFaultClass,
+    pub summary: String,
+    pub detail: String,
+    pub occurred_at_utc: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpsFaultOutcome {
+    Created {
+        issue_number: u64,
+        desktop_notified: bool,
+    },
+    UpdatedExisting {
+        issue_number: u64,
+        desktop_notified: bool,
+    },
+}
+
+/// Thin Ticket tracker / human surface seam (ADR-0004).
+pub trait HumanSurface: Send + Sync {
+    fn list_open_ops_issues<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        label: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<OpsIssueSummary>, GitHubError>> + Send + 'a>>;
+
+    fn create_issue<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>>;
+
+    fn create_issue_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
+}
+
+impl HumanSurface for GitHubAppClient {
+    fn list_open_ops_issues<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        label: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<OpsIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+
+            let resp = self
+                .http
+                .get(format!("{}/repos/{owner}/{repo}/issues", self.api_base_url))
+                .query(&[("state", "open"), ("labels", label), ("per_page", "100")])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let items: Vec<IssueListItem> = resp.json().await?;
+            Ok(items
+                .into_iter()
+                .map(|i| OpsIssueSummary {
+                    number: i.number,
+                    title: i.title,
+                    body: i.body.unwrap_or_default(),
+                })
+                .collect())
+        })
+    }
+
+    fn create_issue<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+
+            let payload = serde_json::json!({
+                "title": title,
+                "body": body,
+                "labels": labels,
+            });
+            let resp = self
+                .http
+                .post(format!("{}/repos/{owner}/{repo}/issues", self.api_base_url))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .json(&payload)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let created: CreatedIssueResponse = resp.json().await?;
+            Ok(created.number)
+        })
+    }
+
+    fn create_issue_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+
+            let payload = serde_json::json!({ "body": body });
+            let resp = self
+                .http
+                .post(format!(
+                    "{}/repos/{owner}/{repo}/issues/{issue_number}/comments",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .json(&payload)
+                .send()
+                .await?;
+            let _ = check_github_response(resp, now_secs).await?;
+            Ok(())
+        })
+    }
+}
+
+/// Thin desktop notification seam (`terminal-notifier` on macOS).
+pub trait Notifier: Send + Sync {
+    fn notify(&self, title: &str, subtitle: &str, message: &str) -> Result<(), NotifyError>;
+}
+
+/// macOS `terminal-notifier` adapter.
+#[derive(Debug, Clone)]
+pub struct TerminalNotifier {
+    binary_path: PathBuf,
+}
+
+impl Default for TerminalNotifier {
+    fn default() -> Self {
+        Self {
+            binary_path: PathBuf::from(DEFAULT_TERMINAL_NOTIFIER_BIN),
+        }
+    }
+}
+
+impl TerminalNotifier {
+    pub fn with_binary(path: impl AsRef<Path>) -> Self {
+        Self {
+            binary_path: path.as_ref().to_path_buf(),
+        }
+    }
+}
+
+impl Notifier for TerminalNotifier {
+    fn notify(&self, title: &str, subtitle: &str, message: &str) -> Result<(), NotifyError> {
+        let output = Command::new(&self.binary_path)
+            .args([
+                "-title",
+                title,
+                "-subtitle",
+                subtitle,
+                "-message",
+                message,
+                "-group",
+                "com.mikeacjones.tsf.ops",
+            ])
+            .output()
+            .map_err(|source| NotifyError::Io {
+                path: self.binary_path.clone(),
+                source,
+            })?;
+
+        if !output.status.success() {
+            return Err(NotifyError::NonZeroExit {
+                path: self.binary_path.clone(),
+                code: output.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// No-op notifier when desktop notifications are disabled.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopNotifier;
+
+impl Notifier for NoopNotifier {
+    fn notify(&self, _title: &str, _subtitle: &str, _message: &str) -> Result<(), NotifyError> {
+        Ok(())
+    }
+}
+
+/// Deduplicated global operational fault reporter (`tsf:ops` + optional `terminal-notifier`).
+pub struct OpsFaultReporter<H, N> {
+    ops_repo: String,
+    desktop_notifications: bool,
+    surface: H,
+    notifier: N,
+}
+
+impl<H: HumanSurface, N: Notifier> OpsFaultReporter<H, N> {
+    pub fn new(ops_repo: String, desktop_notifications: bool, surface: H, notifier: N) -> Self {
+        Self {
+            ops_repo,
+            desktop_notifications,
+            surface,
+            notifier,
+        }
+    }
+
+    pub async fn report_fault(&self, report: &OpsFaultReport) -> Result<OpsFaultOutcome, GitHubError> {
+        let (owner, repo) = split_repo_slug(&self.ops_repo)?;
+        let marker = report.class.dedupe_marker();
+        let open_issues = self
+            .surface
+            .list_open_ops_issues(owner, repo, OPS_ISSUE_LABEL)
+            .await?;
+
+        let existing = open_issues
+            .iter()
+            .find(|issue| issue.body.contains(&marker));
+
+        let desktop_notified =
+            if self.desktop_notifications && report.class.requires_desktop_alert() {
+                match self
+                    .notifier
+                    .notify("Temporal Software Factory", report.class.code(), &report.summary)
+                {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!("desktop notification failed for {}: {err}", report.class.code());
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+
+        if let Some(issue) = existing {
+            let comment = format!(
+                "### Operational Fault Recurrence (`{}`)\n\n- **Occurred at**: `{}`\n- **Summary**: {}\n\n```\n{}\n```\n",
+                report.class.code(),
+                report.occurred_at_utc,
+                report.summary,
+                report.detail
+            );
+            self.surface
+                .create_issue_comment(owner, repo, issue.number, &comment)
+                .await?;
+            Ok(OpsFaultOutcome::UpdatedExisting {
+                issue_number: issue.number,
+                desktop_notified,
+            })
+        } else {
+            let title = format!("[tsf:ops] {}: {}", report.class.code(), report.summary);
+            let body = format!(
+                "{marker}\n\n## Operational Fault: `{}`\n\n- **Occurred at**: `{}`\n- **Summary**: {}\n\n### Details\n\n```\n{}\n```\n",
+                report.class.code(),
+                report.occurred_at_utc,
+                report.summary,
+                report.detail
+            );
+            let labels = vec![OPS_ISSUE_LABEL.to_string()];
+            let issue_number = self
+                .surface
+                .create_issue(owner, repo, &title, &body, &labels)
+                .await?;
+            Ok(OpsFaultOutcome::Created {
+                issue_number,
+                desktop_notified,
+            })
+        }
+    }
+}
+
+fn split_repo_slug(slug: &str) -> Result<(&str, &str), GitHubError> {
+    let mut parts = slug.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(owner), Some(repo), None) if !owner.trim().is_empty() && !repo.trim().is_empty() => {
+            Ok((owner, repo))
+        }
+        _ => Err(GitHubError::InvalidRepoSlug(slug.to_string())),
+    }
+}
+
+async fn check_github_response(
+    resp: reqwest::Response,
+    now_secs: u64,
+) -> Result<reqwest::Response, GitHubError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let status_u16 = status.as_u16();
+    let headers = resp.headers().clone();
+    let body_text = resp.text().await.unwrap_or_default();
+
+    if let Some(retry_after) = compute_retry_delay(status_u16, &headers, now_secs) {
+        return Err(GitHubError::RateLimited {
+            status: status_u16,
+            retry_after,
+            message: body_text,
+        });
+    }
+
+    Err(GitHubError::Api {
+        status: status_u16,
+        message: body_text,
+    })
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

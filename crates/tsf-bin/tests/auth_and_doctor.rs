@@ -1,0 +1,235 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+use serde_json::Value;
+use tempfile::TempDir;
+use tsf_policy::config::HostConfig;
+
+fn tsf_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_tsf")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_credentials() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+
+    // 1. --init-keychain --skip-codesign creates 0600 keychain, 0400 pass, codesign cert,
+    //    Ed25519 SSH signing key, and valid host.toml
+    let out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--init-keychain",
+            "--skip-codesign",
+            "--json",
+        ])
+        .output()
+        .expect("tsf auth bootstrap failed to spawn");
+    assert!(
+        out.status.success(),
+        "auth bootstrap --init-keychain failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
+    let cert_sha1 = report["codesign_cert_sha1"].as_str().unwrap();
+    assert_eq!(cert_sha1.len(), 40);
+    let ssh_pub = report["ssh_signing_public_key"].as_str().unwrap();
+    assert!(ssh_pub.starts_with("ssh-ed25519 "));
+
+    let host_toml_raw = fs::read_to_string(state_dir.join("host.toml")).unwrap();
+    let host_cfg = HostConfig::from_toml_str(&host_toml_raw).expect("host.toml must be valid");
+    assert_eq!(host_cfg.signing.codesign_cert_sha1, cert_sha1);
+
+    // 2. --import-github-app imports PEM + webhook secret and deletes the PEM file when --delete-pem is set
+    let pem_path = dir.path().join("tsf-factory.private-key.pem");
+    let status = Command::new("/usr/bin/openssl")
+        .args(["genrsa", "-out", pem_path.to_str().unwrap(), "2048"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(pem_path.exists());
+
+    let out_gh = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--import-github-app",
+            "--owner",
+            "mikeacjones",
+            "--app-slug",
+            "tsf-factory",
+            "--app-id",
+            "424242",
+            "--installation-id",
+            "989898",
+            "--pem-file",
+            pem_path.to_str().unwrap(),
+            "--delete-pem",
+            "--skip-codesign",
+        ])
+        .env("TSF_WEBHOOK_SECRET", "super-secret-webhook-hex-123456")
+        .output()
+        .unwrap();
+    assert!(
+        out_gh.status.success(),
+        "import-github-app failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_gh.stdout),
+        String::from_utf8_lossy(&out_gh.stderr)
+    );
+    assert!(
+        !pem_path.exists(),
+        ".pem file MUST be shredded/removed after Keychain import"
+    );
+
+    let host_cfg2 =
+        HostConfig::from_toml_str(&fs::read_to_string(state_dir.join("host.toml")).unwrap())
+            .unwrap();
+    let app = host_cfg2.github.apps.get("mikeacjones").unwrap();
+    assert_eq!(app.app_id, 424_242);
+    assert_eq!(app.installation_id, 989_898);
+    assert_eq!(app.app_slug, "tsf-factory");
+
+    // 3. --import-claude-token & --capture-agy & --write-temporal-profile
+    let agy_src = dir.path().join("agy-src");
+    fs::create_dir_all(&agy_src).unwrap();
+    let tok_src = agy_src.join("antigravity-oauth-token");
+    let scope_src = agy_src.join("credential-user-scope");
+    fs::write(&tok_src, b"fake-agy-oauth-json").unwrap();
+    fs::write(&scope_src, b"fake-agy-scope").unwrap();
+    let temporal_toml = dir.path().join("temporal.toml");
+
+    let out_creds = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--import-claude-token",
+            "--capture-agy",
+            "--agy-token-src",
+            tok_src.to_str().unwrap(),
+            "--agy-scope-src",
+            scope_src.to_str().unwrap(),
+            "--skip-agy-probe",
+            "--write-temporal-profile",
+            "--temporal-config-path",
+            temporal_toml.to_str().unwrap(),
+            "--skip-codesign",
+        ])
+        .env("TSF_CLAUDE_TOKEN", "sk-ant-oat01-test-token")
+        .output()
+        .unwrap();
+    assert!(
+        out_creds.status.success(),
+        "import-claude-token/capture-agy failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_creds.stdout),
+        String::from_utf8_lossy(&out_creds.stderr)
+    );
+
+    let staged_tok = state_dir.join("auth/agy-runner/antigravity-oauth-token");
+    assert_eq!(
+        fs::metadata(&staged_tok).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let temporal_raw = fs::read_to_string(&temporal_toml).unwrap();
+    assert!(temporal_raw.contains("[profile.factory]"));
+    assert!(temporal_raw.contains("127.0.0.1:7333"));
+
+    // 4. `tsf doctor` runs against the isolated state_dir and produces JSON report
+    let fake_gh = dir.path().join("gh-ok");
+    fs::write(&fake_gh, "#!/bin/sh\necho 'Logged in to github.com as mikeacjones'\nexit 0\n")
+        .unwrap();
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_softnet = dir.path().join("softnet-nonroot");
+    fs::write(&fake_softnet, b"fake").unwrap();
+    fs::set_permissions(&fake_softnet, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let doctor_out = Command::new(tsf_bin())
+        .args([
+            "doctor",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--softnet-path",
+            fake_softnet.to_str().unwrap(),
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--ssd-floor-gib",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    // softnet is non-root in tempdir so doctor exits non-zero, while keychain/ssd/gh/agy pass!
+    assert!(!doctor_out.status.success());
+    let checks: Vec<Value> =
+        serde_json::from_slice(&doctor_out.stdout).expect("doctor --json must output JSON array");
+    let status_of = |name: &str| {
+        checks
+            .iter()
+            .find(|c| c["name"] == name)
+            .and_then(|c| c["status"].as_str())
+            .unwrap_or("missing")
+    };
+    assert_eq!(status_of("keychain_read"), "pass");
+    assert_eq!(status_of("free_ssd_floor"), "pass");
+    assert_eq!(status_of("agy_credentials"), "pass");
+    assert_eq!(status_of("gh_auth_status"), "pass");
+    assert_eq!(status_of("softnet_suid"), "fail");
+
+    // 5. Verify `agy usage --json` probe unsets DBUS_SESSION_BUS_ADDRESS
+    let fake_agy = dir.path().join("fake-agy");
+    fs::write(
+        &fake_agy,
+        r#"#!/bin/sh
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  echo "DBUS_SESSION_BUS_ADDRESS must be unset!" >&2
+  exit 1
+fi
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'
+  exit 0
+fi
+exit 2
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_agy_probe = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--capture-agy",
+            "--agy-token-src",
+            tok_src.to_str().unwrap(),
+            "--agy-scope-src",
+            scope_src.to_str().unwrap(),
+            "--skip-codesign",
+            "--json",
+        ])
+        .env("TSF_AGY_BIN", fake_agy.to_str().unwrap())
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/should-be-unset")
+        .output()
+        .unwrap();
+    assert!(
+        out_agy_probe.status.success(),
+        "agy probe with DBUS_SESSION_BUS_ADDRESS unset failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_agy_probe.stdout),
+        String::from_utf8_lossy(&out_agy_probe.stderr)
+    );
+    let agy_report: Value = serde_json::from_slice(&out_agy_probe.stdout).unwrap();
+    assert_eq!(agy_report["agy_probe_ok"], Value::Bool(true));
+}
