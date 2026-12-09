@@ -23,6 +23,7 @@ tsf-policy.workspace = true
 tsf-workflows.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 temporalio-sdk = { version = "1.4.0", features = ["testing"] }

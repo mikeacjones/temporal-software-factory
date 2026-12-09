@@ -1,0 +1,1172 @@
+//! Live `FetchWorkItemContext` and retryable `PublishImplementEffects` activity executors
+//! on the `orchestrator` Task Queue (Spec §1.5, §2.1 #1, §2.4, ADR-0004, ADR-0006, ADR-0007).
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use temporalio_sdk::activities::ActivityError;
+use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
+use tsf_adapters::git_publish::{
+    ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
+    publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
+};
+use tsf_adapters::github::{
+    CreatePullRequestRequest, ImplementGitHubSurface, OpsFaultReport,
+};
+use tsf_adapters::keychain::SecretStore;
+use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
+use tsf_adapters::runner::RunArchiveManifest;
+use tsf_adapters::signing::SshCommitSigner;
+use tsf_adapters::time::current_utc_rfc3339;
+use tsf_policy::fault::FaultCode;
+use tsf_policy::implement::{
+    MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, PromptPacketInput,
+    build_delivery_branch_name, build_implement_prompt_packet, render_clarification_comment,
+    render_draft_pr_body,
+};
+use tsf_policy::mcp::{NeedsClarificationProposal, RunProposal};
+use tsf_workflows::activities::{
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput,
+};
+
+use crate::{OpsAlertSink, github_error_to_activity_error};
+
+/// Injectable execution seam for `OrchestratorActivities::fetch_workitem_context`.
+pub trait WorkItemContextFetcher: Send + Sync {
+    fn fetch_workitem_context<'a>(
+        &'a self,
+        input: FetchWorkItemContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>;
+}
+
+/// Injectable execution seam for `OrchestratorActivities::publish_implement_effects`.
+pub trait ImplementEffectsPublisher: Send + Sync {
+    fn publish_implement_effects<'a>(
+        &'a self,
+        input: PublishImplementEffectsInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
+    >;
+}
+
+/// Production `FetchWorkItemContext` executor assembling `<= 32 KiB` prompt packets
+/// (ticket spec + human clarifications with bot status stripped + `<= 8 KiB` active
+/// `<project>/discoveries`) and checking native open `blocked_by` dependencies.
+pub struct LiveWorkItemContextFetcher {
+    state_dir: PathBuf,
+    ledger: Arc<Mutex<RunsLedger>>,
+    github: Arc<dyn ImplementGitHubSurface>,
+}
+
+impl LiveWorkItemContextFetcher {
+    pub fn new(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Arc<dyn ImplementGitHubSurface>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
+            github,
+        }
+    }
+}
+
+impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
+    fn fetch_workitem_context<'a>(
+        &'a self,
+        input: FetchWorkItemContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchWorkItemContextOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            // 1. Fetch issue details, comments, and native open `blocked_by` count from GitHub.
+            let issue = self
+                .github
+                .get_issue(&input.owner, &input.repo, input.issue_number)
+                .await
+                .map_err(|err| github_error_to_activity_error("get_issue", err))?;
+
+            let open_blockers = self
+                .github
+                .count_open_blockers(&input.owner, &input.repo, input.issue_number)
+                .await
+                .map_err(|err| github_error_to_activity_error("count_open_blockers", err))?;
+
+            let gh_comments = self
+                .github
+                .list_issue_comments(&input.owner, &input.repo, input.issue_number)
+                .await
+                .map_err(|err| github_error_to_activity_error("list_issue_comments", err))?;
+
+            // 2. Fetch active `<project>/discoveries` from `RunsLedger`.
+            let now_ms = now_unix_ms();
+            let discoveries: Vec<PromptDiscoveryInput> = {
+                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                let rows = guard
+                    .list_active_discoveries(&input.project_id, now_ms, MAX_DISCOVERIES_COUNT)
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("list_active_discoveries failed: {e}"),
+                        )))
+                    })?;
+                rows.into_iter()
+                    .map(|r| {
+                        let paths: Vec<String> =
+                            serde_json::from_str(&r.paths_json).unwrap_or_default();
+                        PromptDiscoveryInput {
+                            kind: r.kind,
+                            repo: r.repo,
+                            paths,
+                            symbol: r.symbol,
+                            summary: r.summary,
+                        }
+                    })
+                    .collect()
+            };
+
+            // 3. Build deterministic `<= 32 KiB` prompt packet (bot status stripped, `<= 8 KiB` discoveries).
+            let packet = build_implement_prompt_packet(&PromptPacketInput {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                issue_number: input.issue_number,
+                title: issue.title.clone(),
+                body: issue.body.clone(),
+                comments: gh_comments
+                    .into_iter()
+                    .map(|c| PromptCommentInput {
+                        id: c.id,
+                        author: c.author,
+                        is_bot: c.is_bot,
+                        body: c.body,
+                    })
+                    .collect(),
+                discoveries,
+            });
+
+            // 4. Resolve base branch tip SHA (GitHub API first, local bare mirror fallback).
+            let base_sha = match self
+                .github
+                .get_branch_sha(&input.owner, &input.repo, &input.base_branch)
+                .await
+                .map_err(|err| github_error_to_activity_error("get_branch_sha", err))?
+            {
+                Some(sha) => sha,
+                None => {
+                    let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+                    mirrors
+                        .resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
+                        .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
+                        .map_err(|e| {
+                            ActivityError::Application(Box::new(ApplicationFailure::builder(
+                                format!(
+                                    "unable to resolve base branch '{}' for {}/{}: {e}",
+                                    input.base_branch, input.owner, input.repo
+                                ),
+                            )
+                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                            .build()))
+                        })?
+                }
+            };
+
+            // 5. Compute deterministic delivery branch name and check for any existing open PR.
+            let branch_name = build_delivery_branch_name(
+                input.issue_number,
+                &issue.title,
+                &input.branch_prefix,
+            );
+            let existing_pr = self
+                .github
+                .find_open_pr_for_branch(&input.owner, &input.repo, &branch_name)
+                .await
+                .map_err(|err| github_error_to_activity_error("find_open_pr_for_branch", err))?;
+            let existing_head_sha = match &existing_pr {
+                Some(pr) if !pr.head_sha.is_empty() => Some(pr.head_sha.clone()),
+                _ => self
+                    .github
+                    .get_branch_sha(&input.owner, &input.repo, &branch_name)
+                    .await
+                    .map_err(|err| github_error_to_activity_error("get_branch_sha(delivery)", err))?,
+            };
+
+            Ok(FetchWorkItemContextOutput {
+                issue_number: input.issue_number,
+                issue_title: issue.title,
+                issue_body_sha256: packet.issue_body_sha256,
+                open_blockers,
+                base_branch: input.base_branch,
+                base_sha,
+                branch_name,
+                existing_pr_number: existing_pr.map(|p| p.number),
+                existing_head_sha,
+                prompt_packet_md: packet.markdown,
+                included_discoveries: packet.included_discoveries,
+                stripped_bot_comments: packet.stripped_bot_comments,
+            })
+        })
+    }
+}
+
+/// Configuration for [`LiveImplementEffectsPublisher`].
+#[derive(Clone)]
+pub struct ImplementPublisherConfig {
+    pub state_dir: PathBuf,
+    pub ledger: Arc<Mutex<RunsLedger>>,
+    pub github: Arc<dyn ImplementGitHubSurface>,
+    pub secret_store: Arc<dyn SecretStore>,
+    /// Keychain account holding the OpenSSH Ed25519 signing private key (default `github-ssh-signing-ed25519`).
+    pub signing_key_account: String,
+    pub committer_name: String,
+    pub committer_email: String,
+    /// Optional local/test git remote base directory or URL (defaults to `https://github.com`).
+    pub git_remote_base_url: Option<String>,
+    /// Optional raw artifact URL base override (defaults to `https://raw.githubusercontent.com`).
+    pub raw_artifact_url_base: Option<String>,
+    pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
+}
+
+/// Production retryable `PublishImplementEffects` executor on `orchestrator` (Spec §2.1 #1, ADR-0004).
+pub struct LiveImplementEffectsPublisher {
+    cfg: ImplementPublisherConfig,
+}
+
+impl LiveImplementEffectsPublisher {
+    pub fn new(cfg: ImplementPublisherConfig) -> Self {
+        Self { cfg }
+    }
+
+    fn resolve_remote_url(&self, owner: &str, repo: &str) -> (String, bool) {
+        match &self.cfg.git_remote_base_url {
+            Some(base) => {
+                let url = format!("{}/{owner}/{repo}.git", base.trim_end_matches('/'));
+                let is_local = url.starts_with('/')
+                    || url.starts_with("./")
+                    || url.starts_with("../")
+                    || url.starts_with("file://");
+                (url, is_local)
+            }
+            None => (format!("https://github.com/{owner}/{repo}.git"), false),
+        }
+    }
+
+    fn load_signer(&self) -> Result<SshCommitSigner, ActivityError> {
+        let pem_bytes = self
+            .cfg
+            .secret_store
+            .read_secret(&self.cfg.signing_key_account)
+            .map_err(|e| {
+                ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!(
+                        "failed to read SSH signing key '{}' from keychain: {e}",
+                        self.cfg.signing_key_account
+                    ))
+                    .type_name(FaultCode::AuthFailed.as_str().to_string())
+                    .non_retryable(true)
+                    .build(),
+                ))
+            })?;
+        let pem_str = std::str::from_utf8(pem_bytes.as_slice()).map_err(|e| {
+            ActivityError::Application(Box::new(
+                ApplicationFailure::builder(format!("SSH signing key is not valid UTF-8: {e}"))
+                    .type_name(FaultCode::AuthFailed.as_str().to_string())
+                    .non_retryable(true)
+                    .build(),
+            ))
+        })?;
+        SshCommitSigner::from_openssh_pem(pem_str).map_err(|e| {
+            ActivityError::Application(Box::new(
+                ApplicationFailure::builder(format!("invalid Ed25519 SSH signing key: {e}"))
+                    .type_name(FaultCode::AuthFailed.as_str().to_string())
+                    .non_retryable(true)
+                    .build(),
+            ))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_ledger_run(
+        &self,
+        input: &PublishImplementEffectsInput,
+        base_sha: Option<String>,
+        head_sha: Option<String>,
+        fault_code: Option<FaultCode>,
+        summary: &str,
+        block_schema: &str,
+        actionable: bool,
+        prompt_rev: Option<i64>,
+        issue_body_sha256: Option<String>,
+        event_payload: serde_json::Value,
+    ) -> Result<(), ActivityError> {
+        let now_ms = if input.finished_at_ms > 0 {
+            input.finished_at_ms
+        } else {
+            now_unix_ms()
+        };
+        let started_at_ms = if input.started_at_ms > 0 {
+            input.started_at_ms
+        } else {
+            now_ms
+        };
+        let repo_slug = format!("{}/{}", input.owner, input.repo);
+        let landed_at_ms = head_sha.as_ref().map(|_| now_ms);
+        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+        let record = RunRecord {
+            run_ulid: input.run_id.to_string(),
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            repo: repo_slug,
+            task: "implement".into(),
+            tier: "standard".into(),
+            runner_pool: "linux-standard".into(),
+            harness: input.harness.map(|h| h.as_str().to_string()),
+            model: input.model.clone(),
+            effort: Some("high".into()),
+            epoch_id: i64::from(input.epoch_id),
+            base_sha,
+            head_sha,
+            failure_bucket: fault_code.map(|f| f.bucket().as_str().to_string()),
+            fault_code: fault_code.map(|f| f.as_str().to_string()),
+            failure_sig_hash: None,
+            duration_ms: Some(input.duration_ms as i64),
+            turns: None,
+            input_tokens: Some(input.usage.input_tokens as i64),
+            output_tokens: Some(input.usage.output_tokens as i64),
+            cache_read_tokens: Some(input.usage.cache_read_tokens as i64),
+            thinking_tokens: Some(input.usage.thinking_tokens as i64),
+            landed_at_ms,
+            archive_pruned_stage: 0,
+            started_at_ms,
+            finished_at_ms: Some(now_ms),
+        };
+        let fts = RunFtsEntry {
+            summary_text: summary.to_string(),
+            findings_text: fault_code.map(|f| f.as_str().to_string()).unwrap_or_default(),
+            check_excerpt: String::new(),
+            tool_signatures: String::new(),
+        };
+        guard.upsert_run(&record, Some(&fts)).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "RunsLedger::upsert_run failed: {e}"
+            ))))
+        })?;
+
+        let _ = guard.append_event(&EventInsert {
+            project_id: input.project_id.clone(),
+            channel_path: format!("{}/issues", input.project_id),
+            thread_id: input.workitem_id.clone(),
+            workitem_id: Some(input.workitem_id.clone()),
+            run_ulid: Some(input.run_id.to_string()),
+            block_schema: block_schema.into(),
+            actionable,
+            prompt_rev,
+            issue_body_sha256,
+            payload_json: event_payload.to_string(),
+            created_at_ms: now_ms,
+        });
+        Ok(())
+    }
+}
+
+impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
+    fn publish_implement_effects<'a>(
+        &'a self,
+        input: PublishImplementEffectsInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            match &input.effect {
+                ImplementEffectKind::BlockedOnDependencies { open_blockers } => {
+                    let msg = format!(
+                        "`Implement` parked quietly: waiting on **{open_blockers}** open `blocked_by` dependency issue(s)."
+                    );
+                    let cid = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &msg,
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(cid),
+                        fault_code: None,
+                        fault_detail: None,
+                    })
+                }
+
+                ImplementEffectKind::CodeChange {
+                    proposal,
+                    base_branch,
+                    base_sha,
+                    branch_name,
+                    expected_remote_tip,
+                    bundle_path,
+                    proposal_path,
+                    staged_artifact_ids,
+                    immutable_globs,
+                } => {
+                    // 1. Load host-persisted artifacts from `runs/<ulid>/` so retries NEVER re-spend LLM tokens.
+                    let run_dir = self
+                        .cfg
+                        .state_dir
+                        .join("runs")
+                        .join(input.run_id.to_string());
+                    let resolved_bundle = bundle_path
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| run_dir.join(format!("workspace-{}.bundle", input.repo)));
+                    let resolved_proposal_path = proposal_path
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| run_dir.join("proposal.json"));
+
+                    let effective_proposal = if resolved_proposal_path.exists() {
+                        std::fs::read(&resolved_proposal_path)
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<RunProposal>(&bytes).ok())
+                            .and_then(|p| match p {
+                                RunProposal::CodeChange(cc) => Some(cc),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| (**proposal).clone())
+                    } else {
+                        (**proposal).clone()
+                    };
+
+                    let manifest_ts_secs = std::fs::read(run_dir.join("manifest.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<RunArchiveManifest>(&b).ok())
+                        .map(|m| m.finished_at_ms / 1_000)
+                        .filter(|ts| *ts > 0)
+                        .unwrap_or_else(|| {
+                            if input.finished_at_ms > 0 {
+                                input.finished_at_ms / 1_000
+                            } else {
+                                now_unix_ms() / 1_000
+                            }
+                        });
+
+                    // 2. Load Ed25519 SSH signing key strictly in memory & mint contents:write token for push.
+                    let signer = self.load_signer()?;
+                    let (remote_url, is_local_remote) =
+                        self.resolve_remote_url(&input.owner, &input.repo);
+                    let git_auth = if is_local_remote {
+                        GitAuth::None
+                    } else {
+                        let tok = self
+                            .cfg
+                            .github
+                            .mint_contents_write_token(&input.owner, &input.repo)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("mint_contents_write_token", err)
+                            })?;
+                        GitAuth::HttpsBearerToken(tok)
+                    };
+
+                    let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+                    let mirror_path = mirrors
+                        .repo_mirror_path(&input.owner, &input.repo)
+                        .map_err(|e| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("invalid repo mirror path: {e}"),
+                            )))
+                        })?;
+
+                    // 3. Defense-in-depth validation + in-memory SSH commit signing + parent-tip-guarded push.
+                    let pub_req = BundlePublishRequest {
+                        mirror_path: mirror_path.clone(),
+                        bundle_path: resolved_bundle,
+                        run_id: input.run_id,
+                        base_sha: base_sha.clone(),
+                        branch_name: branch_name.clone(),
+                        expected_remote_tip: expected_remote_tip.clone(),
+                        remote_url: remote_url.clone(),
+                        auth: git_auth.clone(),
+                        committer_name: self.cfg.committer_name.clone(),
+                        committer_email: self.cfg.committer_email.clone(),
+                        timestamp_secs: manifest_ts_secs,
+                        immutable_globs: immutable_globs.clone(),
+                    };
+
+                    let push_result = match publish_bundle_signed_and_guarded(&pub_req, &signer) {
+                        Ok(res) => res,
+                        Err(
+                            err @ (GitPublishError::ForbiddenPath(_)
+                            | GitPublishError::InvalidTsfToml(_)),
+                        ) => {
+                            let fault_code = match &err {
+                                GitPublishError::ForbiddenPath(_) => FaultCode::ForbiddenPath,
+                                GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
+                                _ => FaultCode::ForbiddenPath,
+                            };
+                            let detail = err.to_string();
+                            let _ = self.cfg.github.add_labels(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &["needs-human".into(), "tsf:fault".into()],
+                            ).await;
+                            let pinned_id = self
+                                .cfg
+                                .github
+                                .upsert_pinned_status_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    input.issue_number,
+                                    &input.workitem_id,
+                                    &format!(
+                                        "`Implement` refused on host validation (`{}`): {detail}\n\nNo branch was pushed and no PR was opened.",
+                                        fault_code.as_str()
+                                    ),
+                                )
+                                .await
+                                .ok();
+                            let _ = self
+                                .cfg
+                                .github
+                                .create_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    input.issue_number,
+                                    &format!(
+                                        "@mikeacjones `Implement` failed closed (`{}`): {detail}",
+                                        fault_code.as_str()
+                                    ),
+                                )
+                                .await;
+                            self.record_ledger_run(
+                                &input,
+                                Some(base_sha.clone()),
+                                None,
+                                Some(fault_code),
+                                &detail,
+                                "implement-refused@1",
+                                true,
+                                None,
+                                None,
+                                serde_json::json!({
+                                    "fault_code": fault_code.as_str(),
+                                    "detail": detail,
+                                }),
+                            )?;
+                            return Ok(PublishImplementEffectsOutput {
+                                run_id: input.run_id,
+                                published_pr: false,
+                                pr_number: None,
+                                pr_url: None,
+                                head_sha: None,
+                                base_sha: Some(base_sha.clone()),
+                                branch_name: Some(branch_name.clone()),
+                                pinned_comment_id: pinned_id,
+                                fault_code: Some(fault_code),
+                                fault_detail: Some(detail),
+                            });
+                        }
+                        Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
+                            let detail = err.to_string();
+                            let pinned_id = self
+                                .cfg
+                                .github
+                                .upsert_pinned_status_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    input.issue_number,
+                                    &input.workitem_id,
+                                    &format!(
+                                        "`Implement` push aborted by parent-tip guard (`NeedsClarification`): {detail}"
+                                    ),
+                                )
+                                .await
+                                .ok();
+                            self.record_ledger_run(
+                                &input,
+                                Some(base_sha.clone()),
+                                None,
+                                Some(FaultCode::NeedsClarification),
+                                &detail,
+                                "implement-push-rejected@1",
+                                true,
+                                None,
+                                None,
+                                serde_json::json!({ "detail": detail }),
+                            )?;
+                            return Ok(PublishImplementEffectsOutput {
+                                run_id: input.run_id,
+                                published_pr: false,
+                                pr_number: None,
+                                pr_url: None,
+                                head_sha: None,
+                                base_sha: Some(base_sha.clone()),
+                                branch_name: Some(branch_name.clone()),
+                                pinned_comment_id: pinned_id,
+                                fault_code: Some(FaultCode::NeedsClarification),
+                                fault_detail: Some(detail),
+                            });
+                        }
+                        Err(err) => {
+                            // Transient git push/network error -> retryable Temporal activity error!
+                            return Err(ActivityError::Application(Box::new(
+                                ApplicationFailure::builder(format!(
+                                    "publish_bundle_signed_and_guarded failed: {err}"
+                                ))
+                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                .build(),
+                            )));
+                        }
+                    };
+
+                    // 4. Open silent Draft PR idempotently (`draft: true`, `requested_reviewers: []`).
+                    let empty_rewrites = BTreeMap::new();
+                    let initial_body = render_draft_pr_body(
+                        input.issue_number,
+                        &effective_proposal,
+                        &empty_rewrites,
+                    );
+
+                    let existing_pr = self
+                        .cfg
+                        .github
+                        .find_open_pr_for_branch(&input.owner, &input.repo, branch_name)
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("find_open_pr_for_branch", err)
+                        })?;
+
+                    let mut pr = match existing_pr {
+                        Some(found) => found,
+                        None => self
+                            .cfg
+                            .github
+                            .create_draft_pull_request(
+                                &input.owner,
+                                &input.repo,
+                                &CreatePullRequestRequest {
+                                    title: effective_proposal.pr_title.clone(),
+                                    head: branch_name.clone(),
+                                    base: base_branch.clone(),
+                                    body: initial_body,
+                                    draft: true,
+                                },
+                            )
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("create_draft_pull_request", err)
+                            })?,
+                    };
+
+                    // 5. If staged screenshot artifacts exist, push orphan `_tsf-artifacts/pr-<m>`
+                    //    and rewrite `tsf-artifact://` links inside the Draft PR description!
+                    if !staged_artifact_ids.is_empty() {
+                        let artifacts_dir = run_dir.join("artifacts");
+                        if artifacts_dir.exists() {
+                            let art_res = publish_staged_artifacts_branch(
+                                &ArtifactBranchPublishRequest {
+                                    mirror_path,
+                                    owner: input.owner.clone(),
+                                    repo: input.repo.clone(),
+                                    pr_number: pr.number,
+                                    artifacts_dir,
+                                    artifact_ids: staged_artifact_ids.clone(),
+                                    remote_url,
+                                    auth: git_auth,
+                                    committer_name: self.cfg.committer_name.clone(),
+                                    committer_email: self.cfg.committer_email.clone(),
+                                    timestamp_secs: manifest_ts_secs,
+                                    raw_url_base: self.cfg.raw_artifact_url_base.clone(),
+                                },
+                                &signer,
+                            )
+                            .map_err(|e| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::builder(format!(
+                                        "publish_staged_artifacts_branch failed: {e}"
+                                    ))
+                                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                    .build(),
+                                ))
+                            })?;
+
+                            let rewritten_body = render_draft_pr_body(
+                                input.issue_number,
+                                &effective_proposal,
+                                &art_res.url_rewrites,
+                            );
+                            pr = self
+                                .cfg
+                                .github
+                                .update_pull_request_body(
+                                    &input.owner,
+                                    &input.repo,
+                                    pr.number,
+                                    None,
+                                    &rewritten_body,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error("update_pull_request_body", err)
+                                })?;
+                        }
+                    }
+
+                    // 6. Update ONE quiet pinned status comment in place (zero @mention spam).
+                    let short = &push_result.head_sha[..push_result.head_sha.len().min(12)];
+                    let pinned_msg = format!(
+                        "Draft PR #{} opened on `{}` (`{short}`, {} signed commit(s)); starting fresh-Runner `tsf/check`.",
+                        pr.number, branch_name, push_result.signed_commit_count
+                    );
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &pinned_msg,
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+
+                    // 7. Record `runs`, `runs_fts`, and `events` in `RunsLedger`.
+                    self.record_ledger_run(
+                        &input,
+                        Some(push_result.base_sha.clone()),
+                        Some(push_result.head_sha.clone()),
+                        None,
+                        &format!(
+                            "Opened silent Draft PR #{} ({}) at {}",
+                            pr.number, branch_name, push_result.head_sha
+                        ),
+                        "implement-landed@1",
+                        false,
+                        None,
+                        None,
+                        serde_json::json!({
+                            "pr_number": pr.number,
+                            "branch": branch_name,
+                            "head_sha": push_result.head_sha,
+                            "base_sha": push_result.base_sha,
+                            "signed_commit_count": push_result.signed_commit_count,
+                        }),
+                    )?;
+
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: true,
+                        pr_number: Some(pr.number),
+                        pr_url: pr.html_url,
+                        head_sha: Some(push_result.head_sha),
+                        base_sha: Some(push_result.base_sha),
+                        branch_name: Some(push_result.branch_name),
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: None,
+                        fault_detail: None,
+                    })
+                }
+
+                ImplementEffectKind::NeedsClarification {
+                    prompt_rev,
+                    issue_body_sha256,
+                    question_md,
+                    options,
+                    operator_login,
+                } => {
+                    self.cfg
+                        .github
+                        .add_labels(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &["needs-human".into()],
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+
+                    let loud_body = render_clarification_comment(
+                        operator_login,
+                        *prompt_rev,
+                        issue_body_sha256,
+                        &NeedsClarificationProposal {
+                            question_md: question_md.clone(),
+                            options: options.clone(),
+                        },
+                    );
+                    self.cfg
+                        .github
+                        .create_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &loud_body,
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &format!(
+                                "Parked on `needs-human` (`NeedsClarification`, `prompt_rev={prompt_rev}`)."
+                            ),
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+
+                    self.record_ledger_run(
+                        &input,
+                        None,
+                        None,
+                        Some(FaultCode::NeedsClarification),
+                        question_md,
+                        "needs-clarification@1",
+                        true,
+                        Some(i64::from(*prompt_rev)),
+                        Some(issue_body_sha256.clone()),
+                        serde_json::json!({
+                            "prompt_rev": prompt_rev,
+                            "issue_body_sha256": issue_body_sha256,
+                        }),
+                    )?;
+
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: Some(FaultCode::NeedsClarification),
+                        fault_detail: Some(question_md.clone()),
+                    })
+                }
+
+                ImplementEffectKind::ClarificationReplyRejected {
+                    expected_prompt_rev,
+                    observed_prompt_rev,
+                    reason,
+                } => {
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &format!(
+                                "Ignored stale clarification reply (expected `prompt_rev={expected_prompt_rev}`, observed `{observed_prompt_rev:?}`): {reason}"
+                            ),
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: None,
+                        fault_detail: None,
+                    })
+                }
+
+                ImplementEffectKind::ClarificationResumed => {
+                    self.cfg
+                        .github
+                        .remove_label(&input.owner, &input.repo, input.issue_number, "needs-human")
+                        .await
+                        .map_err(|err| github_error_to_activity_error("remove_label", err))?;
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            "Clarification received; resuming `Implement`.",
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: None,
+                        fault_detail: None,
+                    })
+                }
+
+                ImplementEffectKind::QuotaPaused {
+                    resets_at_ms,
+                    escalate_needs_human,
+                    operator_login,
+                    reason,
+                } => {
+                    let mut labels = vec!["tsf:paused-quota".to_string()];
+                    if *escalate_needs_human {
+                        labels.push("needs-human".to_string());
+                    }
+                    self.cfg
+                        .github
+                        .add_labels(&input.owner, &input.repo, input.issue_number, &labels)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+
+                    let reset_note = match resets_at_ms {
+                        Some(ms) => format!("reset timestamp `{ms}` (Unix ms)"),
+                        None => "unknown reset timestamp".into(),
+                    };
+                    let pinned_msg = if *escalate_needs_human {
+                        format!(
+                            "Paused on `QuotaExhausted` (`tsf:paused-quota`, `needs-human`, 0 strikes): {reason} ({reset_note})."
+                        )
+                    } else {
+                        format!(
+                            "Paused quietly on `QuotaExhausted` (`tsf:paused-quota`, 0 strikes); sleeping on zero-slot Temporal timer until {reset_note}."
+                        )
+                    };
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &pinned_msg,
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+
+                    if *escalate_needs_human {
+                        self.cfg
+                            .github
+                            .create_comment(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &format!(
+                                    "@{operator_login} `QuotaExhausted` exceeds the 24h auto-pause ceiling ({reset_note}): {reason}"
+                                ),
+                            )
+                            .await
+                            .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                    }
+
+                    self.record_ledger_run(
+                        &input,
+                        None,
+                        None,
+                        Some(FaultCode::QuotaExhausted),
+                        reason,
+                        "quota-paused@1",
+                        *escalate_needs_human,
+                        None,
+                        None,
+                        serde_json::json!({
+                            "resets_at_ms": resets_at_ms,
+                            "escalate_needs_human": escalate_needs_human,
+                        }),
+                    )?;
+
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: Some(FaultCode::QuotaExhausted),
+                        fault_detail: Some(reason.clone()),
+                    })
+                }
+
+                ImplementEffectKind::QuotaResumed => {
+                    self.cfg
+                        .github
+                        .remove_label(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            "tsf:paused-quota",
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("remove_label", err))?;
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            "Quota reset timer fired; resuming `Implement` (0 strikes).",
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: None,
+                        fault_detail: None,
+                    })
+                }
+
+                ImplementEffectKind::Fault {
+                    fault_code,
+                    message,
+                    loud_escalation,
+                    operator_login,
+                    add_labels,
+                    trigger_global_ops,
+                } => {
+                    if !add_labels.is_empty() {
+                        self.cfg
+                            .github
+                            .add_labels(&input.owner, &input.repo, input.issue_number, add_labels)
+                            .await
+                            .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    }
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &format!("`Implement` halted (`{}`): {message}", fault_code.as_str()),
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    if *loud_escalation {
+                        self.cfg
+                            .github
+                            .create_comment(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &format!(
+                                    "@{operator_login} `Implement` halted (`{}`): {message}",
+                                    fault_code.as_str()
+                                ),
+                            )
+                            .await
+                            .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                    }
+                    if *trigger_global_ops
+                        && let Some(sink) = &self.cfg.ops_sink
+                    {
+                        let _ = sink
+                            .report_ops_fault(OpsFaultReport {
+                                fault_code: *fault_code,
+                                summary: format!(
+                                    "Implement halted on {}/{} #{}: {}",
+                                    input.owner,
+                                    input.repo,
+                                    input.issue_number,
+                                    fault_code.as_str()
+                                ),
+                                detail: message.clone(),
+                                occurred_at_utc: current_utc_rfc3339(),
+                            })
+                            .await;
+                    }
+                    self.record_ledger_run(
+                        &input,
+                        None,
+                        None,
+                        Some(*fault_code),
+                        message,
+                        "implement-fault@1",
+                        *loud_escalation,
+                        None,
+                        None,
+                        serde_json::json!({
+                            "fault_code": fault_code.as_str(),
+                            "message": message,
+                        }),
+                    )?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: Some(*fault_code),
+                        fault_detail: Some(message.clone()),
+                    })
+                }
+            }
+        })
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
