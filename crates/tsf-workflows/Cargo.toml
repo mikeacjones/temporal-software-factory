@@ -1,0 +1,20 @@
+[package]
+name = "tsf-workflows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+temporalio-macros.workspace = true
+temporalio-workflow.workspace = true
+temporalio_common = { package = "temporalio-common-wasm", version = "1.4.0" }
+tsf-policy.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+temporalio-client.workspace = true
+temporalio-sdk = { version = "1.4.0", features = ["testing"] }
+tokio.workspace = true
