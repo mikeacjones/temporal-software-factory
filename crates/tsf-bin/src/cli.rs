@@ -25,6 +25,7 @@ use crate::ctl_deploy::{DeployArgs, DeployError, DrainArgs, run_ctl_deploy, run_
 use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::ingress::{IngressArgs, IngressError, run_ingress_daemon};
+use crate::project::{ProjectArgs, ProjectCliError, run_ctl_project};
 use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
 };
@@ -71,6 +72,9 @@ pub enum CliError {
     Deploy(#[from] DeployError),
 
     #[error("{0}")]
+    Project(#[from] ProjectCliError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -89,7 +93,7 @@ pub enum Commands {
     /// Run the always-up dual-listener GitHub webhook (:7335) and operator UI/health (:7334) daemon.
     Ingress(IngressArgs),
 
-    /// Orchestrator operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`, `deploy`, `drain`).
+    /// Orchestrator operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`, `project`, `deploy`, `drain`).
     Ctl {
         #[command(subcommand)]
         command: CtlCommands,
@@ -170,6 +174,9 @@ pub enum CtlCommands {
 
     /// Inspect and full-text search persisted Runs in `runs-ledger.db` (`list`, `show`, `search`).
     Runs(RunsArgs),
+
+    /// Onboard, list, pause, and resume enrolled Projects (`onboard`, `list`, `pause`, `resume`).
+    Project(ProjectArgs),
 
     /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
     Deploy(DeployArgs),
@@ -425,6 +432,7 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
             Ok(())
         }
         CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
+        CtlCommands::Project(args) => Ok(run_ctl_project(args)?),
         CtlCommands::Deploy(args) => {
             let report = run_ctl_deploy(args)?;
             println!(

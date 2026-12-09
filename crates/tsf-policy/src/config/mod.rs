@@ -13,8 +13,8 @@ pub use host::{
     TemporalHostConfig,
 };
 pub use projects::{
-    AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectsConfig, PublicSanitizationConfig,
-    RepoRole, ScheduledTicketPolicy,
+    AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectUpsertOutcome, ProjectsConfig,
+    PublicSanitizationConfig, RepoRole, ScheduledTicketPolicy,
 };
 pub use repo::{
     AdversarialConfig, AdversarialProbeMode, CheckStepConfig, CheckTier, ClimbConfig,
