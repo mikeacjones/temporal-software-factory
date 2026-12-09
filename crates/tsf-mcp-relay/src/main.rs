@@ -224,13 +224,36 @@ fn run_connect(sock_path: &Path) -> io::Result<()> {
 
     let to_sock = thread::spawn(move || {
         let mut stdin = io::stdin().lock();
-        let _ = io::copy(&mut stdin, &mut write_stream);
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if write_stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    let _ = write_stream.flush();
+                }
+            }
+        }
         let _ = write_stream.shutdown(std::net::Shutdown::Write);
     });
 
     let mut stdout = io::stdout().lock();
-    let _ = io::copy(&mut read_stream, &mut stdout);
-    let _ = stdout.flush();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match read_stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stdout.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                if stdout.flush().is_err() {
+                    break;
+                }
+            }
+        }
+    }
     let _ = to_sock.join();
     Ok(())
 }

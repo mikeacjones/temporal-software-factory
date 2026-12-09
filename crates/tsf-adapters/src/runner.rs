@@ -440,6 +440,118 @@ impl DockerRunner {
         Ok(())
     }
 
+    /// Stream raw file bytes into `guest_path` over `docker exec -i -u root` (NEVER `docker cp`
+    /// into `--tmpfs /tmp`), setting exact file mode and optional `owner:group`.
+    pub async fn stream_file_to_guest(
+        &self,
+        container_name: &str,
+        guest_path: &str,
+        bytes: &[u8],
+        mode: &str,
+        owner: Option<&str>,
+    ) -> Result<(), RunnerError> {
+        let quoted_path = format!("'{}'", guest_path.replace('\'', "'\\''"));
+        let owner_cmd = match owner {
+            Some(own) => format!(" && chown {own} {quoted_path}"),
+            None => String::new(),
+        };
+        let script = format!(
+            "mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
+        );
+
+        let mut child = TokioCommand::new(&self.config.docker_bin)
+            .args(["exec", "-i", "-u", "root", container_name, "sh", "-ec", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes).await?;
+            stdin.shutdown().await?;
+        }
+
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            return Err(RunnerError::DockerCommandFailed {
+                args: format!("exec -i {container_name} stream_file {guest_path}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Stream a tar archive into an arbitrary guest directory over `docker exec -i -u root`.
+    pub async fn stream_tar_to_path(
+        &self,
+        container_name: &str,
+        target_dir: &str,
+        tar_bytes: &[u8],
+        owner: Option<&str>,
+    ) -> Result<(), RunnerError> {
+        let quoted_dir = format!("'{}'", target_dir.replace('\'', "'\\''"));
+        let owner_cmd = match owner {
+            Some(own) => format!(" && chown -R {own} {quoted_dir}"),
+            None => String::new(),
+        };
+        let script = format!("mkdir -p {quoted_dir} && tar -xf - -C {quoted_dir}{owner_cmd}");
+
+        let mut child = TokioCommand::new(&self.config.docker_bin)
+            .args(["exec", "-i", "-u", "root", container_name, "sh", "-ec", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(tar_bytes).await?;
+            stdin.shutdown().await?;
+        }
+
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            return Err(RunnerError::DockerCommandFailed {
+                args: format!("exec -i {container_name} tar -xf - -C {target_dir}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Read a file out of a running container over `docker exec`, enforcing a hard `max_bytes` cap.
+    pub async fn read_file_from_guest(
+        &self,
+        container_name: &str,
+        guest_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, RunnerError> {
+        let quoted_path = format!("'{}'", guest_path.replace('\'', "'\\''"));
+        // Read at most `max_bytes + 1` bytes so oversized files fail closed without OOMing host.
+        let limit = max_bytes.saturating_add(1);
+        let script = format!("test -f {quoted_path} && head -c {limit} {quoted_path}");
+        let output = TokioCommand::new(&self.config.docker_bin)
+            .args(["exec", container_name, "sh", "-ec", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+
+        if !output.status.success() {
+            return Err(RunnerError::DockerCommandFailed {
+                args: format!("exec {container_name} read {guest_path}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        if output.stdout.len() > max_bytes {
+            return Err(RunnerError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("guest file '{guest_path}' exceeds maximum {max_bytes} bytes"),
+            )));
+        }
+        Ok(output.stdout)
+    }
+
     /// Execute a shell command inside `container_name`, returning combined stdout+stderr and exit code.
     pub async fn exec_shell(
         &self,
@@ -567,6 +679,80 @@ pub fn write_check_archive_zst(
         check_log_zst,
         manifest_json,
     })
+}
+
+/// Paths of persisted Agent Run archive artifacts under `<state_dir>/runs/<ulid>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentArchivePaths {
+    pub run_dir: PathBuf,
+    pub transcript_zst: PathBuf,
+    pub hooks_ndjson: PathBuf,
+    pub proposal_json: Option<PathBuf>,
+    pub bundle_path: Option<PathBuf>,
+    pub manifest_json: PathBuf,
+}
+
+/// Payloads to atomically persist and fsync on the host BEFORE destroying an Agent Runner (Spec §1.5, ADR-0006).
+pub struct AgentArchiveInput<'a> {
+    pub run_id: RunId,
+    pub repo_name: &'a str,
+    pub transcript_ndjson: &'a [u8],
+    pub hooks_ndjson: &'a [u8],
+    pub proposal_json: Option<&'a [u8]>,
+    pub bundle_bytes: Option<&'a [u8]>,
+    pub manifest: &'a RunArchiveManifest,
+}
+
+/// Atomically compress and fsync `transcript.ndjson.zst`, `hooks.ndjson`, optional `proposal.json`,
+/// optional `workspace-<repo>.bundle`, and `manifest.json` (`0600`) under `<state_dir>/runs/<ulid>/`.
+pub fn write_agent_archive_atomic(
+    state_dir: &Path,
+    input: &AgentArchiveInput<'_>,
+) -> Result<AgentArchivePaths, RunnerError> {
+    let run_dir = state_dir.join("runs").join(input.run_id.to_string());
+    fs::create_dir_all(&run_dir)?;
+    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+
+    let transcript_zst = run_dir.join("transcript.ndjson.zst");
+    let compressed = zstd::encode_all(input.transcript_ndjson, 3)?;
+    atomic_write_0600(&transcript_zst, &compressed)?;
+
+    let hooks_ndjson = run_dir.join("hooks.ndjson");
+    atomic_write_0600(&hooks_ndjson, input.hooks_ndjson)?;
+
+    let proposal_json = if let Some(bytes) = input.proposal_json {
+        let p = run_dir.join("proposal.json");
+        atomic_write_0600(&p, bytes)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let bundle_path = if let Some(bytes) = input.bundle_bytes {
+        let p = run_dir.join(format!("workspace-{}.bundle", input.repo_name));
+        atomic_write_0600(&p, bytes)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let manifest_json = run_dir.join("manifest.json");
+    let manifest_bytes = serde_json::to_vec_pretty(input.manifest)?;
+    atomic_write_0600(&manifest_json, &manifest_bytes)?;
+
+    Ok(AgentArchivePaths {
+        run_dir,
+        transcript_zst,
+        hooks_ndjson,
+        proposal_json,
+        bundle_path,
+        manifest_json,
+    })
+}
+
+/// Decompress a `zstd`-compressed Run archive file (`transcript.ndjson.zst` / `check.log.zst`).
+pub fn decode_zstd_bytes(compressed: &[u8]) -> Result<Vec<u8>, RunnerError> {
+    Ok(zstd::decode_all(compressed)?)
 }
 
 /// Return the default ephemeral cache directory `~/Library/Caches/tsf` (Spec §1.4).

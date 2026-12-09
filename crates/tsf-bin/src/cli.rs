@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use temporalio_client::{Client, NamespacedClient as _};
 use thiserror::Error;
+use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
 use tsf_activities::check::{
     LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
     OrbStackReapOrphanExecutor,
@@ -27,6 +28,7 @@ use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
+use tsf_policy::harness::QuotaReserves;
 use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 
 use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
@@ -344,6 +346,10 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         GitHubAppClient::new(hc.github.apps.clone(), kc).ok().map(Arc::new)
     });
 
+    let shared_ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))
+        .ok()
+        .map(|l| Arc::new(Mutex::new(l)));
+
     let docker = DockerRunner::new(DockerRunnerConfig::default());
     let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
     if let Some(hc) = &host_cfg {
@@ -351,19 +357,43 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     }
     check_cfg.github_client = gh_client.clone();
 
-    let runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
+    let mut runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
         .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(check_cfg)))
         .with_reap_executor(Arc::new(OrbStackReapOrphanExecutor::new(
-            docker,
+            docker.clone(),
             cache_dir.clone(),
         )));
 
+    if let Some(ledger) = &shared_ledger {
+        let host_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.clone());
+        let mut agent_cfg = OrbStackAgentRunConfig::new(
+            state_dir.clone(),
+            cache_dir.clone(),
+            host_home,
+            docker,
+            Arc::clone(ledger),
+        );
+        if let Some(hc) = &host_cfg {
+            agent_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+            agent_cfg.max_concurrent_agy = hc.capacity.max_concurrent_agy;
+            agent_cfg.max_concurrent_claude = hc.capacity.max_concurrent_claude;
+            agent_cfg.quota_reserves = QuotaReserves::from(&hc.capacity);
+        }
+        agent_cfg.github_client = gh_client.clone();
+        agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
+        runner_impl = runner_impl.with_agent_executor(Arc::new(OrbStackAgentRunExecutor::new(
+            agent_cfg,
+        )));
+    }
+
     let mut orch_impl = OrchestratorActivitiesImpl::default();
-    if let Ok(ledger) = RunsLedger::open(state_dir.join("runs-ledger.db")) {
+    if let Some(ledger) = shared_ledger {
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> =
             gh_client.map(|c| c as Arc<dyn CheckPublishSurface>);
         orch_impl = orch_impl.with_check_publisher(Arc::new(LiveCheckEffectsPublisher::new(
-            Arc::new(Mutex::new(ledger)),
+            ledger,
             gh_surface,
             ops_sink.clone(),
         )));

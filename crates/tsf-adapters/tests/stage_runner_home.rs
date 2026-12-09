@@ -1,0 +1,427 @@
+use std::fs;
+use std::future::Future;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use tempfile::TempDir;
+use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
+use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::stage_home::{
+    AgyUsageRunner, CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, StageRunnerHomeRequest,
+    build_agy_workspace_hooks_json, build_agy_workspace_mcp_json, build_claude_mcp_json,
+    build_claude_settings_json, preflight_agy_quota, stage_runner_home,
+};
+use tsf_policy::harness::{HarnessKind, QuotaPool, QuotaReserves};
+use tsf_policy::id::RunId;
+
+struct MockAgyUsageRunner {
+    payload: String,
+    active_calls: AtomicUsize,
+    max_concurrent: AtomicUsize,
+    total_calls: AtomicUsize,
+}
+
+impl MockAgyUsageRunner {
+    fn new(payload: impl Into<String>) -> Self {
+        Self {
+            payload: payload.into(),
+            active_calls: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            total_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl AgyUsageRunner for MockAgyUsageRunner {
+    fn run_usage_json<'a>(
+        &'a self,
+        _auth_dir: &'a std::path::Path,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let cur = self.active_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            self.total_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            self.active_calls.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.payload.clone())
+        })
+    }
+}
+
+#[tokio::test]
+async fn stage_runner_home_dereferences_symlinks_discovers_plugins_and_wipes_on_drop() {
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("host-home");
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+
+    // External skill source linked via symlink into ~/.claude/skills & ~/.gemini/config/skills
+    let real_skill_dir = tmp.path().join("external-skills").join("tdd");
+    fs::create_dir_all(real_skill_dir.join(".git")).unwrap();
+    fs::create_dir_all(real_skill_dir.join("node_modules").join("junk")).unwrap();
+    fs::write(real_skill_dir.join("SKILL.md"), "# TDD skill\n").unwrap();
+    fs::write(real_skill_dir.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        real_skill_dir.join("node_modules").join("junk").join("a.js"),
+        "junk",
+    )
+    .unwrap();
+
+    fs::create_dir_all(host_home.join(".claude").join("skills")).unwrap();
+    fs::create_dir_all(host_home.join(".claude").join("rules")).unwrap();
+    fs::create_dir_all(host_home.join(".claude").join("agents")).unwrap();
+    fs::create_dir_all(host_home.join(".claude").join("commands")).unwrap();
+    symlink(
+        &real_skill_dir,
+        host_home.join(".claude").join("skills").join("tdd"),
+    )
+    .unwrap();
+    fs::write(host_home.join(".claude").join("rules").join("r.md"), "rule").unwrap();
+    fs::write(
+        host_home.join(".claude").join("agents").join("reviewer.md"),
+        "agent",
+    )
+    .unwrap();
+    fs::write(
+        host_home.join(".claude").join("commands").join("cmd.md"),
+        "cmd",
+    )
+    .unwrap();
+
+    // Host plugin cache + host-path-hardcoded JSON files that MUST NOT be staged!
+    let plugin_ver_dir = host_home
+        .join(".claude")
+        .join("plugins")
+        .join("cache")
+        .join("acme")
+        .join("my-plugin")
+        .join("1.2.3");
+    fs::create_dir_all(plugin_ver_dir.join(".claude-plugin")).unwrap();
+    fs::write(
+        plugin_ver_dir.join(".claude-plugin").join("plugin.json"),
+        r#"{"name":"my-plugin"}"#,
+    )
+    .unwrap();
+    fs::write(
+        host_home
+            .join(".claude")
+            .join("plugins")
+            .join("installed_plugins.json"),
+        r#"{"path":"/Users/mjones/hardcoded"}"#,
+    )
+    .unwrap();
+    fs::write(
+        host_home
+            .join(".claude")
+            .join("plugins")
+            .join("known_marketplaces.json"),
+        r#"{"path":"/Users/mjones/hardcoded"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(
+        host_home
+            .join(".claude")
+            .join("plugins")
+            .join("marketplaces")
+            .join("big-repo"),
+    )
+    .unwrap();
+
+    // Gemini skills symlink
+    fs::create_dir_all(host_home.join(".gemini").join("config").join("skills")).unwrap();
+    symlink(
+        &real_skill_dir,
+        host_home
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join("tdd"),
+    )
+    .unwrap();
+
+    // Keychain secret for Claude
+    let secrets = InMemorySecretStore::new();
+    secrets
+        .set_secret(CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, b"sk-ant-oat01-test-token")
+        .unwrap();
+
+    let run_id = RunId::from_parts(1_765_300_000_000, 10);
+    let staged_root;
+    {
+        let staged = stage_runner_home(&StageRunnerHomeRequest {
+            run_id,
+            harness: HarnessKind::Claude,
+            host_home_dir: host_home.clone(),
+            state_dir: state_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            secret_store: Some(&secrets),
+            system_prompt: "You are implementing issue #1.".into(),
+        })
+        .expect("stage claude runner home");
+
+        staged_root = staged.staging_root().to_path_buf();
+
+        // Symlink dereferenced as real file, excluding .git and node_modules
+        let staged_skill = staged
+            .home_dir()
+            .join(".claude")
+            .join("skills")
+            .join("tdd")
+            .join("SKILL.md");
+        assert!(staged_skill.is_file());
+        assert!(
+            !staged
+                .home_dir()
+                .join(".claude")
+                .join("skills")
+                .join("tdd")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            !staged
+                .home_dir()
+                .join(".claude")
+                .join("skills")
+                .join("tdd")
+                .join(".git")
+                .exists()
+        );
+        assert!(
+            !staged
+                .home_dir()
+                .join(".claude")
+                .join("skills")
+                .join("tdd")
+                .join("node_modules")
+                .exists()
+        );
+
+        // installed_plugins.json, known_marketplaces.json, and marketplaces/ MUST NOT be copied
+        assert!(
+            !staged
+                .home_dir()
+                .join(".claude")
+                .join("plugins")
+                .join("installed_plugins.json")
+                .exists()
+        );
+        assert!(
+            !staged
+                .home_dir()
+                .join(".claude")
+                .join("plugins")
+                .join("known_marketplaces.json")
+                .exists()
+        );
+        assert!(
+            !staged
+                .home_dir()
+                .join(".claude")
+                .join("plugins")
+                .join("marketplaces")
+                .exists()
+        );
+
+        // Discovered repeatable --plugin-dir guest path
+        assert_eq!(
+            staged.claude_plugin_dirs(),
+            &["/home/runner/.claude/plugins/cache/acme/my-plugin/1.2.3".to_string()]
+        );
+
+        // .claude.json onboarding flag
+        let dot_claude = fs::read_to_string(staged.home_dir().join(".claude.json")).unwrap();
+        let dot_claude_val: Value = serde_json::from_str(&dot_claude).unwrap();
+        assert_eq!(dot_claude_val["hasCompletedOnboarding"], true);
+
+        // Keychain token loaded into Zeroizing env without leaking into files
+        assert_eq!(
+            staged.claude_oauth_token().map(|z| z.as_str()),
+            Some("sk-ant-oat01-test-token")
+        );
+
+        // Clean synthesized settings.json has empty commit/PR attribution
+        let settings: Value = serde_json::from_str(&build_claude_settings_json()).unwrap();
+        assert_eq!(settings["attribution"]["commit"], "");
+        assert_eq!(settings["attribution"]["pr"], "");
+
+        // MCP config uses alwaysLoad: true and tsf-mcp-relay connect
+        let mcp: Value = serde_json::from_str(&build_claude_mcp_json()).unwrap();
+        assert_eq!(mcp["mcpServers"]["tsf"]["alwaysLoad"], true);
+        assert_eq!(
+            mcp["mcpServers"]["tsf"]["command"],
+            "/usr/local/bin/tsf-mcp-relay"
+        );
+    }
+
+    // Drop automatically wiped staged home directory!
+    assert!(
+        !staged_root.exists(),
+        "staging root must be wiped immediately on Drop"
+    );
+}
+
+#[tokio::test]
+async fn stage_runner_home_agy_auth_serialization_quota_reserves_and_workspace_configs() {
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("host-home");
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+
+    // Seed factory-owned agy credentials
+    let agy_auth_dir = state_dir.join("auth").join("agy-runner");
+    fs::create_dir_all(&agy_auth_dir).unwrap();
+    fs::write(agy_auth_dir.join("antigravity-oauth-token"), "oauth-secret").unwrap();
+    fs::write(agy_auth_dir.join("credential-user-scope"), "scope-secret").unwrap();
+    fs::create_dir_all(host_home.join(".gemini").join("config").join("skills")).unwrap();
+
+    // Test mutex serialization across concurrent preflight_agy_quota calls + reserve enforcement!
+    let usage_json = r#"{
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "response": "",
+        "duration_seconds": 0,
+        "num_turns": 0,
+        "usage": {"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},
+        "command": {
+            "name": "usage",
+            "data": {
+                "description": "Quota usage",
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.14, "reset_time": "2026-12-09T23:00:00Z"}
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.05, "reset_time": "2026-12-09T23:30:00Z"}
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+    let runner = Arc::new(MockAgyUsageRunner::new(usage_json));
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+
+    let run_id = RunId::from_parts(1_765_300_000_000, 11);
+    let (res1, res2) = tokio::join!(
+        preflight_agy_quota(
+            &state_dir,
+            Some(run_id),
+            runner.as_ref(),
+            &ledger,
+            1_765_300_000_000
+        ),
+        preflight_agy_quota(
+            &state_dir,
+            Some(run_id),
+            runner.as_ref(),
+            &ledger,
+            1_765_300_000_000
+        )
+    );
+    let snapshots = res1.expect("first preflight ok");
+    res2.expect("second preflight ok");
+
+    // Strictly serialized behind host mutex!
+    assert_eq!(runner.max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.total_calls.load(Ordering::SeqCst), 2);
+
+    // Recorded in RunsLedger quota_snapshots!
+    {
+        let g = ledger.lock().unwrap();
+        let latest_gemini = g.latest_quota_snapshot("agy:gemini").unwrap().unwrap();
+        assert!((latest_gemini.remaining_fraction - 0.14).abs() < 1e-6);
+        let latest_3p = g.latest_quota_snapshot("agy:3p").unwrap().unwrap();
+        assert!((latest_3p.remaining_fraction - 0.05).abs() < 1e-6);
+    }
+
+    // Reserve enforcement: 14% < 15% on agy:gemini -> no headroom; 5% >= 0% on agy:3p -> has headroom!
+    let reserves = QuotaReserves::default();
+    assert_eq!(reserves.agy_gemini_pct, 15);
+    assert_eq!(reserves.claude_max_pct, 0);
+    assert_eq!(reserves.agy_3p_pct, 0);
+    assert!(
+        !snapshots
+            .get(&QuotaPool::AgyGemini)
+            .unwrap()
+            .has_headroom(reserves.reserve_pct_for(QuotaPool::AgyGemini))
+    );
+    assert!(
+        snapshots
+            .get(&QuotaPool::Agy3p)
+            .unwrap()
+            .has_headroom(reserves.reserve_pct_for(QuotaPool::Agy3p))
+    );
+
+    // Stage agy home and verify 0600 credentials + empty global mcp_config.json + .agents configs
+    let staged = stage_runner_home(&StageRunnerHomeRequest {
+        run_id,
+        harness: HarnessKind::Agy,
+        host_home_dir: host_home,
+        state_dir,
+        cache_dir,
+        secret_store: None,
+        system_prompt: "Implement feature X.".into(),
+    })
+    .expect("stage agy runner home");
+
+    let tok_path = staged
+        .home_dir()
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    assert_eq!(fs::read_to_string(&tok_path).unwrap(), "oauth-secret");
+    assert_eq!(fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let scope_path = staged
+        .home_dir()
+        .join(".config")
+        .join("antigravity")
+        .join("credential-user-scope");
+    assert_eq!(fs::read_to_string(&scope_path).unwrap(), "scope-secret");
+    assert_eq!(fs::metadata(&scope_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let global_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(
+            staged
+                .home_dir()
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(global_mcp, serde_json::json!({"mcpServers": {}}));
+
+    let ws_mcp: Value = serde_json::from_str(&build_agy_workspace_mcp_json()).unwrap();
+    for tool in [
+        "get_context",
+        "get_check_log",
+        "record_discovery",
+        "stage_artifact",
+        "submit_proposal",
+    ] {
+        assert_eq!(ws_mcp["mcpServers"]["tsf"]["tools"][tool]["eager"], true);
+        assert_eq!(
+            ws_mcp["mcpServers"]["tsf"]["tools"][tool]["background"],
+            "off"
+        );
+    }
+
+    let hooks_raw = build_agy_workspace_hooks_json("Implement feature X.");
+    let hooks: Value = serde_json::from_str(&hooks_raw).unwrap();
+    assert!(hooks["hooks"]["SessionStart"].is_array());
+    assert!(hooks["hooks"]["PreInvocation"].is_array());
+    assert!(hooks["hooks"]["Stop"].is_array());
+}

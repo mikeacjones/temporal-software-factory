@@ -1,0 +1,669 @@
+//! `StageRunnerHome` — symlink-dereferencing operator asset staging, repeatable
+//! `claude --plugin-dir` discovery, clean synthesized settings/MCP/hook configs,
+//! Keychain `claude` OAuth + host-mutex-serialized `agy usage --json` quota preflight,
+//! and immediate ephemeral credential wipe (Spec §1.4, §1.5, ADR-0006, ADR-0011).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::future::Future;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::json;
+use thiserror::Error;
+use tokio::process::Command as TokioCommand;
+use tokio::sync::Mutex as AsyncMutex;
+use tsf_policy::harness::{HarnessKind, QuotaPool, QuotaSnapshot};
+use tsf_policy::id::RunId;
+use zeroize::Zeroizing;
+
+use crate::harness::parse_agy_usage_json;
+use crate::keychain::{KeychainError, SecretStore};
+use crate::ledger::{LedgerError, QuotaSnapshotRow, RunsLedger};
+use crate::mcp_broker::{GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH};
+
+/// Canonical Keychain account name storing the 1-year `claude setup-token` OAuth token.
+pub const CLAUDE_OAUTH_KEYCHAIN_ACCOUNT: &str = "claude-code-oauth-token";
+
+/// Default guest home directory inside disposable OrbStack Linux Runners.
+pub const GUEST_RUNNER_HOME: &str = "/home/runner";
+
+/// Guest `/run` directory holding synthesized `settings.json`, `mcp.json`, `system.md`, `hooks.ndjson`.
+pub const GUEST_RUN_DIR: &str = "/run";
+
+/// Guest path for `claude` synthesized settings (`--settings /run/settings.json`).
+pub const GUEST_CLAUDE_SETTINGS_PATH: &str = "/run/settings.json";
+
+/// Guest path for `claude` strict MCP config (`--strict-mcp-config --mcp-config /run/mcp.json`).
+pub const GUEST_CLAUDE_MCP_PATH: &str = "/run/mcp.json";
+
+/// Guest path for task system prompt (`--append-system-prompt-file /run/system.md`).
+pub const GUEST_SYSTEM_PROMPT_PATH: &str = "/run/system.md";
+
+/// Guest path for hook telemetry NDJSON (`/run/hooks.ndjson`).
+pub const GUEST_HOOKS_NDJSON_PATH: &str = "/run/hooks.ndjson";
+
+/// Guest path for `agy` diagnostic log (`--log-file /run/agy-cli.log`).
+pub const GUEST_AGY_LOG_PATH: &str = "/run/agy-cli.log";
+
+/// Excluded directory names when dereferencing host operator skills/rules/plugins.
+const DEREF_EXCLUDED_NAMES: &[&str] = &[".git", "node_modules", ".DS_Store"];
+
+/// Process-wide host mutex serializing `agy usage --json` OAuth preflight & refresh (Spec §1.4, ADR-0006).
+static AGY_PREFLIGHT_MUTEX: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+fn agy_preflight_mutex() -> &'static AsyncMutex<()> {
+    AGY_PREFLIGHT_MUTEX.get_or_init(|| AsyncMutex::new(()))
+}
+
+#[derive(Debug, Error)]
+pub enum StageHomeError {
+    #[error("keychain secret read error: {0}")]
+    Keychain(#[from] KeychainError),
+
+    #[error("ledger error recording quota snapshot: {0}")]
+    Ledger(#[from] LedgerError),
+
+    #[error("missing factory agy credentials in '{0}' (run `tsf auth bootstrap --capture-agy`)")]
+    MissingAgyCredentials(PathBuf),
+
+    #[error("agy usage --json preflight failed: {0}")]
+    AgyUsageFailed(String),
+
+    #[error("tar archive creation failed: {0}")]
+    TarFailed(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Pluggable host `agy usage --json` runner seam (real `HostAgyUsageRunner` in production,
+/// mockable in hermetic unit tests).
+pub trait AgyUsageRunner: Send + Sync {
+    fn run_usage_json<'a>(
+        &'a self,
+        auth_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+}
+
+/// Production `AgyUsageRunner` executing `agy usage --json` against factory-owned
+/// `<state_dir>/auth/agy-runner/` with `DBUS_SESSION_BUS_ADDRESS` unset.
+#[derive(Debug, Clone)]
+pub struct HostAgyUsageRunner {
+    agy_bin: PathBuf,
+}
+
+impl Default for HostAgyUsageRunner {
+    fn default() -> Self {
+        Self {
+            agy_bin: PathBuf::from("agy"),
+        }
+    }
+}
+
+impl HostAgyUsageRunner {
+    pub fn new(agy_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            agy_bin: agy_bin.into(),
+        }
+    }
+}
+
+impl AgyUsageRunner for HostAgyUsageRunner {
+    fn run_usage_json<'a>(
+        &'a self,
+        auth_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let token_src = auth_dir.join("antigravity-oauth-token");
+            let scope_src = auth_dir.join("credential-user-scope");
+            if !token_src.is_file() || !scope_src.is_file() {
+                return Err(format!(
+                    "factory agy credentials missing in '{}'",
+                    auth_dir.display()
+                ));
+            }
+
+            // Stage temporary isolated HOME with symlinks to the factory auth files so
+            // `agy usage --json` refreshes factory credentials in place without touching operator `~/.gemini/`.
+            let tmp_home = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+            let agy_cli_dir = tmp_home.path().join(".gemini").join("antigravity-cli");
+            let agy_cfg_dir = tmp_home.path().join(".config").join("antigravity");
+            fs::create_dir_all(&agy_cli_dir).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&agy_cfg_dir).map_err(|e| e.to_string())?;
+            let _ = std::os::unix::fs::symlink(
+                &token_src,
+                agy_cli_dir.join("antigravity-oauth-token"),
+            );
+            let _ = std::os::unix::fs::symlink(
+                &scope_src,
+                agy_cfg_dir.join("credential-user-scope"),
+            );
+
+            let out = TokioCommand::new(&self.agy_bin)
+                .args(["usage", "--json"])
+                .env("HOME", tmp_home.path())
+                .env("XDG_CONFIG_HOME", tmp_home.path().join(".config"))
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .map_err(|e| format!("failed to spawn agy usage --json: {e}"))?;
+
+            if !out.status.success() {
+                return Err(format!(
+                    "agy usage --json exited {:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+    }
+}
+
+/// Acquire the host-wide `agy` preflight mutex, execute `agy usage --json` against
+/// `<state_dir>/auth/agy-runner/`, parse quota pools, and immediately persist rows into
+/// `runs-ledger.db` (`quota_snapshots`).
+pub async fn preflight_agy_quota(
+    state_dir: &Path,
+    source_run_id: Option<RunId>,
+    runner: &dyn AgyUsageRunner,
+    ledger: &Arc<Mutex<RunsLedger>>,
+    now_ms: u64,
+) -> Result<BTreeMap<QuotaPool, QuotaSnapshot>, StageHomeError> {
+    let _lock = agy_preflight_mutex().lock().await;
+    let auth_dir = state_dir.join("auth").join("agy-runner");
+    let raw_json = runner
+        .run_usage_json(&auth_dir)
+        .await
+        .map_err(StageHomeError::AgyUsageFailed)?;
+
+    let snapshots = parse_agy_usage_json(&raw_json, now_ms)
+        .map_err(|e| StageHomeError::AgyUsageFailed(e.message))?;
+
+    let mut by_pool = BTreeMap::new();
+    let run_str = source_run_id.map(|r| r.to_string());
+    {
+        let guard = ledger.lock().expect("poisoned ledger lock");
+        for (idx, snap) in snapshots.into_iter().enumerate() {
+            if let Some(frac) = snap.remaining_fraction {
+                let row = QuotaSnapshotRow {
+                    snapshot_id: format!(
+                        "qs-{}-{}-{}",
+                        now_ms,
+                        snap.pool.as_str().replace(':', "_"),
+                        idx
+                    ),
+                    captured_at_ms: now_ms as i64,
+                    pool: snap.pool.as_str().to_string(),
+                    remaining_fraction: frac,
+                    resets_at_ms: snap.resets_at_ms.map(|v| v as i64),
+                    source_run_ulid: run_str.clone(),
+                };
+                guard.insert_quota_snapshot(&row)?;
+            }
+            by_pool.insert(snap.pool, snap);
+        }
+    }
+
+    Ok(by_pool)
+}
+
+/// Request parameters for [`stage_runner_home`].
+pub struct StageRunnerHomeRequest<'a> {
+    pub run_id: RunId,
+    pub harness: HarnessKind,
+    pub host_home_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub secret_store: Option<&'a dyn SecretStore>,
+    pub system_prompt: String,
+}
+
+/// Ephemeral staged home & credentials under `<cache_dir>/active-runs/<ulid>/home/`.
+///
+/// Automatically wipes its staging directory on `Drop` (or explicit [`StagedRunnerHome::wipe`])
+/// so staged credentials never linger on disk after Run exit or failure.
+pub struct StagedRunnerHome {
+    staging_root: PathBuf,
+    home_dir: PathBuf,
+    claude_plugin_dirs: Vec<String>,
+    claude_oauth_token: Option<Zeroizing<String>>,
+    system_prompt: String,
+    wiped: bool,
+}
+
+impl StagedRunnerHome {
+    pub fn staging_root(&self) -> &Path {
+        &self.staging_root
+    }
+
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    /// Guest plugin directories (`/home/runner/.claude/plugins/cache/...`) to pass via
+    /// repeatable `claude --plugin-dir` flags (Spike #16).
+    pub fn claude_plugin_dirs(&self) -> &[String] {
+        &self.claude_plugin_dirs
+    }
+
+    /// Keychain-backed `CLAUDE_CODE_OAUTH_TOKEN` held strictly in zeroized memory.
+    pub fn claude_oauth_token(&self) -> Option<&Zeroizing<String>> {
+        self.claude_oauth_token.as_ref()
+    }
+
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// Package the staged `home/` directory into a POSIX tar byte stream ready to be piped
+    /// directly into `/home/runner` via `docker exec -i` (never VirtioFS, never `docker cp`).
+    pub fn create_home_tar_bytes(&self) -> Result<Vec<u8>, StageHomeError> {
+        let mut cmd = StdCommand::new("tar");
+        cmd.env("COPYFILE_DISABLE", "1");
+        if cfg!(target_os = "macos") {
+            cmd.args(["--no-xattrs", "--no-mac-metadata"]);
+        }
+        cmd.args(["-cf", "-", "-C"])
+            .arg(&self.home_dir)
+            .arg(".")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(StageHomeError::TarFailed(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+        Ok(out.stdout)
+    }
+
+    /// Immediately shred/remove the staged home directory under `active-runs/<ulid>/`.
+    pub fn wipe(&mut self) -> Result<(), std::io::Error> {
+        if !self.wiped {
+            self.wiped = true;
+            if self.staging_root.exists() {
+                fs::remove_dir_all(&self.staging_root)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedRunnerHome {
+    fn drop(&mut self) {
+        let _ = self.wipe();
+    }
+}
+
+/// Stage dereferenced operator skills, rules, agents, commands, plugins, synthesized configs,
+/// and subscription CLI credentials under `<cache_dir>/active-runs/<ulid>/staged-home/` (`0700`).
+pub fn stage_runner_home(
+    req: &StageRunnerHomeRequest<'_>,
+) -> Result<StagedRunnerHome, StageHomeError> {
+    let staging_root = req
+        .cache_dir
+        .join("active-runs")
+        .join(req.run_id.to_string())
+        .join("staged-home");
+    if staging_root.exists() {
+        fs::remove_dir_all(&staging_root)?;
+    }
+    let home_dir = staging_root.join("home");
+    fs::create_dir_all(&home_dir)?;
+    let _ = fs::set_permissions(&staging_root, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o700));
+
+    let mut claude_plugin_dirs = Vec::new();
+    let mut claude_oauth_token: Option<Zeroizing<String>> = None;
+
+    match req.harness {
+        HarnessKind::Claude => {
+            let host_claude = req.host_home_dir.join(".claude");
+            let staged_claude = home_dir.join(".claude");
+            fs::create_dir_all(&staged_claude)?;
+
+            for subdir in ["skills", "rules", "agents", "commands"] {
+                let src = host_claude.join(subdir);
+                if src.exists() {
+                    deref_copy_dir(&src, &staged_claude.join(subdir))?;
+                }
+            }
+
+            // Copy ONLY `plugins/cache` (NEVER host-path-hardcoded `installed_plugins.json`,
+            // `known_marketplaces.json`, or huge `plugins/marketplaces` clones!).
+            let host_plugin_cache = host_claude.join("plugins").join("cache");
+            let staged_plugin_cache = staged_claude.join("plugins").join("cache");
+            if host_plugin_cache.exists() {
+                deref_copy_dir(&host_plugin_cache, &staged_plugin_cache)?;
+                claude_plugin_dirs = discover_guest_plugin_dirs(&staged_plugin_cache);
+            }
+
+            // Synthesize onboarding completion flag so headless `claude -p` never stalls on prompts.
+            write_file_mode(
+                &home_dir.join(".claude.json"),
+                br#"{"hasCompletedOnboarding":true}"#,
+                0o600,
+            )?;
+
+            // Read Keychain-backed `claude` OAuth token strictly into Zeroizing memory.
+            if let Some(store) = req.secret_store {
+                let raw = store.read_secret(CLAUDE_OAUTH_KEYCHAIN_ACCOUNT)?;
+                let trimmed = String::from_utf8_lossy(&raw).trim().to_string();
+                if !trimmed.is_empty() {
+                    claude_oauth_token = Some(Zeroizing::new(trimmed));
+                }
+            }
+        }
+
+        HarnessKind::Agy => {
+            let host_skills = req
+                .host_home_dir
+                .join(".gemini")
+                .join("config")
+                .join("skills");
+            let staged_gemini_cfg = home_dir.join(".gemini").join("config");
+            fs::create_dir_all(&staged_gemini_cfg)?;
+            if host_skills.exists() {
+                deref_copy_dir(&host_skills, &staged_gemini_cfg.join("skills"))?;
+            }
+
+            // Write empty global mcp_config.json so host MCP servers never leak into Runners.
+            write_file_mode(
+                &staged_gemini_cfg.join("mcp_config.json"),
+                br#"{"mcpServers":{}}"#,
+                0o600,
+            )?;
+
+            // Stage factory-owned agy OAuth credentials (`0600`).
+            let auth_src = req.state_dir.join("auth").join("agy-runner");
+            let tok_src = auth_src.join("antigravity-oauth-token");
+            let scope_src = auth_src.join("credential-user-scope");
+            if !tok_src.is_file() || !scope_src.is_file() {
+                let _ = fs::remove_dir_all(&staging_root);
+                return Err(StageHomeError::MissingAgyCredentials(auth_src));
+            }
+            let tok_bytes = Zeroizing::new(fs::read(&tok_src)?);
+            let scope_bytes = Zeroizing::new(fs::read(&scope_src)?);
+
+            let agy_cli_dir = home_dir.join(".gemini").join("antigravity-cli");
+            let agy_cfg_dir = home_dir.join(".config").join("antigravity");
+            fs::create_dir_all(&agy_cli_dir)?;
+            fs::create_dir_all(&agy_cfg_dir)?;
+            let _ = fs::set_permissions(&agy_cli_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&agy_cfg_dir, fs::Permissions::from_mode(0o700));
+
+            write_file_mode(
+                &agy_cli_dir.join("antigravity-oauth-token"),
+                &tok_bytes,
+                0o600,
+            )?;
+            write_file_mode(&agy_cfg_dir.join("credential-user-scope"), &scope_bytes, 0o600)?;
+        }
+    }
+
+    Ok(StagedRunnerHome {
+        staging_root,
+        home_dir,
+        claude_plugin_dirs,
+        claude_oauth_token,
+        system_prompt: req.system_prompt.clone(),
+        wiped: false,
+    })
+}
+
+/// Build clean synthesized `/run/settings.json` for headless `claude -p` (empty commit/PR
+/// attribution + `PreToolUse`/`PostToolUse`/`StopFailure` logging to `/run/hooks.ndjson` +
+/// `T - 3m` `TSF_RUN_DEADLINE_EPOCH` wrap-up reminder, Spec §1.5 / ADR-0006).
+pub fn build_claude_settings_json() -> String {
+    let pre_tool_cmd = format!(
+        r#"bash -c 'payload=$(cat); printf "%s\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
+        hooks = GUEST_HOOKS_NDJSON_PATH
+    );
+    let post_tool_cmd = format!(
+        r#"bash -c 'cat >> {hooks}; printf "\n" >> {hooks}'"#,
+        hooks = GUEST_HOOKS_NDJSON_PATH
+    );
+    let stop_failure_cmd = format!(
+        r#"bash -c 'cat >> {hooks}; printf "\n" >> {hooks}'"#,
+        hooks = GUEST_HOOKS_NDJSON_PATH
+    );
+
+    serde_json::to_string_pretty(&json!({
+        "attribution": {
+            "commit": "",
+            "pr": ""
+        },
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        { "type": "command", "command": pre_tool_cmd }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        { "type": "command", "command": post_tool_cmd }
+                    ]
+                }
+            ],
+            "StopFailure": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        { "type": "command", "command": stop_failure_cmd }
+                    ]
+                }
+            ]
+        }
+    }))
+    .expect("claude settings JSON serialization cannot fail")
+}
+
+/// Build `/run/mcp.json` for `claude --strict-mcp-config --mcp-config /run/mcp.json`
+/// with `"alwaysLoad": true` on `tsf` (Spec §1.5, ADR-0011).
+pub fn build_claude_mcp_json() -> String {
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "tsf": {
+                "type": "stdio",
+                "command": GUEST_RELAY_BIN_PATH,
+                "args": ["connect", GUEST_RELAY_SOCK_PATH],
+                "alwaysLoad": true
+            }
+        }
+    }))
+    .expect("claude mcp JSON serialization cannot fail")
+}
+
+/// Build `<workspace>/<repo>/.agents/mcp_config.json` for `agy` with `"eager": true`
+/// and `"background": "off"` on all 5 Host-Brokered MCP tools (Spec §1.5, ADR-0011).
+pub fn build_agy_workspace_mcp_json() -> String {
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "tsf": {
+                "command": GUEST_RELAY_BIN_PATH,
+                "args": ["connect", GUEST_RELAY_SOCK_PATH],
+                "tools": {
+                    "get_context": { "eager": true, "background": "off" },
+                    "get_check_log": { "eager": true, "background": "off" },
+                    "record_discovery": { "eager": true, "background": "off" },
+                    "stage_artifact": { "eager": true, "background": "off" },
+                    "submit_proposal": { "eager": true, "background": "off" }
+                }
+            }
+        }
+    }))
+    .expect("agy mcp_config JSON serialization cannot fail")
+}
+
+/// Build `<workspace>/<repo>/.agents/hooks.json` for `agy` implementing:
+/// - `SessionStart`: injects the task system prompt via `systemMessage` + logs to `/run/hooks.ndjson`.
+/// - `PreInvocation`: enforces `T - 3m` wrap-up reminder and `T - 30s` `{"decision":"terminate","terminationBehavior":"terminate"}` yield.
+/// - `Stop`: logs terminal hook payload to `/run/hooks.ndjson`.
+pub fn build_agy_workspace_hooks_json(system_prompt: &str) -> String {
+    let encoded_prompt = serde_json::to_string(&json!({
+        "systemMessage": system_prompt
+    }))
+    .expect("system prompt JSON");
+    let escaped_prompt = encoded_prompt.replace('\'', "'\\''");
+
+    let session_start_cmd = format!(
+        "bash -c 'payload=$(cat); printf \"{{\"event\":\"SessionStart\",\"payload\":%s}}\\n\" \"${{payload:-{{}}}}\" >> {hooks}; printf \"%s\\n\" '\\''{msg}'\\'''",
+        hooks = GUEST_HOOKS_NDJSON_PATH,
+        msg = escaped_prompt,
+    );
+
+    let pre_invocation_cmd = format!(
+        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PreInvocation\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 30 ]; then printf "{{\"decision\":\"terminate\",\"terminationBehavior\":\"terminate\",\"errorMessage\":\"Run deadline reached (T-30s); terminating cleanly.\"}}\n"; elif [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
+        hooks = GUEST_HOOKS_NDJSON_PATH,
+    );
+
+    let stop_cmd = format!(
+        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"Stop\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}'"#,
+        hooks = GUEST_HOOKS_NDJSON_PATH,
+    );
+
+    serde_json::to_string_pretty(&json!({
+        "hooks": {
+            "SessionStart": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": session_start_cmd }
+                    ]
+                }
+            ],
+            "PreInvocation": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": pre_invocation_cmd }
+                    ]
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": stop_cmd }
+                    ]
+                }
+            ]
+        }
+    }))
+    .expect("agy hooks JSON serialization cannot fail")
+}
+
+/// Discover staged plugin leaf directories under `staged_plugin_cache` and map them to
+/// guest `/home/runner/.claude/plugins/cache/...` paths for repeatable `--plugin-dir`.
+fn discover_guest_plugin_dirs(staged_plugin_cache: &Path) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    collect_plugin_dirs_recursive(staged_plugin_cache, staged_plugin_cache, &mut found);
+    found.into_iter().collect()
+}
+
+fn collect_plugin_dirs_recursive(root: &Path, current: &Path, out: &mut BTreeSet<String>) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    let has_plugin_manifest = current.join(".claude-plugin").join("plugin.json").is_file()
+        || current.join("plugin.json").is_file();
+    if has_plugin_manifest {
+        if let Ok(rel) = current.strip_prefix(root) {
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_posix.is_empty() {
+                out.insert(format!(
+                    "{GUEST_RUNNER_HOME}/.claude/plugins/cache/{rel_posix}"
+                ));
+            }
+        }
+        return;
+    }
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_plugin_dirs_recursive(root, &p, out);
+        }
+    }
+}
+
+/// Recursively copy `src` to `dst`, dereferencing all symlinks while skipping `.git`,
+/// `node_modules`, `.DS_Store`, broken symlinks, and cyclic directory symlinks.
+fn deref_copy_dir(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    let mut visited = BTreeSet::new();
+    deref_copy_dir_inner(src, dst, &mut visited)
+}
+
+fn deref_copy_dir_inner(
+    src: &Path,
+    dst: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), std::io::Error> {
+    let canonical = match fs::canonicalize(src) {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    if !visited.insert(canonical.clone()) {
+        // Guard against symlink cycles.
+        return Ok(());
+    }
+
+    fs::create_dir_all(dst)?;
+    let entries = match fs::read_dir(&canonical) {
+        Ok(e) => e,
+        Err(_) => {
+            visited.remove(&canonical);
+            return Ok(());
+        }
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if DEREF_EXCLUDED_NAMES.contains(&name_str.as_ref()) {
+            continue;
+        }
+        let child_src = entry.path();
+        let child_dst = dst.join(&name);
+
+        // `fs::metadata` follows symlinks (dereferencing); skip broken links cleanly.
+        let Ok(meta) = fs::metadata(&child_src) else {
+            continue;
+        };
+
+        if meta.is_dir() {
+            deref_copy_dir_inner(&child_src, &child_dst, visited)?;
+        } else if meta.is_file() {
+            fs::copy(&child_src, &child_dst)?;
+            let mode = meta.permissions().mode() & 0o755;
+            let _ = fs::set_permissions(&child_dst, fs::Permissions::from_mode(mode.max(0o600)));
+        }
+    }
+
+    visited.remove(&canonical);
+    Ok(())
+}
+
+fn write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = fs::File::create(path)?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
