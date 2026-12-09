@@ -1,18 +1,22 @@
 //! Unified `tsf` CLI command structure and dispatch.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use temporalio_client::NamespacedClient as _;
+use temporalio_client::{Client, NamespacedClient as _};
 use thiserror::Error;
+use tsf_activities::webhook::{
+    FileProjectsProvider, GitHubWebhookReplayer, TemporalWebhookDispatcher, WebhookProcessor,
+};
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, ReporterOpsAlertSink,
-    RunnerActivitiesImpl,
+    RunnerActivitiesImpl, WebhookReplayExecutor,
 };
 use tsf_adapters::github::{GitHubAppClient, NoopNotifier, OpsFaultReporter, TerminalNotifier};
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
+use tsf_adapters::ledger::RunsLedger;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
 
 use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
@@ -20,6 +24,7 @@ use crate::build_id::current_build_id;
 use crate::ctl_deploy::{DeployArgs, DeployError, DrainArgs, run_ctl_deploy, run_ctl_drain};
 use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
+use crate::ingress::{IngressArgs, IngressError, run_ingress_daemon};
 use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
 };
@@ -60,6 +65,9 @@ pub enum CliError {
     Worker(#[from] WorkerSupervisorError),
 
     #[error("{0}")]
+    Ingress(#[from] IngressError),
+
+    #[error("{0}")]
     Deploy(#[from] DeployError),
 
     #[error("{0}")]
@@ -77,6 +85,9 @@ pub struct Cli {
 pub enum Commands {
     /// Run the Temporal worker supervisor or offline/live replay verification.
     Worker(WorkerArgs),
+
+    /// Run the always-up dual-listener GitHub webhook (:7335) and operator UI/health (:7334) daemon.
+    Ingress(IngressArgs),
 
     /// Control-plane operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`).
     Ctl {
@@ -220,6 +231,14 @@ pub fn parse_cli() -> Result<Cli, CliError> {
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Worker(args) => run_worker(args).await,
+        Commands::Ingress(args) => {
+            let state_dir = args
+                .state_dir
+                .clone()
+                .or_else(|| default_state_dir().ok());
+            let ops_sink = state_dir.as_deref().and_then(build_ops_alert_sink);
+            Ok(run_ingress_daemon(args, ops_sink).await?)
+        }
         Commands::Ctl { command } => run_ctl(command).await,
         Commands::Auth { command } => match command {
             AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
@@ -277,6 +296,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     let namespace = client.namespace();
 
     let ops_sink = build_ops_alert_sink(&state_dir);
+    let webhook_replayer =
+        build_webhook_replayer(&state_dir, client.clone(), ops_sink.clone());
 
     let mut cfg = WorkerSupervisorConfig::production(build_id, namespace, state_dir);
     cfg.contracts_dir = if args.contracts_dir.exists() {
@@ -294,10 +315,13 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
 
     let runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone());
     let orch_impl = OrchestratorActivitiesImpl::default();
-    let maint_impl = match ops_sink {
+    let mut maint_impl = match ops_sink {
         Some(sink) => MaintenanceActivitiesImpl::with_ops_sink(sink),
         None => MaintenanceActivitiesImpl::default(),
     };
+    if let Some(replayer) = webhook_replayer {
+        maint_impl = maint_impl.with_webhook_replayer(replayer);
+    }
 
     let shutdown_rx = spawn_unix_shutdown_listener();
     let report = run_worker_supervisor(
@@ -317,6 +341,32 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         "tsf worker exited cleanly"
     );
     Ok(())
+}
+
+fn build_webhook_replayer(
+    state_dir: &std::path::Path,
+    client: Client,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+) -> Option<Arc<dyn WebhookReplayExecutor>> {
+    let host_toml = state_dir.join("host.toml");
+    let raw = std::fs::read_to_string(&host_toml).ok()?;
+    let host_cfg = HostConfig::from_toml_str(&raw).ok()?;
+    if host_cfg.github.apps.is_empty() {
+        return None;
+    }
+    let kc = Arc::new(FactoryKeychain::in_dir(state_dir));
+    let gh = Arc::new(GitHubAppClient::new(host_cfg.github.apps, kc).ok()?);
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).ok()?,
+    ));
+    let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
+    let dispatcher = Arc::new(TemporalWebhookDispatcher::new(client));
+    let processor = Arc::new(WebhookProcessor::new(ledger, projects, dispatcher));
+    let mut replayer = GitHubWebhookReplayer::new(gh, processor);
+    if let Some(sink) = ops_sink {
+        replayer = replayer.with_ops_sink(sink);
+    }
+    Some(Arc::new(replayer))
 }
 
 fn build_ops_alert_sink(state_dir: &std::path::Path) -> Option<Arc<dyn OpsAlertSink>> {

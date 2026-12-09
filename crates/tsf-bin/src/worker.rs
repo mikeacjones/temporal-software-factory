@@ -38,7 +38,7 @@ use tsf_adapters::harness::contracts::{
     CliVersionDriftStatus, VerifiedCliVersions, check_cli_version_drift, detect_cli_version,
     save_verified_cli_versions, verify_golden_contracts,
 };
-use tsf_workflows::activities::RunHotBackupsInput;
+use tsf_workflows::activities::{ReplayMissedWebhooksInput, RunHotBackupsInput};
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::scheduled::{
@@ -49,7 +49,7 @@ use tsf_workflows::workitem::WorkItemWorkflow;
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, HOT_BACKUPS_SCHEDULE_ID, ORCHESTRATOR_TASK_QUEUE,
     RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE, TSF_DEPLOYMENT_NAME, TSF_SEARCH_ATTRIBUTES,
-    WorkflowTimingConfig,
+    WEBHOOK_REPLAY_SCHEDULE_ID, WorkflowTimingConfig,
 };
 
 /// Default `factory` namespace workflow history retention (`30d`, ADR-0002).
@@ -73,6 +73,8 @@ pub const SCHEDULE_CATCHUP_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Default daily cron expression for `sched/_factory/hot-backups` (03:00 UTC + 15m jitter).
 pub const HOT_BACKUPS_CRON: &str = "0 3 * * *";
+/// Default 3-minute cron expression for `sched/_factory/webhook-replay` (Spec §1.2, ADR-0004).
+pub const WEBHOOK_REPLAY_CRON: &str = "*/3 * * * *";
 pub const SCHEDULE_JITTER: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Error)]
@@ -122,6 +124,7 @@ pub struct WorkerSupervisorConfig {
     pub coordinator_timing: WorkflowTimingConfig,
     pub enable_runner_macos: bool,
     pub reconcile_hot_backups_schedule: bool,
+    pub reconcile_webhook_replay_schedule: bool,
     pub drain_deadline_expired: Arc<AtomicBool>,
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
@@ -139,6 +142,7 @@ impl WorkerSupervisorConfig {
             coordinator_timing: WorkflowTimingConfig::production(),
             enable_runner_macos: true,
             reconcile_hot_backups_schedule: true,
+            reconcile_webhook_replay_schedule: true,
             drain_deadline_expired: Arc::new(AtomicBool::new(false)),
             ops_sink: None,
         }
@@ -375,6 +379,65 @@ pub async fn ensure_hot_backups_schedule(
     Ok(())
 }
 
+/// Idempotently ensure the 3-minute `sched/_factory/webhook-replay` Temporal Schedule exists
+/// with `ScheduleOverlapPolicy::Skip` and `catchup_window = 2h` (`7200s`) (ADR-0004, Spec §1.2).
+pub async fn ensure_webhook_replay_schedule(client: &Client) -> Result<(), WorkerSupervisorError> {
+    let action = ScheduleAction::start_workflow(
+        ScheduledTriggerWorkflow::run,
+        ScheduledTriggerInput {
+            schedule_name: "webhook-replay".into(),
+            project_id: "_factory".into(),
+            task_kind: ScheduledTaskKind::WebhookReplay(ReplayMissedWebhooksInput {
+                owner_filter: None,
+                lookback_minutes: 120,
+            }),
+            timing: WorkflowTimingConfig::production(),
+        },
+        ORCHESTRATOR_TASK_QUEUE,
+        WEBHOOK_REPLAY_SCHEDULE_ID,
+    );
+
+    let spec = ScheduleSpec::builder()
+        .cron_strings(vec![WEBHOOK_REPLAY_CRON.to_string()])
+        .build();
+
+    let opts = CreateScheduleOptions::builder()
+        .action(action)
+        .spec(spec)
+        .overlap_policy(ScheduleOverlapPolicy::Skip)
+        .note("Every 3 minutes poll GET /app/hook/deliveries and replay missed GitHub webhooks idempotently")
+        .build();
+
+    let handle = match client.create_schedule(WEBHOOK_REPLAY_SCHEDULE_ID, opts).await {
+        Ok(h) => h,
+        Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => {
+            client.get_schedule_handle(WEBHOOK_REPLAY_SCHEDULE_ID)
+        }
+        Err(err) => {
+            return Err(WorkerSupervisorError::ScheduleReconcile {
+                schedule_id: WEBHOOK_REPLAY_SCHEDULE_ID.into(),
+                message: err.to_string(),
+            });
+        }
+    };
+
+    handle
+        .update(
+            |u| {
+                u.set_catchup_window(SCHEDULE_CATCHUP_WINDOW);
+                u.set_overlap_policy(ScheduleOverlapPolicy::Skip);
+            },
+            Default::default(),
+        )
+        .await
+        .map_err(|err| WorkerSupervisorError::ScheduleReconcile {
+            schedule_id: WEBHOOK_REPLAY_SCHEDULE_ID.into(),
+            message: err.to_string(),
+        })?;
+
+    Ok(())
+}
+
 /// Check installed CLI binary versions against `<state_dir>/verified-cli-versions.json`
 /// and run golden contract verification whenever versions drifted (Spec §1.2).
 pub async fn verify_cli_contracts_if_drifted(
@@ -588,9 +651,12 @@ pub async fn run_worker_supervisor(
             // 5. Ensure CapacityCoordinatorWorkflow is running and clear drain mode.
             ensure_coordinator_started_and_clear_drain(&client, cfg.coordinator_timing).await?;
 
-            // 6. Ensure `sched/_factory/hot-backups` schedule exists (2h catchup_window).
+            // 6. Ensure `sched/_factory/hot-backups` and `sched/_factory/webhook-replay` schedules exist (2h catchup_window).
             if cfg.reconcile_hot_backups_schedule {
                 ensure_hot_backups_schedule(&client, &cfg.state_dir).await?;
+            }
+            if cfg.reconcile_webhook_replay_schedule {
+                ensure_webhook_replay_schedule(&client).await?;
             }
 
             if let Some(tx) = ready_tx {
