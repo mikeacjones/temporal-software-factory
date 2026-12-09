@@ -13,13 +13,24 @@ use thiserror::Error;
 use tsf_adapters::keychain::{
     FactoryKeychain, KeychainError, default_state_dir, random_hex,
 };
+use tsf_adapters::launchd::{
+    DEFAULT_TEMPORAL_BIN, LaunchAgentConfig, LaunchdError, all_factory_launch_agents,
+    default_launch_agents_dir, install_launch_agents,
+};
 use tsf_adapters::signing::{SshCommitSigner, SigningError, generate_ed25519_signing_key};
 use tsf_policy::config::{
     CapacityHostConfig, ConfigError, GitHubAppConfig, GitHubHostConfig, HostConfig,
     IngressHostConfig, ObservabilityHostConfig, ProjectsConfig, SigningHostConfig,
     TemporalHostConfig,
 };
+use temporalio_client::NamespacedClient as _;
 use zeroize::Zeroizing;
+
+use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::worker::{
+    FACTORY_NAMESPACE_RETENTION, WorkerSupervisorError, reconcile_namespace_retention,
+    register_tsf_search_attributes,
+};
 
 pub const DEFAULT_SSH_SIGNING_ACCOUNT: &str = "github-ssh-signing-ed25519";
 pub const DEFAULT_CLAUDE_TOKEN_ACCOUNT: &str = "claude-code-oauth-token";
@@ -28,7 +39,7 @@ pub const DEFAULT_AGY_BIN: &str = "agy";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error("specify at least one action: --init-keychain, --import-github-app, --import-claude-token, --capture-agy, or --write-temporal-profile")]
+    #[error("specify at least one action: --init-keychain, --import-github-app, --import-claude-token, --capture-agy, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
     NoActionSpecified,
 
     #[error("missing required argument: {0}")]
@@ -36,6 +47,15 @@ pub enum AuthError {
 
     #[error("keychain error: {0}")]
     Keychain(#[from] KeychainError),
+
+    #[error("launchd error: {0}")]
+    Launchd(#[from] LaunchdError),
+
+    #[error("temporal connect error: {0}")]
+    TemporalConnect(#[from] TemporalConnectError),
+
+    #[error("temporal reconciliation error: {0}")]
+    TemporalReconcile(#[from] WorkerSupervisorError),
 
     #[error("SSH signing key error: {0}")]
     Signing(#[from] SigningError),
@@ -151,6 +171,38 @@ pub struct AuthBootstrapArgs {
     #[arg(long)]
     pub temporal_config_path: Option<PathBuf>,
 
+    /// Install deterministic macOS LaunchAgent plists (`com.mikeacjones.tsf.{temporal,worker,ingress}`).
+    #[arg(long)]
+    pub install_launch_agents: bool,
+
+    /// Override LaunchAgents target directory (defaults to `~/Library/LaunchAgents`).
+    #[arg(long)]
+    pub launch_agents_dir: Option<PathBuf>,
+
+    /// Override `temporal` CLI binary path embedded in `com.mikeacjones.tsf.temporal`.
+    #[arg(long, default_value = DEFAULT_TEMPORAL_BIN)]
+    pub temporal_bin: PathBuf,
+
+    /// Override LaunchAgent stdout/stderr logs directory (defaults to `~/Library/Logs/tsf`).
+    #[arg(long)]
+    pub logs_dir: Option<PathBuf>,
+
+    /// Reconcile Temporal `factory` namespace `30d` retention and register `Tsf*` Search Attributes.
+    #[arg(long)]
+    pub reconcile_temporal: bool,
+
+    /// Temporal envconfig profile name for `--reconcile-temporal` (default: `factory`).
+    #[arg(long, default_value = "factory")]
+    pub temporal_profile: String,
+
+    /// Explicit Temporal gRPC address for `--reconcile-temporal` (overrides `--temporal-profile`).
+    #[arg(long)]
+    pub temporal_address: Option<String>,
+
+    /// Explicit Temporal namespace for `--reconcile-temporal` (defaults to `factory`).
+    #[arg(long)]
+    pub temporal_namespace: Option<String>,
+
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
@@ -170,6 +222,9 @@ pub struct BootstrapReport {
     pub agy_credentials_captured: bool,
     pub agy_probe_ok: bool,
     pub temporal_profile_written: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub launch_agents_installed: Vec<PathBuf>,
+    pub temporal_reconciled: bool,
 }
 
 pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError> {
@@ -178,6 +233,8 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         && !args.import_claude_token
         && !args.capture_agy
         && !args.write_temporal_profile
+        && !args.install_launch_agents
+        && !args.reconcile_temporal
     {
         return Err(AuthError::NoActionSpecified);
     }
@@ -314,6 +371,40 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         report.temporal_profile_written = true;
     }
 
+    if args.install_launch_agents {
+        let agents_dir = match args.launch_agents_dir {
+            Some(p) => p,
+            None => default_launch_agents_dir()?,
+        };
+        let logs_dir = match args.logs_dir {
+            Some(p) => p,
+            None => LaunchAgentConfig::default_logs_dir()?,
+        };
+        let cfg = LaunchAgentConfig {
+            tsf_bin: bin_path.clone(),
+            temporal_bin: args.temporal_bin.clone(),
+            state_dir: state_dir.clone(),
+            logs_dir,
+            include_state_dir_arg: true,
+        };
+        let specs = all_factory_launch_agents(&cfg);
+        let installed = install_launch_agents(&agents_dir, &specs)?;
+        report.launch_agents_installed = installed;
+    }
+
+    if args.reconcile_temporal {
+        let client = connect_temporal_client(
+            args.temporal_address.as_deref(),
+            args.temporal_namespace.as_deref(),
+            &args.temporal_profile,
+        )
+        .await?;
+        let ns = client.namespace();
+        reconcile_namespace_retention(&client, &ns, FACTORY_NAMESPACE_RETENTION).await?;
+        register_tsf_search_attributes(&client, &ns).await?;
+        report.temporal_reconciled = true;
+    }
+
     if args.json {
         let rendered = serde_json::to_string_pretty(&report)
             .expect("BootstrapReport serialization cannot fail");
@@ -340,6 +431,15 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         }
         if report.temporal_profile_written {
             println!("temporal_profile_written=true");
+        }
+        if !report.launch_agents_installed.is_empty() {
+            println!(
+                "launch_agents_installed={}",
+                report.launch_agents_installed.len()
+            );
+        }
+        if report.temporal_reconciled {
+            println!("temporal_reconciled=true");
         }
     }
 
