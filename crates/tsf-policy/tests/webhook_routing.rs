@@ -635,3 +635,29 @@ ingest_public_issues = true
         other => panic!("expected primary repo issue to dispatch, got {other:?}"),
     }
 }
+
+#[test]
+fn drops_app_level_webhooks_without_repository_field_quietly() {
+    let projects = sample_projects();
+    for event_type in [
+        "installation",
+        "installation_repositories",
+        "github_app_authorization",
+        "meta",
+    ] {
+        let payload = json!({
+            "action": "created",
+            "installation": { "id": 191003869 },
+            "sender": { "login": "mikeacjones" }
+        });
+        assert_eq!(
+            route_github_webhook(event_type, &payload, &projects, DEFAULT_OPERATOR_LOGIN).unwrap(),
+            WebhookRouteDecision::Drop {
+                reason: WebhookDropReason::UnsupportedEvent {
+                    event_type: event_type.into(),
+                }
+            },
+            "app-level {event_type} webhook without repository field should drop quietly"
+        );
+    }
+}

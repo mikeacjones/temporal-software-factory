@@ -362,6 +362,22 @@ pub fn route_github_webhook(
         });
     }
 
+    if !matches!(
+        event_type,
+        "issues"
+            | "pull_request"
+            | "pull_request_review"
+            | "issue_comment"
+            | "check_run"
+            | "check_suite"
+    ) {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::UnsupportedEvent {
+                event_type: event_type.into(),
+            },
+        });
+    }
+
     let Some((repo_owner, repo_name)) = extract_repository(payload) else {
         return Err(WebhookRouteError::MissingField {
             event_type: event_type.to_string(),
