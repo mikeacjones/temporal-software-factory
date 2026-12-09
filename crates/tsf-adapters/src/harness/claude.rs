@@ -655,7 +655,7 @@ impl Harness for ClaudeHarness {
             Some(137) => {
                 out.outcome = HarnessOutcome::Failure(HarnessFailure::with_bucket(
                     FailureBucket::RunnerFault,
-                    FaultCode::RunnerOOM,
+                    FaultCode::RunnerOom,
                     "claude process killed with exit code 137 (OOM/SIGKILL)",
                 ));
             }

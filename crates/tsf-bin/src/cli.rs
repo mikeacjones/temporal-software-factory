@@ -12,6 +12,7 @@ use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
 };
+use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
 
 #[derive(Debug, Error)]
@@ -35,6 +36,9 @@ pub enum CliError {
     Doctor(#[from] DoctorError),
 
     #[error("{0}")]
+    Runs(#[from] RunsCliError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -50,7 +54,7 @@ pub enum Commands {
     /// Run the Temporal worker supervisor or offline/live replay verification.
     Worker(WorkerArgs),
 
-    /// Control-plane operator utilities (`schema`, `build-id`, `validate-config`, `export-history`).
+    /// Control-plane operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`).
     Ctl {
         #[command(subcommand)]
         command: CtlCommands,
@@ -104,6 +108,9 @@ pub enum CtlCommands {
 
     /// Export a workflow's history as replay-compatible snake_case JSON (`WorkflowHistory::to_json`).
     ExportHistory(ExportHistoryArgs),
+
+    /// Inspect and full-text search persisted Runs in `runs-ledger.db` (`list`, `show`, `search`).
+    Runs(RunsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -231,6 +238,7 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
             );
             Ok(())
         }
+        CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
     }
 }
 

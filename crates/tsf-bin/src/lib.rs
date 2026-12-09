@@ -5,4 +5,5 @@ pub mod cli;
 pub mod doctor;
 pub mod history;
 pub mod replay;
+pub mod runs;
 pub mod temporal;

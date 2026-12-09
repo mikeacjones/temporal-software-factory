@@ -4,6 +4,7 @@
 
 pub mod crypto;
 pub mod harness;
+pub mod ledger;
 
 // Re-export policy config error/types seam for downstream adapters.
 pub use tsf_policy::config::ConfigError;
