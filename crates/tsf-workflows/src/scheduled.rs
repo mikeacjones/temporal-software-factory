@@ -7,7 +7,9 @@ use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::{ChildWorkflowOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::id::RunId;
 
-use crate::activities::{ReplayMissedWebhooksInput, RunHotBackupsInput};
+use crate::activities::{
+    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+};
 use crate::run::{RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -17,6 +19,7 @@ use crate::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 pub enum ScheduledTaskKind {
     HotBackups(RunHotBackupsInput),
     WebhookReplay(ReplayMissedWebhooksInput),
+    ReconcileOrphans(ReconcileOrphanResourcesInput),
 }
 
 /// Input payload configured on Temporal Schedule actions targeting `ScheduledTriggerWorkflow`.
@@ -68,6 +71,7 @@ impl ScheduledTriggerWorkflow {
         let task_kind = match input.task_kind {
             ScheduledTaskKind::HotBackups(req) => RunTaskKind::HotBackups(req),
             ScheduledTaskKind::WebhookReplay(req) => RunTaskKind::WebhookReplay(req),
+            ScheduledTaskKind::ReconcileOrphans(req) => RunTaskKind::ReconcileOrphans(req),
         };
 
         let child_input = RunWorkflowInput {

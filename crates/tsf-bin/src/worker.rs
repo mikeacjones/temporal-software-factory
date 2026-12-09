@@ -29,6 +29,7 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::task::LocalSet;
+use tsf_activities::reaper::LiveOrphanReconcileExecutor;
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
 };
@@ -37,9 +38,14 @@ use tsf_adapters::harness::contracts::{
     CliVersionDriftStatus, VerifiedCliVersions, check_cli_version_drift, detect_cli_version,
     save_verified_cli_versions, verify_golden_contracts_from_opt_dir,
 };
+use tsf_adapters::reaper::ORPHAN_GRACE_WINDOW_MS;
+use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
+use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::fault::FaultCode;
-use tsf_workflows::activities::{ReplayMissedWebhooksInput, RunHotBackupsInput};
+use tsf_workflows::activities::{
+    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+};
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::scheduled::{
@@ -49,8 +55,8 @@ use tsf_workflows::upgrade::UpgradeWorkflow;
 use tsf_workflows::workitem::WorkItemWorkflow;
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, HOT_BACKUPS_SCHEDULE_ID, ORCHESTRATOR_TASK_QUEUE,
-    RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE, TSF_DEPLOYMENT_NAME, TSF_SEARCH_ATTRIBUTES,
-    WEBHOOK_REPLAY_SCHEDULE_ID, WorkflowTimingConfig,
+    RECONCILE_ORPHANS_SCHEDULE_ID, RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE,
+    TSF_DEPLOYMENT_NAME, TSF_SEARCH_ATTRIBUTES, WEBHOOK_REPLAY_SCHEDULE_ID, WorkflowTimingConfig,
 };
 
 /// Default `factory` namespace workflow history retention (`30d`, ADR-0002).
@@ -76,6 +82,8 @@ pub const SCHEDULE_CATCHUP_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 pub const HOT_BACKUPS_CRON: &str = "0 3 * * *";
 /// Default 3-minute cron expression for `sched/_factory/webhook-replay` (Spec §1.2, ADR-0004).
 pub const WEBHOOK_REPLAY_CRON: &str = "*/3 * * * *";
+/// Default 15-minute cron expression for `sched/_factory/reconcile-orphans` (Spec §1.2, ADR-0008).
+pub const RECONCILE_ORPHANS_CRON: &str = "*/15 * * * *";
 pub const SCHEDULE_JITTER: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Error)]
@@ -117,6 +125,7 @@ pub struct WorkerSupervisorConfig {
     pub build_id: String,
     pub namespace: String,
     pub state_dir: PathBuf,
+    pub cache_dir: PathBuf,
     /// When `true` (default in production), checks CLI binary version drift on startup and runs
     /// golden contract verification against `contracts_dir` or built-in embedded fixtures.
     pub verify_cli_contracts_on_startup: bool,
@@ -127,28 +136,38 @@ pub struct WorkerSupervisorConfig {
     pub orchestrator_graceful_shutdown_period: Duration,
     pub reap_grace_period: Duration,
     pub coordinator_timing: WorkflowTimingConfig,
+    pub coordinator_budget: CapacityBudget,
     pub enable_runner_macos: bool,
+    pub reconcile_egress_guard_on_startup: bool,
+    pub reconcile_orphans_on_startup: bool,
     pub reconcile_hot_backups_schedule: bool,
     pub reconcile_webhook_replay_schedule: bool,
+    pub reconcile_orphans_schedule: bool,
     pub drain_deadline_expired: Arc<AtomicBool>,
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
 impl WorkerSupervisorConfig {
     pub fn production(build_id: String, namespace: String, state_dir: PathBuf) -> Self {
+        let cache_dir = default_cache_dir().unwrap_or_else(|_| state_dir.join("cache"));
         Self {
             build_id,
             namespace,
             state_dir,
+            cache_dir,
             verify_cli_contracts_on_startup: true,
             contracts_dir: None,
             runner_graceful_shutdown_period: DEFAULT_RUNNER_GRACEFUL_SHUTDOWN,
             orchestrator_graceful_shutdown_period: DEFAULT_ORCHESTRATOR_GRACEFUL_SHUTDOWN,
             reap_grace_period: DEFAULT_REAP_GRACE_PERIOD,
             coordinator_timing: WorkflowTimingConfig::production(),
+            coordinator_budget: CapacityBudget::default(),
             enable_runner_macos: true,
+            reconcile_egress_guard_on_startup: true,
+            reconcile_orphans_on_startup: true,
             reconcile_hot_backups_schedule: true,
             reconcile_webhook_replay_schedule: true,
+            reconcile_orphans_schedule: true,
             drain_deadline_expired: Arc::new(AtomicBool::new(false)),
             ops_sink: None,
         }
@@ -305,11 +324,12 @@ pub async fn promote_worker_deployment_version(
 pub async fn ensure_coordinator_started_and_clear_drain(
     client: &Client,
     timing: WorkflowTimingConfig,
+    budget: CapacityBudget,
 ) -> Result<(), WorkerSupervisorError> {
     client
         .signal_with_start_workflow(
             CapacityCoordinatorWorkflow::run,
-            CoordinatorInput { timing },
+            CoordinatorInput { timing, budget },
             CapacityCoordinatorWorkflow::set_draining,
             false,
             WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID).build(),
@@ -433,6 +453,29 @@ pub async fn ensure_webhook_replay_schedule(client: &Client) -> Result<(), Worke
     .await
 }
 
+/// Idempotently ensure the 15-minute `sched/_factory/reconcile-orphans` Temporal Schedule exists
+/// with `ScheduleOverlapPolicy::Skip` and `catchup_window = 2h` (`7200s`) (ADR-0008, Spec §1.2).
+pub async fn ensure_reconcile_orphans_schedule(
+    client: &Client,
+) -> Result<(), WorkerSupervisorError> {
+    ensure_factory_schedule(
+        client,
+        RECONCILE_ORPHANS_SCHEDULE_ID,
+        ScheduledTriggerInput {
+            schedule_name: "reconcile-orphans".into(),
+            project_id: "_factory".into(),
+            task_kind: ScheduledTaskKind::ReconcileOrphans(ReconcileOrphanResourcesInput {
+                grace_window_secs: Some(ORPHAN_GRACE_WINDOW_MS / 1000),
+            }),
+            timing: WorkflowTimingConfig::production(),
+        },
+        RECONCILE_ORPHANS_CRON,
+        None,
+        "Every 15 minutes run fail-closed Temporal-fenced orphan resource reconciliation",
+    )
+    .await
+}
+
 /// Check installed CLI binary versions against `<state_dir>/verified-cli-versions.json`
 /// and run golden contract verification whenever versions drifted (Spec §1.2).
 ///
@@ -514,6 +557,19 @@ pub async fn run_worker_supervisor(
         false
     };
 
+    // 1b. Reconcile OrbStack `DOCKER-USER` `tsf-egress-guard` on startup (ADR-0005).
+    if cfg.reconcile_egress_guard_on_startup {
+        let docker = DockerRunner::new(DockerRunnerConfig::default());
+        if let Err(err) = docker.reconcile_egress_guard().await {
+            tracing::warn!(
+                error = %err,
+                "startup DOCKER-USER tsf-egress-guard reconciliation failed; Gate-0 preflight will fail closed until reconciled"
+            );
+        } else {
+            tracing::info!("reconciled OrbStack DOCKER-USER tsf-egress-guard on worker startup");
+        }
+    }
+
     // 2. Reconcile `factory` namespace retention (30d) and register `Tsf*` Search Attributes.
     reconcile_namespace_retention(&client, &cfg.namespace, FACTORY_NAMESPACE_RETENTION).await?;
     register_tsf_search_attributes(&client, &cfg.namespace).await?;
@@ -562,6 +618,7 @@ pub async fn run_worker_supervisor(
                 .use_worker_versioning(false)
                 .build(),
         )
+        .max_heartbeat_throttle_interval(Duration::from_millis(500))
         .graceful_shutdown_period(sdk_runner_graceful)
         .register_activities(runner_activities.clone())
         .build();
@@ -581,6 +638,7 @@ pub async fn run_worker_supervisor(
                     .use_worker_versioning(false)
                     .build(),
             )
+            .max_heartbeat_throttle_interval(Duration::from_millis(500))
             .graceful_shutdown_period(sdk_runner_graceful)
             .register_activities(runner_activities)
             .build();
@@ -647,14 +705,50 @@ pub async fn run_worker_supervisor(
             }
 
             // 5. Ensure CapacityCoordinatorWorkflow is running and clear drain mode.
-            ensure_coordinator_started_and_clear_drain(&client, cfg.coordinator_timing).await?;
+            ensure_coordinator_started_and_clear_drain(
+                &client,
+                cfg.coordinator_timing,
+                cfg.coordinator_budget,
+            )
+            .await?;
 
-            // 6. Ensure `sched/_factory/hot-backups` and `sched/_factory/webhook-replay` schedules exist (2h catchup_window).
+            // 5b. Startup fail-closed `ReconcileOrphanResources` sweep (ADR-0008).
+            if cfg.reconcile_orphans_on_startup {
+                let reconciler = LiveOrphanReconcileExecutor::for_host(
+                    client.clone(),
+                    cfg.namespace.clone(),
+                    &cfg.state_dir,
+                    cfg.cache_dir.clone(),
+                );
+                match reconciler.run_sweep_now(Some(ORPHAN_GRACE_WINDOW_MS)).await {
+                    Ok(report) => {
+                        tracing::info!(
+                            reaped_containers = report.reaped_containers.len(),
+                            reaped_tart_vms = report.reaped_tart_vms.len(),
+                            deleted_staging_refs = report.deleted_staging_refs.len(),
+                            reaped_active_dirs = report.reaped_active_dirs,
+                            released_leases = report.released_leases.len(),
+                            "startup ReconcileOrphanResources completed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "startup ReconcileOrphanResources aborted fail-closed (15m schedule will retry)"
+                        );
+                    }
+                }
+            }
+
+            // 6. Ensure factory maintenance schedules exist (2h catchup_window).
             if cfg.reconcile_hot_backups_schedule {
                 ensure_hot_backups_schedule(&client, &cfg.state_dir).await?;
             }
             if cfg.reconcile_webhook_replay_schedule {
                 ensure_webhook_replay_schedule(&client).await?;
+            }
+            if cfg.reconcile_orphans_schedule {
+                ensure_reconcile_orphans_schedule(&client).await?;
             }
 
             if let Some(tx) = ready_tx {

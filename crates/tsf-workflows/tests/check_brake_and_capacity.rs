@@ -1,0 +1,766 @@
+#![allow(dead_code, clippy::disallowed_types, clippy::disallowed_methods)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use temporalio_client::{
+    ClientOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+};
+use temporalio_macros::activities;
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use temporalio_sdk::testing::{
+    EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
+};
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use tokio::sync::Notify;
+use tokio::task::LocalSet;
+use tsf_policy::capacity::{CapacityBudget, LeasePriority};
+use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::id::RunId;
+use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
+use tsf_policy::workitem::WorkItemKind;
+use tsf_workflows::activities::{
+    CiHealthKind, ExecuteCheckRunInput, ExecuteCheckRunOutput, LookupBaseCheckCacheInput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
+    ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
+};
+use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
+use tsf_workflows::workitem::{
+    WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, workitem_pr_workflow_id,
+};
+use tsf_workflows::{
+    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
+    WorkflowTimingConfig,
+};
+
+#[derive(Default)]
+struct ScriptedCheckState {
+    /// Per `(head_sha, attempt_index)` scripted outcomes.
+    attempts: BTreeMap<String, usize>,
+    published: Vec<PublishCheckEffectsInput>,
+    base_cache: BTreeMap<(String, String, String), BaseCheckResult>,
+    observed_cancels: Vec<String>,
+    /// SHAs that block waiting for cancellation (with heartbeats).
+    block_until_cancel_shas: Vec<String>,
+    /// Order in which Check runs actually started executing on runner-linux.
+    started_run_ids: Vec<RunId>,
+}
+
+struct ScriptedActivities {
+    state: Arc<Mutex<ScriptedCheckState>>,
+    blocked_started: Arc<Notify>,
+    release_gate: Arc<Notify>,
+    gated_shas: Vec<String>,
+}
+
+#[activities]
+impl ScriptedActivities {
+    #[activity(definition = tsf_workflows::activities::RunStep)]
+    async fn run_step(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: String,
+    ) -> Result<String, ActivityError> {
+        Ok(input)
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
+    async fn execute_check_run(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ExecuteCheckRunInput,
+    ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+        let attempt = {
+            let mut st = self.state.lock().unwrap();
+            st.started_run_ids.push(input.run_id);
+            let count = st.attempts.entry(input.head_sha.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+
+        if self.gated_shas.contains(&input.head_sha) {
+            self.blocked_started.notify_one();
+            tokio::select! {
+                _ = self.release_gate.notified() => {}
+                _ = ctx.cancelled() => {
+                    self.state.lock().unwrap().observed_cancels.push(input.head_sha.clone());
+                    return Err(ActivityError::Cancelled { details: None });
+                }
+            }
+        }
+
+        let should_block = self
+            .state
+            .lock()
+            .unwrap()
+            .block_until_cancel_shas
+            .contains(&input.head_sha);
+
+        if should_block {
+            self.blocked_started.notify_one();
+            loop {
+                tokio::select! {
+                    _ = ctx.cancelled() => {
+                        self.state.lock().unwrap().observed_cancels.push(input.head_sha.clone());
+                        return Err(ActivityError::Cancelled { details: None });
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        let _ = ctx.record_heartbeat("checking").await;
+                    }
+                }
+            }
+        }
+
+        match input.head_sha.as_str() {
+            "sha-gate0-egress" => Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: false,
+                check_config_sha: "cfg-v1".into(),
+                flaky_reruns_allowed: 1,
+                failing_step: Some("preflight".into()),
+                exit_code: Some(1),
+                raw_excerpt: "tsf-egress-guard missing".into(),
+                preflight_failure: Some(PreflightFailure::EgressGuardMissing),
+                runner_failure: None,
+                disk_floor_refused: None,
+                duration_ms: 25,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 1000,
+                finished_at_ms: 1025,
+            }),
+            "sha-flaky" if attempt == 1 => Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: false,
+                check_config_sha: "cfg-v1".into(),
+                flaky_reruns_allowed: 1,
+                failing_step: Some("unit".into()),
+                exit_code: Some(1),
+                raw_excerpt: "test flaky::timing ... FAILED".into(),
+                preflight_failure: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                duration_ms: 40,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 1000,
+                finished_at_ms: 1040,
+            }),
+            "sha-broken-head" | "sha-broken-base" => Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: false,
+                check_config_sha: "cfg-v1".into(),
+                flaky_reruns_allowed: 1,
+                failing_step: Some("unit".into()),
+                exit_code: Some(1),
+                raw_excerpt: "test core::broken ... FAILED".into(),
+                preflight_failure: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                duration_ms: 45,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 1000,
+                finished_at_ms: 1045,
+            }),
+            _ => Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: true,
+                check_config_sha: "cfg-v1".into(),
+                flaky_reruns_allowed: 1,
+                failing_step: None,
+                exit_code: Some(0),
+                raw_excerpt: "all passed".into(),
+                preflight_failure: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                duration_ms: 30,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 1000,
+                finished_at_ms: 1030,
+            }),
+        }
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
+    async fn reap_and_classify_orphan_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReapOrphanRunInput,
+    ) -> Result<ReapOrphanRunOutput, ActivityError> {
+        Ok(ReapOrphanRunOutput {
+            run_id: input.run_id,
+            failure_kind: RunnerFailureKind::RunnerReaped,
+            container_removed: true,
+            detail: input.error_detail,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishRunEffects)]
+    async fn publish_run_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishRunEffectsInput,
+    ) -> Result<PublishRunEffectsOutput, ActivityError> {
+        Ok(PublishRunEffectsOutput {
+            run_id: input.run_id,
+            published: true,
+            summary: input.runner_outcome,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupBaseCheckCache)]
+    async fn lookup_base_check_cache(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: LookupBaseCheckCacheInput,
+    ) -> Result<Option<BaseCheckResult>, ActivityError> {
+        let st = self.state.lock().unwrap();
+        Ok(st
+            .base_cache
+            .get(&(input.repo, input.base_sha, input.check_config_sha))
+            .cloned())
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
+    async fn publish_check_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishCheckEffectsInput,
+    ) -> Result<PublishCheckEffectsOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        if input.is_base_check {
+            let repo_slug = format!("{}/{}", input.owner, input.repo);
+            let result = if input.conclusion == CheckRunConclusion::Success {
+                BaseCheckResult::Passed
+            } else {
+                BaseCheckResult::Failed {
+                    failing_step: input.failing_step.clone(),
+                    failure_sig_hash: input.failure_sig_hash.clone(),
+                }
+            };
+            st.base_cache.insert(
+                (repo_slug, input.head_sha.clone(), input.check_config_sha.clone()),
+                result,
+            );
+        }
+        let id = st.published.len() as u64 + 1;
+        let base_written = input.is_base_check;
+        st.published.push(input);
+        Ok(PublishCheckEffectsOutput {
+            run_id: RunId::from_parts(1_765_300_000_000, id as u128),
+            check_run_id: Some(id),
+            ledger_recorded: true,
+            base_cache_written: base_written,
+            pinned_comment_id: Some(10),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RunHotBackups)]
+    async fn run_hot_backups(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RunHotBackupsInput,
+    ) -> Result<RunHotBackupsOutput, ActivityError> {
+        Ok(RunHotBackupsOutput {
+            date_ymd: "2026-12-09".into(),
+            snapshot_dir: input.state_dir,
+            temporal_db_backed_up: true,
+            runs_ledger_db_backed_up: true,
+            copied_configs: vec![],
+            pruned_dirs: vec![],
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReplayMissedWebhooks)]
+    async fn replay_missed_webhooks(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: ReplayMissedWebhooksInput,
+    ) -> Result<ReplayMissedWebhooksOutput, ActivityError> {
+        Ok(ReplayMissedWebhooksOutput {
+            scanned: 0,
+            replayed: 0,
+            deduplicated: 0,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReconcileOrphanResources)]
+    async fn reconcile_orphan_resources(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: ReconcileOrphanResourcesInput,
+    ) -> Result<ReconcileOrphanResourcesOutput, ActivityError> {
+        Ok(ReconcileOrphanResourcesOutput::default())
+    }
+}
+
+fn pr_signal(delivery: &str, action: &str, head_sha: &str, base_sha: &str) -> WorkItemSignal {
+    WorkItemSignal {
+        delivery_id: delivery.into(),
+        event_type: "pull_request".into(),
+        action: Some(action.into()),
+        sender: Some("mikeacjones".into()),
+        payload_summary: head_sha.into(),
+        pr_number: Some(11),
+        issue_number: None,
+        head_sha: Some(head_sha.into()),
+        base_sha: Some(base_sha.into()),
+        head_branch: Some("feat/test".into()),
+        is_draft: Some(false),
+        check_name: None,
+        by_human: Some(true),
+        label: None,
+        has_tsf_ready_label: None,
+        issue_body_sha256: None,
+        comment_body: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_work_end_to_end() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ScriptedCheckState {
+        block_until_cancel_shas: vec!["sha-slow-1".into()],
+        ..Default::default()
+    }));
+    let blocked_started = Arc::new(Notify::new());
+    let release_gate = Arc::new(Notify::new());
+
+    let orch_acts = ScriptedActivities {
+        state: state.clone(),
+        blocked_started: blocked_started.clone(),
+        release_gate: release_gate.clone(),
+        gated_shas: vec!["sha-cap-hold".into()],
+    };
+    let runner_acts = ScriptedActivities {
+        state: state.clone(),
+        blocked_started: blocked_started.clone(),
+        release_gate: release_gate.clone(),
+        gated_shas: vec!["sha-cap-hold".into()],
+    };
+
+    let orch_worker_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(orch_acts)
+        .build();
+
+    let runner_worker_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(runner_acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_worker_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_worker_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let t_orch = tokio::task::spawn_local(async move {
+                orch_worker.run().await.unwrap();
+            });
+            let t_run = tokio::task::spawn_local(async move {
+                runner_worker.run().await.unwrap();
+            });
+
+            // Start CapacityCoordinatorWorkflow with a 16 GiB Linux pool (2 x linux-standard) for fast saturation proof
+            let budget = CapacityBudget {
+                linux_pool_gib: 16,
+                ..CapacityBudget::default()
+            };
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // ── Part A: Superseded SHA cancels in-flight Check in < 1s and runs new SHA to Success ──
+            let wi_id = workitem_pr_workflow_id("mikeacjones", "demo", 11);
+            let wi_handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    WorkItemWorkflowInput {
+                        workitem_id: wi_id.clone(),
+                        project_id: "demo".into(),
+                        owner: "mikeacjones".into(),
+                        repo: "demo".into(),
+                        kind: WorkItemKind::PrReview,
+                        timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        enable_check_execution: true,
+                        enable_implement_execution: false,
+                        autonomy_mode: AutonomyMode::HumanMerge,
+                        default_pool: RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
+                    },
+                    WorkItemWorkflow::on_trigger,
+                    pr_signal("d-1", "opened", "sha-slow-1", "sha-green-base"),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wi_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            blocked_started.notified().await;
+
+            // Push newer commit -> must cancel `sha-slow-1` in < 1s and run `sha-fast-2` to Success
+            let cancel_start = Instant::now();
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    pr_signal("d-2", "synchronize", "sha-fast-2", "sha-green-base"),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            // Poll until `sha-fast-2` finishes
+            let mut snap = loop {
+                let s = wi_handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 1 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            let cancel_elapsed = cancel_start.elapsed();
+            assert!(
+                cancel_elapsed < Duration::from_secs(3),
+                "superseded SHA cancel + follow-up took {:?}",
+                cancel_elapsed
+            );
+            assert_eq!(snap.cancelled_check_runs, 1);
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Success));
+            assert!(state.lock().unwrap().observed_cancels.contains(&"sha-slow-1".to_string()));
+
+            // Coordinator must have zero leaked leases!
+            let cst = coord
+                .query(CapacityCoordinatorWorkflow::status, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert!(cst.active_leases.is_empty(), "leaked leases: {:?}", cst.active_leases);
+
+            // ── Part B: Gate-0 CIRefused halts with action_required (0 strikes) ──
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    pr_signal("d-3", "synchronize", "sha-gate0-egress", "sha-green-base"),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            snap = loop {
+                let s = wi_handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 2 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert!(snap.halted);
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::ActionRequired));
+            assert_eq!(snap.last_fault_code, Some(FaultCode::CiRefused));
+
+            // ── Part C: Gate-4 Flaky rerun resolves green as flake-sighting@1 ──
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    pr_signal("d-4", "synchronize", "sha-flaky", "sha-green-base"),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            snap = loop {
+                let s = wi_handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 3 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert!(!snap.halted);
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Success));
+            assert_eq!(
+                state.lock().unwrap().published.last().unwrap().ci_health_kind,
+                CiHealthKind::Flake
+            );
+
+            // ── Part D: Gate-5 BaseBranchBroken populates base_check_cache and halts with action_required ──
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    pr_signal("d-5", "synchronize", "sha-broken-head", "sha-broken-base"),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            snap = loop {
+                let s = wi_handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 4 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert!(snap.halted);
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::ActionRequired));
+            assert_eq!(snap.last_fault_code, Some(FaultCode::BaseBranchBroken));
+            assert!(
+                !state.lock().unwrap().base_cache.is_empty(),
+                "Gate 5 must populate base_check_cache"
+            );
+
+            // ── Part E: check_run.rerequested creates a fresh Check Run ──
+            let count_before_rerequest = state.lock().unwrap().published.len();
+            wi_handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-6".into(),
+                        event_type: "check_run".into(),
+                        action: Some("rerequested".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "rerequest".into(),
+                        pr_number: Some(11),
+                        issue_number: None,
+                        head_sha: Some("sha-fast-2".into()),
+                        base_sha: Some("sha-green-base".into()),
+                        head_branch: Some("feat/test".into()),
+                        is_draft: None,
+                        check_name: Some("tsf/check".into()),
+                        by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: None,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            snap = loop {
+                let s = wi_handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if s.completed_check_runs >= 5 {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            assert_eq!(snap.last_check_conclusion, Some(CheckRunConclusion::Success));
+            assert!(state.lock().unwrap().published.len() > count_before_rerequest);
+
+            // ── Part F: Coordinator P1 priority overtakes P4 when Linux pool is saturated ──
+            let hold_run = RunId::from_parts(1_765_300_200_000, 1);
+            let p4_run = RunId::from_parts(1_765_300_200_001, 2);
+            let p1_run = RunId::from_parts(1_765_300_200_002, 3);
+
+            // Occupy entire 16 GiB Linux pool with 1 x linux-heavy run
+            let h_hold = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id: hold_run,
+                        workitem_id: Some("wi-hold".into()),
+                        project_id: "cap-test".into(),
+                        task_kind: RunTaskKind::Check(RunCheckTaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "demo".into(),
+                            head_sha: "sha-cap-hold".into(),
+                            base_sha: None,
+                            pr_number: None,
+                            is_base_check: false,
+                            pool: RunnerPool::LinuxHeavy,
+                            timeout_minutes: None,
+                            extra_refspecs: vec![],
+                            priority: LeasePriority::P3,
+                            max_project_workitems: 2,
+                        }),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, hold_run.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+            blocked_started.notified().await;
+
+            // Queue P4 first, then P1 second (both LinuxHeavy = 16 GiB so only 1 fits at a time!)
+            let h_p4 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id: p4_run,
+                        workitem_id: Some("wi-p4".into()),
+                        project_id: "cap-p4".into(),
+                        task_kind: RunTaskKind::Check(RunCheckTaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "demo".into(),
+                            head_sha: "sha-p4".into(),
+                            base_sha: None,
+                            pr_number: None,
+                            is_base_check: false,
+                            pool: RunnerPool::LinuxHeavy,
+                            timeout_minutes: None,
+                            extra_refspecs: vec![],
+                            priority: LeasePriority::P4,
+                            max_project_workitems: 2,
+                        }),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, p4_run.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // Wait until P4 is visibly queued
+            loop {
+                let st = coord
+                    .query(CapacityCoordinatorWorkflow::status, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if st.queued_run_ids.contains(&p4_run) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let h_p1 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id: p1_run,
+                        workitem_id: Some("wi-p1".into()),
+                        project_id: "cap-p1".into(),
+                        task_kind: RunTaskKind::Check(RunCheckTaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "demo".into(),
+                            head_sha: "sha-p1".into(),
+                            base_sha: None,
+                            pr_number: None,
+                            is_base_check: false,
+                            pool: RunnerPool::LinuxHeavy,
+                            timeout_minutes: None,
+                            extra_refspecs: vec![],
+                            priority: LeasePriority::P1,
+                            max_project_workitems: 2,
+                        }),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, p1_run.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // Wait until P1 is visibly queued ahead of P4!
+            loop {
+                let st = coord
+                    .query(CapacityCoordinatorWorkflow::status, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if st.queued_run_ids.len() == 2 {
+                    assert_eq!(
+                        st.queued_run_ids,
+                        vec![p1_run, p4_run],
+                        "P1 must be ordered ahead of P4 in coordinator queue"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Release holding run -> P1 must start BEFORE P4!
+            release_gate.notify_one();
+            h_hold.get_result(Default::default()).await.unwrap();
+            h_p1.get_result(Default::default()).await.unwrap();
+            h_p4.get_result(Default::default()).await.unwrap();
+
+            let started_ids = state.lock().unwrap().started_run_ids.clone();
+            let pos_p1 = started_ids.iter().position(|id| *id == p1_run).unwrap();
+            let pos_p4 = started_ids.iter().position(|id| *id == p4_run).unwrap();
+            assert!(
+                pos_p1 < pos_p4,
+                "P1 must execute before P4 (started_ids={started_ids:?})"
+            );
+
+            // Final check: zero leaked leases in coordinator
+            let final_st = coord
+                .query(CapacityCoordinatorWorkflow::status, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert!(final_st.active_leases.is_empty());
+            assert!(final_st.queued_run_ids.is_empty());
+
+            // Clean shutdown
+            wi_handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            wi_handle.get_result(Default::default()).await.unwrap();
+
+            coord
+                .signal(CapacityCoordinatorWorkflow::shutdown, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            coord.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            t_run.await.unwrap();
+            t_orch.await.unwrap();
+        })
+        .await;
+
+    env.shutdown().await.expect("shutdown ephemeral Temporal");
+}

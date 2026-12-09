@@ -1,0 +1,355 @@
+use std::collections::BTreeSet;
+
+use schemars::schema_for;
+use tsf_policy::mcp::{
+    AgentTaskRole, ArtifactFormat, ChangeKind, ChildSpec, ClimbOutcomeProposal, ClimbStatus,
+    CodeChangeProposal, ContextStreamKind, DecomposePlanProposal, GetCheckLogParams,
+    GetContextParams, McpToolKind, ProposedTicket, RecordDiscoveryParams, ReviewFinding,
+    ReviewVerdictProposal, RunProposal, ScoutReportProposal, ScoutStatus, StageArtifactParams,
+    SubmitProposalParams, can_call_tool, can_read_context_stream, detect_artifact_format,
+    extract_tsf_artifact_refs, has_uint64_format, is_proposal_allowed_for_role,
+    validate_changed_paths, validate_decompose_dag, validate_proposal_structure,
+    validate_tsf_toml_update,
+};
+
+#[test]
+fn role_read_write_grant_matrix_enforces_cold_brake_isolation() {
+    // Cold Brakes (`AutomatedReview` and Stage-2 `AdversarialVerify`) MUST be denied
+    // discoveries, ci_health, agent PR prose, prior_attempts, get_check_log, record_discovery, stage_artifact.
+    for cold_role in [
+        AgentTaskRole::AutomatedReview,
+        AgentTaskRole::AdversarialVerify,
+    ] {
+        assert!(can_read_context_stream(
+            cold_role,
+            ContextStreamKind::IssueComments
+        ));
+        assert!(can_read_context_stream(
+            cold_role,
+            ContextStreamKind::PrThreads
+        ));
+        assert!(can_read_context_stream(
+            cold_role,
+            ContextStreamKind::Commits
+        ));
+
+        assert!(!can_read_context_stream(
+            cold_role,
+            ContextStreamKind::Discoveries
+        ));
+        assert!(!can_read_context_stream(
+            cold_role,
+            ContextStreamKind::CiHealth
+        ));
+        assert!(!can_read_context_stream(
+            cold_role,
+            ContextStreamKind::PrProse
+        ));
+        assert!(!can_read_context_stream(
+            cold_role,
+            ContextStreamKind::PriorAttempts
+        ));
+
+        assert!(can_call_tool(cold_role, McpToolKind::GetContext));
+        assert!(can_call_tool(cold_role, McpToolKind::SubmitProposal));
+        assert!(!can_call_tool(cold_role, McpToolKind::GetCheckLog));
+        assert!(!can_call_tool(cold_role, McpToolKind::RecordDiscovery));
+        assert!(!can_call_tool(cold_role, McpToolKind::StageArtifact));
+    }
+
+    // Implement & Rework: can read discoveries, call get_check_log/record_discovery/stage_artifact; hidden ci_health.
+    for dev_role in [AgentTaskRole::Implement, AgentTaskRole::Rework] {
+        assert!(can_read_context_stream(
+            dev_role,
+            ContextStreamKind::Discoveries
+        ));
+        assert!(!can_read_context_stream(
+            dev_role,
+            ContextStreamKind::CiHealth
+        ));
+        assert!(can_call_tool(dev_role, McpToolKind::GetCheckLog));
+        assert!(can_call_tool(dev_role, McpToolKind::RecordDiscovery));
+        assert!(can_call_tool(dev_role, McpToolKind::StageArtifact));
+    }
+
+    // Scout, Ratchet, Retro: can read ci_health; record_discovery allowed for Scout & Ratchet (not Retro).
+    for ops_role in [
+        AgentTaskRole::Scout,
+        AgentTaskRole::Ratchet,
+        AgentTaskRole::Retro,
+    ] {
+        assert!(can_read_context_stream(
+            ops_role,
+            ContextStreamKind::CiHealth
+        ));
+        assert!(can_read_context_stream(
+            ops_role,
+            ContextStreamKind::Discoveries
+        ));
+    }
+    assert!(can_call_tool(
+        AgentTaskRole::Scout,
+        McpToolKind::RecordDiscovery
+    ));
+    assert!(can_call_tool(
+        AgentTaskRole::Ratchet,
+        McpToolKind::RecordDiscovery
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::Retro,
+        McpToolKind::RecordDiscovery
+    ));
+    assert!(can_call_tool(
+        AgentTaskRole::Ratchet,
+        McpToolKind::GetCheckLog
+    ));
+    assert!(can_call_tool(
+        AgentTaskRole::Retro,
+        McpToolKind::GetCheckLog
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::Scout,
+        McpToolKind::GetCheckLog
+    ));
+
+    // Explore can call record_discovery, Decompose and Wayfinder cannot.
+    assert!(can_call_tool(
+        AgentTaskRole::Explore,
+        McpToolKind::RecordDiscovery
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::Decompose,
+        McpToolKind::RecordDiscovery
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::Wayfinder,
+        McpToolKind::RecordDiscovery
+    ));
+}
+
+#[test]
+fn proposal_role_lock_and_code_change_validation() {
+    let valid_code_change = RunProposal::CodeChange(CodeChangeProposal {
+        pr_title: "feat: add rmcp broker".into(),
+        summary_md: "Adds host broker.".into(),
+        evidence_md: "Verified screenshot ![ok](tsf-artifact://abc123.png).".into(),
+        merge_danger_md: "Low risk; new module.".into(),
+        change_kind: ChangeKind::NewFeature,
+        review_replies: vec![],
+    });
+
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Implement,
+        &valid_code_change
+    ));
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Rework,
+        &valid_code_change
+    ));
+    assert!(!is_proposal_allowed_for_role(
+        AgentTaskRole::AutomatedReview,
+        &valid_code_change
+    ));
+    // Spec §2.1 #11: Retro opens a tsf/retro-* PR (CodeChange) or submits a noop outcome.
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &valid_code_change
+    ));
+    let retro_noop_scout = RunProposal::ScoutReport(ScoutReportProposal {
+        status: ScoutStatus::Noop,
+        reason: Some("no regressions or churn found".into()),
+        tickets: vec![],
+        next_cursor_json: None,
+    });
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &retro_noop_scout
+    ));
+    let retro_noop_climb = RunProposal::ClimbOutcome(tsf_policy::mcp::ClimbOutcomeProposal {
+        status: tsf_policy::mcp::ClimbStatus::Noop,
+        hypothesis: "no improvements needed".into(),
+        reason: Some("metrics flat".into()),
+        code_change: None,
+    });
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &retro_noop_climb
+    ));
+    let retro_disallowed_explore = RunProposal::ExploreProposal(tsf_policy::mcp::ExploreProposal {
+        outcome: tsf_policy::mcp::ExploreOutcome::ReadyWithFindings,
+        close_reason: None,
+        findings_md: "explore".into(),
+        repro_cmd: None,
+    });
+    assert!(!is_proposal_allowed_for_role(
+        AgentTaskRole::Retro,
+        &retro_disallowed_explore
+    ));
+
+    let refs = extract_tsf_artifact_refs("See ![ui](tsf-artifact://abc123.png) and tsf-artifact://def456.webp.");
+    assert!(refs.contains("abc123.png"));
+    assert!(refs.contains("def456.webp"));
+
+    // Fails when referenced artifact was not staged in this Run.
+    let empty_staged = BTreeSet::new();
+    let errs = validate_proposal_structure(
+        AgentTaskRole::Implement,
+        &valid_code_change,
+        &empty_staged,
+    )
+    .expect_err("unstaged artifact must fail");
+    assert!(errs.iter().any(|e| e.contains("abc123.png")));
+
+    // Succeeds once artifact is staged.
+    let mut staged = BTreeSet::new();
+    staged.insert("abc123.png".to_string());
+    assert!(
+        validate_proposal_structure(AgentTaskRole::Implement, &valid_code_change, &staged).is_ok()
+    );
+
+    // Rejects missing pr-skill sections.
+    let incomplete = RunProposal::CodeChange(CodeChangeProposal {
+        pr_title: "  ".into(),
+        summary_md: "ok".into(),
+        evidence_md: "".into(),
+        merge_danger_md: "ok".into(),
+        change_kind: ChangeKind::Bugfix,
+        review_replies: vec![],
+    });
+    let errs = validate_proposal_structure(AgentTaskRole::Implement, &incomplete, &staged)
+        .expect_err("empty pr_title and evidence_md must fail");
+    assert!(errs.len() >= 2);
+}
+
+#[test]
+fn decompose_dag_cycle_and_scout_report_validation() {
+    let cyclic = DecomposePlanProposal {
+        children: vec![
+            ChildSpec {
+                id: "a".into(),
+                title: "A".into(),
+                body_md: "body".into(),
+                depends_on: vec!["b".into()],
+            },
+            ChildSpec {
+                id: "b".into(),
+                title: "B".into(),
+                body_md: "body".into(),
+                depends_on: vec!["a".into()],
+            },
+        ],
+    };
+    assert!(validate_decompose_dag(&cyclic).is_err());
+
+    let acyclic = DecomposePlanProposal {
+        children: vec![
+            ChildSpec {
+                id: "a".into(),
+                title: "A".into(),
+                body_md: "body".into(),
+                depends_on: vec![],
+            },
+            ChildSpec {
+                id: "b".into(),
+                title: "B".into(),
+                body_md: "body".into(),
+                depends_on: vec!["a".into()],
+            },
+        ],
+    };
+    assert!(validate_decompose_dag(&acyclic).is_ok());
+
+    let too_many_tickets = RunProposal::ScoutReport(ScoutReportProposal {
+        status: ScoutStatus::ProposeTickets,
+        reason: None,
+        tickets: (0..4)
+            .map(|i| ProposedTicket {
+                dedupe_key: format!("k-{i}"),
+                title: format!("T {i}"),
+                body_md: "body".into(),
+                labels: vec![],
+            })
+            .collect(),
+        next_cursor_json: None,
+    });
+    assert!(
+        validate_proposal_structure(AgentTaskRole::Scout, &too_many_tickets, &BTreeSet::new())
+            .is_err()
+    );
+}
+
+#[test]
+fn path_boundaries_tsf_toml_guard_and_artifact_magic_bytes() {
+    let bad_paths = vec![
+        ".github/workflows/ci.yml".into(),
+        ".agents/mcp_config.json".into(),
+        "scripts/parity-check.sh".into(),
+        "src/lib.rs".into(),
+    ];
+    let immutable = vec!["scripts/parity-check*.sh".into(), ".tsf.toml".into()];
+    let errs = validate_changed_paths(&bad_paths, &immutable).expect_err("must reject forbidden");
+    assert!(errs.iter().any(|e| e.contains(".github/workflows/ci.yml")));
+    assert!(errs.iter().any(|e| e.contains(".agents/mcp_config.json")));
+    assert!(errs.iter().any(|e| e.contains("scripts/parity-check.sh")));
+
+    assert!(validate_changed_paths(&["src/lib.rs".into()], &immutable).is_ok());
+
+    // `.tsf.toml` guard rejects empty `[[checks]]`
+    let empty_checks_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 15
+[git]
+base_branch = "main"
+checks = []
+"#;
+    assert!(validate_tsf_toml_update(empty_checks_toml).is_err());
+
+    // Artifact magic bytes
+    assert_eq!(
+        detect_artifact_format(b"\x89PNG\r\n\x1a\nrest"),
+        Some(ArtifactFormat::Png)
+    );
+    assert_eq!(
+        detect_artifact_format(b"RIFF\x24\x00\x00\x00WEBPpayload"),
+        Some(ArtifactFormat::Webp)
+    );
+    assert_eq!(
+        detect_artifact_format(b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+        Some(ArtifactFormat::Svg)
+    );
+    assert_eq!(detect_artifact_format(b"#!/bin/sh\necho hi"), None);
+}
+
+#[test]
+fn generated_mcp_tool_schemas_contain_zero_uint64_formats() {
+    let schemas = [
+        serde_json::to_value(schema_for!(GetContextParams)).unwrap(),
+        serde_json::to_value(schema_for!(GetCheckLogParams)).unwrap(),
+        serde_json::to_value(schema_for!(RecordDiscoveryParams)).unwrap(),
+        serde_json::to_value(schema_for!(StageArtifactParams)).unwrap(),
+        serde_json::to_value(schema_for!(SubmitProposalParams)).unwrap(),
+        serde_json::to_value(schema_for!(RunProposal)).unwrap(),
+        serde_json::to_value(schema_for!(ReviewVerdictProposal)).unwrap(),
+        serde_json::to_value(schema_for!(ClimbOutcomeProposal)).unwrap(),
+    ];
+
+    for (idx, schema) in schemas.iter().enumerate() {
+        assert!(
+            !has_uint64_format(schema),
+            "schema #{idx} MUST NOT emit uint64 format (causes claude stderr warnings): {schema}"
+        );
+    }
+
+    // Confirm ReviewFinding line numbers are signed i64
+    let _ = ReviewFinding {
+        repo: "demo".into(),
+        path: "src/lib.rs".into(),
+        start_line: 10,
+        end_line: 12,
+        message: "fix".into(),
+        suggestion: None,
+    };
+    let _ = ClimbStatus::Candidate;
+}

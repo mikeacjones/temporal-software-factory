@@ -27,6 +27,7 @@ tsf-activities = { path = "crates/tsf-activities" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 schemars = { version = "1.2", features = ["raw_value"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "macros", "server", "schemars"] }
 toml = "1.2"
 thiserror = "2.0"
 ulid = { version = "3.0", features = ["serde"] }
@@ -53,6 +54,7 @@ security-framework = "3.7.0"
 security-framework-sys = "2.17.0"
 ssh-key = { version = "0.7.0", default-features = false, features = ["ed25519", "std"] }
 zeroize = { version = "1.9", features = ["derive"] }
+zstd = "0.14"
 axum = "0.8.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

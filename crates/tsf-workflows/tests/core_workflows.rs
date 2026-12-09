@@ -16,7 +16,10 @@ use tokio::task::LocalSet;
 use tsf_policy::id::RunId;
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    PublishRunEffectsInput, PublishRunEffectsOutput, ReplayMissedWebhooksInput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, LookupBaseCheckCacheInput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
 use tsf_workflows::coordinator::{ActiveLease, CapacityCoordinatorWorkflow, CoordinatorInput};
@@ -44,6 +47,45 @@ impl StubActivities {
         Ok(format!("step-ok:{input}"))
     }
 
+    #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
+    async fn execute_check_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteCheckRunInput,
+    ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+        Ok(ExecuteCheckRunOutput {
+            run_id: input.run_id,
+            passed: true,
+            check_config_sha: "cfg".into(),
+            flaky_reruns_allowed: 1,
+            failing_step: None,
+            exit_code: Some(0),
+            raw_excerpt: "ok".into(),
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            duration_ms: 10,
+            step_results: Vec::new(),
+            archive_path: None,
+            started_at_ms: 0,
+            finished_at_ms: 10,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
+    async fn reap_and_classify_orphan_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReapOrphanRunInput,
+    ) -> Result<ReapOrphanRunOutput, ActivityError> {
+        Ok(ReapOrphanRunOutput {
+            run_id: input.run_id,
+            failure_kind: tsf_policy::triage::RunnerFailureKind::RunnerReaped,
+            container_removed: true,
+            detail: input.error_detail,
+        })
+    }
+
     #[activity(definition = tsf_workflows::activities::PublishRunEffects)]
     async fn publish_run_effects(
         self: Arc<Self>,
@@ -55,6 +97,39 @@ impl StubActivities {
             published: true,
             summary: input.runner_outcome,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupBaseCheckCache)]
+    async fn lookup_base_check_cache(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: LookupBaseCheckCacheInput,
+    ) -> Result<Option<tsf_policy::triage::BaseCheckResult>, ActivityError> {
+        Ok(None)
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
+    async fn publish_check_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishCheckEffectsInput,
+    ) -> Result<PublishCheckEffectsOutput, ActivityError> {
+        Ok(PublishCheckEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(1),
+            ledger_recorded: true,
+            base_cache_written: input.is_base_check,
+            pinned_comment_id: Some(1),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReconcileOrphanResources)]
+    async fn reconcile_orphan_resources(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: ReconcileOrphanResourcesInput,
+    ) -> Result<ReconcileOrphanResourcesOutput, ActivityError> {
+        Ok(ReconcileOrphanResourcesOutput::default())
     }
 
     #[activity(definition = tsf_workflows::activities::RunHotBackups)]
@@ -149,6 +224,7 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                     CapacityCoordinatorWorkflow::run,
                     CoordinatorInput {
                         timing: fast_timing,
+                        ..CoordinatorInput::default()
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
                         .build(),
@@ -165,6 +241,9 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         pool: "linux-standard".into(),
                         workitem_id: Some("workitem/mikeacjones/demo/issue/1".into()),
                         project_id: "demo".into(),
+                        ram_gib: 8,
+                        cli_slot: None,
+                        priority: tsf_policy::capacity::LeasePriority::P3,
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -282,6 +361,17 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         repo: "demo".into(),
                         kind: WorkItemKind::Delivery,
                         timing: WorkflowTimingConfig::fast_test(),
+                        coordinator_workflow_id: None,
+                        enable_check_execution: false,
+                        enable_implement_execution: false,
+                        autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                        default_pool: tsf_policy::config::RunnerPool::LinuxStandard,
+                        max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
+                        continue_as_new_event_threshold: None,
+                        carried_state: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {
@@ -290,6 +380,18 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         action: Some("labeled".into()),
                         sender: Some("mikeacjones".into()),
                         payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(99),
+                        head_sha: None,
+                        base_sha: None,
+                        head_branch: None,
+                        is_draft: None,
+                        check_name: None,
+                        by_human: Some(true),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        issue_body_sha256: None,
+                        comment_body: None,
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wi_id).build(),
                 )

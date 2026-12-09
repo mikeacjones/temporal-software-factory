@@ -1,0 +1,491 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
+use tsf_adapters::git_publish::{
+    ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
+    publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
+};
+use tsf_adapters::signing::{SshCommitSigner, generate_ed25519_signing_key};
+use tsf_policy::id::RunId;
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Runner Agent")
+        .env("GIT_AUTHOR_EMAIL", "runner@local")
+        .env("GIT_COMMITTER_NAME", "Runner Agent")
+        .env("GIT_COMMITTER_EMAIL", "runner@local")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git -C {} {:?} failed: {}",
+        dir.display(),
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn setup_remote_and_mirror(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf, String, BareMirrorStore) {
+    let remote_bare = tmp.join("remote.git");
+    fs::create_dir_all(&remote_bare).unwrap();
+    run_git(&remote_bare, &["init", "--bare", "--initial-branch=main"]);
+
+    let seed_work = tmp.join("seed");
+    fs::create_dir_all(&seed_work).unwrap();
+    run_git(&seed_work, &["init", "--initial-branch=main"]);
+    fs::write(
+        seed_work.join(".tsf.toml"),
+        r#"version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 5
+caches = []
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "test -f README.md"
+"#,
+    )
+    .unwrap();
+    fs::write(seed_work.join("README.md"), "# Demo\n").unwrap();
+    run_git(&seed_work, &["add", "."]);
+    run_git(&seed_work, &["commit", "-m", "initial commit"]);
+    let base_sha = run_git(&seed_work, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed_work,
+        &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+    );
+    run_git(&seed_work, &["push", "origin", "main"]);
+
+    let state_dir = tmp.join("state");
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: Some(base_sha.clone()),
+        })
+        .expect("sync mirror");
+
+    (remote_bare, seed_work, base_sha, mirrors)
+}
+
+#[test]
+fn publish_bundle_signs_verified_commit_pushes_guarded_and_retries_idempotently() {
+    let tmp = TempDir::new().unwrap();
+    let (remote_bare, work, base_sha, mirrors) = setup_remote_and_mirror(tmp.path());
+
+    // Simulate agent making 2 commits inside Runner and creating a bundle
+    fs::write(work.join("feature.txt"), "hello world\n").unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "feat: add feature.txt"]);
+    fs::write(work.join("feature.txt"), "hello signed factory\n").unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "test: polish feature.txt"]);
+
+    let bundle_path = tmp.path().join("workspace-demo.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    let key = generate_ed25519_signing_key("tsf-test").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+    let mirror_path = mirrors.repo_mirror_path("mikeacjones", "demo").unwrap();
+
+    let req = BundlePublishRequest {
+        mirror_path: mirror_path.clone(),
+        bundle_path: bundle_path.clone(),
+        run_id: RunId::from_parts(1_765_400_000_000, 11),
+        base_sha: base_sha.clone(),
+        branch_name: "tsf/issue-42-add-feature".into(),
+        expected_remote_tip: None,
+        remote_url: remote_bare.display().to_string(),
+        auth: GitAuth::None,
+        committer_name: "Michael Jones".into(),
+        committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+        timestamp_secs: 1_765_400_000,
+        immutable_globs: vec![],
+    };
+
+    let first = publish_bundle_signed_and_guarded(&req, &signer)
+        .expect("first publish must sign and push");
+    assert_eq!(first.signed_commit_count, 2);
+    assert_eq!(first.head_sha.len(), 40);
+    assert!(!first.already_pushed);
+
+    // Verify commit on remote bare repo passes `git verify-commit` with ONLY public key!
+    let allowed_signers = tmp.path().join("allowed_signers");
+    fs::write(
+        &allowed_signers,
+        format!(
+            "25686778+mikeacjones@users.noreply.github.com namespaces=\"git\" {}\n",
+            key.public_key_openssh
+        ),
+    )
+    .unwrap();
+    run_git(&remote_bare, &["config", "gpg.format", "ssh"]);
+    run_git(
+        &remote_bare,
+        &[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed_signers.to_str().unwrap(),
+        ],
+    );
+
+    let remote_tip = run_git(&remote_bare, &["rev-parse", "refs/heads/tsf/issue-42-add-feature"]);
+    assert_eq!(remote_tip, first.head_sha);
+
+    let verify_out = Command::new("git")
+        .arg("-C")
+        .arg(&remote_bare)
+        .args(["verify-commit", "--raw", &remote_tip])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "remote commit must verify with git verify-commit: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    // Retry with identical request (e.g., PublishRunEffects retried after transient GitHub 503):
+    // must be idempotent, return identical head_sha, and detect already_pushed!
+    let retry = publish_bundle_signed_and_guarded(&req, &signer)
+        .expect("retry publish must be idempotent");
+    assert_eq!(retry.head_sha, first.head_sha);
+    assert!(retry.already_pushed);
+
+    // Now simulate a direct human commit landing on the branch -> parent tip mismatch must fail closed!
+    let human_clone = tmp.path().join("human");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-b",
+            "tsf/issue-42-add-feature",
+            remote_bare.to_str().unwrap(),
+            human_clone.to_str().unwrap(),
+        ],
+    );
+    fs::write(human_clone.join("human.txt"), "human edit\n").unwrap();
+    run_git(&human_clone, &["add", "human.txt"]);
+    run_git(&human_clone, &["commit", "-m", "human direct push"]);
+    let human_sha = run_git(&human_clone, &["rev-parse", "HEAD"]);
+    run_git(&human_clone, &["push", "origin", "tsf/issue-42-add-feature"]);
+
+    let stale_req = BundlePublishRequest {
+        run_id: RunId::from_parts(1_765_400_050_000, 12),
+        timestamp_secs: 1_765_400_050,
+        expected_remote_tip: Some(first.head_sha.clone()),
+        ..req
+    };
+    let err = publish_bundle_signed_and_guarded(&stale_req, &signer)
+        .expect_err("push with stale expected parent tip must fail closed");
+    assert!(
+        matches!(err, GitPublishError::ParentTipMismatch { .. }),
+        "expected ParentTipMismatch, got: {err:?}"
+    );
+    // Remote branch MUST still point to human's commit (not clobbered!)
+    assert_eq!(
+        run_git(&remote_bare, &["rev-parse", "refs/heads/tsf/issue-42-add-feature"]),
+        human_sha
+    );
+}
+
+#[test]
+fn publish_bundle_fails_closed_on_forbidden_workflow_path_agents_dir_and_empty_checks() {
+    let tmp = TempDir::new().unwrap();
+    let (remote_bare, work, base_sha, mirrors) = setup_remote_and_mirror(tmp.path());
+    let key = generate_ed25519_signing_key("tsf-test").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+    let mirror_path = mirrors.repo_mirror_path("mikeacjones", "demo").unwrap();
+
+    // Case 1: `.github/workflows/ci.yml` ForbiddenPath
+    fs::create_dir_all(work.join(".github/workflows")).unwrap();
+    fs::write(work.join(".github/workflows/ci.yml"), "name: evil\n").unwrap();
+    run_git(&work, &["add", ".github/workflows/ci.yml"]);
+    run_git(&work, &["commit", "-m", "touch workflow"]);
+    let wf_bundle = tmp.path().join("wf.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            wf_bundle.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+    let wf_req = BundlePublishRequest {
+        mirror_path: mirror_path.clone(),
+        bundle_path: wf_bundle,
+        run_id: RunId::from_parts(1_765_400_100_000, 21),
+        base_sha: base_sha.clone(),
+        branch_name: "tsf/issue-7-wf".into(),
+        expected_remote_tip: None,
+        remote_url: remote_bare.display().to_string(),
+        auth: GitAuth::None,
+        committer_name: "Michael Jones".into(),
+        committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+        timestamp_secs: 1_765_400_100,
+        immutable_globs: vec![],
+    };
+    let wf_err = publish_bundle_signed_and_guarded(&wf_req, &signer).unwrap_err();
+    assert!(
+        matches!(wf_err, GitPublishError::ForbiddenPath(_)),
+        "expected ForbiddenPath for .github/workflows, got {wf_err:?}"
+    );
+
+    // Reset work to base_sha
+    run_git(&work, &["reset", "--hard", &base_sha]);
+
+    // Case 2: `.agents/hooks.json` committed
+    fs::create_dir_all(work.join(".agents")).unwrap();
+    fs::write(work.join(".agents/hooks.json"), "{}\n").unwrap();
+    run_git(&work, &["add", "-f", ".agents/hooks.json"]);
+    run_git(&work, &["commit", "-m", "leak agents"]);
+    let ag_bundle = tmp.path().join("ag.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            ag_bundle.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+    let ag_err = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            bundle_path: ag_bundle,
+            run_id: RunId::from_parts(1_765_400_100_000, 22),
+            ..wf_req.clone()
+        },
+        &signer,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(ag_err, GitPublishError::ForbiddenPath(_)),
+        "expected ForbiddenPath for .agents/, got {ag_err:?}"
+    );
+
+    // Reset work to base_sha
+    run_git(&work, &["reset", "--hard", &base_sha]);
+
+    // Case 3: `.tsf.toml` with emptied `[[checks]]`
+    fs::write(
+        work.join(".tsf.toml"),
+        r#"version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 5
+caches = []
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+checks = []
+"#,
+    )
+    .unwrap();
+    run_git(&work, &["add", ".tsf.toml"]);
+    run_git(&work, &["commit", "-m", "empty checks"]);
+    let cfg_bundle = tmp.path().join("cfg.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            cfg_bundle.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+    let cfg_err = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            bundle_path: cfg_bundle,
+            run_id: RunId::from_parts(1_765_400_100_000, 23),
+            ..wf_req
+        },
+        &signer,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(cfg_err, GitPublishError::InvalidTsfToml(_)),
+        "expected InvalidTsfToml for emptied checks, got {cfg_err:?}"
+    );
+
+    // Verify ZERO branches were pushed to remote!
+    let refs = run_git(&remote_bare, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(refs, "refs/heads/main");
+}
+
+#[test]
+fn publish_staged_artifacts_creates_signed_orphan_branch_and_returns_rewritten_urls() {
+    let tmp = TempDir::new().unwrap();
+    let (remote_bare, _, _, mirrors) = setup_remote_and_mirror(tmp.path());
+    let key = generate_ed25519_signing_key("tsf-test").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+    let mirror_path = mirrors.repo_mirror_path("mikeacjones", "demo").unwrap();
+
+    let artifacts_dir = tmp.path().join("artifacts");
+    fs::create_dir_all(&artifacts_dir).unwrap();
+    fs::write(artifacts_dir.join("shot1.png"), b"\x89PNG\r\n\x1a\nfake-png").unwrap();
+
+    let res = publish_staged_artifacts_branch(
+        &ArtifactBranchPublishRequest {
+            mirror_path,
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            pr_number: 19,
+            artifacts_dir,
+            artifact_ids: vec!["shot1.png".into()],
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_400_200,
+            raw_url_base: None,
+        },
+        &signer,
+    )
+    .expect("publish artifacts branch");
+
+    assert_eq!(res.branch_name, "_tsf-artifacts/pr-19");
+    assert_eq!(
+        res.url_rewrites.get("shot1.png").map(String::as_str),
+        Some("https://raw.githubusercontent.com/mikeacjones/demo/_tsf-artifacts/pr-19/shot1.png")
+    );
+    let blob = run_git(
+        &remote_bare,
+        &["show", "refs/heads/_tsf-artifacts/pr-19:shot1.png"],
+    );
+    assert!(blob.contains("fake-png"));
+}
+
+#[test]
+fn second_push_onto_existing_branch_tip_does_not_duplicate_commits() {
+    let tmp = TempDir::new().unwrap();
+    let (remote_bare, work, base_sha, mirrors) = setup_remote_and_mirror(tmp.path());
+    let key = generate_ed25519_signing_key("tsf-test").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+    let mirror_path = mirrors.repo_mirror_path("mikeacjones", "demo").unwrap();
+
+    // First Run: commit 1 on top of base_sha -> push new branch.
+    fs::write(work.join("step1.txt"), "one\n").unwrap();
+    run_git(&work, &["add", "step1.txt"]);
+    run_git(&work, &["commit", "-m", "feat: first commit"]);
+    let bundle1 = tmp.path().join("run1.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle1.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    let first = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            mirror_path: mirror_path.clone(),
+            bundle_path: bundle1,
+            run_id: RunId::from_parts(1_765_400_300_000, 1),
+            base_sha: base_sha.clone(),
+            branch_name: "tsf/issue-77-multi-push".into(),
+            expected_remote_tip: None,
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_400_300,
+            immutable_globs: vec![],
+        },
+        &signer,
+    )
+    .expect("first push succeeds");
+    assert_eq!(first.signed_commit_count, 1);
+
+    // Second Run: check out the signed tip from remote, add commit 2, bundle from base_sha..HEAD,
+    // and push onto expected_remote_tip = Some(first.head_sha).
+    let work2 = tmp.path().join("work2");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-b",
+            "tsf/issue-77-multi-push",
+            remote_bare.to_str().unwrap(),
+            work2.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run_git(&work2, &["rev-parse", "HEAD"]), first.head_sha);
+    fs::write(work2.join("step2.txt"), "two\n").unwrap();
+    run_git(&work2, &["add", "step2.txt"]);
+    run_git(&work2, &["commit", "-m", "fix: second commit"]);
+
+    let bundle2 = tmp.path().join("run2.bundle");
+    run_git(
+        &work2,
+        &[
+            "bundle",
+            "create",
+            bundle2.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    let second = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            mirror_path,
+            bundle_path: bundle2,
+            run_id: RunId::from_parts(1_765_400_400_000, 2),
+            base_sha: base_sha.clone(),
+            branch_name: "tsf/issue-77-multi-push".into(),
+            expected_remote_tip: Some(first.head_sha.clone()),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_400_400,
+            immutable_globs: vec![],
+        },
+        &signer,
+    )
+    .expect("second push succeeds");
+
+    // Must sign ONLY the 1 new commit, and remote branch must have EXACTLY 2 commits ahead of base_sha!
+    assert_eq!(second.signed_commit_count, 1);
+    let count = run_git(
+        &remote_bare,
+        &[
+            "rev-list",
+            "--count",
+            &format!("{base_sha}..refs/heads/tsf/issue-77-multi-push"),
+        ],
+    );
+    assert_eq!(
+        count, "2",
+        "expected exactly 2 commits ahead of base_sha (no duplicated first commit)"
+    );
+    let parent = run_git(
+        &remote_bare,
+        &["rev-parse", "refs/heads/tsf/issue-77-multi-push^"],
+    );
+    assert_eq!(parent, first.head_sha);
+}

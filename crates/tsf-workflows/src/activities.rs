@@ -3,9 +3,17 @@
 //! `tsf-activities` binds implementations via `#[activity(definition = ...)]`
 //! using the marker structs re-exported from this module (ADR-0010).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
+use tsf_policy::capacity::CliSlotKind;
+use tsf_policy::config::RunnerPool;
+use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
+use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
+use tsf_policy::mcp::{AgentTaskRole, CodeChangeProposal, RunProposal};
+use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +32,462 @@ pub struct PublishRunEffectsOutput {
     pub run_id: RunId,
     pub published: bool,
     pub summary: String,
+}
+
+/// Input to `RunnerActivities::execute_check_run` (`maximum_attempts = 1` on `runner-linux` / `runner-macos`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteCheckRunInput {
+    pub run_id: RunId,
+    pub workitem_id: Option<String>,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub is_base_check: bool,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub extra_refspecs: Vec<String>,
+}
+
+const fn default_linux_standard() -> RunnerPool {
+    RunnerPool::LinuxStandard
+}
+
+/// Outcome of one `[[checks]]` step inside `ExecuteCheckRun`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckStepResult {
+    pub name: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+}
+
+/// Free-SSD floor refusal payload when host available space is below `free_ssd_floor_gib` (`80 GiB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskFloorRefusal {
+    pub available_gib: u64,
+    pub floor_gib: u64,
+}
+
+/// Structured output returned by `RunnerActivities::execute_check_run` for all expected
+/// policy, preflight, runner, and check outcomes (ADR-0003).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteCheckRunOutput {
+    pub run_id: RunId,
+    pub passed: bool,
+    #[serde(default)]
+    pub check_config_sha: String,
+    #[serde(default)]
+    pub flaky_reruns_allowed: u8,
+    #[serde(default)]
+    pub failing_step: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub raw_excerpt: String,
+    #[serde(default)]
+    pub preflight_failure: Option<PreflightFailure>,
+    #[serde(default)]
+    pub runner_failure: Option<RunnerFailureKind>,
+    #[serde(default)]
+    pub disk_floor_refused: Option<DiskFloorRefusal>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub step_results: Vec<CheckStepResult>,
+    #[serde(default)]
+    pub archive_path: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+}
+
+/// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReapOrphanRunInput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub pool: Option<RunnerPool>,
+    #[serde(default)]
+    pub error_detail: String,
+}
+
+/// Output from `RunnerActivities::reap_and_classify_orphan_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReapOrphanRunOutput {
+    pub run_id: RunId,
+    pub failure_kind: RunnerFailureKind,
+    pub container_removed: bool,
+    pub detail: String,
+}
+
+/// One paginated context entry forwarded from `FetchWorkitemContext` into `HostMcpBroker`
+/// (`get_context`, Spec §1.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerContextItemDto {
+    pub id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub unresolved: bool,
+}
+
+/// Replay-safe supplemental context snapshot forwarded into `ExecuteAgentRun` so `HostMcpBroker`
+/// serves real `issue_comments`, `pr_threads`, `commits`, `pr_prose`, and `check_logs` (Spec §1.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerContextSnapshot {
+    #[serde(default)]
+    pub issue_comments: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub pr_threads: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub commits: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub pr_prose: Vec<BrokerContextItemDto>,
+    #[serde(default)]
+    pub check_logs: BTreeMap<String, String>,
+}
+
+/// Input to `RunnerActivities::execute_agent_run` (`maximum_attempts = 1` on `runner-linux` / `runner-macos`,
+/// Spec §1.5, ADR-0006, ADR-0011).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteAgentRunInput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub workitem_id: Option<String>,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub role: AgentTaskRole,
+    pub tier: RoutingTier,
+    pub base_sha: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    pub system_prompt: String,
+    pub prompt: String,
+    /// Optional bounded `/run/context/workitem.md` Markdown streamed into the Runner guest.
+    #[serde(default)]
+    pub context_markdown: Option<String>,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub extra_refspecs: Vec<String>,
+    #[serde(default)]
+    pub immutable_globs: Vec<String>,
+    #[serde(default)]
+    pub max_screenshots: Option<u32>,
+    #[serde(default)]
+    pub agy_in_flight: u32,
+    #[serde(default)]
+    pub claude_in_flight: u32,
+    /// Coordinator-enforced CLI slot granted for this Run (`None` on legacy pre-fix histories).
+    #[serde(default)]
+    pub granted_cli_slot: Option<CliSlotKind>,
+    /// Pre-loaded Work item context slices served by `HostMcpBroker::{get_context, get_check_log}`.
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Structured outcome returned by `RunnerActivities::execute_agent_run` after atomically
+/// fsyncing `transcript.ndjson.zst`, `hooks.ndjson`, `proposal.json`, `workspace-<repo>.bundle`,
+/// and `manifest.json` on the host before destroying the Runner (ADR-0003, ADR-0006).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecuteAgentRunOutput {
+    pub run_id: RunId,
+    pub succeeded: bool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub proposal: Option<RunProposal>,
+    #[serde(default)]
+    pub failure_bucket: Option<FailureBucket>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub error_detail: Option<String>,
+    #[serde(default)]
+    pub quota_exhausted_reset_ms: Option<u64>,
+    #[serde(default)]
+    pub runner_failure: Option<RunnerFailureKind>,
+    #[serde(default)]
+    pub disk_floor_refused: Option<DiskFloorRefusal>,
+    #[serde(default)]
+    pub bundle_path: Option<String>,
+    #[serde(default)]
+    pub proposal_path: Option<String>,
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub hooks_path: Option<String>,
+    #[serde(default)]
+    pub manifest_path: Option<String>,
+    #[serde(default)]
+    pub staged_artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub discoveries_recorded: u32,
+    #[serde(default)]
+    pub num_turns: u32,
+    #[serde(default)]
+    pub usage: UsageStats,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+}
+
+/// Input to `OrchestratorActivities::lookup_base_check_cache` (Gate 5 `base_check_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupBaseCheckCacheInput {
+    pub repo: String,
+    pub base_sha: String,
+    pub check_config_sha: String,
+}
+
+/// Event classification stored in `ci_health` (`pass` | `flake` | `fail` | `refused`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiHealthKind {
+    Pass,
+    Flake,
+    Fail,
+    Refused,
+}
+
+impl CiHealthKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Flake => "flake",
+            Self::Fail => "fail",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// Retryable Orchestrator publication request for a completed/triaged `Check` Brake Run (Spec §2.1 #2, §2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishCheckEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: Option<u64>,
+    pub issue_number: Option<u64>,
+    pub head_sha: String,
+    pub base_sha: Option<String>,
+    pub epoch_id: u32,
+    pub pool: RunnerPool,
+    pub check_config_sha: String,
+    pub is_base_check: bool,
+    /// When `true`, posts a fresh `tsf/check` GitHub Check Run (`POST /check-runs`).
+    pub publish_github_check: bool,
+    pub conclusion: CheckRunConclusion,
+    pub ci_health_kind: CiHealthKind,
+    pub fault_code: Option<FaultCode>,
+    pub failing_step: Option<String>,
+    pub failure_sig_hash: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub excerpt: String,
+    pub duration_ms: u64,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    /// Quiet pinned status comment update (never `@mention`s).
+    pub pinned_status_message: Option<String>,
+    /// Loud escalation comment (includes `@mikeacjones`) when halted on Gate 0/1/2/3/5.
+    pub loud_escalation_message: Option<String>,
+    /// Labels to apply on the issue/PR (e.g., `needs-human`, `tsf:fault`, `tsf:paused-ops`).
+    #[serde(default)]
+    pub add_labels: Vec<String>,
+    /// Whether to also raise a deduplicated global `tsf:ops` alert + `terminal-notifier`.
+    #[serde(default)]
+    pub trigger_global_ops: bool,
+}
+
+/// Output from `OrchestratorActivities::publish_check_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishCheckEffectsOutput {
+    pub run_id: RunId,
+    pub check_run_id: Option<u64>,
+    pub ledger_recorded: bool,
+    pub base_cache_written: bool,
+    pub pinned_comment_id: Option<u64>,
+}
+
+/// Input to `OrchestratorActivities::fetch_workitem_context` (`orchestrator` Task Queue, Spec §2.1 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWorkItemContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+}
+
+fn default_main_branch() -> String {
+    "main".into()
+}
+
+fn default_tsf_branch_prefix() -> String {
+    "tsf/".into()
+}
+
+/// Output from `OrchestratorActivities::fetch_workitem_context` containing the open native
+/// `blocked_by` count, `<= 32 KiB` bounded prompt packet, and branch/PR lookup metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWorkItemContextOutput {
+    pub issue_number: u64,
+    pub issue_title: String,
+    pub issue_body_sha256: String,
+    pub open_blockers: u32,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub branch_name: String,
+    #[serde(default)]
+    pub existing_pr_number: Option<u64>,
+    #[serde(default)]
+    pub existing_head_sha: Option<String>,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub stripped_bot_comments: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_implement_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImplementEffectKind {
+    BlockedOnDependencies {
+        open_blockers: u32,
+    },
+    CodeChange {
+        proposal: Box<CodeChangeProposal>,
+        base_branch: String,
+        base_sha: String,
+        branch_name: String,
+        #[serde(default)]
+        expected_remote_tip: Option<String>,
+        #[serde(default)]
+        bundle_path: Option<String>,
+        #[serde(default)]
+        proposal_path: Option<String>,
+        #[serde(default)]
+        staged_artifact_ids: Vec<String>,
+        #[serde(default)]
+        immutable_globs: Vec<String>,
+    },
+    NeedsClarification {
+        prompt_rev: u32,
+        issue_body_sha256: String,
+        question_md: String,
+        #[serde(default)]
+        options: Vec<String>,
+        operator_login: String,
+    },
+    ClarificationReplyRejected {
+        expected_prompt_rev: u32,
+        observed_prompt_rev: Option<u32>,
+        reason: String,
+    },
+    ClarificationResumed,
+    QuotaPaused {
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    QuotaResumed,
+    StallReminder {
+        #[serde(default)]
+        pr_number: Option<u64>,
+        #[serde(default)]
+        head_sha: Option<String>,
+        operator_login: String,
+        stall_secs: u64,
+    },
+    Fault {
+        fault_code: FaultCode,
+        message: String,
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+/// Input to retryable `OrchestratorActivities::publish_implement_effects` on `orchestrator`
+/// (reads host-persisted `runs/<ulid>/{workspace-<repo>.bundle,proposal.json,manifest.json}` so
+/// transient GitHub errors retry cleanly without re-running `ExecuteAgentRun`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishImplementEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub epoch_id: u32,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: ImplementEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_implement_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishImplementEffectsOutput {
+    pub run_id: RunId,
+    pub published_pr: bool,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub fault_detail: Option<String>,
 }
 
 /// Input to `MaintenanceActivities::run_hot_backups` (`sched/_factory/hot-backups`).
@@ -71,6 +535,26 @@ pub struct ReplayMissedWebhooksOutput {
     pub deduplicated: u64,
 }
 
+/// Input to `MaintenanceActivities::reconcile_orphan_resources` (`sched/_factory/reconcile-orphans`, ADR-0008).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileOrphanResourcesInput {
+    #[serde(default)]
+    pub grace_window_secs: Option<u64>,
+}
+
+/// Output from `MaintenanceActivities::reconcile_orphan_resources`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileOrphanResourcesOutput {
+    pub reaped_containers: u64,
+    pub reaped_tart_vms: u64,
+    pub deleted_staging_refs: u64,
+    pub reaped_active_dirs: u64,
+    pub killed_process_groups: u64,
+    pub released_leases: u64,
+    pub skipped_grace_window: u64,
+    pub skipped_running: u64,
+}
+
 /// Activity contract executed on disposable Runner workers (`runner-linux`, `runner-macos`).
 pub struct RunnerActivities;
 
@@ -80,6 +564,28 @@ impl RunnerActivities {
     /// golden replay, `RunWorkflow`, and local `WorkflowEnvironment` verification).
     #[activity(name = "run_step")]
     pub fn run_step(input: String) -> String {
+        unimplemented!()
+    }
+
+    /// Execute a clean-room deterministic `Check` Brake Run on a disposable Runner
+    /// (`maximum_attempts = 1`, `15s` heartbeat / `60s` timeout, ADR-0003 & ADR-0005).
+    #[activity(name = "execute_check_run")]
+    pub fn execute_check_run(input: ExecuteCheckRunInput) -> ExecuteCheckRunOutput {
+        unimplemented!()
+    }
+
+    /// Execute one headless subscription-CLI Agent Run on a disposable Runner bridged over
+    /// zero-port `tsf-mcp-relay` + 5-tool `HostMcpBroker` (`maximum_attempts = 1`, `15s` heartbeat
+    /// / `60s` timeout, ADR-0006 & ADR-0011).
+    #[activity(name = "execute_agent_run")]
+    pub fn execute_agent_run(input: ExecuteAgentRunInput) -> ExecuteAgentRunOutput {
+        unimplemented!()
+    }
+
+    /// Reap and classify an orphaned disposable Runner after a heartbeat timeout, crash,
+    /// or drain-deadline expiration (`RunnerOom` vs `RunnerReaped`, ADR-0008).
+    #[activity(name = "reap_and_classify_orphan_run")]
+    pub fn reap_and_classify_orphan_run(input: ReapOrphanRunInput) -> ReapOrphanRunOutput {
         unimplemented!()
     }
 }
@@ -94,9 +600,42 @@ impl OrchestratorActivities {
     pub fn publish_run_effects(input: PublishRunEffectsInput) -> PublishRunEffectsOutput {
         unimplemented!()
     }
+
+    /// Look up `(repo, base_sha, check_config_sha)` in `runs-ledger.db` `base_check_cache` (Gate 5).
+    #[activity(name = "lookup_base_check_cache")]
+    pub fn lookup_base_check_cache(input: LookupBaseCheckCacheInput) -> Option<BaseCheckResult> {
+        unimplemented!()
+    }
+
+    /// Publish live `tsf/check` GitHub Check Runs, `runs`/`ci_health`/`base_check_cache`/`events`
+    /// SQLite rows, quiet pinned comments, and loud failure escalations (Spec §2.1 #2, §2.3, §2.4).
+    #[activity(name = "publish_check_effects")]
+    pub fn publish_check_effects(input: PublishCheckEffectsInput) -> PublishCheckEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Fetch ticket spec, human clarifications (bot status stripped), native open `blocked_by`
+    /// count, and active `<= 8 KiB` `<project>/discoveries` to build a `<= 32 KiB` prompt packet.
+    #[activity(name = "fetch_workitem_context")]
+    pub fn fetch_workitem_context(
+        input: FetchWorkItemContextInput,
+    ) -> FetchWorkItemContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of `Implement` Run effects from host-persisted `runs/<ulid>/`
+    /// artifacts: host defense-in-depth validation, in-memory SSH commit signing, guarded git
+    /// push, `_tsf-artifacts/pr-<m>` upload, silent Draft PR creation, pinned status comment
+    /// upsert, `NeedsClarification`/`QuotaExhausted` labels, and `RunsLedger` recording.
+    #[activity(name = "publish_implement_effects")]
+    pub fn publish_implement_effects(
+        input: PublishImplementEffectsInput,
+    ) -> PublishImplementEffectsOutput {
+        unimplemented!()
+    }
 }
 
-/// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`).
+/// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
 pub struct MaintenanceActivities;
 
 #[activity_definitions]
@@ -110,6 +649,14 @@ impl MaintenanceActivities {
     /// Poll missed GitHub App webhook deliveries and dispatch deduplicated triggers (ticket #27).
     #[activity(name = "replay_missed_webhooks")]
     pub fn replay_missed_webhooks(input: ReplayMissedWebhooksInput) -> ReplayMissedWebhooksOutput {
+        unimplemented!()
+    }
+
+    /// Run a fail-closed, `2m`-graced, Temporal-fenced orphan resource sweep (ADR-0008).
+    #[activity(name = "reconcile_orphan_resources")]
+    pub fn reconcile_orphan_resources(
+        input: ReconcileOrphanResourcesInput,
+    ) -> ReconcileOrphanResourcesOutput {
         unimplemented!()
     }
 }

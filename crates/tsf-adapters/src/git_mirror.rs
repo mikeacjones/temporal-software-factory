@@ -1,0 +1,890 @@
+//! Host bare git mirror sync (`mirrors/<owner>__<repo>.git`), cached recursive
+//! `.gitmodules` submodule mirrors (`mirrors/_submodules/<sha256>.git`), and clean
+//! guest `/workspace/<repo>` tar streaming with zero host `git worktree` state
+//! (Spec §1.4, ADR-0005, ADR-0011).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::crypto::sha256_hex;
+
+/// Authentication mode for host bare-mirror git clone/fetch operations.
+///
+/// Tokens are injected strictly via `GIT_CONFIG_*` environment variables and are never
+/// written to `.git/config` or passed on argv.
+#[derive(Clone, Default)]
+pub enum GitAuth {
+    #[default]
+    None,
+    HttpsBearerToken(Zeroizing<String>),
+}
+
+impl GitAuth {
+    /// Construct a zeroized HTTPS bearer token credential for git clone/fetch/push.
+    pub fn https_bearer_token(token: impl Into<String>) -> Self {
+        Self::HttpsBearerToken(Zeroizing::new(token.into()))
+    }
+}
+
+impl std::fmt::Debug for GitAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("GitAuth::None"),
+            Self::HttpsBearerToken(_) => f.write_str("GitAuth::HttpsBearerToken(<redacted>)"),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum GitMirrorError {
+    #[error("invalid repository identifier '{0}': must be a safe single path segment")]
+    InvalidIdentifier(String),
+
+    #[error("invalid submodule path '{0}': must be a safe relative path")]
+    InvalidSubmodulePath(String),
+
+    #[error("bare mirror not found at '{0}' (sync repository first)")]
+    MirrorNotFound(PathBuf),
+
+    #[error("submodule mirror for '{url}' not found at '{path}' (sync repository first)")]
+    SubmoduleMirrorNotFound { url: String, path: PathBuf },
+
+    #[error("git command failed (`git {args}`): {stderr}")]
+    GitCommandFailed { args: String, stderr: String },
+
+    #[error("tar streaming failed: {0}")]
+    TarFailed(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// One parsed `[submodule "..."]` entry from a repository `.gitmodules` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitmoduleEntry {
+    pub name: String,
+    pub path: String,
+    pub url: String,
+}
+
+/// Request to clone or fetch a repository bare mirror and its recursive `.gitmodules` mirrors.
+#[derive(Debug, Clone)]
+pub struct MirrorSyncRequest {
+    pub owner: String,
+    pub repo: String,
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub extra_refspecs: Vec<String>,
+    pub target_rev: Option<String>,
+}
+
+/// Record of one synced cached submodule bare mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedSubmodule {
+    pub path: String,
+    pub url: String,
+    pub resolved_url: String,
+    pub commit_sha: String,
+    pub mirror_path: PathBuf,
+}
+
+/// Result of syncing a repository bare mirror (plus recursive submodules).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorSyncResult {
+    pub mirror_path: PathBuf,
+    pub created: bool,
+    pub head_sha: String,
+    pub submodules: Vec<SyncedSubmodule>,
+}
+
+/// Request to stream a clean, reproducible guest checkout tar archive at an exact commit SHA.
+#[derive(Debug, Clone)]
+pub struct CheckoutStreamRequest {
+    pub owner: String,
+    pub repo: String,
+    pub commit_sha: String,
+    /// Additional commit SHAs (such as `base_sha`) to fetch into `.git` for `git diff --merge-base`.
+    pub extra_shas: Vec<String>,
+    /// Optional top-level directory name inside the tar stream (defaults to `repo`).
+    pub workspace_dir_name: Option<String>,
+    /// Parent remote URL used to resolve relative `.gitmodules` URLs (falls back to bare mirror `remote.origin.url`).
+    pub remote_url: Option<String>,
+}
+
+/// Record of one submodule populated inside a streamed guest checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopulatedSubmodule {
+    pub path: String,
+    pub resolved_url: String,
+    pub commit_sha: String,
+}
+
+/// Summary of a streamed clean guest checkout tar archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutStreamSummary {
+    pub workspace_dir_name: String,
+    pub commit_sha: String,
+    pub populated_submodules: Vec<PopulatedSubmodule>,
+}
+
+/// Host bare git mirror store (`<state_dir>/mirrors/`).
+#[derive(Debug, Clone)]
+pub struct BareMirrorStore {
+    mirrors_dir: PathBuf,
+}
+
+impl BareMirrorStore {
+    /// Create a store rooted at an explicit `mirrors/` directory.
+    pub fn new(mirrors_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            mirrors_dir: mirrors_dir.into(),
+        }
+    }
+
+    /// Create a store rooted at `<state_dir>/mirrors`.
+    pub fn in_state_dir(state_dir: &Path) -> Self {
+        Self::new(state_dir.join("mirrors"))
+    }
+
+    /// Root `mirrors/` directory path.
+    pub fn mirrors_dir(&self) -> &Path {
+        &self.mirrors_dir
+    }
+
+    /// Compute the deterministic bare-mirror path `mirrors/<owner>__<repo>.git`.
+    pub fn repo_mirror_path(&self, owner: &str, repo: &str) -> Result<PathBuf, GitMirrorError> {
+        validate_identifier(owner)?;
+        validate_identifier(repo)?;
+        Ok(self.mirrors_dir.join(format!("{owner}__{repo}.git")))
+    }
+
+    /// Compute the deterministic submodule bare-mirror path `mirrors/_submodules/<sha256>.git`.
+    pub fn submodule_mirror_path(&self, canonical_url: &str) -> PathBuf {
+        let digest = sha256_hex(canonical_url.trim().as_bytes());
+        self.mirrors_dir
+            .join("_submodules")
+            .join(format!("{digest}.git"))
+    }
+
+    /// Clone or fetch the repository bare mirror and recursively warm all `.gitmodules`
+    /// submodule bare mirrors pinned at `target_rev` (or `HEAD`).
+    pub fn sync_repo(&self, req: &MirrorSyncRequest) -> Result<MirrorSyncResult, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path(&req.owner, &req.repo)?;
+        ensure_dir_0700(&self.mirrors_dir)?;
+
+        let created = sync_bare_mirror(
+            &mirror_path,
+            &req.remote_url,
+            &req.auth,
+            &req.extra_refspecs,
+        )?;
+
+        let rev = req.target_rev.as_deref().unwrap_or("HEAD");
+        let head_sha = resolve_commit_in_git_dir(&mirror_path, rev)?;
+
+        let mut submodules = Vec::new();
+        let mut visited = BTreeSet::new();
+        self.sync_submodules_recursive(
+            &SubmoduleNode {
+                mirror: &mirror_path,
+                remote_url: &req.remote_url,
+                commit_sha: &head_sha,
+                prefix: "",
+            },
+            &req.auth,
+            &mut visited,
+            &mut submodules,
+        )?;
+
+        Ok(MirrorSyncResult {
+            mirror_path,
+            created,
+            head_sha,
+            submodules,
+        })
+    }
+
+    /// Resolve a revision (`HEAD`, branch, tag, or SHA) in an existing bare mirror to a full 40-char commit SHA.
+    pub fn resolve_commit_sha(
+        &self,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+    ) -> Result<String, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        if !mirror_path.exists() {
+            return Err(GitMirrorError::MirrorNotFound(mirror_path));
+        }
+        resolve_commit_in_git_dir(&mirror_path, rev)
+    }
+
+    /// Read a file directly from a bare mirror at `<rev>:<file_path>` without creating any worktree.
+    pub fn read_blob(
+        &self,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+        file_path: &str,
+    ) -> Result<Option<Vec<u8>>, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        if !mirror_path.exists() {
+            return Err(GitMirrorError::MirrorNotFound(mirror_path));
+        }
+        read_blob_from_git_dir(&mirror_path, rev, file_path)
+    }
+
+    /// Stream a clean, self-contained git checkout tar archive rooted at `<workspace_dir_name>/`
+    /// at the exact target `commit_sha` (including recursively populated `.gitmodules` submodules),
+    /// with zero host `git worktree` state and zero host filesystem path leakage.
+    pub fn stream_checkout_tar(
+        &self,
+        req: &CheckoutStreamRequest,
+        writer: &mut dyn Write,
+    ) -> Result<CheckoutStreamSummary, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path(&req.owner, &req.repo)?;
+        if !mirror_path.exists() {
+            return Err(GitMirrorError::MirrorNotFound(mirror_path));
+        }
+
+        let workspace_dir_name = match &req.workspace_dir_name {
+            Some(name) => {
+                validate_identifier(name)?;
+                name.clone()
+            }
+            None => {
+                validate_identifier(&req.repo)?;
+                req.repo.clone()
+            }
+        };
+
+        let commit_sha = resolve_commit_in_git_dir(&mirror_path, &req.commit_sha)?;
+        let parent_remote_url = match &req.remote_url {
+            Some(url) => url.clone(),
+            None => read_origin_url(&mirror_path)?,
+        };
+
+        let staging = TempDir::new()?;
+        let repo_dir = staging.path().join(&workspace_dir_name);
+        fs::create_dir_all(&repo_dir)?;
+
+        let mut extra_resolved = Vec::with_capacity(req.extra_shas.len());
+        for extra in &req.extra_shas {
+            let resolved = resolve_commit_in_git_dir(&mirror_path, extra)?;
+            if resolved != commit_sha && !extra_resolved.contains(&resolved) {
+                extra_resolved.push(resolved);
+            }
+        }
+
+        materialize_clean_checkout(&mirror_path, &repo_dir, &commit_sha, &extra_resolved)?;
+
+        let mut populated = Vec::new();
+        let mut active_stack = BTreeSet::new();
+        self.populate_submodules_recursive(
+            &SubmoduleNode {
+                mirror: &mirror_path,
+                remote_url: &parent_remote_url,
+                commit_sha: &commit_sha,
+                prefix: "",
+            },
+            &repo_dir,
+            &mut active_stack,
+            &mut populated,
+        )?;
+
+        stream_directory_as_tar(staging.path(), &workspace_dir_name, writer)?;
+
+        Ok(CheckoutStreamSummary {
+            workspace_dir_name,
+            commit_sha,
+            populated_submodules: populated,
+        })
+    }
+
+    fn sync_submodules_recursive(
+        &self,
+        parent: &SubmoduleNode<'_>,
+        auth: &GitAuth,
+        visited: &mut BTreeSet<(PathBuf, String)>,
+        out: &mut Vec<SyncedSubmodule>,
+    ) -> Result<(), GitMirrorError> {
+        let Some(gitmodules_bytes) =
+            read_blob_from_git_dir(parent.mirror, parent.commit_sha, ".gitmodules")?
+        else {
+            return Ok(());
+        };
+        let gitmodules_str = String::from_utf8_lossy(&gitmodules_bytes);
+        let entries = parse_gitmodules(&gitmodules_str);
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let gitlinks = list_gitlinks_at_commit(parent.mirror, parent.commit_sha)?;
+        let submodules_dir = self.mirrors_dir.join("_submodules");
+        ensure_dir_0700(&submodules_dir)?;
+
+        for entry in entries {
+            validate_relative_submodule_path(&entry.path)?;
+            let Some(pinned_sha) = gitlinks.get(&entry.path) else {
+                continue;
+            };
+            let resolved_url = resolve_submodule_url(parent.remote_url, &entry.url);
+            let sub_mirror = self.submodule_mirror_path(&resolved_url);
+            if !visited.insert((sub_mirror.clone(), pinned_sha.clone())) {
+                continue;
+            }
+
+            sync_bare_mirror(&sub_mirror, &resolved_url, auth, &[])?;
+            if !commit_exists_in_git_dir(&sub_mirror, pinned_sha)? {
+                let extra = [pinned_sha.clone()];
+                sync_bare_mirror(&sub_mirror, &resolved_url, auth, &extra)?;
+            }
+
+            let display_path = join_display_path(parent.prefix, &entry.path);
+            out.push(SyncedSubmodule {
+                path: display_path.clone(),
+                url: entry.url,
+                resolved_url: resolved_url.clone(),
+                commit_sha: pinned_sha.clone(),
+                mirror_path: sub_mirror.clone(),
+            });
+
+            self.sync_submodules_recursive(
+                &SubmoduleNode {
+                    mirror: &sub_mirror,
+                    remote_url: &resolved_url,
+                    commit_sha: pinned_sha,
+                    prefix: &display_path,
+                },
+                auth,
+                visited,
+                out,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn populate_submodules_recursive(
+        &self,
+        parent: &SubmoduleNode<'_>,
+        parent_checkout_dir: &Path,
+        active_stack: &mut BTreeSet<(PathBuf, String)>,
+        out: &mut Vec<PopulatedSubmodule>,
+    ) -> Result<(), GitMirrorError> {
+        let Some(gitmodules_bytes) =
+            read_blob_from_git_dir(parent.mirror, parent.commit_sha, ".gitmodules")?
+        else {
+            return Ok(());
+        };
+        let gitmodules_str = String::from_utf8_lossy(&gitmodules_bytes);
+        let entries = parse_gitmodules(&gitmodules_str);
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let gitlinks = list_gitlinks_at_commit(parent.mirror, parent.commit_sha)?;
+
+        for entry in entries {
+            validate_relative_submodule_path(&entry.path)?;
+            let Some(pinned_sha) = gitlinks.get(&entry.path) else {
+                continue;
+            };
+            let resolved_url = resolve_submodule_url(parent.remote_url, &entry.url);
+            let sub_mirror = self.submodule_mirror_path(&resolved_url);
+            if !sub_mirror.exists() {
+                return Err(GitMirrorError::SubmoduleMirrorNotFound {
+                    url: resolved_url,
+                    path: sub_mirror,
+                });
+            }
+            let stack_key = (sub_mirror.clone(), pinned_sha.clone());
+            // Scope cycle detection to the active recursion stack so sibling submodule paths
+            // pinning the exact same commit SHA are ALL populated while true cycles still terminate.
+            if !active_stack.insert(stack_key.clone()) {
+                continue;
+            }
+
+            let sub_dir = parent_checkout_dir.join(&entry.path);
+            let step_res = (|| -> Result<(), GitMirrorError> {
+                fs::create_dir_all(&sub_dir)?;
+                materialize_clean_checkout(&sub_mirror, &sub_dir, pinned_sha, &[])?;
+
+                let display_path = join_display_path(parent.prefix, &entry.path);
+                out.push(PopulatedSubmodule {
+                    path: display_path.clone(),
+                    resolved_url: resolved_url.clone(),
+                    commit_sha: pinned_sha.clone(),
+                });
+
+                self.populate_submodules_recursive(
+                    &SubmoduleNode {
+                        mirror: &sub_mirror,
+                        remote_url: &resolved_url,
+                        commit_sha: pinned_sha,
+                        prefix: &display_path,
+                    },
+                    &sub_dir,
+                    active_stack,
+                    out,
+                )
+            })();
+            active_stack.remove(&stack_key);
+            step_res?;
+        }
+
+        Ok(())
+    }
+}
+
+struct SubmoduleNode<'a> {
+    mirror: &'a Path,
+    remote_url: &'a str,
+    commit_sha: &'a str,
+    prefix: &'a str,
+}
+
+/// Read a file directly from any local git repository (bare or non-bare) at `<rev>:<file_path>`.
+pub fn read_blob_from_git_dir(
+    git_dir: &Path,
+    rev: &str,
+    file_path: &str,
+) -> Result<Option<Vec<u8>>, GitMirrorError> {
+    let spec = format!("{rev}:{file_path}");
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "-p", &spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
+
+    if output.status.success() {
+        return Ok(Some(output.stdout));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("Not a valid object name")
+        || stderr.contains("does not exist")
+        || stderr.contains("exists on disk, but not in")
+        || stderr.contains("path '")
+        || stderr.contains("bad file")
+    {
+        return Ok(None);
+    }
+
+    Err(GitMirrorError::GitCommandFailed {
+        args: format!("--git-dir {} cat-file -p {spec}", git_dir.display()),
+        stderr: stderr.trim().to_string(),
+    })
+}
+
+/// Parse `.gitmodules` INI content into ordered `GitmoduleEntry` items.
+pub fn parse_gitmodules(content: &str) -> Vec<GitmoduleEntry> {
+    let mut entries = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut current_path: Option<String> = None;
+    let mut current_url: Option<String> = None;
+
+    let flush = |name: &mut Option<String>,
+                 path: &mut Option<String>,
+                 url: &mut Option<String>,
+                 out: &mut Vec<GitmoduleEntry>| {
+        if let (Some(n), Some(p), Some(u)) = (name.take(), path.take(), url.take()) {
+            out.push(GitmoduleEntry {
+                name: n,
+                path: p,
+                url: u,
+            });
+        } else {
+            *name = None;
+            *path = None;
+            *url = None;
+        }
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            flush(
+                &mut current_name,
+                &mut current_path,
+                &mut current_url,
+                &mut entries,
+            );
+            let inner = &line[1..line.len() - 1].trim();
+            if let Some(rest) = inner.strip_prefix("submodule") {
+                let rest = rest.trim();
+                let name = rest.trim_matches('"').to_string();
+                if !name.is_empty() {
+                    current_name = Some(name);
+                }
+            }
+            continue;
+        }
+        if current_name.is_some()
+            && let Some((key, val)) = line.split_once('=')
+        {
+            let key = key.trim();
+            let val = val.trim().trim_matches('"').to_string();
+            match key {
+                "path" => current_path = Some(val),
+                "url" => current_url = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    flush(
+        &mut current_name,
+        &mut current_path,
+        &mut current_url,
+        &mut entries,
+    );
+    entries
+}
+
+/// Resolve a `.gitmodules` `url` against its parent repository's remote URL.
+///
+/// Supports relative URLs (`./...`, `../...`) across `https://`, `ssh://`, `file://`,
+/// SCP-style `git@host:owner/repo.git`, and local filesystem paths.
+pub fn resolve_submodule_url(parent_url: &str, submodule_url: &str) -> String {
+    let sub = submodule_url.trim();
+    if !sub.starts_with("./") && !sub.starts_with("../") {
+        return sub.to_string();
+    }
+
+    let parent = parent_url.trim().trim_end_matches('/');
+
+    // Scheme-based URLs: https://host/path, ssh://host/path, file:///path
+    if let Some(scheme_idx) = parent.find("://") {
+        let scheme_prefix = &parent[..scheme_idx + 3];
+        let after_scheme = &parent[scheme_idx + 3..];
+        if scheme_prefix == "file://" {
+            let resolved = normalize_posix_relative(after_scheme, sub);
+            return format!("file://{resolved}");
+        }
+        if let Some(slash_idx) = after_scheme.find('/') {
+            let authority = &after_scheme[..slash_idx];
+            let path = &after_scheme[slash_idx..];
+            let resolved = normalize_posix_relative(path, sub);
+            return format!("{scheme_prefix}{authority}{resolved}");
+        }
+        return sub.to_string();
+    }
+
+    // SCP-style git@github.com:owner/repo.git
+    if let Some(colon_idx) = parent.find(':')
+        && !parent[..colon_idx].contains('/')
+    {
+        let host_prefix = &parent[..=colon_idx];
+        let repo_path = &parent[colon_idx + 1..];
+        let resolved = normalize_posix_relative(repo_path, sub);
+        let trimmed = resolved.trim_start_matches('/');
+        return format!("{host_prefix}{trimmed}");
+    }
+
+    // Local filesystem path
+    normalize_posix_relative(parent, sub)
+}
+
+fn normalize_posix_relative(parent_path: &str, rel: &str) -> String {
+    let leading_slash = parent_path.starts_with('/');
+    let mut stack: Vec<&str> = parent_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+
+    if leading_slash {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
+}
+
+fn sync_bare_mirror(
+    mirror_path: &Path,
+    remote_url: &str,
+    auth: &GitAuth,
+    extra_refspecs: &[String],
+) -> Result<bool, GitMirrorError> {
+    let is_local = is_local_git_url(remote_url);
+    let created = if !mirror_path.exists() {
+        let mut cmd = git_command(auth, is_local);
+        cmd.args(["clone", "--mirror", "--quiet", remote_url])
+            .arg(mirror_path);
+        run_git_checked(cmd, &format!("clone --mirror {remote_url}"))?;
+        true
+    } else {
+        let current_url = read_origin_url(mirror_path).unwrap_or_default();
+        if current_url != remote_url {
+            let mut set_url = git_command(&GitAuth::None, false);
+            set_url
+                .arg("--git-dir")
+                .arg(mirror_path)
+                .args(["remote", "set-url", "origin", remote_url]);
+            run_git_checked(set_url, "remote set-url origin")?;
+        }
+        let mut cmd = git_command(auth, is_local);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["fetch", "--prune", "--quiet", "origin"]);
+        run_git_checked(cmd, "fetch --prune origin")?;
+        false
+    };
+
+    if !extra_refspecs.is_empty() {
+        let mut cmd = git_command(auth, is_local);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["fetch", "--quiet", "origin"]);
+        for spec in extra_refspecs {
+            cmd.arg(spec);
+        }
+        run_git_checked(cmd, &format!("fetch origin {}", extra_refspecs.join(" ")))?;
+    }
+
+    Ok(created)
+}
+
+fn materialize_clean_checkout(
+    mirror_path: &Path,
+    dest_dir: &Path,
+    commit_sha: &str,
+    extra_shas: &[String],
+) -> Result<(), GitMirrorError> {
+    let mut init = git_command(&GitAuth::None, true);
+    init.args(["init", "--quiet", "--initial-branch=main"])
+        .arg(dest_dir);
+    run_git_checked(init, "init")?;
+
+    let mut fetch = git_command(&GitAuth::None, true);
+    fetch
+        .arg("-C")
+        .arg(dest_dir)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--upload-pack",
+            "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+        ])
+        .arg(mirror_path)
+        .arg(commit_sha);
+    for extra in extra_shas {
+        fetch.arg(extra);
+    }
+    run_git_checked(fetch, &format!("fetch {commit_sha}"))?;
+
+    let mut checkout = git_command(&GitAuth::None, false);
+    checkout
+        .arg("-C")
+        .arg(dest_dir)
+        .args(["checkout", "--quiet", "--detach", commit_sha]);
+    run_git_checked(checkout, &format!("checkout --detach {commit_sha}"))?;
+
+    Ok(())
+}
+
+fn stream_directory_as_tar(
+    parent_dir: &Path,
+    dir_name: &str,
+    writer: &mut dyn Write,
+) -> Result<(), GitMirrorError> {
+    let mut cmd = Command::new("tar");
+    cmd.env("COPYFILE_DISABLE", "1");
+    if cfg!(target_os = "macos") {
+        cmd.args(["--no-xattrs", "--no-mac-metadata"]);
+    }
+    cmd.args(["-cf", "-", "-C"])
+        .arg(parent_dir)
+        .arg(dir_name)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| GitMirrorError::TarFailed("failed to capture tar stdout".into()))?;
+    io::copy(&mut stdout, writer)?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(GitMirrorError::TarFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn list_gitlinks_at_commit(
+    git_dir: &Path,
+    commit_sha: &str,
+) -> Result<BTreeMap<String, String>, GitMirrorError> {
+    let mut cmd = git_command(&GitAuth::None, false);
+    cmd.arg("--git-dir")
+        .arg(git_dir)
+        .args(["ls-tree", "-r", commit_sha]);
+    let stdout = run_git_checked(cmd, &format!("ls-tree -r {commit_sha}"))?;
+
+    let mut links = BTreeMap::new();
+    for line in stdout.lines() {
+        // Format: `<mode> <type> <object>\t<path>`
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let obj_type = parts.next().unwrap_or("");
+        let sha = parts.next().unwrap_or("");
+        if mode == "160000" && obj_type == "commit" && !sha.is_empty() {
+            links.insert(path.to_string(), sha.to_string());
+        }
+    }
+    Ok(links)
+}
+
+fn resolve_commit_in_git_dir(git_dir: &Path, rev: &str) -> Result<String, GitMirrorError> {
+    let mut cmd = git_command(&GitAuth::None, false);
+    cmd.arg("--git-dir")
+        .arg(git_dir)
+        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")]);
+    let out = run_git_checked(cmd, &format!("rev-parse {rev}^{{commit}}"))?;
+    Ok(out.trim().to_string())
+}
+
+fn commit_exists_in_git_dir(git_dir: &Path, sha: &str) -> Result<bool, GitMirrorError> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
+    Ok(output.status.success())
+}
+
+fn read_origin_url(git_dir: &Path) -> Result<String, GitMirrorError> {
+    let mut cmd = git_command(&GitAuth::None, false);
+    cmd.arg("--git-dir")
+        .arg(git_dir)
+        .args(["config", "--get", "remote.origin.url"]);
+    let out = run_git_checked(cmd, "config --get remote.origin.url")?;
+    Ok(out.trim().to_string())
+}
+
+fn git_command(auth: &GitAuth, allow_file_protocol: bool) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if allow_file_protocol {
+        cmd.args(["-c", "protocol.file.allow=always"]);
+    }
+    if let GitAuth::HttpsBearerToken(token) = auth {
+        let encoded = encode_base64(format!("x-access-token:{}", token.as_str()).as_bytes());
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader");
+        cmd.env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {encoded}"));
+    }
+    cmd
+}
+
+fn run_git_checked(mut cmd: Command, label: &str) -> Result<String, GitMirrorError> {
+    let output = cmd.output()?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(GitMirrorError::GitCommandFailed {
+            args: label.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
+    }
+}
+
+fn is_local_git_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with('/') || trimmed.starts_with("file://") || Path::new(trimmed).exists()
+}
+
+fn ensure_dir_0700(dir: &Path) -> Result<(), GitMirrorError> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn validate_identifier(seg: &str) -> Result<(), GitMirrorError> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains("..")
+        || !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(GitMirrorError::InvalidIdentifier(seg.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_relative_submodule_path(path: &str) -> Result<(), GitMirrorError> {
+    if path.is_empty() {
+        return Err(GitMirrorError::InvalidSubmodulePath(path.to_string()));
+    }
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return Err(GitMirrorError::InvalidSubmodulePath(path.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn join_display_path(prefix: &str, rel: &str) -> String {
+    if prefix.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{prefix}/{rel}")
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}

@@ -1,0 +1,1011 @@
+//! Pure, deterministic Role Read/Write Grant Matrix, five-tool MCP `i64`-safe parameter
+//! schemas, tagged `RunProposal` variants, DAG cycle verification, path-boundary guards,
+//! and artifact magic-byte detection (Spec §1.5, ADR-0006, ADR-0011).
+//!
+//! Strictly zero-I/O and deterministic (`BTreeMap`/`BTreeSet` only, ADR-0010).
+//! Every integer field exposed via `schemars::JsonSchema` uses signed `i64` so `claude`
+//! emits zero `unknown format "uint64"` stderr warnings.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::config::RepoConfig;
+
+/// Maximum UTF-8 byte length of a `record_discovery` summary (`1 KiB`, Spec §1.5).
+pub const MAX_DISCOVERY_SUMMARY_BYTES: usize = 1024;
+
+/// Maximum per-file artifact size (`4 MiB`, Spec §1.5).
+pub const MAX_ARTIFACT_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum aggregate artifact size per Run (`16 MiB`, Spec §1.5).
+pub const MAX_ARTIFACT_RUN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of child tickets in a `DecomposePlan` (`1..=25`, Spec §1.5).
+pub const MAX_DECOMPOSE_CHILDREN: usize = 25;
+
+/// Maximum number of proposed tickets in a `ScoutReport` (`<= 3`, Spec §1.5).
+pub const MAX_SCOUT_TICKETS: usize = 3;
+
+/// Default maximum screenshot artifacts per Run when `.tsf.toml` does not override it.
+pub const DEFAULT_MAX_SCREENSHOTS: usize = 5;
+
+/// Agent Task roles subject to the Rust-enforced Role Read/Write Grant Matrix (Spec §1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskRole {
+    Implement,
+    Rework,
+    AutomatedReview,
+    AdversarialVerify,
+    Explore,
+    Decompose,
+    Wayfinder,
+    Scout,
+    Ratchet,
+    Retro,
+    PublicRelease,
+    Inception,
+}
+
+impl AgentTaskRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implement => "implement",
+            Self::Rework => "rework",
+            Self::AutomatedReview => "automated_review",
+            Self::AdversarialVerify => "adversarial_verify",
+            Self::Explore => "explore",
+            Self::Decompose => "decompose",
+            Self::Wayfinder => "wayfinder",
+            Self::Scout => "scout",
+            Self::Ratchet => "ratchet",
+            Self::Retro => "retro",
+            Self::PublicRelease => "public_release",
+            Self::Inception => "inception",
+        }
+    }
+
+    /// Return `true` for cold Brakes whose prompt & MCP surface must stay isolated from
+    /// agent PR prose, `prior_attempts`, `<project>/discoveries`, and `<project>/ci-health`.
+    pub const fn is_cold_brake(self) -> bool {
+        matches!(self, Self::AutomatedReview | Self::AdversarialVerify)
+    }
+}
+
+impl fmt::Display for AgentTaskRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The five Host-Brokered MCP tools exposed by `HostMcpBroker` (Spec §1.5, ADR-0011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolKind {
+    GetContext,
+    GetCheckLog,
+    RecordDiscovery,
+    StageArtifact,
+    SubmitProposal,
+}
+
+impl McpToolKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GetContext => "get_context",
+            Self::GetCheckLog => "get_check_log",
+            Self::RecordDiscovery => "record_discovery",
+            Self::StageArtifact => "stage_artifact",
+            Self::SubmitProposal => "submit_proposal",
+        }
+    }
+}
+
+/// Logical context streams queryable via `get_context` (Spec §1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextStreamKind {
+    IssueComments,
+    PrThreads,
+    Commits,
+    Discoveries,
+    CiHealth,
+    PrProse,
+    PriorAttempts,
+}
+
+impl ContextStreamKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IssueComments => "issue_comments",
+            Self::PrThreads => "pr_threads",
+            Self::Commits => "commits",
+            Self::Discoveries => "discoveries",
+            Self::CiHealth => "ci_health",
+            Self::PrProse => "pr_prose",
+            Self::PriorAttempts => "prior_attempts",
+        }
+    }
+}
+
+/// Optional thread filter for `get_context`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextFilter {
+    Unresolved,
+    All,
+}
+
+/// Rust-enforced Role Read-Grant Matrix for `get_context` (Spec §1.5).
+pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamKind) -> bool {
+    match stream {
+        ContextStreamKind::IssueComments
+        | ContextStreamKind::PrThreads
+        | ContextStreamKind::Commits => true,
+
+        ContextStreamKind::PrProse | ContextStreamKind::PriorAttempts => !role.is_cold_brake(),
+
+        ContextStreamKind::Discoveries => !role.is_cold_brake(),
+
+        ContextStreamKind::CiHealth => matches!(
+            role,
+            AgentTaskRole::Scout | AgentTaskRole::Ratchet | AgentTaskRole::Retro
+        ),
+    }
+}
+
+/// Rust-enforced Role Tool-Grant Matrix for the five `HostMcpBroker` tools (Spec §1.5).
+pub const fn can_call_tool(role: AgentTaskRole, tool: McpToolKind) -> bool {
+    match tool {
+        McpToolKind::GetContext | McpToolKind::SubmitProposal => true,
+        McpToolKind::GetCheckLog => matches!(
+            role,
+            AgentTaskRole::Implement
+                | AgentTaskRole::Rework
+                | AgentTaskRole::Ratchet
+                | AgentTaskRole::Retro
+        ),
+        McpToolKind::RecordDiscovery => matches!(
+            role,
+            AgentTaskRole::Implement
+                | AgentTaskRole::Rework
+                | AgentTaskRole::Explore
+                | AgentTaskRole::Scout
+                | AgentTaskRole::Ratchet
+        ),
+        McpToolKind::StageArtifact => matches!(
+            role,
+            AgentTaskRole::Implement | AgentTaskRole::Rework | AgentTaskRole::PublicRelease
+        ),
+    }
+}
+
+/// `get_context` MCP tool parameters (signed `i64` pagination fields only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GetContextParams {
+    pub kind: ContextStreamKind,
+    #[serde(default)]
+    pub filter: Option<ContextFilter>,
+    #[serde(default)]
+    pub cursor: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `get_check_log` MCP tool parameters (signed `i64` line offsets only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GetCheckLogParams {
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub regex: Option<String>,
+    #[serde(default)]
+    pub start_line: Option<i64>,
+    #[serde(default)]
+    pub max_lines: Option<i64>,
+}
+
+/// Classification of an Evidence blackboard discovery note (Spec §1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryKind {
+    RootCause,
+    Invariant,
+    ReproCmd,
+    DeadEnd,
+}
+
+impl DiscoveryKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RootCause => "root_cause",
+            Self::Invariant => "invariant",
+            Self::ReproCmd => "repro_cmd",
+            Self::DeadEnd => "dead_end",
+        }
+    }
+}
+
+/// `record_discovery` MCP tool parameters (`summary <= 1 KiB`, Spec §1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordDiscoveryParams {
+    pub kind: DiscoveryKind,
+    pub repo: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    pub summary: String,
+}
+
+/// `stage_artifact` MCP tool parameters (Spec §1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StageArtifactParams {
+    pub guest_path: String,
+    pub alt: String,
+}
+
+/// `submit_proposal` MCP tool parameters wrapping the tagged `RunProposal` enum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubmitProposalParams {
+    pub proposal: RunProposal,
+}
+
+/// Categorization of a `CodeChange` PR (Spec §1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Bugfix,
+    NewFeature,
+    Refactor,
+    Chore,
+}
+
+/// Inline review thread reply proposed during `Rework` (Spec §1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ThreadReply {
+    pub thread_id: String,
+    pub body_md: String,
+}
+
+/// Structured PR body authored in `pr` skill format for `Implement` / `Rework` / `PublicRelease`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodeChangeProposal {
+    pub pr_title: String,
+    pub summary_md: String,
+    pub evidence_md: String,
+    pub merge_danger_md: String,
+    pub change_kind: ChangeKind,
+    #[serde(default)]
+    pub review_replies: Vec<ThreadReply>,
+}
+
+/// Structured clarification request parking a Work item with `needs-human`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NeedsClarificationProposal {
+    pub question_md: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+/// Diff-anchored code review finding emitted by cold `AutomatedReview` (`i64` line numbers!).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewFinding {
+    pub repo: String,
+    pub path: String,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub message: String,
+    #[serde(default)]
+    pub suggestion: Option<String>,
+}
+
+/// Cold `AutomatedReview` structured verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewVerdictProposal {
+    #[serde(default)]
+    pub blocking: Vec<ReviewFinding>,
+    #[serde(default)]
+    pub judgement_calls: Vec<ReviewFinding>,
+}
+
+/// Outcome of a Stage-2 `AdversarialVerify` probe Run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AdversarialProbeOutcome {
+    Survived,
+    CounterexampleFound,
+}
+
+/// Structured result of Stage-2 `AdversarialVerify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdversarialProbeProposal {
+    pub outcome: AdversarialProbeOutcome,
+    #[serde(default)]
+    pub test_diff: Option<String>,
+    #[serde(default)]
+    pub failing_step: Option<String>,
+    #[serde(default)]
+    pub failure_excerpt: Option<String>,
+}
+
+/// Outcome of a read-only `Explore` Run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExploreOutcome {
+    ReadyWithFindings,
+    NeedsClarification,
+    RecommendClose,
+}
+
+/// Close rationale when `ExploreProposal::outcome == RecommendClose`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExploreCloseReason {
+    NotABug,
+    Duplicate,
+    OutOfScope,
+}
+
+/// Structured proposal from read-only `Explore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExploreProposal {
+    pub outcome: ExploreOutcome,
+    #[serde(default)]
+    pub close_reason: Option<ExploreCloseReason>,
+    pub findings_md: String,
+    #[serde(default)]
+    pub repro_cmd: Option<String>,
+}
+
+/// One node in a `DecomposePlan` sub-issue dependency DAG (`1..=25` nodes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChildSpec {
+    pub id: String,
+    pub title: String,
+    pub body_md: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// Structured sub-issue DAG emitted by `Decompose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecomposePlanProposal {
+    pub children: Vec<ChildSpec>,
+}
+
+/// Status of a hill-climbing `Ratchet` (`[[climbs]]`) Run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClimbStatus {
+    Candidate,
+    Noop,
+}
+
+/// Structured outcome of a hill-climbing `Ratchet` Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClimbOutcomeProposal {
+    pub status: ClimbStatus,
+    pub hypothesis: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub code_change: Option<CodeChangeProposal>,
+}
+
+/// Status of a scheduled `Scout` Run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoutStatus {
+    Noop,
+    ProposeTickets,
+}
+
+/// Ticket proposed by a scheduled `Scout` Run (mandatory `dedupe_key`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProposedTicket {
+    pub dedupe_key: String,
+    pub title: String,
+    pub body_md: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+/// Structured report emitted by scheduled `Scout` / `Retro`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScoutReportProposal {
+    pub status: ScoutStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub tickets: Vec<ProposedTicket>,
+    #[serde(default)]
+    pub next_cursor_json: Option<String>,
+}
+
+/// One repository slug option proposed during greenfield `Inception`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SlugOption {
+    pub slug: String,
+    pub rationale: String,
+}
+
+/// Structured 3-slug proposal for greenfield `Inception`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InceptionSlugsProposal {
+    pub candidates: Vec<SlugOption>,
+    pub summary_md: String,
+}
+
+/// Action returned by a stateless `Wayfinder` turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WayfinderAction {
+    AskRound,
+    ResolveTicket,
+}
+
+/// Structured turn output from `Wayfinder`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WayfinderTurnProposal {
+    pub action: WayfinderAction,
+    pub markdown_body: String,
+    #[serde(default)]
+    pub new_tickets: Vec<ChildSpec>,
+}
+
+/// Tagged union of all structured agent Run proposals accepted by `submit_proposal` (Spec §1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunProposal {
+    CodeChange(CodeChangeProposal),
+    NeedsClarification(NeedsClarificationProposal),
+    ReviewVerdict(ReviewVerdictProposal),
+    AdversarialProbeResult(AdversarialProbeProposal),
+    ExploreProposal(ExploreProposal),
+    DecomposePlan(DecomposePlanProposal),
+    ClimbOutcome(ClimbOutcomeProposal),
+    ScoutReport(ScoutReportProposal),
+    InceptionSlugs(InceptionSlugsProposal),
+    WayfinderTurn(WayfinderTurnProposal),
+}
+
+impl RunProposal {
+    pub const fn variant_name(&self) -> &'static str {
+        match self {
+            Self::CodeChange(_) => "code_change",
+            Self::NeedsClarification(_) => "needs_clarification",
+            Self::ReviewVerdict(_) => "review_verdict",
+            Self::AdversarialProbeResult(_) => "adversarial_probe_result",
+            Self::ExploreProposal(_) => "explore_proposal",
+            Self::DecomposePlan(_) => "decompose_plan",
+            Self::ClimbOutcome(_) => "climb_outcome",
+            Self::ScoutReport(_) => "scout_report",
+            Self::InceptionSlugs(_) => "inception_slugs",
+            Self::WayfinderTurn(_) => "wayfinder_turn",
+        }
+    }
+
+    /// Return `true` when this proposal implies repository git commits must be present & validated.
+    pub const fn requires_git_commits(&self) -> bool {
+        match self {
+            Self::CodeChange(_) => true,
+            Self::ClimbOutcome(c) => matches!(c.status, ClimbStatus::Candidate),
+            _ => false,
+        }
+    }
+}
+
+/// Role-lock check enforcing that each Task may only submit its permitted `RunProposal` variant(s).
+pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunProposal) -> bool {
+    match role {
+        AgentTaskRole::Implement | AgentTaskRole::Rework | AgentTaskRole::PublicRelease => {
+            matches!(
+                proposal,
+                RunProposal::CodeChange(_) | RunProposal::NeedsClarification(_)
+            )
+        }
+        AgentTaskRole::AutomatedReview => matches!(proposal, RunProposal::ReviewVerdict(_)),
+        AgentTaskRole::AdversarialVerify => {
+            matches!(proposal, RunProposal::AdversarialProbeResult(_))
+        }
+        AgentTaskRole::Explore => matches!(proposal, RunProposal::ExploreProposal(_)),
+        AgentTaskRole::Decompose => matches!(proposal, RunProposal::DecomposePlan(_)),
+        AgentTaskRole::Ratchet => matches!(proposal, RunProposal::ClimbOutcome(_)),
+        AgentTaskRole::Scout => matches!(proposal, RunProposal::ScoutReport(_)),
+        AgentTaskRole::Retro => matches!(
+            proposal,
+            RunProposal::CodeChange(_)
+                | RunProposal::ClimbOutcome(ClimbOutcomeProposal {
+                    status: ClimbStatus::Noop,
+                    ..
+                })
+                | RunProposal::ScoutReport(ScoutReportProposal {
+                    status: ScoutStatus::Noop,
+                    ..
+                })
+        ),
+        AgentTaskRole::Inception => matches!(proposal, RunProposal::InceptionSlugs(_)),
+        AgentTaskRole::Wayfinder => matches!(proposal, RunProposal::WayfinderTurn(_)),
+    }
+}
+
+/// Supported image artifact formats validated by `stage_artifact` magic bytes (Spec §1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtifactFormat {
+    Png,
+    Webp,
+    Svg,
+}
+
+impl ArtifactFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Webp => "webp",
+            Self::Svg => "svg",
+        }
+    }
+}
+
+/// Inspect raw bytes for PNG (`\x89PNG\r\n\x1a\n`), WebP (`RIFF....WEBP`), or SVG (`<svg`) magic bytes.
+pub fn detect_artifact_format(bytes: &[u8]) -> Option<ArtifactFormat> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(ArtifactFormat::Png);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ArtifactFormat::Webp);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+        let lower_prefix: String = trimmed.chars().take(512).collect::<String>().to_ascii_lowercase();
+        if lower_prefix.starts_with("<svg")
+            || (lower_prefix.starts_with("<?xml") && lower_prefix.contains("<svg"))
+        {
+            return Some(ArtifactFormat::Svg);
+        }
+    }
+    None
+}
+
+/// Extract all `tsf-artifact://<id>` artifact identifiers referenced in Markdown text.
+pub fn extract_tsf_artifact_refs(markdown: &str) -> BTreeSet<String> {
+    const PREFIX: &str = "tsf-artifact://";
+    let mut refs = BTreeSet::new();
+    let mut rest = markdown;
+    while let Some(idx) = rest.find(PREFIX) {
+        let after = &rest[idx + PREFIX.len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        let id = after[..end].trim_end_matches('.');
+        if !id.is_empty() {
+            refs.insert(id.to_string());
+        }
+        rest = &after[end..];
+    }
+    refs
+}
+
+/// Pure structural validation of `RunProposal` against `role` and `staged_artifacts`.
+///
+/// Returns actionable error messages so the agent can self-correct in-turn via `submit_proposal`.
+pub fn validate_proposal_structure(
+    role: AgentTaskRole,
+    proposal: &RunProposal,
+    staged_artifacts: &BTreeSet<String>,
+) -> Result<(), Vec<String>> {
+    if !is_proposal_allowed_for_role(role, proposal) {
+        return Err(vec![format!(
+            "PermissionDenied: proposal variant '{}' is not allowed for role '{}'",
+            proposal.variant_name(),
+            role.as_str()
+        )]);
+    }
+
+    let mut errors = Vec::new();
+    match proposal {
+        RunProposal::CodeChange(cc) => {
+            validate_code_change_fields(cc, staged_artifacts, &mut errors);
+        }
+        RunProposal::NeedsClarification(nc) => {
+            if nc.question_md.trim().is_empty() {
+                errors.push("NeedsClarification.question_md must not be empty".into());
+            }
+        }
+        RunProposal::ReviewVerdict(rv) => {
+            for (group, list) in [
+                ("blocking", &rv.blocking),
+                ("judgement_calls", &rv.judgement_calls),
+            ] {
+                for (idx, finding) in list.iter().enumerate() {
+                    if finding.repo.trim().is_empty() {
+                        errors.push(format!("{group}[{idx}].repo must not be empty"));
+                    }
+                    if finding.path.trim().is_empty() {
+                        errors.push(format!("{group}[{idx}].path must not be empty"));
+                    }
+                    if finding.start_line < 1 {
+                        errors.push(format!(
+                            "{group}[{idx}].start_line must be >= 1 (got {})",
+                            finding.start_line
+                        ));
+                    }
+                    if finding.end_line < finding.start_line {
+                        errors.push(format!(
+                            "{group}[{idx}].end_line ({}) must be >= start_line ({})",
+                            finding.end_line, finding.start_line
+                        ));
+                    }
+                    if finding.message.trim().is_empty() {
+                        errors.push(format!("{group}[{idx}].message must not be empty"));
+                    }
+                }
+            }
+        }
+        RunProposal::AdversarialProbeResult(probe) => {
+            if probe.outcome == AdversarialProbeOutcome::CounterexampleFound
+                && probe
+                    .failure_excerpt
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                && probe.test_diff.as_deref().unwrap_or("").trim().is_empty()
+            {
+                errors.push(
+                    "AdversarialProbeResult counterexample_found requires test_diff or failure_excerpt"
+                        .into(),
+                );
+            }
+        }
+        RunProposal::ExploreProposal(exp) => {
+            if exp.findings_md.trim().is_empty() {
+                errors.push("ExploreProposal.findings_md must not be empty".into());
+            }
+            if exp.outcome == ExploreOutcome::RecommendClose && exp.close_reason.is_none() {
+                errors.push(
+                    "ExploreProposal with outcome=recommend_close requires close_reason".into(),
+                );
+            }
+        }
+        RunProposal::DecomposePlan(plan) => {
+            if let Err(dag_errs) = validate_decompose_dag(plan) {
+                errors.extend(dag_errs);
+            }
+        }
+        RunProposal::ClimbOutcome(climb) => {
+            if climb.hypothesis.trim().is_empty() {
+                errors.push("ClimbOutcome.hypothesis must not be empty".into());
+            }
+            match climb.status {
+                ClimbStatus::Candidate => match &climb.code_change {
+                    Some(cc) => validate_code_change_fields(cc, staged_artifacts, &mut errors),
+                    None => errors.push(
+                        "ClimbOutcome with status=candidate requires code_change fields".into(),
+                    ),
+                },
+                ClimbStatus::Noop => {
+                    if climb.reason.as_deref().unwrap_or("").trim().is_empty() {
+                        errors.push("ClimbOutcome with status=noop requires reason".into());
+                    }
+                }
+            }
+        }
+        RunProposal::ScoutReport(report) => {
+            if report.tickets.len() > MAX_SCOUT_TICKETS {
+                errors.push(format!(
+                    "ScoutReport may propose at most {MAX_SCOUT_TICKETS} tickets (got {})",
+                    report.tickets.len()
+                ));
+            }
+            match report.status {
+                ScoutStatus::Noop => {
+                    if report.reason.as_deref().unwrap_or("").trim().is_empty() {
+                        errors.push("ScoutReport with status=noop requires reason".into());
+                    }
+                }
+                ScoutStatus::ProposeTickets => {
+                    if report.tickets.is_empty() {
+                        errors.push(
+                            "ScoutReport with status=propose_tickets requires at least 1 ticket"
+                                .into(),
+                        );
+                    }
+                    for (idx, t) in report.tickets.iter().enumerate() {
+                        if t.dedupe_key.trim().is_empty() {
+                            errors.push(format!(
+                                "ScoutReport.tickets[{idx}].dedupe_key must not be empty"
+                            ));
+                        }
+                        if t.title.trim().is_empty() {
+                            errors.push(format!(
+                                "ScoutReport.tickets[{idx}].title must not be empty"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        RunProposal::InceptionSlugs(slugs) => {
+            if slugs.candidates.len() != 3 {
+                errors.push(format!(
+                    "InceptionSlugs requires exactly 3 candidates (got {})",
+                    slugs.candidates.len()
+                ));
+            }
+            if slugs.summary_md.trim().is_empty() {
+                errors.push("InceptionSlugs.summary_md must not be empty".into());
+            }
+            let mut seen = BTreeSet::new();
+            for (idx, opt) in slugs.candidates.iter().enumerate() {
+                if opt.slug.trim().is_empty() {
+                    errors.push(format!("InceptionSlugs.candidates[{idx}].slug must not be empty"));
+                } else if !seen.insert(opt.slug.clone()) {
+                    errors.push(format!("duplicate InceptionSlugs candidate '{}'", opt.slug));
+                }
+            }
+        }
+        RunProposal::WayfinderTurn(turn) => {
+            if turn.markdown_body.trim().is_empty() {
+                errors.push("WayfinderTurn.markdown_body must not be empty".into());
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn validate_code_change_fields(
+    cc: &CodeChangeProposal,
+    staged_artifacts: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    if cc.pr_title.trim().is_empty() {
+        errors.push("CodeChange.pr_title must not be empty".into());
+    }
+    if cc.summary_md.trim().is_empty() {
+        errors.push("CodeChange.summary_md (## Summary) must not be empty".into());
+    }
+    if cc.evidence_md.trim().is_empty() {
+        errors.push("CodeChange.evidence_md (## Evidence) must not be empty".into());
+    }
+    if cc.merge_danger_md.trim().is_empty() {
+        errors.push("CodeChange.merge_danger_md (## Merge Danger) must not be empty".into());
+    }
+
+    for text in [&cc.summary_md, &cc.evidence_md, &cc.merge_danger_md] {
+        for artifact_id in extract_tsf_artifact_refs(text) {
+            if !staged_artifacts.contains(&artifact_id) {
+                errors.push(format!(
+                    "referenced artifact 'tsf-artifact://{artifact_id}' was not staged in this Run via stage_artifact"
+                ));
+            }
+        }
+    }
+}
+
+/// Pure-Rust DAG validator for `DecomposePlan` (`1..=25` unique nodes, valid deps, zero cycles).
+pub fn validate_decompose_dag(plan: &DecomposePlanProposal) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if plan.children.is_empty() || plan.children.len() > MAX_DECOMPOSE_CHILDREN {
+        errors.push(format!(
+            "DecomposePlan requires 1..={MAX_DECOMPOSE_CHILDREN} children (got {})",
+            plan.children.len()
+        ));
+        return Err(errors);
+    }
+
+    let mut id_set = BTreeSet::new();
+    for (idx, child) in plan.children.iter().enumerate() {
+        if child.id.trim().is_empty() {
+            errors.push(format!("children[{idx}].id must not be empty"));
+        } else if !id_set.insert(child.id.as_str()) {
+            errors.push(format!("duplicate child id '{}'", child.id));
+        }
+        if child.title.trim().is_empty() {
+            errors.push(format!("children[{idx}].title must not be empty"));
+        }
+    }
+
+    let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for child in &plan.children {
+        indegree.insert(child.id.as_str(), 0);
+        edges.insert(child.id.as_str(), Vec::new());
+    }
+
+    for child in &plan.children {
+        for dep in &child.depends_on {
+            if dep == &child.id {
+                errors.push(format!("child '{}' cannot depend on itself", child.id));
+                continue;
+            }
+            if !id_set.contains(dep.as_str()) {
+                errors.push(format!(
+                    "child '{}' depends on unknown child '{}'",
+                    child.id, dep
+                ));
+                continue;
+            }
+            if let Some(list) = edges.get_mut(dep.as_str()) {
+                list.push(child.id.as_str());
+            }
+            if let Some(deg) = indegree.get_mut(child.id.as_str()) {
+                *deg += 1;
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    // Kahn's topological sort for deterministic cycle detection.
+    let mut queue: VecDeque<&str> = indegree
+        .iter()
+        .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+        .collect();
+    let mut visited = 0usize;
+
+    while let Some(node) = queue.pop_front() {
+        visited += 1;
+        if let Some(nexts) = edges.get(node) {
+            for &next in nexts {
+                if let Some(deg) = indegree.get_mut(next) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+
+    if visited != plan.children.len() {
+        errors.push("DecomposePlan dependency graph contains a cycle".into());
+        return Err(errors);
+    }
+
+    Ok(())
+}
+
+/// Validate repository paths modified by an agent commit against ForbiddenPath rules
+/// (`.github/workflows/**`, `.agents/**` hygiene, and climb `immutable_globs`).
+pub fn validate_changed_paths(
+    changed_paths: &[String],
+    immutable_globs: &[String],
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+
+    for raw_path in changed_paths {
+        let path = raw_path.trim().trim_start_matches("./");
+        if path.is_empty() {
+            continue;
+        }
+        if path == ".github/workflows" || path.starts_with(".github/workflows/") {
+            errors.push(format!(
+                "ForbiddenPath: agent runs may not modify GitHub Actions workflow '{path}'"
+            ));
+        }
+        if path == ".agents" || path.starts_with(".agents/") {
+            errors.push(format!(
+                "ForbiddenPath: ephemeral harness directory '{path}' must not be committed"
+            ));
+        }
+        for pattern in immutable_globs {
+            if glob_match(pattern, path) {
+                errors.push(format!(
+                    "ForbiddenPath: '{path}' matches immutable glob '{pattern}'"
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validate a modified `.tsf.toml` file (rejects invalid schema or emptied `[[checks]]`).
+pub fn validate_tsf_toml_update(raw_tsf_toml: &str) -> Result<(), String> {
+    let cfg = RepoConfig::from_toml_str(raw_tsf_toml).map_err(|e| e.to_string())?;
+    if cfg.checks.is_empty() {
+        return Err(".tsf.toml [[checks]] must not be empty".into());
+    }
+    Ok(())
+}
+
+/// Simple deterministic glob matcher supporting `**`, `*`, and `?` over POSIX `/` paths.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let s_chars: Vec<char> = path.chars().collect();
+    glob_match_slice(&p_chars, &s_chars)
+}
+
+fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    while pi < pat.len() {
+        if pat[pi] == '*' {
+            // Check for `**` (matches across `/`)
+            if pi + 1 < pat.len() && pat[pi + 1] == '*' {
+                let mut next_pi = pi + 2;
+                if next_pi < pat.len() && pat[next_pi] == '/' {
+                    next_pi += 1;
+                    // Match zero or more leading segments (including empty prefix)
+                    if glob_match_slice(&pat[next_pi..], &text[ti..]) {
+                        return true;
+                    }
+                    for k in ti..text.len() {
+                        if text[k] == '/' && glob_match_slice(&pat[next_pi..], &text[k + 1..]) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                for k in ti..=text.len() {
+                    if glob_match_slice(&pat[next_pi..], &text[k..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Single `*` matches zero or more non-`/` characters
+            let next_pi = pi + 1;
+            for k in ti..=text.len() {
+                if glob_match_slice(&pat[next_pi..], &text[k..]) {
+                    return true;
+                }
+                if k < text.len() && text[k] == '/' {
+                    break;
+                }
+            }
+            return false;
+        }
+        if ti >= text.len() {
+            return false;
+        }
+        if pat[pi] == '?' {
+            if text[ti] == '/' {
+                return false;
+            }
+            pi += 1;
+            ti += 1;
+        } else if pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else {
+            return false;
+        }
+    }
+    ti == text.len()
+}
+
+/// Recursively inspect a serialized JSON Schema value and return `true` if any node
+/// emits `"format": "uint64"` (or `"uint32"`/`"uint"`), which triggers `claude` stderr warnings.
+pub fn has_uint64_format(schema: &serde_json::Value) -> bool {
+    match schema {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(fmt)) = map.get("format")
+                && fmt.starts_with("uint")
+            {
+                return true;
+            }
+            map.values().any(has_uint64_format)
+        }
+        serde_json::Value::Array(items) => items.iter().any(has_uint64_format),
+        _ => false,
+    }
+}

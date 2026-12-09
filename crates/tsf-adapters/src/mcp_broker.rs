@@ -1,0 +1,1477 @@
+//! Five-tool `rmcp 3.12+` Host-Brokered MCP server (`HostMcpBroker`), zero-port
+//! multiplexed `{docker,tart} exec -i` reverse-pipe demuxer (`McpRelaySession`),
+//! and `tsf-mcp-relay` binary locator/cross-compiler (Spec §1.5, ADR-0006, ADR-0011).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::future::Future;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::process::{Child, Command as TokioCommand};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use tsf_policy::id::RunId;
+use tsf_policy::mcp::{
+    AgentTaskRole, ContextFilter, ContextStreamKind, GetCheckLogParams, GetContextParams,
+    MAX_ARTIFACT_FILE_BYTES, MAX_ARTIFACT_RUN_BYTES, MAX_DISCOVERY_SUMMARY_BYTES, McpToolKind,
+    RecordDiscoveryParams, RunProposal, StageArtifactParams, SubmitProposalParams, can_call_tool,
+    can_read_context_stream, detect_artifact_format, validate_changed_paths,
+    validate_proposal_structure, validate_tsf_toml_update,
+};
+
+use crate::crypto::sha256_hex;
+use crate::ledger::{DiscoveryRow, RunsLedger};
+use crate::process::configure_isolated_process_group;
+use crate::runner::Runner;
+
+/// Exact 8-byte readiness magic emitted by `tsf-mcp-relay serve` once the guest socket is listening.
+pub const RELAY_READY_MAGIC: &[u8; 8] = b"TSFMCP01";
+
+/// Maximum payload per multiplexed reverse-pipe frame (`8 MiB`, matching `tsf-mcp-relay`).
+pub const RELAY_MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
+
+/// Default guest path where `tsf-mcp-relay` is streamed via `exec -i`.
+pub const GUEST_RELAY_BIN_PATH: &str = "/usr/local/bin/tsf-mcp-relay";
+
+/// Default guest Unix socket path inside `--tmpfs /tmp`.
+pub const GUEST_RELAY_SOCK_PATH: &str = "/tmp/tsf-mcp.sock";
+
+/// Discovery TTL in milliseconds (`30 days`, Spec §1.6).
+const DISCOVERY_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Environment variable overriding the static `aarch64-unknown-linux-musl` relay binary path.
+pub const RELAY_LINUX_BIN_ENV: &str = "TSF_MCP_RELAY_LINUX_BIN";
+
+/// Environment variable overriding the native macOS relay binary path.
+pub const RELAY_MACOS_BIN_ENV: &str = "TSF_MCP_RELAY_MACOS_BIN";
+
+/// Frame kinds matching `crates/tsf-mcp-relay/src/main.rs`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayFrameKind {
+    Open = 1,
+    Data = 2,
+    Close = 3,
+}
+
+impl RelayFrameKind {
+    fn from_u8(byte: u8) -> Result<Self, RelayError> {
+        match byte {
+            1 => Ok(Self::Open),
+            2 => Ok(Self::Data),
+            3 => Ok(Self::Close),
+            other => Err(RelayError::Protocol(format!(
+                "unknown relay frame kind: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum RelayError {
+    #[error("relay I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("relay readiness handshake timed out waiting for TSFMCP01 magic")]
+    ReadyTimeout,
+
+    #[error("relay protocol error: {0}")]
+    Protocol(String),
+
+    #[error("failed to build or locate tsf-mcp-relay binary: {0}")]
+    BuildFailed(String),
+}
+
+/// One paginated context entry returned by `get_context`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub unresolved: bool,
+}
+
+/// Pre-loaded prompt-supplemental context slices served via `get_context` & `get_check_log`.
+#[derive(Debug, Clone, Default)]
+pub struct BrokerContextData {
+    pub issue_comments: Vec<ContextItem>,
+    pub pr_threads: Vec<ContextItem>,
+    pub commits: Vec<ContextItem>,
+    pub pr_prose: Vec<ContextItem>,
+    pub prior_attempts: Vec<ContextItem>,
+    /// Bounded failing `tsf/check` logs keyed by step name.
+    pub check_logs: BTreeMap<String, String>,
+}
+
+/// Pluggable reader fetching raw artifact file bytes from inside the disposable Runner.
+pub trait GuestFileReader: Send + Sync {
+    fn read_guest_file<'a>(
+        &'a self,
+        guest_path: &'a str,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
+}
+
+/// Result of inspecting guest `/workspace/<repo>` git state during `submit_proposal`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuestGitValidation {
+    pub working_tree_clean: bool,
+    pub dirty_files: Vec<String>,
+    pub has_commits_ahead_of_base: bool,
+    pub changed_paths: Vec<String>,
+    pub modified_tsf_toml: Option<String>,
+}
+
+/// Pluggable live in-guest validator invoked synchronously by `submit_proposal`.
+pub trait GuestProposalValidator: Send + Sync {
+    fn validate_git_state<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>>;
+
+    fn validate_review_anchor<'a>(
+        &'a self,
+        repo: &'a str,
+        path: &'a str,
+        start_line: i64,
+        end_line: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+/// No-op validator for read-only/non-git tasks or unit tests.
+#[derive(Debug, Default)]
+pub struct NoopGuestProposalValidator;
+
+impl GuestProposalValidator for NoopGuestProposalValidator {
+    fn validate_git_state<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>> {
+        Box::pin(async {
+            Ok(GuestGitValidation {
+                working_tree_clean: true,
+                dirty_files: Vec::new(),
+                has_commits_ahead_of_base: true,
+                changed_paths: Vec::new(),
+                modified_tsf_toml: None,
+            })
+        })
+    }
+
+    fn validate_review_anchor<'a>(
+        &'a self,
+        _repo: &'a str,
+        _path: &'a str,
+        _start_line: i64,
+        _end_line: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Live Runner `GuestFileReader` reading artifacts over the [`Runner`] trait seam.
+pub struct DockerGuestFileReader {
+    runner: Arc<dyn Runner>,
+    container_name: String,
+    allowed_prefixes: Vec<String>,
+}
+
+impl DockerGuestFileReader {
+    pub fn new(runner: impl Into<Arc<dyn Runner>>, container_name: impl Into<String>) -> Self {
+        Self {
+            runner: runner.into(),
+            container_name: container_name.into(),
+            allowed_prefixes: vec![
+                "/workspace/".into(),
+                "/tmp/".into(),
+                "/run/".into(),
+                "/home/runner/".into(),
+            ],
+        }
+    }
+}
+
+impl GuestFileReader for DockerGuestFileReader {
+    fn read_guest_file<'a>(
+        &'a self,
+        guest_path: &'a str,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            validate_guest_artifact_path(guest_path, &self.allowed_prefixes)?;
+            self.runner
+                .read_file_from_guest(&self.container_name, guest_path, max_bytes)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Live Runner `GuestProposalValidator` inspecting `/workspace/<repo>` via the [`Runner`] trait seam.
+pub struct DockerGuestProposalValidator {
+    runner: Arc<dyn Runner>,
+    container_name: String,
+    repo_workdir: String,
+    base_sha: String,
+}
+
+impl DockerGuestProposalValidator {
+    pub fn new(
+        runner: impl Into<Arc<dyn Runner>>,
+        container_name: impl Into<String>,
+        repo_workdir: impl Into<String>,
+        base_sha: impl Into<String>,
+    ) -> Self {
+        Self {
+            runner: runner.into(),
+            container_name: container_name.into(),
+            repo_workdir: repo_workdir.into(),
+            base_sha: base_sha.into(),
+        }
+    }
+}
+
+impl GuestProposalValidator for DockerGuestProposalValidator {
+    fn validate_git_state<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>> {
+        Box::pin(async move {
+            // 1. Check working tree cleanliness (ignoring ephemeral `.agents/` directory).
+            let status_out = self
+                .runner
+                .exec_shell(
+                    &self.container_name,
+                    Some(&self.repo_workdir),
+                    "git status --porcelain --untracked-files=all -- . ':!.agents' ':!.agents/*'",
+                )
+                .await
+                .map_err(|e| format!("failed to check git status inside Runner: {e}"))?;
+            if status_out.exit_code != Some(0) {
+                return Err(format!(
+                    "git status failed inside Runner: {}",
+                    status_out.combined_output.trim()
+                ));
+            }
+            let dirty_files: Vec<String> = status_out
+                .combined_output
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let working_tree_clean = dirty_files.is_empty();
+
+            // 2. Check committed diff against base_sha.
+            let diff_script = format!(
+                "git rev-list --count {}..HEAD && echo '---TSF-FILES---' && git diff --name-only {}..HEAD",
+                shell_single_quote(&self.base_sha),
+                shell_single_quote(&self.base_sha),
+            );
+            let diff_out = self
+                .runner
+                .exec_shell(&self.container_name, Some(&self.repo_workdir), &diff_script)
+                .await
+                .map_err(|e| format!("failed to inspect git commits inside Runner: {e}"))?;
+            if diff_out.exit_code != Some(0) {
+                return Err(format!(
+                    "git diff against base_sha failed: {}",
+                    diff_out.combined_output.trim()
+                ));
+            }
+            let (count_part, files_part) = diff_out
+                .combined_output
+                .split_once("---TSF-FILES---")
+                .unwrap_or((diff_out.combined_output.as_str(), ""));
+            let commit_count = count_part.trim().parse::<u64>().unwrap_or(0);
+            let changed_paths: Vec<String> = files_part
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect();
+
+            // 3. If `.tsf.toml` was modified, read HEAD:.tsf.toml for schema/non-empty checks validation.
+            let modified_tsf_toml = if changed_paths.iter().any(|p| p == ".tsf.toml") {
+                let show = self
+                    .runner
+                    .exec_shell(
+                        &self.container_name,
+                        Some(&self.repo_workdir),
+                        "git show HEAD:.tsf.toml",
+                    )
+                    .await
+                    .map_err(|e| format!("failed to read HEAD:.tsf.toml: {e}"))?;
+                if show.exit_code == Some(0) {
+                    Some(show.combined_output)
+                } else {
+                    Some(String::new())
+                }
+            } else {
+                None
+            };
+
+            Ok(GuestGitValidation {
+                working_tree_clean,
+                dirty_files,
+                has_commits_ahead_of_base: commit_count > 0 && !changed_paths.is_empty(),
+                changed_paths,
+                modified_tsf_toml,
+            })
+        })
+    }
+
+    fn validate_review_anchor<'a>(
+        &'a self,
+        _repo: &'a str,
+        path: &'a str,
+        start_line: i64,
+        end_line: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let script = format!(
+                "git diff --unified=0 {}...HEAD -- {}",
+                shell_single_quote(&self.base_sha),
+                shell_single_quote(path),
+            );
+            let out = self
+                .runner
+                .exec_shell(&self.container_name, Some(&self.repo_workdir), &script)
+                .await
+                .map_err(|e| format!("failed to inspect git diff for '{path}': {e}"))?;
+            if out.exit_code != Some(0) || out.combined_output.trim().is_empty() {
+                return Err(format!(
+                    "review anchor '{path}:{start_line}-{end_line}' is not present in git diff"
+                ));
+            }
+            if diff_contains_line_range(&out.combined_output, start_line, end_line) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "review anchor '{path}:{start_line}-{end_line}' does not overlap any changed diff hunk"
+                ))
+            }
+        })
+    }
+}
+
+/// Callback invoked synchronously when `record_discovery` succeeds so `ExecuteAgentRun`
+/// triggers an immediate Temporal heartbeat.
+pub type BrokerHeartbeatCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Configuration for [`HostMcpBroker`].
+pub struct HostMcpBrokerConfig {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub role: AgentTaskRole,
+    pub state_dir: PathBuf,
+    pub max_screenshots: usize,
+    pub immutable_globs: Vec<String>,
+    pub ledger: Arc<Mutex<RunsLedger>>,
+    pub context_data: BrokerContextData,
+    pub guest_files: Arc<dyn GuestFileReader>,
+    pub proposal_validator: Arc<dyn GuestProposalValidator>,
+    pub on_heartbeat: Option<BrokerHeartbeatCallback>,
+}
+
+/// Metadata recorded for one artifact staged via `stage_artifact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedArtifactRecord {
+    pub artifact_id: String,
+    pub alt: String,
+    pub host_path: PathBuf,
+    pub bytes: usize,
+}
+
+#[derive(Default)]
+struct BrokerMutableState {
+    staged_artifacts: BTreeMap<String, StagedArtifactRecord>,
+    total_artifact_bytes: usize,
+    accepted_proposal: Option<RunProposal>,
+    discoveries_recorded: usize,
+    mcp_calls: usize,
+}
+
+struct BrokerInner {
+    run_id: RunId,
+    project_id: String,
+    role: AgentTaskRole,
+    state_dir: PathBuf,
+    max_screenshots: usize,
+    immutable_globs: Vec<String>,
+    ledger: Arc<Mutex<RunsLedger>>,
+    context_data: BrokerContextData,
+    guest_files: Arc<dyn GuestFileReader>,
+    proposal_validator: Arc<dyn GuestProposalValidator>,
+    on_heartbeat: Option<BrokerHeartbeatCallback>,
+    state: Mutex<BrokerMutableState>,
+}
+
+/// Five-tool `rmcp` Host-Brokered MCP server enforcing the Role Read/Write Grant Matrix
+/// and synchronous in-turn proposal validation (Spec §1.5, ADR-0011).
+#[derive(Clone)]
+pub struct HostMcpBroker {
+    inner: Arc<BrokerInner>,
+    tool_router: ToolRouter<Self>,
+}
+
+impl HostMcpBroker {
+    pub fn new(cfg: HostMcpBrokerConfig) -> Self {
+        Self {
+            inner: Arc::new(BrokerInner {
+                run_id: cfg.run_id,
+                project_id: cfg.project_id,
+                role: cfg.role,
+                state_dir: cfg.state_dir,
+                max_screenshots: cfg.max_screenshots,
+                immutable_globs: cfg.immutable_globs,
+                ledger: cfg.ledger,
+                context_data: cfg.context_data,
+                guest_files: cfg.guest_files,
+                proposal_validator: cfg.proposal_validator,
+                on_heartbeat: cfg.on_heartbeat,
+                state: Mutex::new(BrokerMutableState::default()),
+            }),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Return the validated `RunProposal` accepted by `submit_proposal`, if any.
+    pub fn accepted_proposal(&self) -> Option<RunProposal> {
+        self.inner
+            .state
+            .lock()
+            .expect("poisoned broker state")
+            .accepted_proposal
+            .clone()
+    }
+
+    /// Return all artifacts staged via `stage_artifact` during this Run.
+    pub fn staged_artifacts(&self) -> Vec<StagedArtifactRecord> {
+        self.inner
+            .state
+            .lock()
+            .expect("poisoned broker state")
+            .staged_artifacts
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Return total MCP tool invocations observed on this broker (verifies MCP liveness on `agy`, Invariant 6).
+    pub fn mcp_call_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .expect("poisoned broker state")
+            .mcp_calls
+    }
+
+    /// Return count of discoveries persisted via `record_discovery` during this Run.
+    pub fn discoveries_recorded(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .expect("poisoned broker state")
+            .discoveries_recorded
+    }
+
+    fn note_call(&self) {
+        self.inner
+            .state
+            .lock()
+            .expect("poisoned broker state")
+            .mcp_calls += 1;
+    }
+}
+
+#[tool_router]
+impl HostMcpBroker {
+    #[tool(
+        name = "get_context",
+        description = "Read paginated Work item context slices (issue_comments, pr_threads, commits, discoveries, ci_health) subject to the Task role grant matrix.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_context(
+        &self,
+        Parameters(params): Parameters<GetContextParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.note_call();
+        if !can_read_context_stream(self.inner.role, params.kind) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "PermissionDenied: role '{}' is not permitted to read context stream '{}'",
+                    self.inner.role.as_str(),
+                    params.kind.as_str()
+                ),
+                None,
+            ));
+        }
+
+        let cursor = params.cursor.unwrap_or(0).max(0) as usize;
+        let limit = params.limit.unwrap_or(20).clamp(1, 50) as usize;
+
+        let items: Vec<ContextItem> = match params.kind {
+            ContextStreamKind::IssueComments => self.inner.context_data.issue_comments.clone(),
+            ContextStreamKind::PrThreads => match params.filter {
+                Some(ContextFilter::Unresolved) => self
+                    .inner
+                    .context_data
+                    .pr_threads
+                    .iter()
+                    .filter(|i| i.unresolved)
+                    .cloned()
+                    .collect(),
+                _ => self.inner.context_data.pr_threads.clone(),
+            },
+            ContextStreamKind::Commits => self.inner.context_data.commits.clone(),
+            ContextStreamKind::PrProse => self.inner.context_data.pr_prose.clone(),
+            ContextStreamKind::PriorAttempts => self.inner.context_data.prior_attempts.clone(),
+            ContextStreamKind::Discoveries => {
+                let now_ms = now_unix_ms();
+                let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
+                let rows = guard
+                    .list_active_discoveries(&self.inner.project_id, now_ms, 100)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                rows.into_iter()
+                    .map(|r| ContextItem {
+                        id: r.discovery_id,
+                        summary: format!("[{}:{}] {}", r.kind, r.repo, r.summary),
+                        unresolved: false,
+                    })
+                    .collect()
+            }
+            ContextStreamKind::CiHealth => {
+                let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
+                // Fetch across all repos of project by listing runs/ci_health; if context_data has repo hints use them, else query directly.
+                let mut rows = Vec::new();
+                for repo in discover_project_repos(&guard, &self.inner.project_id) {
+                    if let Ok(mut list) = guard.list_ci_health(&self.inner.project_id, &repo, 50) {
+                        rows.append(&mut list);
+                    }
+                }
+                rows.into_iter()
+                    .map(|r| ContextItem {
+                        id: format!("ci-{}", r.sighting_id),
+                        summary: format!(
+                            "[{}] {} step={} duration={}ms fault={:?}",
+                            r.event_kind, r.repo, r.step_name, r.duration_ms, r.fault_code
+                        ),
+                        unresolved: false,
+                    })
+                    .collect()
+            }
+        };
+
+        let total = items.len();
+        let page: Vec<ContextItem> = items.into_iter().skip(cursor).take(limit).collect();
+        let next_cursor = if cursor + page.len() < total {
+            Some((cursor + page.len()) as i64)
+        } else {
+            None
+        };
+
+        let payload = serde_json::json!({
+            "kind": params.kind.as_str(),
+            "total": total as i64,
+            "cursor": cursor as i64,
+            "next_cursor": next_cursor,
+            "items": page,
+        });
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            payload.to_string(),
+        )]))
+    }
+
+    #[tool(
+        name = "get_check_log",
+        description = "Read bounded slices of failing tsf/check logs filtered by step, regex/substring, start_line, and max_lines.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_check_log(
+        &self,
+        Parameters(params): Parameters<GetCheckLogParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.note_call();
+        if !can_call_tool(self.inner.role, McpToolKind::GetCheckLog) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "PermissionDenied: role '{}' is not permitted to call get_check_log",
+                    self.inner.role.as_str()
+                ),
+                None,
+            ));
+        }
+
+        let start_line = params.start_line.unwrap_or(1).max(1) as usize;
+        let max_lines = params.max_lines.unwrap_or(80).clamp(1, 200) as usize;
+
+        let raw_log: String = if let Some(step) = &params.step {
+            match self.inner.context_data.check_logs.get(step) {
+                Some(log) => log.clone(),
+                None => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "check log for step '{step}' not found (available: {:?})",
+                        self.inner
+                            .context_data
+                            .check_logs
+                            .keys()
+                            .collect::<Vec<_>>()
+                    ))]));
+                }
+            }
+        } else {
+            self.inner
+                .context_data
+                .check_logs
+                .iter()
+                .map(|(k, v)| format!("=== step: {k} ===\n{v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let filter_pat = params
+            .regex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut matched = Vec::new();
+        for (idx, line) in raw_log.lines().enumerate() {
+            let line_no = idx + 1;
+            if line_no < start_line {
+                continue;
+            }
+            if let Some(pat) = filter_pat
+                && !matches_log_filter(line, pat)
+            {
+                continue;
+            }
+            matched.push(format!("{line_no}: {line}"));
+            if matched.len() >= max_lines {
+                break;
+            }
+        }
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            matched.join("\n"),
+        )]))
+    }
+
+    #[tool(
+        name = "record_discovery",
+        description = "Persist a bounded (<= 1 KiB) Evidence blackboard discovery to runs-ledger.db and trigger a Temporal heartbeat so insights survive timeouts."
+    )]
+    async fn record_discovery(
+        &self,
+        Parameters(params): Parameters<RecordDiscoveryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.note_call();
+        if !can_call_tool(self.inner.role, McpToolKind::RecordDiscovery) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "PermissionDenied: role '{}' is not permitted to call record_discovery",
+                    self.inner.role.as_str()
+                ),
+                None,
+            ));
+        }
+
+        if params.repo.trim().is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "record_discovery.repo must not be empty",
+            )]));
+        }
+        let summary = params.summary.trim();
+        if summary.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "record_discovery.summary must not be empty",
+            )]));
+        }
+        if summary.len() > MAX_DISCOVERY_SUMMARY_BYTES {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "record_discovery.summary length {} bytes exceeds 1 KiB ({MAX_DISCOVERY_SUMMARY_BYTES} bytes) cap",
+                summary.len()
+            ))]));
+        }
+
+        let now_ms = now_unix_ms();
+        let paths_json = serde_json::to_string(&params.paths).unwrap_or_else(|_| "[]".into());
+        let anchor_seed = format!(
+            "{}|{}|{}|{}|{}",
+            self.inner.project_id,
+            params.repo.trim(),
+            params.kind.as_str(),
+            paths_json,
+            params.symbol.as_deref().unwrap_or("")
+        );
+        let anchor_hash = sha256_hex(anchor_seed.as_bytes());
+        let discovery_id = format!("disc-{}", &anchor_hash[..16]);
+
+        let row = DiscoveryRow {
+            discovery_id: discovery_id.clone(),
+            project_id: self.inner.project_id.clone(),
+            repo: params.repo.trim().to_string(),
+            kind: params.kind.as_str().to_string(),
+            anchor_hash,
+            paths_json,
+            symbol: params.symbol.clone(),
+            summary: summary.to_string(),
+            status: "active".into(),
+            source_run_ulid: self.inner.run_id.to_string(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(DISCOVERY_TTL_MS),
+        };
+
+        {
+            let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
+            guard
+                .upsert_discovery(&row)
+                .map_err(|e| McpError::internal_error(format!("ledger write failed: {e}"), None))?;
+        }
+        {
+            let mut st = self.inner.state.lock().expect("poisoned broker state");
+            st.discoveries_recorded += 1;
+        }
+        if let Some(cb) = &self.inner.on_heartbeat {
+            cb(&format!("discovery:{discovery_id}"));
+        }
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::json!({
+                "status": "recorded",
+                "discovery_id": discovery_id,
+            })
+            .to_string(),
+        )]))
+    }
+
+    #[tool(
+        name = "stage_artifact",
+        description = "Stage a PNG, WebP, or SVG artifact from the Runner to the host Run archive (<= 4 MiB/file, <= 16 MiB/Run) and return a Markdown tsf-artifact:// reference."
+    )]
+    async fn stage_artifact(
+        &self,
+        Parameters(params): Parameters<StageArtifactParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.note_call();
+        if !can_call_tool(self.inner.role, McpToolKind::StageArtifact) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "PermissionDenied: role '{}' is not permitted to call stage_artifact",
+                    self.inner.role.as_str()
+                ),
+                None,
+            ));
+        }
+
+        let alt = params.alt.trim();
+        if alt.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "stage_artifact.alt must not be empty",
+            )]));
+        }
+
+        let bytes = match self
+            .inner
+            .guest_files
+            .read_guest_file(&params.guest_path, MAX_ARTIFACT_FILE_BYTES)
+            .await
+        {
+            Ok(b) => b,
+            Err(msg) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+            }
+        };
+
+        if bytes.len() > MAX_ARTIFACT_FILE_BYTES {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "artifact exceeds per-file 4 MiB cap ({} bytes)",
+                bytes.len()
+            ))]));
+        }
+
+        let Some(format) = detect_artifact_format(&bytes) else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "unsupported artifact format for '{}': magic bytes must be PNG, WebP, or SVG",
+                params.guest_path
+            ))]));
+        };
+
+        let digest = sha256_hex(&bytes);
+        let artifact_id = format!("{digest}.{}", format.extension());
+
+        {
+            let st = self.inner.state.lock().expect("poisoned broker state");
+            if !st.staged_artifacts.contains_key(&artifact_id) {
+                if st.staged_artifacts.len() >= self.inner.max_screenshots {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "artifact count limit reached (max_screenshots = {})",
+                        self.inner.max_screenshots
+                    ))]));
+                }
+                if st.total_artifact_bytes.saturating_add(bytes.len()) > MAX_ARTIFACT_RUN_BYTES {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "aggregate artifact size would exceed 16 MiB per-Run cap (current {} + {} bytes)",
+                        st.total_artifact_bytes,
+                        bytes.len()
+                    ))]));
+                }
+            }
+        }
+
+        let artifacts_dir = self
+            .inner
+            .state_dir
+            .join("runs")
+            .join(self.inner.run_id.to_string())
+            .join("artifacts");
+        fs::create_dir_all(&artifacts_dir)
+            .map_err(|e| McpError::internal_error(format!("mkdir artifacts failed: {e}"), None))?;
+        let _ = fs::set_permissions(&artifacts_dir, fs::Permissions::from_mode(0o700));
+        let dest_path = artifacts_dir.join(&artifact_id);
+        atomic_write_0600(&dest_path, &bytes)
+            .map_err(|e| McpError::internal_error(format!("write artifact failed: {e}"), None))?;
+
+        {
+            let mut st = self.inner.state.lock().expect("poisoned broker state");
+            if !st.staged_artifacts.contains_key(&artifact_id) {
+                st.total_artifact_bytes = st.total_artifact_bytes.saturating_add(bytes.len());
+                st.staged_artifacts.insert(
+                    artifact_id.clone(),
+                    StagedArtifactRecord {
+                        artifact_id: artifact_id.clone(),
+                        alt: alt.to_string(),
+                        host_path: dest_path,
+                        bytes: bytes.len(),
+                    },
+                );
+            }
+        }
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "![{alt}](tsf-artifact://{artifact_id})"
+        ))]))
+    }
+
+    #[tool(
+        name = "submit_proposal",
+        description = "Synchronously validate and submit the final role-locked RunProposal before exiting the Run. Returns actionable errors if git state, path boundaries, .tsf.toml, artifacts, or schema constraints fail."
+    )]
+    async fn submit_proposal(
+        &self,
+        Parameters(params): Parameters<SubmitProposalParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.note_call();
+        let proposal = params.proposal;
+
+        let staged_ids: BTreeSet<String> = {
+            let st = self.inner.state.lock().expect("poisoned broker state");
+            st.staged_artifacts.keys().cloned().collect()
+        };
+
+        if let Err(errs) = validate_proposal_structure(self.inner.role, &proposal, &staged_ids) {
+            let joined = errs.join("; ");
+            if joined.contains("PermissionDenied") {
+                return Err(McpError::invalid_params(joined, None));
+            }
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "proposal validation failed — fix and call submit_proposal again: {joined}"
+            ))]));
+        }
+
+        if proposal.requires_git_commits() {
+            let git_state = match self.inner.proposal_validator.validate_git_state().await {
+                Ok(g) => g,
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "git validation error: {err}"
+                    ))]));
+                }
+            };
+
+            let mut git_errors = Vec::new();
+            if !git_state.working_tree_clean {
+                git_errors.push(format!(
+                    "working tree is not clean (commit or discard changes before submit_proposal): {}",
+                    git_state.dirty_files.join(", ")
+                ));
+            }
+            if !git_state.has_commits_ahead_of_base {
+                git_errors.push(
+                    "no committed changes found ahead of base_sha; commit your changes before submit_proposal"
+                        .into(),
+                );
+            }
+            if let Err(path_errs) =
+                validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
+            {
+                git_errors.extend(path_errs);
+            }
+            if let Some(raw_toml) = &git_state.modified_tsf_toml
+                && let Err(toml_err) = validate_tsf_toml_update(raw_toml)
+            {
+                git_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+            }
+
+            if !git_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "proposal validation failed — fix and call submit_proposal again: {}",
+                    git_errors.join("; ")
+                ))]));
+            }
+        }
+
+        if let RunProposal::ReviewVerdict(rv) = &proposal {
+            let mut anchor_errors = Vec::new();
+            for finding in rv.blocking.iter().chain(rv.judgement_calls.iter()) {
+                if let Err(err) = self
+                    .inner
+                    .proposal_validator
+                    .validate_review_anchor(
+                        &finding.repo,
+                        &finding.path,
+                        finding.start_line,
+                        finding.end_line,
+                    )
+                    .await
+                {
+                    anchor_errors.push(err);
+                }
+            }
+            if !anchor_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "review verdict anchor validation failed: {}",
+                    anchor_errors.join("; ")
+                ))]));
+            }
+        }
+
+        let variant = proposal.variant_name();
+        {
+            let mut st = self.inner.state.lock().expect("poisoned broker state");
+            st.accepted_proposal = Some(proposal);
+        }
+        if let Some(cb) = &self.inner.on_heartbeat {
+            cb(&format!("proposal:{variant}"));
+        }
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::json!({
+                "status": "accepted",
+                "variant": variant,
+            })
+            .to_string(),
+        )]))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for HostMcpBroker {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        info.server_info = Implementation::new("tsf-host-mcp-broker", env!("CARGO_PKG_VERSION"));
+        info.instructions = Some(
+            "Temporal Software Factory Host-Brokered MCP server. Use get_context, get_check_log, record_discovery, stage_artifact, and submit_proposal."
+                .into(),
+        );
+        info
+    }
+}
+
+/// Active host-side multiplexed reverse-pipe session bridging `{docker,tart} exec -i`
+/// `tsf-mcp-relay serve` into concurrent in-memory `rmcp` `HostMcpBroker` `DuplexStream`s
+/// with zero open TCP ports (Spec §1.5, ADR-0011).
+pub struct McpRelaySession {
+    child: Child,
+    pump_task: JoinHandle<()>,
+}
+
+impl McpRelaySession {
+    /// Spawn a `docker exec -i [-u <user>] <container> <relay_path> serve <sock_path>` bridge
+    /// and wait for the exact `TSFMCP01` readiness magic.
+    pub async fn spawn_docker_exec(
+        docker_bin: &Path,
+        container_name: &str,
+        user: Option<&str>,
+        relay_guest_path: &str,
+        sock_path: &str,
+        broker: HostMcpBroker,
+    ) -> Result<Self, RelayError> {
+        let mut cmd = TokioCommand::new(docker_bin);
+        cmd.args(["exec", "-i"]);
+        if let Some(u) = user {
+            cmd.args(["-u", u]);
+        }
+        cmd.arg(container_name)
+            .arg(relay_guest_path)
+            .arg("serve")
+            .arg(sock_path);
+        Self::spawn_command(cmd, broker).await
+    }
+
+    /// Spawn any command running `tsf-mcp-relay serve <sock>` (used both in production
+    /// `{docker,tart} exec -i` and hermetic host tests) and verify `TSFMCP01`.
+    pub async fn spawn_command(
+        mut cmd: TokioCommand,
+        broker: HostMcpBroker,
+    ) -> Result<Self, RelayError> {
+        configure_isolated_process_group(&mut cmd);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| RelayError::Protocol("relay child stdin unavailable".into()))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RelayError::Protocol("relay child stdout unavailable".into()))?;
+        let stderr = child.stderr.take();
+
+        // Wait for exact 8-byte `TSFMCP01` readiness magic before allowing CLI launch.
+        let mut magic = [0u8; 8];
+        match tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut magic)).await {
+            Ok(Ok(_)) => {
+                if &magic != RELAY_READY_MAGIC {
+                    let _ = child.kill().await;
+                    return Err(RelayError::Protocol(format!(
+                        "unexpected relay magic {:?} (expected {:?})",
+                        magic, RELAY_READY_MAGIC
+                    )));
+                }
+            }
+            Ok(Err(err)) => {
+                let mut err_text = String::new();
+                if let Some(mut se) = stderr {
+                    let _ = se.read_to_string(&mut err_text).await;
+                }
+                let _ = child.kill().await;
+                return Err(RelayError::Protocol(format!(
+                    "relay exited before TSFMCP01 magic ({err}): {}",
+                    err_text.trim()
+                )));
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(RelayError::ReadyTimeout);
+            }
+        }
+
+        // Drain stderr in background so pipe never fills.
+        if let Some(mut se) = stderr {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = se.read_to_end(&mut buf).await;
+            });
+        }
+
+        let shared_stdin = Arc::new(AsyncMutex::new(stdin));
+        let pump_task = tokio::spawn(async move {
+            let mut active_writers: HashMap<u32, tokio::io::WriteHalf<DuplexStream>> =
+                HashMap::new();
+            let mut header = [0u8; 9];
+
+            loop {
+                if stdout.read_exact(&mut header).await.is_err() {
+                    break;
+                }
+                let stream_id = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+                let Ok(kind) = RelayFrameKind::from_u8(header[4]) else {
+                    break;
+                };
+                let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+                if len > RELAY_MAX_FRAME_LEN {
+                    break;
+                }
+                let mut payload = vec![0u8; len];
+                if len > 0 && stdout.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+
+                match kind {
+                    RelayFrameKind::Open => {
+                        let (bridge_side, mcp_side) = tokio::io::duplex(64 * 1024);
+                        let (mut bridge_read, bridge_write) = tokio::io::split(bridge_side);
+                        active_writers.insert(stream_id, bridge_write);
+
+                        // Pump MCP server responses -> guest relay stdin frames.
+                        let stdin_ref = Arc::clone(&shared_stdin);
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            loop {
+                                match bridge_read.read(&mut buf).await {
+                                    Ok(0) | Err(_) => {
+                                        let _ = write_relay_frame(
+                                            &stdin_ref,
+                                            stream_id,
+                                            RelayFrameKind::Close,
+                                            &[],
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        if write_relay_frame(
+                                            &stdin_ref,
+                                            stream_id,
+                                            RelayFrameKind::Data,
+                                            &buf[..n],
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        // Serve this logical stream with `HostMcpBroker` via `rmcp`.
+                        let broker_clone = broker.clone();
+                        tokio::spawn(async move {
+                            if let Ok(running) = broker_clone.serve(mcp_side).await {
+                                let _ = running.waiting().await;
+                            }
+                        });
+                    }
+                    RelayFrameKind::Data => {
+                        if let Some(writer) = active_writers.get_mut(&stream_id)
+                            && writer.write_all(&payload).await.is_err()
+                        {
+                            active_writers.remove(&stream_id);
+                        }
+                    }
+                    RelayFrameKind::Close => {
+                        if let Some(mut writer) = active_writers.remove(&stream_id) {
+                            let _ = writer.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self { child, pump_task })
+    }
+
+    /// Cleanly terminate the reverse-pipe relay process and abort background tasks.
+    pub async fn shutdown(mut self) {
+        self.pump_task.abort();
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+async fn write_relay_frame(
+    stdin: &Arc<AsyncMutex<tokio::process::ChildStdin>>,
+    stream_id: u32,
+    kind: RelayFrameKind,
+    payload: &[u8],
+) -> Result<(), std::io::Error> {
+    let mut header = [0u8; 9];
+    header[0..4].copy_from_slice(&stream_id.to_be_bytes());
+    header[4] = kind as u8;
+    header[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+
+    let mut guard = stdin.lock().await;
+    guard.write_all(&header).await?;
+    if !payload.is_empty() {
+        guard.write_all(payload).await?;
+    }
+    guard.flush().await
+}
+
+static RELAY_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Locate or build the native host `tsf-mcp-relay` binary (`aarch64-apple-darwin` on Apple Silicon).
+pub fn locate_or_build_native_relay_binary() -> Result<PathBuf, RelayError> {
+    if let Ok(override_path) = std::env::var(RELAY_MACOS_BIN_ENV) {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    let _guard = RELAY_BUILD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("poisoned relay build lock");
+
+    let target_dir = resolve_cargo_target_dir();
+    let candidate = target_dir.join("release").join("tsf-mcp-relay");
+    let workspace_root = resolve_workspace_root()?;
+    if is_relay_binary_fresh(&candidate, &workspace_root) {
+        return Ok(candidate);
+    }
+
+    let mut cmd = StdCommand::new("cargo");
+    cmd.args(["build", "--release", "-p", "tsf-mcp-relay"])
+        .current_dir(&workspace_root)
+        .env("CARGO_TARGET_DIR", &target_dir);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(RelayError::BuildFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(RelayError::BuildFailed(format!(
+            "expected built relay binary at {}",
+            candidate.display()
+        )))
+    }
+}
+
+/// Locate or cross-compile the static `aarch64-unknown-linux-musl` `tsf-mcp-relay` binary
+/// via `zig cc -target aarch64-linux-musl` + `-C link-self-contained=no` (Spec §1.3, §1.5).
+pub fn locate_or_build_linux_musl_relay_binary() -> Result<PathBuf, RelayError> {
+    if let Ok(override_path) = std::env::var(RELAY_LINUX_BIN_ENV) {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    let _guard = RELAY_BUILD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("poisoned relay build lock");
+
+    let target_dir = resolve_cargo_target_dir();
+    let candidate = target_dir
+        .join("aarch64-unknown-linux-musl")
+        .join("release")
+        .join("tsf-mcp-relay");
+    let workspace_root = resolve_workspace_root()?;
+    if is_relay_binary_fresh(&candidate, &workspace_root) {
+        return Ok(candidate);
+    }
+
+    let zig_wrapper = ensure_zig_musl_linker_wrapper(&target_dir)?;
+
+    let mut cmd = StdCommand::new("cargo");
+    cmd.args([
+        "build",
+        "--release",
+        "-p",
+        "tsf-mcp-relay",
+        "--target",
+        "aarch64-unknown-linux-musl",
+    ])
+    .current_dir(&workspace_root)
+    .env("CARGO_TARGET_DIR", &target_dir)
+    .env(
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER",
+        &zig_wrapper,
+    )
+    .env("RUSTFLAGS", "-C link-self-contained=no");
+
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(RelayError::BuildFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(RelayError::BuildFailed(format!(
+            "expected cross-compiled musl relay binary at {}",
+            candidate.display()
+        )))
+    }
+}
+
+fn is_relay_binary_fresh(candidate: &Path, workspace_root: &Path) -> bool {
+    let Ok(bin_meta) = fs::metadata(candidate) else {
+        return false;
+    };
+    if !bin_meta.is_file() {
+        return false;
+    }
+    let Ok(bin_mtime) = bin_meta.modified() else {
+        return false;
+    };
+    let src_main = workspace_root
+        .join("crates")
+        .join("tsf-mcp-relay")
+        .join("src")
+        .join("main.rs");
+    match fs::metadata(src_main).and_then(|m| m.modified()) {
+        Ok(src_mtime) => bin_mtime >= src_mtime,
+        Err(_) => true,
+    }
+}
+
+fn ensure_zig_musl_linker_wrapper(target_dir: &Path) -> Result<PathBuf, RelayError> {
+    fs::create_dir_all(target_dir)?;
+    let wrapper = target_dir.join("tsf-zig-cc-aarch64-musl.sh");
+    // Filter out `-Wl,--fix-cortex-a53-843419` emitted by rustc for aarch64-linux-musl which
+    // zig 0.17's ld wrapper does not recognize.
+    let bash_script = r#"#!/bin/bash
+filtered=()
+for arg in "$@"; do
+    case "$arg" in
+        -Wl,--fix-cortex-a53-843419) continue ;;
+        *) filtered+=("$arg") ;;
+    esac
+done
+exec zig cc -target aarch64-linux-musl "${filtered[@]}"
+"#;
+    fs::write(&wrapper, bash_script)?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+    Ok(wrapper)
+}
+
+fn resolve_cargo_target_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Ok(root) = resolve_workspace_root() {
+        return root.join("target");
+    }
+    std::env::temp_dir().join("tsf-relay-target")
+}
+
+fn resolve_workspace_root() -> Result<PathBuf, RelayError> {
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let p = PathBuf::from(manifest_dir);
+        for ancestor in p.ancestors() {
+            if ancestor.join("crates").join("tsf-mcp-relay").is_dir() {
+                return Ok(ancestor.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("crates").join("tsf-mcp-relay").is_dir() {
+                return Ok(ancestor.to_path_buf());
+            }
+        }
+    }
+    Err(RelayError::BuildFailed(
+        "could not locate workspace root containing crates/tsf-mcp-relay".into(),
+    ))
+}
+
+fn validate_guest_artifact_path(guest_path: &str, allowed_prefixes: &[String]) -> Result<(), String> {
+    if !guest_path.starts_with('/') {
+        return Err(format!(
+            "stage_artifact.guest_path '{guest_path}' must be an absolute path"
+        ));
+    }
+    if guest_path.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "stage_artifact.guest_path '{guest_path}' must not contain '..'"
+        ));
+    }
+    if !allowed_prefixes.iter().any(|p| guest_path.starts_with(p)) {
+        return Err(format!(
+            "PermissionDenied: stage_artifact path '{guest_path}' is outside allowed guest directories"
+        ));
+    }
+    Ok(())
+}
+
+fn matches_log_filter(line: &str, pattern: &str) -> bool {
+    // Support basic regex-like alternation (`a|b`) and case-insensitive substring matching without extra crate deps.
+    pattern.split('|').any(|part| {
+        let p = part.trim();
+        !p.is_empty() && line.contains(p)
+    })
+}
+
+fn discover_project_repos(ledger: &RunsLedger, project_id: &str) -> Vec<String> {
+    let mut repos = BTreeSet::new();
+    if let Ok(runs) = ledger.list_runs(&crate::ledger::RunListFilter {
+        project_id: Some(project_id.to_string()),
+        limit: Some(100),
+        ..Default::default()
+    }) {
+        for r in runs {
+            repos.insert(r.repo);
+        }
+    }
+    if repos.is_empty() {
+        // Fallback: check common slug `mikeacjones/<project_id>` and `<project_id>`
+        repos.insert(format!("mikeacjones/{project_id}"));
+        repos.insert(project_id.to_string());
+    }
+    repos.into_iter().collect()
+}
+
+fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) -> bool {
+    // Parse unified diff hunk headers: `@@ -a,b +c,d @@`
+    for line in unified_diff.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ")
+            && let Some(plus_idx) = rest.find('+')
+        {
+            let after_plus = &rest[plus_idx + 1..];
+            let range_str = after_plus
+                .split(|c: char| c.is_whitespace() || c == '@')
+                .next()
+                .unwrap_or("");
+            let (hunk_start, hunk_count) = match range_str.split_once(',') {
+                Some((s, c)) => (
+                    s.parse::<i64>().unwrap_or(0),
+                    c.parse::<i64>().unwrap_or(1),
+                ),
+                None => (range_str.parse::<i64>().unwrap_or(0), 1),
+            };
+            if hunk_start > 0 {
+                let hunk_end = if hunk_count <= 0 {
+                    hunk_start
+                } else {
+                    hunk_start + hunk_count - 1
+                };
+                if start_line <= hunk_end && end_line >= hunk_start {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let tmp = dest.with_extension("tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
