@@ -22,6 +22,7 @@ use tsf_bin::worker::{
     WorkerSupervisorConfig, register_tsf_search_attributes, run_worker_supervisor,
     verify_cli_contracts_if_drifted,
 };
+use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
 use tsf_workflows::activities::PublishRunEffectsInput;
@@ -29,7 +30,7 @@ use tsf_workflows::coordinator::CapacityCoordinatorWorkflow;
 use tsf_workflows::run::{RunTaskKind, RunWorkflow, RunWorkflowInput};
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, HOT_BACKUPS_SCHEDULE_ID, ORCHESTRATOR_TASK_QUEUE,
-    RUNNER_LINUX_TASK_QUEUE, WorkflowTimingConfig,
+    RECONCILE_ORPHANS_SCHEDULE_ID, RUNNER_LINUX_TASK_QUEUE, WorkflowTimingConfig,
 };
 
 #[derive(Default)]
@@ -157,15 +158,20 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
         build_id: "0.1.0+testbuild001".into(),
         namespace: "factory".into(),
         state_dir: dir.path().to_path_buf(),
+        cache_dir: dir.path().join("cache"),
         verify_cli_contracts_on_startup: true,
         contracts_dir: None,
         runner_graceful_shutdown_period: Duration::from_secs(30),
         orchestrator_graceful_shutdown_period: Duration::from_secs(15),
         reap_grace_period: Duration::from_secs(5),
         coordinator_timing: WorkflowTimingConfig::fast_test(),
+        coordinator_budget: CapacityBudget::default(),
         enable_runner_macos: true,
+        reconcile_egress_guard_on_startup: false,
+        reconcile_orphans_on_startup: true,
         reconcile_hot_backups_schedule: true,
         reconcile_webhook_replay_schedule: true,
+        reconcile_orphans_schedule: true,
         drain_deadline_expired: drain_flag,
         ops_sink: None,
     };
@@ -199,6 +205,25 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
             catchup_secs,
             Some(7200),
             "hot-backups schedule catchup_window must be 2h (7200s)"
+        );
+
+        // Verify 15-minute sched/_factory/reconcile-orphans schedule exists with catchup_window = 2h (7200s)
+        let orphan_desc = client
+            .get_schedule_handle(RECONCILE_ORPHANS_SCHEDULE_ID)
+            .describe(Default::default())
+            .await
+            .expect("sched/_factory/reconcile-orphans must exist");
+        let orphan_catchup = orphan_desc
+            .raw()
+            .schedule
+            .as_ref()
+            .and_then(|s| s.policies.as_ref())
+            .and_then(|p| p.catchup_window.as_ref())
+            .map(|d| d.seconds);
+        assert_eq!(
+            orphan_catchup,
+            Some(7200),
+            "reconcile-orphans schedule catchup_window must be 2h (7200s)"
         );
 
         // Start a RunWorkflow targeting runner-linux and holding a coordinator lease
@@ -344,6 +369,7 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
         build_id: "0.1.0+testbuild002".into(),
         namespace: "factory".into(),
         state_dir: dir.path().to_path_buf(),
+        cache_dir: dir.path().join("cache"),
         verify_cli_contracts_on_startup: true,
         contracts_dir: None,
         // Tight Stage-A deadline (600ms) to exercise deadline-expiry disambiguation quickly
@@ -351,9 +377,13 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
         orchestrator_graceful_shutdown_period: Duration::from_secs(10),
         reap_grace_period: Duration::from_secs(5),
         coordinator_timing: WorkflowTimingConfig::fast_test(),
+        coordinator_budget: CapacityBudget::default(),
         enable_runner_macos: false,
+        reconcile_egress_guard_on_startup: false,
+        reconcile_orphans_on_startup: false,
         reconcile_hot_backups_schedule: false,
         reconcile_webhook_replay_schedule: false,
+        reconcile_orphans_schedule: false,
         drain_deadline_expired: drain_flag.clone(),
         ops_sink: Some(ops_sink.clone()),
     };
@@ -466,4 +496,225 @@ async fn worker_startup_contract_verification_runs_with_builtin_fixtures_from_tm
         !second_run.expect("second startup check must succeed"),
         "subsequent startup with matching CLI versions should report UpToDate (false)"
     );
+}
+
+struct HeartbeatingCheckExecutor {
+    started: Arc<Notify>,
+    cancelled_at: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+impl tsf_activities::check::CheckRunExecutor for HeartbeatingCheckExecutor {
+    fn execute_check<'a>(
+        &'a self,
+        ctx: ActivityContext,
+        input: tsf_workflows::activities::ExecuteCheckRunInput,
+        _drain_deadline_expired: Arc<AtomicBool>,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<tsf_workflows::activities::ExecuteCheckRunOutput, ActivityError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if input.head_sha == "sha-old-during-drain" {
+                self.started.notify_one();
+                loop {
+                    tokio::select! {
+                        _ = ctx.cancelled() => {
+                            *self.cancelled_at.lock().unwrap() = Some(std::time::Instant::now());
+                            return Err(ActivityError::Cancelled { details: None });
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            let _ = ctx.record_heartbeat("checking-old-sha").await;
+                        }
+                    }
+                }
+            }
+            Ok(tsf_workflows::activities::ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: true,
+                check_config_sha: "cfg".into(),
+                flaky_reruns_allowed: 0,
+                failing_step: None,
+                exit_code: Some(0),
+                raw_excerpt: "ok".into(),
+                preflight_failure: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                duration_ms: 10,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 0,
+                finished_at_ms: 10,
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+
+    let client = env.client().clone();
+    let dir = TempDir::new().unwrap();
+    let started = Arc::new(Notify::new());
+    let cancelled_at = Arc::new(Mutex::new(None));
+
+    let runner_impl = RunnerActivitiesImpl::default().with_check_executor(Arc::new(
+        HeartbeatingCheckExecutor {
+            started: started.clone(),
+            cancelled_at: cancelled_at.clone(),
+        },
+    ));
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+    let cfg = WorkerSupervisorConfig {
+        build_id: "0.1.0+draincancel".into(),
+        namespace: "factory".into(),
+        state_dir: dir.path().to_path_buf(),
+        cache_dir: dir.path().join("cache"),
+        verify_cli_contracts_on_startup: false,
+        contracts_dir: None,
+        runner_graceful_shutdown_period: Duration::from_secs(30),
+        orchestrator_graceful_shutdown_period: Duration::from_secs(10),
+        reap_grace_period: Duration::from_secs(5),
+        coordinator_timing: WorkflowTimingConfig::fast_test(),
+        coordinator_budget: CapacityBudget::default(),
+        enable_runner_macos: false,
+        reconcile_egress_guard_on_startup: false,
+        reconcile_orphans_on_startup: false,
+        reconcile_hot_backups_schedule: false,
+        reconcile_webhook_replay_schedule: false,
+        reconcile_orphans_schedule: false,
+        drain_deadline_expired: Arc::new(AtomicBool::new(false)),
+        ops_sink: None,
+    };
+
+    let client_for_sup = client.clone();
+    let driver = tokio::spawn(async move {
+        ready_rx.await.expect("supervisor ready");
+
+        let wi_id = tsf_workflows::workitem::workitem_pr_workflow_id("mikeacjones", "demo", 77);
+        let wi_handle = client
+            .signal_with_start_workflow(
+                tsf_workflows::workitem::WorkItemWorkflow::run,
+                tsf_workflows::workitem::WorkItemWorkflowInput {
+                    workitem_id: wi_id.clone(),
+                    project_id: "demo".into(),
+                    owner: "mikeacjones".into(),
+                    repo: "demo".into(),
+                    kind: tsf_policy::workitem::WorkItemKind::PrReview,
+                    timing: WorkflowTimingConfig::fast_test(),
+                    coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                    enable_check_execution: true,
+                    autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                    default_pool: tsf_policy::config::RunnerPool::LinuxStandard,
+                    max_project_workitems: 2,
+                },
+                tsf_workflows::workitem::WorkItemWorkflow::on_trigger,
+                tsf_workflows::workitem::WorkItemSignal {
+                    delivery_id: "d-old".into(),
+                    event_type: "pull_request".into(),
+                    action: Some("opened".into()),
+                    sender: Some("mikeacjones".into()),
+                    payload_summary: "old".into(),
+                    pr_number: Some(77),
+                    issue_number: None,
+                    head_sha: Some("sha-old-during-drain".into()),
+                    base_sha: Some("sha-base".into()),
+                    head_branch: Some("feat/drain".into()),
+                    is_draft: Some(false),
+                    check_name: None,
+                    by_human: Some(true),
+                },
+                WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wi_id).build(),
+            )
+            .await
+            .unwrap();
+
+        started.notified().await;
+
+        // Enter Stage-A drain (30s graceful runner shutdown, coordinator SetDraining(true))
+        shutdown_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            cancelled_at.lock().unwrap().is_none(),
+            "Stage-A drain alone must NOT cancel in-flight Check at t=0"
+        );
+
+        // Now push a newer SHA DURING Stage-A drain -> must cancel in-flight Check in < 1s!
+        let push_at = std::time::Instant::now();
+        wi_handle
+            .signal(
+                tsf_workflows::workitem::WorkItemWorkflow::on_trigger,
+                tsf_workflows::workitem::WorkItemSignal {
+                    delivery_id: "d-new".into(),
+                    event_type: "pull_request".into(),
+                    action: Some("synchronize".into()),
+                    sender: Some("mikeacjones".into()),
+                    payload_summary: "new".into(),
+                    pr_number: Some(77),
+                    issue_number: None,
+                    head_sha: Some("sha-new-supersedes".into()),
+                    base_sha: Some("sha-base".into()),
+                    head_branch: Some("feat/drain".into()),
+                    is_draft: Some(false),
+                    check_name: None,
+                    by_human: Some(true),
+                },
+                temporalio_client::WorkflowSignalOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let observed = loop {
+            if let Some(ts) = *cancelled_at.lock().unwrap() {
+                break ts;
+            }
+            assert!(
+                push_at.elapsed() < Duration::from_secs(3),
+                "superseded SHA during Stage-A drain did not cancel in-flight Check"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        let latency = observed.saturating_duration_since(push_at);
+        assert!(
+            latency < Duration::from_secs(1),
+            "expected superseded-SHA cancellation < 1s during Stage-A drain, took {:?}",
+            latency
+        );
+    });
+
+    let sup_report = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_worker_supervisor(
+            client_for_sup,
+            cfg,
+            OrchestratorActivitiesImpl::default(),
+            MaintenanceActivitiesImpl::default(),
+            runner_impl,
+            Some(ready_tx),
+            shutdown_rx,
+        ),
+    )
+    .await
+    .expect("supervisor exits cleanly after cancelled Check releases lease")
+    .expect("supervisor ok");
+
+    driver.await.expect("driver assertions passed");
+    assert!(!sup_report.drain_stalled);
+    env.shutdown().await.unwrap();
 }

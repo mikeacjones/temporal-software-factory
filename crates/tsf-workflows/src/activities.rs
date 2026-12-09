@@ -5,7 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
+use tsf_policy::config::RunnerPool;
+use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
+use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +27,182 @@ pub struct PublishRunEffectsOutput {
     pub run_id: RunId,
     pub published: bool,
     pub summary: String,
+}
+
+/// Input to `RunnerActivities::execute_check_run` (`maximum_attempts = 1` on `runner-linux` / `runner-macos`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteCheckRunInput {
+    pub run_id: RunId,
+    pub workitem_id: Option<String>,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub is_base_check: bool,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub extra_refspecs: Vec<String>,
+}
+
+const fn default_linux_standard() -> RunnerPool {
+    RunnerPool::LinuxStandard
+}
+
+/// Outcome of one `[[checks]]` step inside `ExecuteCheckRun`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckStepResult {
+    pub name: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+}
+
+/// Free-SSD floor refusal payload when host available space is below `free_ssd_floor_gib` (`80 GiB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskFloorRefusal {
+    pub available_gib: u64,
+    pub floor_gib: u64,
+}
+
+/// Structured output returned by `RunnerActivities::execute_check_run` for all expected
+/// policy, preflight, runner, and check outcomes (ADR-0003).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteCheckRunOutput {
+    pub run_id: RunId,
+    pub passed: bool,
+    #[serde(default)]
+    pub check_config_sha: String,
+    #[serde(default)]
+    pub flaky_reruns_allowed: u8,
+    #[serde(default)]
+    pub failing_step: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub raw_excerpt: String,
+    #[serde(default)]
+    pub preflight_failure: Option<PreflightFailure>,
+    #[serde(default)]
+    pub runner_failure: Option<RunnerFailureKind>,
+    #[serde(default)]
+    pub disk_floor_refused: Option<DiskFloorRefusal>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub step_results: Vec<CheckStepResult>,
+    #[serde(default)]
+    pub archive_path: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+}
+
+/// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReapOrphanRunInput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub pool: Option<RunnerPool>,
+    #[serde(default)]
+    pub error_detail: String,
+}
+
+/// Output from `RunnerActivities::reap_and_classify_orphan_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReapOrphanRunOutput {
+    pub run_id: RunId,
+    pub failure_kind: RunnerFailureKind,
+    pub container_removed: bool,
+    pub detail: String,
+}
+
+/// Input to `OrchestratorActivities::lookup_base_check_cache` (Gate 5 `base_check_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupBaseCheckCacheInput {
+    pub repo: String,
+    pub base_sha: String,
+    pub check_config_sha: String,
+}
+
+/// Event classification stored in `ci_health` (`pass` | `flake` | `fail` | `refused`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiHealthKind {
+    Pass,
+    Flake,
+    Fail,
+    Refused,
+}
+
+impl CiHealthKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Flake => "flake",
+            Self::Fail => "fail",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// Retryable Orchestrator publication request for a completed/triaged `Check` Brake Run (Spec §2.1 #2, §2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishCheckEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: Option<u64>,
+    pub issue_number: Option<u64>,
+    pub head_sha: String,
+    pub base_sha: Option<String>,
+    pub epoch_id: u32,
+    pub pool: RunnerPool,
+    pub check_config_sha: String,
+    pub is_base_check: bool,
+    /// When `true`, posts a fresh `tsf/check` GitHub Check Run (`POST /check-runs`).
+    pub publish_github_check: bool,
+    pub conclusion: CheckRunConclusion,
+    pub ci_health_kind: CiHealthKind,
+    pub fault_code: Option<FaultCode>,
+    pub failing_step: Option<String>,
+    pub failure_sig_hash: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub excerpt: String,
+    pub duration_ms: u64,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    /// Quiet pinned status comment update (never `@mention`s).
+    pub pinned_status_message: Option<String>,
+    /// Loud escalation comment (includes `@mikeacjones`) when halted on Gate 0/1/2/3/5.
+    pub loud_escalation_message: Option<String>,
+    /// Labels to apply on the issue/PR (e.g., `needs-human`, `tsf:fault`, `tsf:paused-ops`).
+    #[serde(default)]
+    pub add_labels: Vec<String>,
+    /// Whether to also raise a deduplicated global `tsf:ops` alert + `terminal-notifier`.
+    #[serde(default)]
+    pub trigger_global_ops: bool,
+}
+
+/// Output from `OrchestratorActivities::publish_check_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishCheckEffectsOutput {
+    pub run_id: RunId,
+    pub check_run_id: Option<u64>,
+    pub ledger_recorded: bool,
+    pub base_cache_written: bool,
+    pub pinned_comment_id: Option<u64>,
 }
 
 /// Input to `MaintenanceActivities::run_hot_backups` (`sched/_factory/hot-backups`).
@@ -71,6 +250,26 @@ pub struct ReplayMissedWebhooksOutput {
     pub deduplicated: u64,
 }
 
+/// Input to `MaintenanceActivities::reconcile_orphan_resources` (`sched/_factory/reconcile-orphans`, ADR-0008).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileOrphanResourcesInput {
+    #[serde(default)]
+    pub grace_window_secs: Option<u64>,
+}
+
+/// Output from `MaintenanceActivities::reconcile_orphan_resources`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileOrphanResourcesOutput {
+    pub reaped_containers: u64,
+    pub reaped_tart_vms: u64,
+    pub deleted_staging_refs: u64,
+    pub reaped_active_dirs: u64,
+    pub killed_process_groups: u64,
+    pub released_leases: u64,
+    pub skipped_grace_window: u64,
+    pub skipped_running: u64,
+}
+
 /// Activity contract executed on disposable Runner workers (`runner-linux`, `runner-macos`).
 pub struct RunnerActivities;
 
@@ -80,6 +279,20 @@ impl RunnerActivities {
     /// golden replay, `RunWorkflow`, and local `WorkflowEnvironment` verification).
     #[activity(name = "run_step")]
     pub fn run_step(input: String) -> String {
+        unimplemented!()
+    }
+
+    /// Execute a clean-room deterministic `Check` Brake Run on a disposable Runner
+    /// (`maximum_attempts = 1`, `15s` heartbeat / `60s` timeout, ADR-0003 & ADR-0005).
+    #[activity(name = "execute_check_run")]
+    pub fn execute_check_run(input: ExecuteCheckRunInput) -> ExecuteCheckRunOutput {
+        unimplemented!()
+    }
+
+    /// Reap and classify an orphaned disposable Runner after a heartbeat timeout, crash,
+    /// or drain-deadline expiration (`RunnerOom` vs `RunnerReaped`, ADR-0008).
+    #[activity(name = "reap_and_classify_orphan_run")]
+    pub fn reap_and_classify_orphan_run(input: ReapOrphanRunInput) -> ReapOrphanRunOutput {
         unimplemented!()
     }
 }
@@ -94,9 +307,22 @@ impl OrchestratorActivities {
     pub fn publish_run_effects(input: PublishRunEffectsInput) -> PublishRunEffectsOutput {
         unimplemented!()
     }
+
+    /// Look up `(repo, base_sha, check_config_sha)` in `runs-ledger.db` `base_check_cache` (Gate 5).
+    #[activity(name = "lookup_base_check_cache")]
+    pub fn lookup_base_check_cache(input: LookupBaseCheckCacheInput) -> Option<BaseCheckResult> {
+        unimplemented!()
+    }
+
+    /// Publish live `tsf/check` GitHub Check Runs, `runs`/`ci_health`/`base_check_cache`/`events`
+    /// SQLite rows, quiet pinned comments, and loud failure escalations (Spec §2.1 #2, §2.3, §2.4).
+    #[activity(name = "publish_check_effects")]
+    pub fn publish_check_effects(input: PublishCheckEffectsInput) -> PublishCheckEffectsOutput {
+        unimplemented!()
+    }
 }
 
-/// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`).
+/// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
 pub struct MaintenanceActivities;
 
 #[activity_definitions]
@@ -110,6 +336,14 @@ impl MaintenanceActivities {
     /// Poll missed GitHub App webhook deliveries and dispatch deduplicated triggers (ticket #27).
     #[activity(name = "replay_missed_webhooks")]
     pub fn replay_missed_webhooks(input: ReplayMissedWebhooksInput) -> ReplayMissedWebhooksOutput {
+        unimplemented!()
+    }
+
+    /// Run a fail-closed, `2m`-graced, Temporal-fenced orphan resource sweep (ADR-0008).
+    #[activity(name = "reconcile_orphan_resources")]
+    pub fn reconcile_orphan_resources(
+        input: ReconcileOrphanResourcesInput,
+    ) -> ReconcileOrphanResourcesOutput {
         unimplemented!()
     }
 }

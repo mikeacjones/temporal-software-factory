@@ -41,6 +41,7 @@ use tsf_adapters::keychain::{FactoryKeychain, SecretStore, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_policy::config::HostConfig;
 use tsf_policy::webhook::{CidrAllowlist, IpPolicyError, is_trusted_webhook_proxy};
+use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 use tsf_workflows::activities::ReplayMissedWebhooksInput;
 use zeroize::Zeroizing;
 
@@ -321,7 +322,9 @@ pub async fn run_ingress_daemon(
         state_dir.join("runs-ledger.db"),
     )?));
     let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
-    let trigger_client = Arc::new(TemporalTriggerClient::new(temporal_client));
+    let trigger_client = Arc::new(
+        TemporalTriggerClient::new(temporal_client).with_coordinator(COORDINATOR_WORKFLOW_ID),
+    );
     let processor = Arc::new(WebhookProcessor::new(ledger, projects, trigger_client));
 
     let startup_replayer = if !args.skip_startup_replay && !host_cfg.github.apps.is_empty() {

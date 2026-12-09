@@ -12,6 +12,8 @@ pub mod host_checks;
 pub mod keychain;
 pub mod launchd;
 pub mod ledger;
+pub mod reaper;
+pub mod runner;
 pub mod signing;
 pub mod time;
 
