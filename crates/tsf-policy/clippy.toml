@@ -1,0 +1,28 @@
+# Determinism bans for tsf-policy (ADR-0010).
+# Kept identical to crates/tsf-workflows/clippy.toml so non-deterministic types
+# cannot leak across crate boundaries via shared DTOs.
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration order (ADR-0010)" },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration order (ADR-0010)" },
+    { path = "std::collections::hash_map::RandomState", reason = "RandomState introduces non-deterministic hashing (ADR-0010)" },
+    { path = "std::time::SystemTime", reason = "Use explicit now_ms: u64 or workflow context time (ADR-0010)" },
+    { path = "std::time::Instant", reason = "Use explicit now_ms: u64 or workflow context time (ADR-0010)" },
+    { path = "tokio::runtime::Runtime", reason = "tokio is forbidden in policy/workflow crates (ADR-0010)", allow-invalid = true },
+    { path = "tokio::sync::Mutex", reason = "tokio is forbidden in policy/workflow crates (ADR-0010)", allow-invalid = true },
+    { path = "tokio::time::Instant", reason = "tokio is forbidden in policy/workflow crates (ADR-0010)", allow-invalid = true },
+]
+
+disallowed-methods = [
+    { path = "std::env::var", reason = "Environment access is non-deterministic in policy/workflow crates (ADR-0010)" },
+    { path = "std::env::var_os", reason = "Environment access is non-deterministic in policy/workflow crates (ADR-0010)" },
+    { path = "std::env::vars", reason = "Environment access is non-deterministic in policy/workflow crates (ADR-0010)" },
+    { path = "std::env::vars_os", reason = "Environment access is non-deterministic in policy/workflow crates (ADR-0010)" },
+    { path = "std::env::current_dir", reason = "Filesystem/environment access is forbidden in policy/workflow crates (ADR-0010)" },
+    { path = "std::thread::spawn", reason = "Spawning OS threads is forbidden in policy/workflow crates (ADR-0010)" },
+    { path = "std::thread::sleep", reason = "Sleeping OS threads is forbidden in policy/workflow crates (ADR-0010)" },
+    { path = "ulid::Ulid::new", reason = "Use deterministic ULID construction from explicit timestamp + entropy (ADR-0010)", allow-invalid = true },
+    { path = "ulid::Ulid::generate", reason = "Use deterministic ULID construction from explicit timestamp + entropy (ADR-0010)", allow-invalid = true },
+    { path = "tokio::spawn", reason = "tokio is forbidden in policy/workflow crates (ADR-0010)", allow-invalid = true },
+    { path = "tokio::time::sleep", reason = "tokio is forbidden in policy/workflow crates (ADR-0010)", allow-invalid = true },
+]

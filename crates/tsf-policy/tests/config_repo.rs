@@ -1,0 +1,232 @@
+use tsf_policy::config::{
+    CheckTier, ConfigError, ProjectsConfig, RepoConfig, RunnerCache, RunnerPool,
+    ScheduledTicketPolicy, repo_config_json_schema,
+};
+
+const FULL_REPO_TOML: &str = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 25
+caches = ["zig", "cargo"]
+task_pools = { scout = "linux-standard", explore = "linux-standard" }
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[preflight]
+require_bins = ["zig"]
+commands = ["zig version"]
+
+[[checks]]
+name = "unit-and-integration"
+tier = "hermetic"
+cmd = "zig build test --summary all"
+
+[adversarial]
+enabled = true
+test_globs = ["src/**/*test*.zig", "tests/**/*.zig"]
+allow_untested_globs = ["docs/**", "README.md"]
+probe = "autonomous_only"
+
+[evidence]
+require_pr_screenshots_on_globs = ["**/*View.swift"]
+max_screenshots = 5
+
+[triage]
+flaky_reruns = 1
+
+[[climbs]]
+name = "ga-sdk-parity"
+metric_cmd = "scripts/parity-check.sh --json"
+direction = "maximize"
+min_delta = 1.0
+samples = 3
+target_score = 54.0
+immutable_globs = ["scripts/parity-check*.sh", ".tsf.toml"]
+
+[[schedules]]
+name = "weekly-sdk-core-drift"
+cron = "0 9 * * 1"
+timezone = "America/New_York"
+task = "scout"
+climb = ""
+prompt_file = ".tsf/scouts/sdk-core-drift.md"
+pool = "linux-standard"
+ticket_policy = "intake"
+allow_noop = true
+
+[[schedules]]
+name = "nightly-parity-ratchet"
+cron = "0 3 * * *"
+timezone = "America/New_York"
+task = "ratchet"
+climb = "ga-sdk-parity"
+prompt_file = ".tsf/ratchets/parity.md"
+pool = "linux-standard"
+allow_noop = true
+"#;
+
+#[test]
+fn valid_repo_config_parses_all_sections() {
+    let cfg = RepoConfig::from_toml_str(FULL_REPO_TOML).expect("valid .tsf.toml should parse");
+    assert_eq!(cfg.version, 1);
+    assert_eq!(cfg.runner.pool, RunnerPool::LinuxStandard);
+    assert_eq!(cfg.runner.timeout_minutes, 25);
+    assert_eq!(
+        cfg.runner.caches,
+        vec![RunnerCache::Zig, RunnerCache::Cargo]
+    );
+    assert_eq!(cfg.checks.len(), 1);
+    assert_eq!(cfg.checks[0].tier, CheckTier::Hermetic);
+    assert_eq!(cfg.triage.flaky_reruns, 1);
+    assert_eq!(cfg.climbs.len(), 1);
+    assert_eq!(cfg.schedules.len(), 2);
+}
+
+#[test]
+fn repo_config_rejects_unknown_fields() {
+    let with_extra = format!("{FULL_REPO_TOML}\nunknown_top_level = 1\n");
+    let err = RepoConfig::from_toml_str(&with_extra).expect_err("unknown field must fail");
+    assert!(matches!(err, ConfigError::Parse(_)));
+}
+
+#[test]
+fn repo_config_rejects_empty_checks() {
+    let explicit_empty = r#"
+version = 1
+checks = []
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+"#;
+    let err = RepoConfig::from_toml_str(explicit_empty).expect_err("empty checks = [] must fail");
+    assert!(matches!(err, ConfigError::Validation(_)));
+
+    let omitted_checks = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+"#;
+    let err = RepoConfig::from_toml_str(omitted_checks).expect_err("omitted [[checks]] must fail");
+    assert!(matches!(err, ConfigError::Validation(_)));
+}
+
+#[test]
+fn repo_config_rejects_timeout_exceeding_host_or_project_ceiling() {
+    let above_host = FULL_REPO_TOML.replace("timeout_minutes = 25", "timeout_minutes = 45");
+    let err = RepoConfig::from_toml_str(&above_host).expect_err("timeout_minutes > 40 must fail");
+    assert!(matches!(err, ConfigError::Validation(_)));
+
+    let repo_cfg = RepoConfig::from_toml_str(FULL_REPO_TOML).expect("valid standalone");
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "tight-ceiling"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 20
+max_concurrent_workitems = 1
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "tight"
+role = "primary"
+"#;
+    let projects = ProjectsConfig::from_toml_str(projects_toml).expect("valid projects.toml");
+    let err = repo_cfg
+        .validate_against_project(&projects.projects[0])
+        .expect_err("repo timeout exceeding project max_timeout_minutes must fail");
+    assert!(matches!(err, ConfigError::Validation(_)));
+}
+
+#[test]
+fn repo_config_rejects_disallowed_cache_name() {
+    let bad_cache =
+        FULL_REPO_TOML.replace(r#"caches = ["zig", "cargo"]"#, r#"caches = ["docker"]"#);
+    let err = RepoConfig::from_toml_str(&bad_cache).expect_err("unknown cache must fail");
+    assert!(matches!(err, ConfigError::Parse(_)));
+}
+
+#[test]
+fn repo_config_rejects_simulator_devices_on_linux_pool() {
+    let linux_with_sim = format!(
+        "{FULL_REPO_TOML}\n[[simulator.devices]]\nname = \"iPhone 17\"\ndevice_type = \"com.apple.CoreSimulator.SimDeviceType.iPhone-17\"\nruntime = \"com.apple.CoreSimulator.SimRuntime.iOS-27-2\"\npaired = false\nboot = true\n"
+    );
+    let err = RepoConfig::from_toml_str(&linux_with_sim)
+        .expect_err("simulator.devices on linux pool must fail");
+    assert!(matches!(err, ConfigError::Validation(_)));
+}
+
+#[test]
+fn repo_config_rejects_flaky_reruns_over_one_and_invalid_ratchet_schedule() {
+    let too_many_reruns = FULL_REPO_TOML.replace("flaky_reruns = 1", "flaky_reruns = 2");
+    let err = RepoConfig::from_toml_str(&too_many_reruns).expect_err("flaky_reruns > 1 must fail");
+    assert!(matches!(err, ConfigError::Validation(_)));
+
+    let missing_climb = FULL_REPO_TOML.replace(r#"climb = "ga-sdk-parity""#, r#"climb = """#);
+    let err = RepoConfig::from_toml_str(&missing_climb)
+        .expect_err("ratchet schedule without climb must fail");
+    assert!(matches!(err, ConfigError::Validation(_)));
+}
+
+#[test]
+fn schedule_ticket_policy_only_downward_clamps_project_policy() {
+    assert_eq!(
+        RepoConfig::effective_ticket_policy(
+            ScheduledTicketPolicy::Intake,
+            Some(ScheduledTicketPolicy::AutoReady),
+        ),
+        ScheduledTicketPolicy::Intake
+    );
+    assert_eq!(
+        RepoConfig::effective_ticket_policy(
+            ScheduledTicketPolicy::AutoReady,
+            Some(ScheduledTicketPolicy::Intake),
+        ),
+        ScheduledTicketPolicy::Intake
+    );
+    assert_eq!(
+        RepoConfig::effective_ticket_policy(ScheduledTicketPolicy::AutoReady, None),
+        ScheduledTicketPolicy::AutoReady
+    );
+}
+
+#[test]
+fn repo_config_json_schema_is_valid_and_disallows_additional_properties() {
+    let schema = repo_config_json_schema();
+    assert!(
+        schema.get("$schema").is_some(),
+        "schema must declare $schema"
+    );
+    assert_eq!(schema.get("type").and_then(|v| v.as_str()), Some("object"));
+    assert_eq!(
+        schema.get("additionalProperties").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    let props = schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("schema must have properties");
+    for key in ["version", "runner", "git", "checks"] {
+        assert!(props.contains_key(key), "schema missing property '{key}'");
+    }
+}
