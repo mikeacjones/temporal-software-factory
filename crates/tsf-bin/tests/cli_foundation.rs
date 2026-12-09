@@ -253,7 +253,7 @@ async fn cli_ctl_export_history_exports_replayable_snake_case_json_from_local_se
         .expect("register UpgradeWorkflow")
         .build();
     let runner_opts = WorkerOptions::new("runner-linux")
-        .register_activities(RunnerActivitiesImpl)
+        .register_activities(RunnerActivitiesImpl::default())
         .build();
 
     let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).expect("orch worker");
