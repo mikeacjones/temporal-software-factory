@@ -1,6 +1,8 @@
 //! Temporal client connection helpers (`--address` / `--namespace` or `envconfig` profile).
 
-use temporalio_client::envconfig::LoadClientConfigProfileOptions;
+use std::path::PathBuf;
+
+use temporalio_client::envconfig::{DataSource, LoadClientConfigProfileOptions};
 use temporalio_client::{Client, ClientOptions, ConnectionOptions, Url};
 use thiserror::Error;
 
@@ -42,8 +44,27 @@ pub async fn connect_temporal_client(
         let client = ClientOptions::new(namespace.unwrap_or("factory")).build();
         (conn, client)
     } else {
+        // On macOS `temporalio_client::envconfig` defaults to `dirs::config_dir()`
+        // (`~/Library/Application Support/temporalio/temporal.toml`), whereas Spec §1.4 & §3.2
+        // place `[profile.factory]` in `~/.config/temporalio/temporal.toml`. Honor
+        // `TEMPORAL_CONFIG_FILE` first, otherwise fall back to `~/.config/temporalio/temporal.toml`
+        // when present so LaunchAgents and CLI commands resolve `[profile.factory]` consistently.
+        let config_source = if std::env::var_os("TEMPORAL_CONFIG_FILE").is_none() {
+            std::env::var_os("HOME").and_then(|home| {
+                let xdg_path = PathBuf::from(home)
+                    .join(".config")
+                    .join("temporalio")
+                    .join("temporal.toml");
+                xdg_path
+                    .is_file()
+                    .then(|| DataSource::Path(xdg_path.display().to_string()))
+            })
+        } else {
+            None
+        };
         let load_opts = LoadClientConfigProfileOptions::builder()
             .config_file_profile(profile.to_string())
+            .maybe_config_source(config_source)
             .build();
         let (conn, mut client) = ClientOptions::load_from_config(load_opts).map_err(|err| {
             TemporalConnectError::EnvConfig {

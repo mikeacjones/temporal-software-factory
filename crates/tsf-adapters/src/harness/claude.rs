@@ -451,7 +451,9 @@ impl Harness for ClaudeHarness {
                         out.cli_version = frame.claude_code_version;
                     }
 
-                    // Invariant 1: non-empty mcp_server_errors / plugin_errors or disconnected MCP server
+                    // Invariant 1: non-empty mcp_server_errors / plugin_errors or disconnected MCP server.
+                    // Cloud `claude.ai *` org connectors report `pending` / `needs-auth` on Max accounts
+                    // even under `--strict-mcp-config`; enforce `connected` strictly on all local/factory MCP servers.
                     if !frame.mcp_server_errors.is_empty() {
                         init_error = Some(format!(
                             "claude system/init reported {} mcp_server_errors",
@@ -462,11 +464,11 @@ impl Harness for ClaudeHarness {
                             "claude system/init reported {} plugin_errors",
                             frame.plugin_errors.len()
                         ));
-                    } else if let Some(bad_mcp) = frame
-                        .mcp_servers
-                        .iter()
-                        .find(|srv| srv.status != "connected")
-                    {
+                    } else if let Some(bad_mcp) = frame.mcp_servers.iter().find(|srv| {
+                        srv.status != "connected"
+                            && !(srv.name.starts_with("claude.ai ")
+                                && matches!(srv.status.as_str(), "pending" | "needs-auth"))
+                    }) {
                         init_error = Some(format!(
                             "claude system/init MCP server '{}' status '{}' != 'connected'",
                             bad_mcp.name, bad_mcp.status
@@ -669,5 +671,36 @@ impl Harness for ClaudeHarness {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_claude_ai_pending_connector_is_ignored_while_local_mcp_remains_strict() {
+        let ok_ndjson = concat!(
+            r#"{"type":"system","subtype":"init","mcp_servers":[{"name":"claude.ai Navan","status":"pending"},{"name":"tsf","status":"connected"}]}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok"}"#
+        );
+        let ok_res = ClaudeHarness.parse_run(&HarnessRunOutput::stdout_only(ok_ndjson, Some(0)));
+        assert!(
+            ok_res.is_success(),
+            "cloud pending connector should be ignored: {:?}",
+            ok_res.outcome
+        );
+
+        let bad_ndjson = concat!(
+            r#"{"type":"system","subtype":"init","mcp_servers":[{"name":"claude.ai Navan","status":"pending"},{"name":"tsf","status":"pending"}]}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok"}"#
+        );
+        let bad_res = ClaudeHarness.parse_run(&HarnessRunOutput::stdout_only(bad_ndjson, Some(0)));
+        assert_eq!(
+            bad_res.failure().unwrap().fault_code,
+            FaultCode::ContractParseFailed
+        );
     }
 }

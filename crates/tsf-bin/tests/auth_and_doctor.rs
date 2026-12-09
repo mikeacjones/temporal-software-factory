@@ -293,7 +293,52 @@ fn auth_bootstrap_install_launch_agents_writes_three_plists_to_isolated_dir() {
     let worker_plist =
         fs::read_to_string(agents_dir.join("com.mikeacjones.tsf.worker.plist")).unwrap();
     assert!(worker_plist.contains("<integer>2700</integer>"));
+    assert!(worker_plist.contains("<key>TEMPORAL_CONFIG_FILE</key>"));
+    assert!(worker_plist.contains("<key>PATH</key>"));
     assert!(!worker_plist.contains("EnableTransactions"));
+}
+
+#[test]
+fn auth_bootstrap_capture_agy_finds_macos_application_support_scope_fallback() {
+    let dir = TempDir::new().unwrap();
+    let fake_home = dir.path().join("home");
+    let state_dir = dir.path().join("state");
+
+    let tok_dir = fake_home.join(".gemini/antigravity-cli");
+    let scope_dir = fake_home.join("Library/Application Support/antigravity");
+    fs::create_dir_all(&tok_dir).unwrap();
+    fs::create_dir_all(&scope_dir).unwrap();
+    fs::write(tok_dir.join("antigravity-oauth-token"), b"tok-macos").unwrap();
+    fs::write(scope_dir.join("credential-user-scope"), b"scope-macos").unwrap();
+
+    let out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--capture-agy",
+            "--skip-agy-probe",
+            "--skip-codesign",
+            "--json",
+        ])
+        .env("HOME", fake_home.to_str().unwrap())
+        .output()
+        .expect("tsf auth bootstrap --capture-agy failed to spawn");
+    assert!(
+        out.status.success(),
+        "capture-agy macOS fallback failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(state_dir.join("auth/agy-runner/antigravity-oauth-token")).unwrap(),
+        b"tok-macos"
+    );
+    assert_eq!(
+        fs::read(state_dir.join("auth/agy-runner/credential-user-scope")).unwrap(),
+        b"scope-macos"
+    );
 }
 
 #[test]
