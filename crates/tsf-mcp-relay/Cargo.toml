@@ -1,0 +1,12 @@
+[package]
+name = "tsf-mcp-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Intentionally zero external crate dependencies (pure std) so tsf-mcp-relay
+# cross-compiles cleanly to both aarch64-apple-darwin and static
+# aarch64-unknown-linux-musl via zig cc (ADR-0011).
+[dependencies]
