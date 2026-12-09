@@ -30,7 +30,11 @@ The disposable execution environment on which a **Run** executes, leaving no dur
 _Avoid_: server, host, box, compute, sandbox
 
 **Brake**:
-A quality gate—an automated deterministic check **Run**, a cold automated review **Run**, or human PR review—that bounds the throughput and quality of automated **Triggers**.
+A quality gate—an automated deterministic check **Run**, an adversarial verification **Run**, a monotonic hill-climbing objective gate, a cold automated review **Run**, or human PR review—that bounds the throughput and quality of automated **Triggers**.
+
+**Evidence blackboard**:
+Bounded, role-gated notes and check-health facts recorded in the **Orchestrator** across **Runs** of a **Project**, hidden from cold automated review and adversarial verification **Brakes**.
+_Avoid_: shared memory, scratchpad, agent journal
 
 ### Services
 
