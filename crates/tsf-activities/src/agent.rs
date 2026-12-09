@@ -813,6 +813,11 @@ impl OrbStackAgentRunExecutor {
             serde_json::to_string(&schemars::schema_for!(SubmitProposalParams))
                 .unwrap_or_else(|_| r#"{"type":"object"}"#.into());
 
+        let context_md = input
+            .context_markdown
+            .clone()
+            .unwrap_or_else(|| input.prompt.clone());
+
         for (path, content, mode) in [
             (
                 GUEST_CLAUDE_SETTINGS_PATH,
@@ -821,6 +826,7 @@ impl OrbStackAgentRunExecutor {
             ),
             (GUEST_CLAUDE_MCP_PATH, build_claude_mcp_json(), "0644"),
             (GUEST_SYSTEM_PROMPT_PATH, input.system_prompt.clone(), "0644"),
+            ("/run/context/workitem.md", context_md, "0644"),
             (GUEST_HOOKS_NDJSON_PATH, String::new(), "0666"),
             (GUEST_AGY_LOG_PATH, String::new(), "0666"),
             ("/run/proposal-schema.json", proposal_schema_json.clone(), "0644"),

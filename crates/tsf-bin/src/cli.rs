@@ -12,6 +12,9 @@ use tsf_activities::check::{
     LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
     OrbStackReapOrphanExecutor,
 };
+use tsf_activities::implement::{
+    ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
+};
 use tsf_activities::reaper::LiveOrphanReconcileExecutor;
 use tsf_activities::webhook::{
     FileProjectsProvider, GitHubWebhookReplayer, TemporalTriggerClient, WebhookProcessor,
@@ -21,7 +24,8 @@ use tsf_activities::{
     RunnerActivitiesImpl, WebhookReplayExecutor,
 };
 use tsf_adapters::github::{
-    CheckPublishSurface, GitHubAppClient, NoopNotifier, OpsFaultReporter, TerminalNotifier,
+    CheckPublishSurface, GitHubAppClient, ImplementGitHubSurface, NoopNotifier, OpsFaultReporter,
+    TerminalNotifier,
 };
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
@@ -390,13 +394,39 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
 
     let mut orch_impl = OrchestratorActivitiesImpl::default();
     if let Some(ledger) = shared_ledger {
-        let gh_surface: Option<Arc<dyn CheckPublishSurface>> =
-            gh_client.map(|c| c as Arc<dyn CheckPublishSurface>);
+        let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
         orch_impl = orch_impl.with_check_publisher(Arc::new(LiveCheckEffectsPublisher::new(
-            ledger,
+            Arc::clone(&ledger),
             gh_surface,
             ops_sink.clone(),
         )));
+
+        if let Some(gh) = gh_client {
+            let impl_gh: Arc<dyn ImplementGitHubSurface> = gh;
+            orch_impl = orch_impl.with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                Arc::clone(&impl_gh),
+            )));
+            if let Some(hc) = &host_cfg {
+                orch_impl = orch_impl.with_implement_publisher(Arc::new(
+                    LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
+                        state_dir: state_dir.clone(),
+                        ledger,
+                        github: impl_gh,
+                        secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                        signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                        committer_name: hc.signing.committer_name.clone(),
+                        committer_email: hc.signing.committer_email.clone(),
+                        git_remote_base_url: None,
+                        raw_artifact_url_base: None,
+                        ops_sink: ops_sink.clone(),
+                    }),
+                ));
+            }
+        }
     }
 
     let orphan_reconciler = Arc::new(LiveOrphanReconcileExecutor::for_host(

@@ -316,6 +316,10 @@ fn pr_signal(delivery: &str, action: &str, head_sha: &str, base_sha: &str) -> Wo
         is_draft: Some(false),
         check_name: None,
         by_human: Some(true),
+        label: None,
+        has_tsf_ready_label: None,
+        issue_body_sha256: None,
+        comment_body: None,
     }
 }
 
@@ -417,9 +421,13 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         timing: WorkflowTimingConfig::fast_test(),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
+                        enable_implement_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
+                        operator_login: "mikeacjones".into(),
+                        base_branch: "main".into(),
+                        branch_prefix: "tsf/".into(),
                     },
                     WorkItemWorkflow::on_trigger,
                     pr_signal("d-1", "opened", "sha-slow-1", "sha-green-base"),
@@ -564,6 +572,10 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         is_draft: None,
                         check_name: Some("tsf/check".into()),
                         by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: None,
                     },
                     WorkflowSignalOptions::default(),
                 )

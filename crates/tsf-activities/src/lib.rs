@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod check;
+pub mod implement;
 pub mod reaper;
 pub mod webhook;
 
@@ -24,14 +25,17 @@ use tsf_policy::harness::UsageStats;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, LookupBaseCheckCacheInput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
+    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
+    RunHotBackupsInput, RunHotBackupsOutput,
 };
 
 use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
+use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::reaper::OrphanReconcileExecutor;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
@@ -297,6 +301,8 @@ pub type PublishObserver = Arc<dyn Fn(&PublishRunEffectsInput) + Send + Sync>;
 pub struct OrchestratorActivitiesImpl {
     observer: Option<PublishObserver>,
     check_publisher: Option<Arc<dyn CheckEffectsPublisher>>,
+    context_fetcher: Option<Arc<dyn WorkItemContextFetcher>>,
+    implement_publisher: Option<Arc<dyn ImplementEffectsPublisher>>,
 }
 
 impl OrchestratorActivitiesImpl {
@@ -304,11 +310,26 @@ impl OrchestratorActivitiesImpl {
         Self {
             observer: Some(observer),
             check_publisher: None,
+            context_fetcher: None,
+            implement_publisher: None,
         }
     }
 
     pub fn with_check_publisher(mut self, publisher: Arc<dyn CheckEffectsPublisher>) -> Self {
         self.check_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_context_fetcher(mut self, fetcher: Arc<dyn WorkItemContextFetcher>) -> Self {
+        self.context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_implement_publisher(
+        mut self,
+        publisher: Arc<dyn ImplementEffectsPublisher>,
+    ) -> Self {
+        self.implement_publisher = Some(publisher);
         self
     }
 }
@@ -366,6 +387,38 @@ impl OrchestratorActivitiesImpl {
             base_cache_written: false,
             pinned_comment_id: None,
         })
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchWorkitemContext)]
+    pub async fn fetch_workitem_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchWorkItemContextInput,
+    ) -> Result<FetchWorkItemContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.context_fetcher {
+            return fetcher.fetch_workitem_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "FetchWorkItemContext fetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishImplementEffects)]
+    pub async fn publish_implement_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishImplementEffectsInput,
+    ) -> Result<PublishImplementEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.implement_publisher {
+            return pub_impl.publish_implement_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublishImplementEffects publisher not configured on this worker",
+            ),
+        )))
     }
 }
 

@@ -9,7 +9,7 @@ use tsf_policy::config::RunnerPool;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
-use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::mcp::{AgentTaskRole, CodeChangeProposal, RunProposal};
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
@@ -144,6 +144,9 @@ pub struct ExecuteAgentRunInput {
     pub head_sha: Option<String>,
     pub system_prompt: String,
     pub prompt: String,
+    /// Optional bounded `/run/context/workitem.md` Markdown streamed into the Runner guest.
+    #[serde(default)]
+    pub context_markdown: Option<String>,
     #[serde(default = "default_linux_standard")]
     pub pool: RunnerPool,
     #[serde(default)]
@@ -291,6 +294,157 @@ pub struct PublishCheckEffectsOutput {
     pub pinned_comment_id: Option<u64>,
 }
 
+/// Input to `OrchestratorActivities::fetch_workitem_context` (`orchestrator` Task Queue, Spec §2.1 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWorkItemContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+}
+
+fn default_main_branch() -> String {
+    "main".into()
+}
+
+fn default_tsf_branch_prefix() -> String {
+    "tsf/".into()
+}
+
+/// Output from `OrchestratorActivities::fetch_workitem_context` containing the open native
+/// `blocked_by` count, `<= 32 KiB` bounded prompt packet, and branch/PR lookup metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWorkItemContextOutput {
+    pub issue_number: u64,
+    pub issue_title: String,
+    pub issue_body_sha256: String,
+    pub open_blockers: u32,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub branch_name: String,
+    #[serde(default)]
+    pub existing_pr_number: Option<u64>,
+    #[serde(default)]
+    pub existing_head_sha: Option<String>,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub stripped_bot_comments: usize,
+}
+
+/// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_implement_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImplementEffectKind {
+    BlockedOnDependencies {
+        open_blockers: u32,
+    },
+    CodeChange {
+        proposal: Box<CodeChangeProposal>,
+        base_branch: String,
+        base_sha: String,
+        branch_name: String,
+        #[serde(default)]
+        expected_remote_tip: Option<String>,
+        #[serde(default)]
+        bundle_path: Option<String>,
+        #[serde(default)]
+        proposal_path: Option<String>,
+        #[serde(default)]
+        staged_artifact_ids: Vec<String>,
+        #[serde(default)]
+        immutable_globs: Vec<String>,
+    },
+    NeedsClarification {
+        prompt_rev: u32,
+        issue_body_sha256: String,
+        question_md: String,
+        #[serde(default)]
+        options: Vec<String>,
+        operator_login: String,
+    },
+    ClarificationReplyRejected {
+        expected_prompt_rev: u32,
+        observed_prompt_rev: Option<u32>,
+        reason: String,
+    },
+    ClarificationResumed,
+    QuotaPaused {
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    QuotaResumed,
+    Fault {
+        fault_code: FaultCode,
+        message: String,
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+/// Input to retryable `OrchestratorActivities::publish_implement_effects` on `orchestrator`
+/// (reads host-persisted `runs/<ulid>/{workspace-<repo>.bundle,proposal.json,manifest.json}` so
+/// transient GitHub errors retry cleanly without re-running `ExecuteAgentRun`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishImplementEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub epoch_id: u32,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: ImplementEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_implement_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishImplementEffectsOutput {
+    pub run_id: RunId,
+    pub published_pr: bool,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub fault_detail: Option<String>,
+}
+
 /// Input to `MaintenanceActivities::run_hot_backups` (`sched/_factory/hot-backups`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunHotBackupsInput {
@@ -412,6 +566,26 @@ impl OrchestratorActivities {
     /// SQLite rows, quiet pinned comments, and loud failure escalations (Spec §2.1 #2, §2.3, §2.4).
     #[activity(name = "publish_check_effects")]
     pub fn publish_check_effects(input: PublishCheckEffectsInput) -> PublishCheckEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Fetch ticket spec, human clarifications (bot status stripped), native open `blocked_by`
+    /// count, and active `<= 8 KiB` `<project>/discoveries` to build a `<= 32 KiB` prompt packet.
+    #[activity(name = "fetch_workitem_context")]
+    pub fn fetch_workitem_context(
+        input: FetchWorkItemContextInput,
+    ) -> FetchWorkItemContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of `Implement` Run effects from host-persisted `runs/<ulid>/`
+    /// artifacts: host defense-in-depth validation, in-memory SSH commit signing, guarded git
+    /// push, `_tsf-artifacts/pr-<m>` upload, silent Draft PR creation, pinned status comment
+    /// upsert, `NeedsClarification`/`QuotaExhausted` labels, and `RunsLedger` recording.
+    #[activity(name = "publish_implement_effects")]
+    pub fn publish_implement_effects(
+        input: PublishImplementEffectsInput,
+    ) -> PublishImplementEffectsOutput {
         unimplemented!()
     }
 }
