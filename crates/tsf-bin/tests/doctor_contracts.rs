@@ -185,7 +185,50 @@ fn doctor_verify_contracts_passes_hermetically_records_versions_and_detects_upgr
 }
 
 #[test]
-fn doctor_verify_contracts_with_live_flag_runs_1turn_probes_and_marks_live_verified() {
+fn doctor_verify_contracts_runs_without_contracts_dir_from_tmp_cwd() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let (fake_claude, fake_agy) = write_fake_clis(&bin_dir, "2.1.337 (Claude Code)", "1.5.27");
+
+    // Omit --contracts-dir and run from /tmp -> built-in embedded fixtures MUST pass hermetically
+    let out = Command::new(tsf_bin_path())
+        .current_dir("/tmp")
+        .args([
+            "doctor",
+            "--verify-contracts",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--claude-bin",
+            fake_claude.to_str().unwrap(),
+            "--agy-bin",
+            fake_agy.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run tsf doctor --verify-contracts from /tmp");
+    assert!(
+        out.status.success(),
+        "doctor --verify-contracts with built-in fixtures from /tmp failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let checks = report["checks"].as_array().expect("checks array");
+    assert!(checks.len() >= 10);
+    assert!(checks.iter().all(|c| c["passed"].as_bool() == Some(true)));
+    // Plain --verify-contracts stays hermetic-only (no host/SWAG checks)
+    assert!(
+        !checks
+            .iter()
+            .any(|c| c["name"] == "swag_webhook_reachability" || c["name"] == "keychain_read"),
+        "plain --verify-contracts must remain hermetic-only"
+    );
+}
+
+#[test]
+fn doctor_verify_contracts_with_live_flag_runs_1turn_probes_and_host_and_swag_checks() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let state_dir = tmp.path().join("state");
     let bin_dir = tmp.path().join("bin");
@@ -205,17 +248,35 @@ fn doctor_verify_contracts_with_live_flag_runs_1turn_probes_and_marks_live_verif
             fake_claude.to_str().unwrap(),
             "--agy-bin",
             fake_agy.to_str().unwrap(),
+            // Point SWAG & Temporal to an unbound localhost port so the test is fast & offline-safe
+            "--swag-webhook-url",
+            "http://127.0.0.1:1/webhooks/github",
+            "--temporal-address",
+            "127.0.0.1:1",
             "--json",
         ])
         .output()
         .expect("run tsf doctor --verify-contracts --verify-live");
+
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    let checks = report["checks"].as_array().expect("checks array");
+    let has_check = |name: &str| checks.iter().any(|c| c["name"] == name);
+
+    // Must execute BOTH contract/live-CLI checks AND host + Temporal + SWAG checks!
+    assert!(has_check("claude/golden-success-hooks-schema"));
+    assert!(has_check("keychain_read"), "must run keychain_read under --verify-contracts --verify-live");
+    assert!(has_check("softnet_suid"), "must run softnet_suid under --verify-contracts --verify-live");
+    assert!(has_check("free_ssd_floor"), "must run free_ssd_floor under --verify-contracts --verify-live");
+    assert!(has_check("temporal_db_wal"), "must run temporal_db_wal under --verify-contracts --verify-live");
+    assert!(has_check("temporal_grpc_endpoint"), "must run temporal_grpc_endpoint under --verify-contracts --verify-live");
+    assert!(has_check("github_app"), "must run github_app under --verify-contracts --verify-live");
     assert!(
-        out.status.success(),
-        "doctor --verify-live failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+        has_check("swag_webhook_reachability"),
+        "must run swag_webhook_reachability under --verify-contracts --verify-live"
     );
 
+    // Contract + 1-turn live probes passed, so verified-cli-versions.json is recorded with live_verified=true
     let recorded_raw = std::fs::read_to_string(state_dir.join(VERIFIED_CLI_VERSIONS_FILENAME))
         .expect("verified-cli-versions.json written");
     let recorded: VerifiedCliVersions =

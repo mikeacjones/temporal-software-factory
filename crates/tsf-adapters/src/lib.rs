@@ -11,6 +11,7 @@ pub mod keychain;
 pub mod launchd;
 pub mod ledger;
 pub mod signing;
+pub mod time;
 
 // Re-export policy config error/types seam for downstream adapters.
 pub use tsf_policy::config::ConfigError;

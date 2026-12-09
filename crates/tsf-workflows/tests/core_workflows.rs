@@ -13,6 +13,7 @@ use temporalio_sdk::testing::{
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
+use tsf_policy::id::RunId;
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
     PublishRunEffectsInput, PublishRunEffectsOutput, ReplayMissedWebhooksInput,
@@ -155,11 +156,12 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                 .await
                 .expect("start coordinator");
 
+            let test_run_id = RunId::from_parts(1_765_280_000_000, 1);
             coord_handle
                 .signal(
                     CapacityCoordinatorWorkflow::acquire_lease,
                     ActiveLease {
-                        run_id: "01JTESTLEASE00000000000001".into(),
+                        run_id: test_run_id,
                         pool: "linux-standard".into(),
                         workitem_id: Some("workitem/mikeacjones/demo/issue/1".into()),
                         project_id: "demo".into(),
@@ -208,7 +210,7 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
             coord_handle
                 .signal(
                     CapacityCoordinatorWorkflow::release_lease,
-                    "01JTESTLEASE00000000000001".to_string(),
+                    test_run_id,
                     WorkflowSignalOptions::default(),
                 )
                 .await
@@ -261,7 +263,12 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
             let sched_out = sched_handle.get_result(Default::default()).await.unwrap();
             assert!(sched_out.succeeded);
             assert!(sched_out.child_workflow_id.starts_with("run/"));
-            assert_eq!(sched_out.run_id.len(), 26, "must allocate a 26-char ULID");
+            assert_eq!(
+                sched_out.run_id.to_string().len(),
+                26,
+                "must allocate a 26-char ULID"
+            );
+            assert_eq!(sched_out.child_workflow_id, sched_out.run_id.workflow_id());
 
             // 3. WorkItemWorkflow supports signal_with_start on canonical issue workflow ID
             let wi_id = workitem_issue_workflow_id("mikeacjones", "demo", 99);

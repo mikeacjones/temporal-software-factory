@@ -32,7 +32,7 @@ pub struct ScheduledTriggerInput {
 /// Result of a scheduled trigger run, surfacing the allocated child `run/<ulid>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTriggerOutput {
-    pub run_id: String,
+    pub run_id: RunId,
     pub child_workflow_id: String,
     pub succeeded: bool,
     pub detail: Option<String>,
@@ -71,7 +71,7 @@ impl ScheduledTriggerWorkflow {
         };
 
         let child_input = RunWorkflowInput {
-            run_id: run_id.to_string(),
+            run_id,
             workitem_id: None,
             project_id: input.project_id,
             task_kind,
@@ -93,7 +93,7 @@ impl ScheduledTriggerWorkflow {
         let outcome = started.result().await?;
 
         Ok(ScheduledTriggerOutput {
-            run_id: run_id.to_string(),
+            run_id,
             child_workflow_id,
             succeeded: outcome.succeeded,
             detail: outcome.runner_output.or(outcome.error_summary),

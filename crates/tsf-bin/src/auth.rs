@@ -17,6 +17,7 @@ use tsf_adapters::launchd::{
     DEFAULT_TEMPORAL_BIN, LaunchAgentConfig, LaunchdError, all_factory_launch_agents,
     default_launch_agents_dir, install_launch_agents,
 };
+use tsf_adapters::ledger::{LedgerError, RunsLedger};
 use tsf_adapters::signing::{SshCommitSigner, SigningError, generate_ed25519_signing_key};
 use tsf_policy::config::{
     CapacityHostConfig, ConfigError, GitHubAppConfig, GitHubHostConfig, HostConfig,
@@ -39,7 +40,7 @@ pub const DEFAULT_AGY_BIN: &str = "agy";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error("specify at least one action: --init-keychain, --import-github-app, --import-claude-token, --capture-agy, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
+    #[error("specify at least one action: --init-keychain, --init-ledger, --import-github-app, --import-claude-token, --capture-agy, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
     NoActionSpecified,
 
     #[error("missing required argument: {0}")]
@@ -47,6 +48,9 @@ pub enum AuthError {
 
     #[error("keychain error: {0}")]
     Keychain(#[from] KeychainError),
+
+    #[error("runs-ledger.db error: {0}")]
+    Ledger(#[from] LedgerError),
 
     #[error("launchd error: {0}")]
     Launchd(#[from] LaunchdError),
@@ -93,6 +97,10 @@ pub struct AuthBootstrapArgs {
     /// Idempotently initialize `tsf.keychain-db`, `tsf-local-codesign`, SSH signing key, and `host.toml`.
     #[arg(long)]
     pub init_keychain: bool,
+
+    /// Idempotently initialize `runs-ledger.db` (WAL + schema + FTS5) inside `--state-dir`.
+    #[arg(long)]
+    pub init_ledger: bool,
 
     /// Skip codesigning `--bin-path` (useful in isolated test harnesses).
     #[arg(long)]
@@ -221,6 +229,7 @@ pub struct BootstrapReport {
     pub claude_token_imported: bool,
     pub agy_credentials_captured: bool,
     pub agy_probe_ok: bool,
+    pub runs_ledger_initialized: bool,
     pub temporal_profile_written: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub launch_agents_installed: Vec<PathBuf>,
@@ -229,6 +238,7 @@ pub struct BootstrapReport {
 
 pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError> {
     if !args.init_keychain
+        && !args.init_ledger
         && !args.import_github_app
         && !args.import_claude_token
         && !args.capture_agy
@@ -362,6 +372,13 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         }
     }
 
+    if args.init_ledger {
+        let ledger_path = state_dir.join("runs-ledger.db");
+        let _ledger = RunsLedger::open(&ledger_path)?;
+        fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600))?;
+        report.runs_ledger_initialized = true;
+    }
+
     if args.write_temporal_profile {
         let cfg_path = match args.temporal_config_path {
             Some(p) => p,
@@ -428,6 +445,9 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
                 "agy_credentials_captured=true agy_probe_ok={}",
                 report.agy_probe_ok
             );
+        }
+        if report.runs_ledger_initialized {
+            println!("runs_ledger_initialized=true");
         }
         if report.temporal_profile_written {
             println!("temporal_profile_written=true");

@@ -259,15 +259,68 @@ struct GoldenProbeProposal {
     note: Option<String>,
 }
 
-fn read_fixture(contracts_dir: &Path, rel: &str) -> Result<String, String> {
-    let path = contracts_dir.join(rel);
-    std::fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read fixture '{}': {e}", path.display()))
+/// Compile-time embedded golden fixtures (`testdata/contracts/**`) so `tsf doctor --verify-contracts`
+/// and `tsf worker` startup checks never depend on CWD or repo checkout presence under `launchd`.
+fn builtin_fixture(rel: &str) -> Option<&'static str> {
+    match rel {
+        "claude/stream-json-success-hooks-schema.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/claude/stream-json-success-hooks-schema.ndjson"
+        )),
+        "claude/hooks-pretool-posttool-stop.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/claude/hooks-pretool-posttool-stop.ndjson"
+        )),
+        "claude/stream-json-rmcp-exec-i.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/claude/stream-json-rmcp-exec-i.ndjson"
+        )),
+        "agy/stream-json-success-schema.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/agy/stream-json-success-schema.ndjson"
+        )),
+        "agy/hooks-session-preinvocation-stop.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/agy/hooks-session-preinvocation-stop.ndjson"
+        )),
+        "agy/stream-json-preinvocation-terminate.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/agy/stream-json-preinvocation-terminate.ndjson"
+        )),
+        "agy/hooks-preinvocation-terminate.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/agy/hooks-preinvocation-terminate.ndjson"
+        )),
+        "agy/stream-json-print-timeout.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/agy/stream-json-print-timeout.ndjson"
+        )),
+        "agy/stderr-print-timeout.txt" => Some(include_str!(
+            "../../../../testdata/contracts/agy/stderr-print-timeout.txt"
+        )),
+        "agy/stream-json-rmcp-exec-i.ndjson" => Some(include_str!(
+            "../../../../testdata/contracts/agy/stream-json-rmcp-exec-i.ndjson"
+        )),
+        _ => None,
+    }
 }
 
-/// Run the full hermetic golden contract verification suite (all 6 wire invariants,
-/// all 10 checked-in fixtures, malformed/empty fail-closed, `agy usage --json`, and command builders).
-pub fn verify_golden_contracts(contracts_dir: &Path) -> ContractVerificationReport {
+fn read_fixture(contracts_dir: Option<&Path>, rel: &str) -> Result<String, String> {
+    match contracts_dir {
+        Some(dir) => {
+            let path = dir.join(rel);
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read fixture '{}': {e}", path.display()))
+        }
+        None => builtin_fixture(rel)
+            .map(str::to_string)
+            .ok_or_else(|| format!("missing built-in golden contract fixture '{rel}'")),
+    }
+}
+
+/// Run the full hermetic golden contract verification suite against the built-in
+/// compile-time embedded golden fixtures (`testdata/contracts/**`).
+pub fn verify_golden_contracts_builtin() -> ContractVerificationReport {
+    verify_golden_contracts_from_opt_dir(None)
+}
+
+/// Run the full hermetic golden contract verification suite using an optional disk override
+/// (`Some(dir)`) or the built-in embedded fixtures (`None`).
+pub fn verify_golden_contracts_from_opt_dir(
+    contracts_dir: Option<&Path>,
+) -> ContractVerificationReport {
     let checks = vec![
         check_claude_golden_success_hooks_schema(contracts_dir),
         check_claude_golden_rmcp_exec_i(contracts_dir),
@@ -290,7 +343,14 @@ pub fn verify_golden_contracts(contracts_dir: &Path) -> ContractVerificationRepo
     }
 }
 
-fn check_claude_golden_success_hooks_schema(contracts_dir: &Path) -> ContractCheckResult {
+/// Run the full hermetic golden contract verification suite (all 6 wire invariants,
+/// all 10 checked-in fixtures, malformed/empty fail-closed, `agy usage --json`, and command builders)
+/// against an explicit on-disk `contracts_dir`.
+pub fn verify_golden_contracts(contracts_dir: &Path) -> ContractVerificationReport {
+    verify_golden_contracts_from_opt_dir(Some(contracts_dir))
+}
+
+fn check_claude_golden_success_hooks_schema(contracts_dir: Option<&Path>) -> ContractCheckResult {
     let name = "claude/golden-success-hooks-schema";
     let stdout = match read_fixture(
         contracts_dir,
@@ -351,7 +411,7 @@ fn check_claude_golden_success_hooks_schema(contracts_dir: &Path) -> ContractChe
     }
 }
 
-fn check_claude_golden_rmcp_exec_i(contracts_dir: &Path) -> ContractCheckResult {
+fn check_claude_golden_rmcp_exec_i(contracts_dir: Option<&Path>) -> ContractCheckResult {
     let name = "claude/golden-rmcp-exec-i";
     let stdout = match read_fixture(contracts_dir, "claude/stream-json-rmcp-exec-i.ndjson") {
         Ok(s) => s,
@@ -518,7 +578,7 @@ fn check_claude_fail_closed_malformed_empty() -> ContractCheckResult {
     )
 }
 
-fn check_agy_golden_success_schema(contracts_dir: &Path) -> ContractCheckResult {
+fn check_agy_golden_success_schema(contracts_dir: Option<&Path>) -> ContractCheckResult {
     let name = "agy/golden-success-schema";
     let stdout = match read_fixture(contracts_dir, "agy/stream-json-success-schema.ndjson") {
         Ok(s) => s,
@@ -563,7 +623,7 @@ fn check_agy_golden_success_schema(contracts_dir: &Path) -> ContractCheckResult 
     }
 }
 
-fn check_agy_golden_preinvocation_terminate(contracts_dir: &Path) -> ContractCheckResult {
+fn check_agy_golden_preinvocation_terminate(contracts_dir: Option<&Path>) -> ContractCheckResult {
     let name = "agy/golden-preinvocation-terminate";
     let stdout = match read_fixture(
         contracts_dir,
@@ -603,7 +663,7 @@ fn check_agy_golden_preinvocation_terminate(contracts_dir: &Path) -> ContractChe
     }
 }
 
-fn check_agy_golden_print_timeout(contracts_dir: &Path) -> ContractCheckResult {
+fn check_agy_golden_print_timeout(contracts_dir: Option<&Path>) -> ContractCheckResult {
     let name = "agy/golden-print-timeout";
     let stdout = match read_fixture(contracts_dir, "agy/stream-json-print-timeout.ndjson") {
         Ok(s) => s,
@@ -641,7 +701,7 @@ fn check_agy_golden_print_timeout(contracts_dir: &Path) -> ContractCheckResult {
     }
 }
 
-fn check_agy_golden_rmcp_exec_i(contracts_dir: &Path) -> ContractCheckResult {
+fn check_agy_golden_rmcp_exec_i(contracts_dir: Option<&Path>) -> ContractCheckResult {
     let name = "agy/golden-rmcp-exec-i";
     let stdout = match read_fixture(contracts_dir, "agy/stream-json-rmcp-exec-i.ndjson") {
         Ok(s) => s,
