@@ -24,7 +24,7 @@ fn fault_codes_map_to_spec_2_4_buckets_and_format_canonical_labels() {
             "RunnerFault:RunnerReaped",
         ),
         (
-            FaultCode::RunnerOOM,
+            FaultCode::RunnerOom,
             FailureBucket::RunnerFault,
             "RunnerFault:RunnerOOM",
         ),
@@ -74,7 +74,7 @@ fn fault_codes_map_to_spec_2_4_buckets_and_format_canonical_labels() {
             "PolicyStop:NeedsClarification",
         ),
         (
-            FaultCode::CIRefused,
+            FaultCode::CiRefused,
             FailureBucket::PolicyStop,
             "PolicyStop:CIRefused",
         ),
@@ -110,28 +110,28 @@ fn fault_codes_map_to_spec_2_4_buckets_and_format_canonical_labels() {
         ),
         (
             FaultCode::DrainStalled,
-            FailureBucket::PolicyStop,
-            "PolicyStop:DrainStalled",
+            FailureBucket::GlobalOps,
+            "GlobalOps:DrainStalled",
         ),
         (
             FaultCode::DoctorContractFailed,
-            FailureBucket::PolicyStop,
-            "PolicyStop:DoctorContractFailed",
+            FailureBucket::GlobalOps,
+            "GlobalOps:DoctorContractFailed",
         ),
         (
             FaultCode::AutonomyDemoted,
-            FailureBucket::PolicyStop,
-            "PolicyStop:AutonomyDemoted",
+            FailureBucket::GlobalOps,
+            "GlobalOps:AutonomyDemoted",
         ),
         (
             FaultCode::IngressReplayFailed,
-            FailureBucket::PolicyStop,
-            "PolicyStop:IngressReplayFailed",
+            FailureBucket::GlobalOps,
+            "GlobalOps:IngressReplayFailed",
         ),
         (
             FaultCode::BackupFailed,
-            FailureBucket::PolicyStop,
-            "PolicyStop:BackupFailed",
+            FailureBucket::GlobalOps,
+            "GlobalOps:BackupFailed",
         ),
     ];
 

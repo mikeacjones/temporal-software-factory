@@ -7,4 +7,5 @@ pub mod doctor;
 pub mod doctor_host;
 pub mod history;
 pub mod replay;
+pub mod runs;
 pub mod temporal;

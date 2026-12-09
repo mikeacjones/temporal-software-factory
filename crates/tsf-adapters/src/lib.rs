@@ -7,6 +7,7 @@ pub mod github;
 pub mod harness;
 pub mod host_checks;
 pub mod keychain;
+pub mod ledger;
 pub mod signing;
 
 // Re-export policy config error/types seam for downstream adapters.
