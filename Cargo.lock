@@ -3815,6 +3815,7 @@ dependencies = [
  "tracing",
  "tsf-policy",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
