@@ -2,6 +2,7 @@
 
 pub mod build_id;
 pub mod cli;
+pub mod doctor;
 pub mod history;
 pub mod replay;
 pub mod temporal;
