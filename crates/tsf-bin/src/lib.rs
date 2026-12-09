@@ -1,0 +1,14 @@
+//! `tsf` CLI library surface (exposed for hermetic & host integration tests).
+
+pub mod auth;
+pub mod build_id;
+pub mod cli;
+pub mod ctl_deploy;
+pub mod doctor;
+pub mod doctor_host;
+pub mod history;
+pub mod ingress;
+pub mod replay;
+pub mod runs;
+pub mod temporal;
+pub mod worker;

@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tsf-policy",
+    "crates/tsf-workflows",
+    "crates/tsf-adapters",
+    "crates/tsf-activities",
+    "crates/tsf-bin",
+    "crates/tsf-mcp-relay",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+tsf-policy = { path = "crates/tsf-policy" }
+tsf-workflows = { path = "crates/tsf-workflows" }
+tsf-adapters = { path = "crates/tsf-adapters" }
+tsf-activities = { path = "crates/tsf-activities" }
+
+# Serialization & config schemas
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+schemars = { version = "1.2", features = ["raw_value"] }
+toml = "1.2"
+thiserror = "2.0"
+ulid = { version = "3.0", features = ["serde"] }
+
+# Temporal SDK v1.4.0 (strictly GA features, vendored-protox for hermetic builds)
+temporalio-workflow = "1.4.0"
+temporalio-macros = "1.4.0"
+temporalio-common = { version = "1.4.0", features = ["vendored-protox"] }
+temporalio-client = { version = "1.4.0", features = ["envconfig", "vendored-protox"] }
+temporalio-sdk = "1.4.0"
+
+# Async, CLI, crypto, storage, logging
+tokio = { version = "1.54", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time", "io-util", "net"] }
+futures = "0.3"
+clap = { version = "4.6", features = ["derive", "string"] }
+aws-lc-rs = "1.19"
+rusqlite = { version = "0.43", features = ["bundled"] }
+http = "1"
+httpdate = "1"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+libc = "0.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
+security-framework = "3.7.0"
+security-framework-sys = "2.17.0"
+ssh-key = { version = "0.7.0", default-features = false, features = ["ed25519", "std"] }
+zeroize = { version = "1.9", features = ["derive"] }
+axum = "0.8.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Dev/test utilities
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+debug = "line-tables-only"
+lto = "thin"

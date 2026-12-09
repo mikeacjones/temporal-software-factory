@@ -1,0 +1,32 @@
+[package]
+name = "tsf-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+http.workspace = true
+httpdate.workspace = true
+jsonwebtoken.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ssh-key.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tsf-policy.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
+security-framework-sys.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

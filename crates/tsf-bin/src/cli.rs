@@ -1,0 +1,509 @@
+//! Unified `tsf` CLI command structure and dispatch.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use temporalio_client::{Client, NamespacedClient as _};
+use thiserror::Error;
+use tsf_activities::webhook::{
+    FileProjectsProvider, GitHubWebhookReplayer, TemporalTriggerClient, WebhookProcessor,
+};
+use tsf_activities::{
+    MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, ReporterOpsAlertSink,
+    RunnerActivitiesImpl, WebhookReplayExecutor,
+};
+use tsf_adapters::github::{GitHubAppClient, NoopNotifier, OpsFaultReporter, TerminalNotifier};
+use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
+use tsf_adapters::ledger::RunsLedger;
+use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
+
+use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
+use crate::build_id::current_build_id;
+use crate::ctl_deploy::{DeployArgs, DeployError, DrainArgs, run_ctl_deploy, run_ctl_drain};
+use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
+use crate::history::{ExportHistoryError, export_workflow_history};
+use crate::ingress::{IngressArgs, IngressError, run_ingress_daemon};
+use crate::replay::{
+    ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
+};
+use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
+use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::worker::{
+    WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor,
+    spawn_unix_shutdown_listener,
+};
+
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error("failed to compute BuildID: {0}")]
+    BuildId(#[from] std::io::Error),
+
+    #[error("configuration error in '{path}': {message}")]
+    Config { path: PathBuf, message: String },
+
+    #[error("{0}")]
+    Replay(#[from] ReplayVerifyError),
+
+    #[error("{0}")]
+    Temporal(#[from] TemporalConnectError),
+
+    #[error("{0}")]
+    ExportHistory(#[from] ExportHistoryError),
+
+    #[error("{0}")]
+    Auth(#[from] AuthError),
+
+    #[error("{0}")]
+    Doctor(#[from] DoctorError),
+
+    #[error("{0}")]
+    Runs(#[from] RunsCliError),
+
+    #[error("{0}")]
+    Worker(#[from] WorkerSupervisorError),
+
+    #[error("{0}")]
+    Ingress(#[from] IngressError),
+
+    #[error("{0}")]
+    Deploy(#[from] DeployError),
+
+    #[error("{0}")]
+    Unsupported(String),
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "tsf", about = "Temporal Software Factory Orchestrator CLI")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Run the Temporal worker supervisor or offline/live replay verification.
+    Worker(WorkerArgs),
+
+    /// Run the always-up dual-listener GitHub webhook (:7335) and operator UI/health (:7334) daemon.
+    Ingress(IngressArgs),
+
+    /// Orchestrator operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`, `deploy`, `drain`).
+    Ctl {
+        #[command(subcommand)]
+        command: CtlCommands,
+    },
+
+    /// Factory Keychain, local codesign, SSH signing, and credential bootstrap commands.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommands,
+    },
+
+    /// Verify host readiness (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI),
+    /// dual-CLI wire contracts, and CLI binary upgrades.
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerArgs {
+    /// Verify workflow determinism against golden fixtures (and optionally live Running workflows).
+    #[arg(long)]
+    pub verify_replay: bool,
+
+    /// Directory of snake_case WorkflowHistory JSON fixtures to verify.
+    #[arg(long, default_value = "testdata/histories")]
+    pub histories_dir: PathBuf,
+
+    /// Explicit WorkflowHistory JSON file(s) to verify (overrides scanning --histories-dir).
+    #[arg(long = "history")]
+    pub history_files: Vec<PathBuf>,
+
+    /// Also fetch and replay live `ExecutionStatus = 'Running'` workflows from Temporal.
+    #[arg(long)]
+    pub live: bool,
+
+    /// Temporal envconfig profile name (default: factory).
+    #[arg(long, default_value = "factory")]
+    pub profile: String,
+
+    /// Explicit Temporal gRPC server address (overrides --profile).
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Explicit Temporal namespace (defaults to profile namespace or `factory`).
+    #[arg(long)]
+    pub namespace: Option<String>,
+
+    /// Host state directory (`~/Library/Application Support/tsf`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Optional on-disk golden CLI contract fixtures directory checked on startup when CLI binary
+    /// versions drifted (defaults to built-in compile-time embedded fixtures when omitted).
+    #[arg(long)]
+    pub contracts_dir: Option<PathBuf>,
+
+    /// Override Stage-A runner graceful shutdown window in seconds (default: `2400` = 40m).
+    #[arg(long)]
+    pub drain_timeout_secs: Option<u64>,
+
+    /// Disable polling `runner-macos` queue (useful when `macos_slots = 0`).
+    #[arg(long)]
+    pub disable_runner_macos: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CtlCommands {
+    /// Print the deterministic `BuildID` (`<ver>+<git12>[.dirty.<exe_sha8>]`) for this binary.
+    BuildId,
+
+    /// Print the `.tsf.toml` v1 JSON Schema to stdout.
+    Schema,
+
+    /// Validate `host.toml`, `projects.toml`, and/or `.tsf.toml` files.
+    ValidateConfig(ValidateConfigArgs),
+
+    /// Export a workflow's history as replay-compatible snake_case JSON (`WorkflowHistory::to_json`).
+    ExportHistory(ExportHistoryArgs),
+
+    /// Inspect and full-text search persisted Runs in `runs-ledger.db` (`list`, `show`, `search`).
+    Runs(RunsArgs),
+
+    /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
+    Deploy(DeployArgs),
+
+    /// Cleanly quiesce `tsf worker` via `launchctl bootout` for Temporal SQLite maintenance.
+    Drain(DrainArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ValidateConfigArgs {
+    /// Path to `host.toml`.
+    #[arg(long)]
+    pub host: Option<PathBuf>,
+
+    /// Path to `projects.toml`.
+    #[arg(long)]
+    pub projects: Option<PathBuf>,
+
+    /// Path to a repository `.tsf.toml`.
+    #[arg(long)]
+    pub repo: Option<PathBuf>,
+
+    /// Project ID in `projects.toml` to cross-check `.tsf.toml` timeout ceilings against.
+    #[arg(long)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportHistoryArgs {
+    /// Temporal Workflow ID to export.
+    pub workflow_id: String,
+
+    /// Output path for the exported snake_case WorkflowHistory JSON.
+    #[arg(short = 'o', long = "output")]
+    pub output: PathBuf,
+
+    /// Temporal envconfig profile name (default: factory).
+    #[arg(long, default_value = "factory")]
+    pub profile: String,
+
+    /// Explicit Temporal gRPC server address (overrides --profile).
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Explicit Temporal namespace (defaults to profile namespace or `factory`).
+    #[arg(long)]
+    pub namespace: Option<String>,
+}
+
+/// Parse CLI arguments with the dynamically computed `BuildID` stamped into `--version`.
+pub fn parse_cli() -> Result<Cli, CliError> {
+    let build_id = current_build_id()?;
+    let cmd = Cli::command().version(build_id);
+    let matches = cmd.get_matches();
+    let cli = Cli::from_arg_matches(&matches).expect("clap argument extraction");
+    Ok(cli)
+}
+
+/// Execute a parsed CLI command.
+pub async fn run(cli: Cli) -> Result<(), CliError> {
+    match cli.command {
+        Commands::Worker(args) => run_worker(args).await,
+        Commands::Ingress(args) => {
+            let state_dir = args
+                .state_dir
+                .clone()
+                .or_else(|| default_state_dir().ok());
+            let ops_sink = state_dir.as_deref().and_then(build_ops_alert_sink);
+            Ok(run_ingress_daemon(args, ops_sink).await?)
+        }
+        Commands::Ctl { command } => run_ctl(command).await,
+        Commands::Auth { command } => match command {
+            AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
+        },
+        Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
+    }
+}
+
+async fn run_worker(args: WorkerArgs) -> Result<(), CliError> {
+    if !args.verify_replay {
+        return run_worker_daemon(args).await;
+    }
+
+    let files = if !args.history_files.is_empty() {
+        args.history_files
+    } else if args.histories_dir.exists() {
+        collect_history_files(&args.histories_dir)?
+    } else {
+        Vec::new()
+    };
+
+    let mut verified = 0usize;
+    if !files.is_empty() {
+        verified += verify_replay_files(&files).await?;
+    } else if !args.live {
+        return Err(ReplayVerifyError::NoHistories.into());
+    }
+
+    if args.live {
+        let client = connect_temporal_client(
+            args.address.as_deref(),
+            args.namespace.as_deref(),
+            &args.profile,
+        )
+        .await?;
+        verified += verify_live_running_workflows(&client).await?;
+    }
+
+    println!("replay verified: {verified} workflow history(ies) passed");
+    Ok(())
+}
+
+async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
+    let build_id = current_build_id()?;
+    let state_dir = match args.state_dir {
+        Some(dir) => dir,
+        None => default_state_dir().map_err(|e| CliError::Unsupported(e.to_string()))?,
+    };
+    let client = connect_temporal_client(
+        args.address.as_deref(),
+        args.namespace.as_deref(),
+        &args.profile,
+    )
+    .await?;
+    let namespace = client.namespace();
+
+    let ops_sink = build_ops_alert_sink(&state_dir);
+    let webhook_replayer =
+        build_webhook_replayer(&state_dir, client.clone(), ops_sink.clone());
+
+    let mut cfg = WorkerSupervisorConfig::production(build_id, namespace, state_dir);
+    cfg.contracts_dir = args.contracts_dir;
+    if let Some(secs) = args.drain_timeout_secs {
+        cfg.runner_graceful_shutdown_period = Duration::from_secs(secs);
+    }
+    if args.disable_runner_macos {
+        cfg.enable_runner_macos = false;
+    }
+    cfg.ops_sink = ops_sink.clone();
+
+    let runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone());
+    let orch_impl = OrchestratorActivitiesImpl::default();
+    let mut maint_impl = match ops_sink {
+        Some(sink) => MaintenanceActivitiesImpl::with_ops_sink(sink),
+        None => MaintenanceActivitiesImpl::default(),
+    };
+    if let Some(replayer) = webhook_replayer {
+        maint_impl = maint_impl.with_webhook_replayer(replayer);
+    }
+
+    let shutdown_rx = spawn_unix_shutdown_listener();
+    let report = run_worker_supervisor(
+        client,
+        cfg,
+        orch_impl,
+        maint_impl,
+        runner_impl,
+        None,
+        shutdown_rx,
+    )
+    .await?;
+
+    tracing::info!(
+        build_id = %report.promoted_build_id,
+        drain_stalled = report.drain_stalled,
+        "tsf worker exited cleanly"
+    );
+    Ok(())
+}
+
+fn build_webhook_replayer(
+    state_dir: &std::path::Path,
+    client: Client,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+) -> Option<Arc<dyn WebhookReplayExecutor>> {
+    let host_toml = state_dir.join("host.toml");
+    let raw = std::fs::read_to_string(&host_toml).ok()?;
+    let host_cfg = HostConfig::from_toml_str(&raw).ok()?;
+    if host_cfg.github.apps.is_empty() {
+        return None;
+    }
+    let kc = Arc::new(FactoryKeychain::in_dir(state_dir));
+    let gh = Arc::new(GitHubAppClient::new(host_cfg.github.apps, kc).ok()?);
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).ok()?,
+    ));
+    let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
+    let trigger_client = Arc::new(TemporalTriggerClient::new(client));
+    let processor = Arc::new(WebhookProcessor::new(ledger, projects, trigger_client));
+    let mut replayer = GitHubWebhookReplayer::new(gh, processor);
+    if let Some(sink) = ops_sink {
+        replayer = replayer.with_ops_sink(sink);
+    }
+    Some(Arc::new(replayer))
+}
+
+fn build_ops_alert_sink(state_dir: &std::path::Path) -> Option<Arc<dyn OpsAlertSink>> {
+    let host_toml = state_dir.join("host.toml");
+    let raw = std::fs::read_to_string(&host_toml).ok()?;
+    let host_cfg = HostConfig::from_toml_str(&raw).ok()?;
+    if host_cfg.github.apps.is_empty() {
+        return None;
+    }
+    let kc = Arc::new(FactoryKeychain::in_dir(state_dir));
+    let gh = GitHubAppClient::new(host_cfg.github.apps, kc).ok()?;
+    let ops_repo = host_cfg.observability.ops_repo;
+    let desktop = host_cfg.observability.desktop_notifications;
+    if desktop {
+        Some(Arc::new(ReporterOpsAlertSink::new(OpsFaultReporter::new(
+            ops_repo,
+            true,
+            gh,
+            TerminalNotifier::default(),
+        ))))
+    } else {
+        Some(Arc::new(ReporterOpsAlertSink::new(OpsFaultReporter::new(
+            ops_repo,
+            false,
+            gh,
+            NoopNotifier,
+        ))))
+    }
+}
+
+async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
+    match command {
+        CtlCommands::BuildId => {
+            println!("{}", current_build_id()?);
+            Ok(())
+        }
+        CtlCommands::Schema => {
+            let schema = repo_config_json_schema();
+            let rendered = serde_json::to_string_pretty(&schema)
+                .expect("JSON schema serialization cannot fail");
+            println!("{rendered}");
+            Ok(())
+        }
+        CtlCommands::ValidateConfig(args) => run_validate_config(args),
+        CtlCommands::ExportHistory(args) => {
+            let client = connect_temporal_client(
+                args.address.as_deref(),
+                args.namespace.as_deref(),
+                &args.profile,
+            )
+            .await?;
+            let bytes_written =
+                export_workflow_history(&client, &args.workflow_id, &args.output).await?;
+            println!(
+                "exported {} ({bytes_written} bytes) -> {}",
+                args.workflow_id,
+                args.output.display()
+            );
+            Ok(())
+        }
+        CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
+        CtlCommands::Deploy(args) => {
+            let report = run_ctl_deploy(args)?;
+            println!(
+                "deployed {} (codesigned={}, service={})",
+                report.target_bin.display(),
+                report.codesigned,
+                report.service_target
+            );
+            Ok(())
+        }
+        CtlCommands::Drain(args) => {
+            let report = run_ctl_drain(args)?;
+            println!("drained {}", report.service_target);
+            Ok(())
+        }
+    }
+}
+
+fn run_validate_config(args: ValidateConfigArgs) -> Result<(), CliError> {
+    if args.host.is_none() && args.projects.is_none() && args.repo.is_none() {
+        return Err(CliError::Unsupported(
+            "provide at least one of --host, --projects, or --repo".into(),
+        ));
+    }
+
+    if let Some(host_path) = &args.host {
+        let raw = std::fs::read_to_string(host_path).map_err(|e| CliError::Config {
+            path: host_path.clone(),
+            message: e.to_string(),
+        })?;
+        HostConfig::from_toml_str(&raw).map_err(|e| CliError::Config {
+            path: host_path.clone(),
+            message: e.to_string(),
+        })?;
+    }
+
+    let projects_cfg = if let Some(projects_path) = &args.projects {
+        let raw = std::fs::read_to_string(projects_path).map_err(|e| CliError::Config {
+            path: projects_path.clone(),
+            message: e.to_string(),
+        })?;
+        Some(
+            ProjectsConfig::from_toml_str(&raw).map_err(|e| CliError::Config {
+                path: projects_path.clone(),
+                message: e.to_string(),
+            })?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(repo_path) = &args.repo {
+        let raw = std::fs::read_to_string(repo_path).map_err(|e| CliError::Config {
+            path: repo_path.clone(),
+            message: e.to_string(),
+        })?;
+        let repo_cfg = RepoConfig::from_toml_str(&raw).map_err(|e| CliError::Config {
+            path: repo_path.clone(),
+            message: e.to_string(),
+        })?;
+
+        if let (Some(projects), Some(project_id)) = (&projects_cfg, &args.project_id) {
+            let project = projects
+                .projects
+                .iter()
+                .find(|p| p.project_id == *project_id)
+                .ok_or_else(|| CliError::Config {
+                    path: repo_path.clone(),
+                    message: format!("project_id '{project_id}' not found in projects.toml"),
+                })?;
+            repo_cfg
+                .validate_against_project(project)
+                .map_err(|e| CliError::Config {
+                    path: repo_path.clone(),
+                    message: e.to_string(),
+                })?;
+        }
+    }
+
+    println!("configuration valid");
+    Ok(())
+}

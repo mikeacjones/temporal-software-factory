@@ -1,0 +1,778 @@
+//! `tsf auth bootstrap` implementation (spec §1.4, §3.1, §3.2).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use clap::{Args, Subcommand};
+use serde::Serialize;
+use thiserror::Error;
+use tsf_adapters::keychain::{
+    FactoryKeychain, KeychainError, default_state_dir, random_hex,
+};
+use tsf_adapters::launchd::{
+    DEFAULT_TEMPORAL_BIN, LaunchAgentConfig, LaunchdError, all_factory_launch_agents,
+    default_launch_agents_dir, install_launch_agents,
+};
+use tsf_adapters::ledger::{LedgerError, RunsLedger};
+use tsf_adapters::signing::{SshCommitSigner, SigningError, generate_ed25519_signing_key};
+use tsf_policy::config::{
+    CapacityHostConfig, ConfigError, GitHubAppConfig, GitHubHostConfig, HostConfig,
+    IngressHostConfig, ObservabilityHostConfig, ProjectsConfig, SigningHostConfig,
+    TemporalHostConfig,
+};
+use temporalio_client::NamespacedClient as _;
+use zeroize::Zeroizing;
+
+use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::worker::{
+    FACTORY_NAMESPACE_RETENTION, WorkerSupervisorError, reconcile_namespace_retention,
+    register_tsf_search_attributes,
+};
+
+pub const DEFAULT_SSH_SIGNING_ACCOUNT: &str = "github-ssh-signing-ed25519";
+pub const DEFAULT_CLAUDE_TOKEN_ACCOUNT: &str = "claude-code-oauth-token";
+pub const DEFAULT_UI_SECRET_ACCOUNT: &str = "tsf-ui-operator-secret";
+pub const DEFAULT_AGY_BIN: &str = "agy";
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("specify at least one action: --init-keychain, --init-ledger, --import-github-app, --import-claude-token, --capture-agy, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
+    NoActionSpecified,
+
+    #[error("missing required argument: {0}")]
+    MissingArgument(String),
+
+    #[error("keychain error: {0}")]
+    Keychain(#[from] KeychainError),
+
+    #[error("runs-ledger.db error: {0}")]
+    Ledger(#[from] LedgerError),
+
+    #[error("launchd error: {0}")]
+    Launchd(#[from] LaunchdError),
+
+    #[error("temporal connect error: {0}")]
+    TemporalConnect(#[from] TemporalConnectError),
+
+    #[error("temporal reconciliation error: {0}")]
+    TemporalReconcile(#[from] WorkerSupervisorError),
+
+    #[error("SSH signing key error: {0}")]
+    Signing(#[from] SigningError),
+
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
+
+    #[error("TOML serialization/parsing error: {0}")]
+    Toml(String),
+
+    #[error("agy usage probe failed: {0}")]
+    AgyProbeFailed(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommands {
+    /// Provision isolated `tsf.keychain-db`, local codesign identity, SSH signing key,
+    /// GitHub App credentials, subscription CLI tokens, and Temporal profile.
+    Bootstrap(AuthBootstrapArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AuthBootstrapArgs {
+    /// Override host state directory (defaults to `~/Library/Application Support/tsf`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Override `tsf` binary path stamped into Keychain `-T` ACLs and codesigned.
+    #[arg(long)]
+    pub bin_path: Option<PathBuf>,
+
+    /// Idempotently initialize `tsf.keychain-db`, `tsf-local-codesign`, SSH signing key, and `host.toml`.
+    #[arg(long)]
+    pub init_keychain: bool,
+
+    /// Idempotently initialize `runs-ledger.db` (WAL + schema + FTS5) inside `--state-dir`.
+    #[arg(long)]
+    pub init_ledger: bool,
+
+    /// Skip codesigning `--bin-path` (useful in isolated test harnesses).
+    #[arg(long)]
+    pub skip_codesign: bool,
+
+    /// Import a per-owner GitHub App private key (.pem) and webhook secret into `tsf.keychain-db`.
+    #[arg(long)]
+    pub import_github_app: bool,
+
+    /// GitHub account/org owner key for `[github.apps.<owner>]`.
+    #[arg(long, default_value = "mikeacjones")]
+    pub owner: String,
+
+    /// GitHub App URL slug.
+    #[arg(long, default_value = "tsf-factory")]
+    pub app_slug: String,
+
+    /// Numeric GitHub App ID.
+    #[arg(long)]
+    pub app_id: Option<u64>,
+
+    /// Numeric GitHub App Installation ID.
+    #[arg(long)]
+    pub installation_id: Option<u64>,
+
+    /// Path to downloaded GitHub App `.pem` private key file.
+    #[arg(long)]
+    pub pem_file: Option<PathBuf>,
+
+    /// Securely overwrite with zeros and delete `--pem-file` after Keychain import.
+    #[arg(long)]
+    pub delete_pem: bool,
+
+    /// GitHub App webhook HMAC secret (prefer `--webhook-secret-stdin` or `TSF_WEBHOOK_SECRET` env).
+    #[arg(long)]
+    pub webhook_secret: Option<String>,
+
+    /// Read GitHub App webhook secret from stdin.
+    #[arg(long)]
+    pub webhook_secret_stdin: bool,
+
+    /// Import `CLAUDE_CODE_OAUTH_TOKEN` into `tsf.keychain-db` (`claude-code-oauth-token`).
+    #[arg(long)]
+    pub import_claude_token: bool,
+
+    /// Claude OAuth token value (prefer `--claude-token-stdin` or `TSF_CLAUDE_TOKEN` env).
+    #[arg(long)]
+    pub claude_token: Option<String>,
+
+    /// Read `CLAUDE_CODE_OAUTH_TOKEN` from stdin.
+    #[arg(long)]
+    pub claude_token_stdin: bool,
+
+    /// Capture factory-isolated `agy` OAuth credentials into `<state-dir>/auth/agy-runner/` (`0600`)
+    /// and probe `agy usage --json` with `DBUS_SESSION_BUS_ADDRESS` unset.
+    #[arg(long)]
+    pub capture_agy: bool,
+
+    /// Override source path for `antigravity-oauth-token`.
+    #[arg(long)]
+    pub agy_token_src: Option<PathBuf>,
+
+    /// Override source path for `credential-user-scope`.
+    #[arg(long)]
+    pub agy_scope_src: Option<PathBuf>,
+
+    /// Skip live `agy usage --json` probe (useful in offline/hermetic tests).
+    #[arg(long)]
+    pub skip_agy_probe: bool,
+
+    /// Write `[profile.factory]` to `~/.config/temporalio/temporal.toml`.
+    #[arg(long)]
+    pub write_temporal_profile: bool,
+
+    /// Override path for `temporal.toml` (defaults to `~/.config/temporalio/temporal.toml`).
+    #[arg(long)]
+    pub temporal_config_path: Option<PathBuf>,
+
+    /// Install deterministic macOS LaunchAgent plists (`com.mikeacjones.tsf.{temporal,worker,ingress}`).
+    #[arg(long)]
+    pub install_launch_agents: bool,
+
+    /// Override LaunchAgents target directory (defaults to `~/Library/LaunchAgents`).
+    #[arg(long)]
+    pub launch_agents_dir: Option<PathBuf>,
+
+    /// Override `temporal` CLI binary path embedded in `com.mikeacjones.tsf.temporal`.
+    #[arg(long, default_value = DEFAULT_TEMPORAL_BIN)]
+    pub temporal_bin: PathBuf,
+
+    /// Override LaunchAgent stdout/stderr logs directory (defaults to `~/Library/Logs/tsf`).
+    #[arg(long)]
+    pub logs_dir: Option<PathBuf>,
+
+    /// Reconcile Temporal `factory` namespace `30d` retention and register `Tsf*` Search Attributes.
+    #[arg(long)]
+    pub reconcile_temporal: bool,
+
+    /// Temporal envconfig profile name for `--reconcile-temporal` (default: `factory`).
+    #[arg(long, default_value = "factory")]
+    pub temporal_profile: String,
+
+    /// Explicit Temporal gRPC address for `--reconcile-temporal` (overrides `--temporal-profile`).
+    #[arg(long)]
+    pub temporal_address: Option<String>,
+
+    /// Explicit Temporal namespace for `--reconcile-temporal` (defaults to `factory`).
+    #[arg(long)]
+    pub temporal_namespace: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct BootstrapReport {
+    pub state_dir: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codesign_cert_sha1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_signing_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_app_owner: Option<String>,
+    pub pem_deleted: bool,
+    pub claude_token_imported: bool,
+    pub agy_credentials_captured: bool,
+    pub agy_probe_ok: bool,
+    pub runs_ledger_initialized: bool,
+    pub temporal_profile_written: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub launch_agents_installed: Vec<PathBuf>,
+    pub temporal_reconciled: bool,
+}
+
+pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError> {
+    if !args.init_keychain
+        && !args.init_ledger
+        && !args.import_github_app
+        && !args.import_claude_token
+        && !args.capture_agy
+        && !args.write_temporal_profile
+        && !args.install_launch_agents
+        && !args.reconcile_temporal
+    {
+        return Err(AuthError::NoActionSpecified);
+    }
+
+    let state_dir = match args.state_dir {
+        Some(dir) => dir,
+        None => default_state_dir()?,
+    };
+    fs::create_dir_all(&state_dir)?;
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+
+    let bin_path = match args.bin_path {
+        Some(p) => p,
+        None => std::env::current_exe()?,
+    };
+
+    let kc = FactoryKeychain::in_dir(&state_dir);
+    let mut report = BootstrapReport {
+        state_dir: state_dir.clone(),
+        ..Default::default()
+    };
+
+    if args.init_keychain {
+        kc.init()?;
+        let cert_sha1 = kc.ensure_codesign_identity()?;
+
+        if !args.skip_codesign {
+            codesign_fresh_inode(&kc, &cert_sha1, &bin_path)?;
+        }
+
+        let ssh_pub = ensure_ssh_signing_key(&kc, &bin_path)?;
+        let pub_file = state_dir.join("ssh-signing.pub");
+        fs::write(&pub_file, format!("{ssh_pub}\n"))?;
+        fs::set_permissions(&pub_file, fs::Permissions::from_mode(0o644))?;
+
+        ensure_ui_operator_secret(&kc, &bin_path)?;
+
+        let mut host_cfg = load_or_default_host_config(&state_dir)?;
+        host_cfg.signing.codesign_cert_sha1 = cert_sha1.clone();
+        write_host_config(&state_dir, &host_cfg)?;
+        ensure_projects_config(&state_dir)?;
+
+        report.codesign_cert_sha1 = Some(cert_sha1);
+        report.ssh_signing_public_key = Some(ssh_pub);
+    }
+
+    if args.import_github_app {
+        let app_id = args
+            .app_id
+            .ok_or_else(|| AuthError::MissingArgument("--app-id".into()))?;
+        let installation_id = args
+            .installation_id
+            .ok_or_else(|| AuthError::MissingArgument("--installation-id".into()))?;
+        let pem_file = args
+            .pem_file
+            .as_deref()
+            .ok_or_else(|| AuthError::MissingArgument("--pem-file".into()))?;
+
+        let webhook_secret = resolve_secret(
+            args.webhook_secret.as_deref(),
+            args.webhook_secret_stdin,
+            "TSF_WEBHOOK_SECRET",
+            "--webhook-secret / --webhook-secret-stdin / TSF_WEBHOOK_SECRET",
+        )?;
+
+        let pem_bytes = Zeroizing::new(fs::read(pem_file)?);
+        let pem_account = format!("github-app-pem-{}", args.owner);
+        let webhook_account = format!("github-webhook-secret-{}", args.owner);
+
+        kc.init()?;
+        kc.set_generic_password(&pem_account, pem_bytes.as_slice(), &[bin_path.as_path()])?;
+        kc.set_generic_password(
+            &webhook_account,
+            webhook_secret.as_bytes(),
+            &[bin_path.as_path()],
+        )?;
+
+        let mut host_cfg = load_or_default_host_config(&state_dir)?;
+        host_cfg.github.apps.insert(
+            args.owner.clone(),
+            GitHubAppConfig {
+                app_slug: args.app_slug.clone(),
+                app_id,
+                installation_id,
+                private_key_keychain_account: pem_account,
+                webhook_secret_keychain_account: webhook_account,
+            },
+        );
+        write_host_config(&state_dir, &host_cfg)?;
+
+        if args.delete_pem {
+            shred_and_remove_file(pem_file)?;
+            report.pem_deleted = true;
+        }
+        report.github_app_owner = Some(args.owner.clone());
+    }
+
+    if args.import_claude_token {
+        let token = resolve_secret(
+            args.claude_token.as_deref(),
+            args.claude_token_stdin,
+            "TSF_CLAUDE_TOKEN",
+            "--claude-token / --claude-token-stdin / TSF_CLAUDE_TOKEN",
+        )?;
+        kc.init()?;
+        kc.set_generic_password(
+            DEFAULT_CLAUDE_TOKEN_ACCOUNT,
+            token.as_bytes(),
+            &[bin_path.as_path()],
+        )?;
+        report.claude_token_imported = true;
+    }
+
+    if args.capture_agy {
+        capture_agy_credentials(
+            &state_dir,
+            args.agy_token_src.as_deref(),
+            args.agy_scope_src.as_deref(),
+        )?;
+        report.agy_credentials_captured = true;
+
+        if !args.skip_agy_probe {
+            probe_agy_usage_json()?;
+            report.agy_probe_ok = true;
+        }
+    }
+
+    if args.init_ledger {
+        let ledger_path = state_dir.join("runs-ledger.db");
+        let _ledger = RunsLedger::open(&ledger_path)?;
+        fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600))?;
+        report.runs_ledger_initialized = true;
+    }
+
+    if args.write_temporal_profile {
+        let cfg_path = match args.temporal_config_path {
+            Some(p) => p,
+            None => default_temporal_config_path()?,
+        };
+        write_temporal_factory_profile(&cfg_path)?;
+        report.temporal_profile_written = true;
+    }
+
+    if args.install_launch_agents {
+        let agents_dir = match args.launch_agents_dir {
+            Some(p) => p,
+            None => default_launch_agents_dir()?,
+        };
+        let logs_dir = match args.logs_dir {
+            Some(p) => p,
+            None => LaunchAgentConfig::default_logs_dir()?,
+        };
+        let cfg = LaunchAgentConfig {
+            tsf_bin: bin_path.clone(),
+            temporal_bin: args.temporal_bin.clone(),
+            state_dir: state_dir.clone(),
+            logs_dir,
+            include_state_dir_arg: true,
+        };
+        let specs = all_factory_launch_agents(&cfg);
+        let installed = install_launch_agents(&agents_dir, &specs)?;
+        report.launch_agents_installed = installed;
+    }
+
+    if args.reconcile_temporal {
+        let client = connect_temporal_client(
+            args.temporal_address.as_deref(),
+            args.temporal_namespace.as_deref(),
+            &args.temporal_profile,
+        )
+        .await?;
+        let ns = client.namespace();
+        reconcile_namespace_retention(&client, &ns, FACTORY_NAMESPACE_RETENTION).await?;
+        register_tsf_search_attributes(&client, &ns).await?;
+        report.temporal_reconciled = true;
+    }
+
+    if args.json {
+        let rendered = serde_json::to_string_pretty(&report)
+            .expect("BootstrapReport serialization cannot fail");
+        println!("{rendered}");
+    } else {
+        println!("state_dir={}", report.state_dir.display());
+        if let Some(sha1) = &report.codesign_cert_sha1 {
+            println!("codesign_cert_sha1={sha1}");
+        }
+        if let Some(pubkey) = &report.ssh_signing_public_key {
+            println!("ssh_signing_public_key={pubkey}");
+        }
+        if let Some(owner) = &report.github_app_owner {
+            println!("github_app_imported={owner} pem_deleted={}", report.pem_deleted);
+        }
+        if report.claude_token_imported {
+            println!("claude_token_imported=true");
+        }
+        if report.agy_credentials_captured {
+            println!(
+                "agy_credentials_captured=true agy_probe_ok={}",
+                report.agy_probe_ok
+            );
+        }
+        if report.runs_ledger_initialized {
+            println!("runs_ledger_initialized=true");
+        }
+        if report.temporal_profile_written {
+            println!("temporal_profile_written=true");
+        }
+        if !report.launch_agents_installed.is_empty() {
+            println!(
+                "launch_agents_installed={}",
+                report.launch_agents_installed.len()
+            );
+        }
+        if report.temporal_reconciled {
+            println!("temporal_reconciled=true");
+        }
+    }
+
+    Ok(())
+}
+
+/// Sign `bin_path` on a fresh Mach-O inode and atomically rename into place (ADR-0008).
+fn codesign_fresh_inode(
+    kc: &FactoryKeychain,
+    cert_sha1: &str,
+    bin_path: &Path,
+) -> Result<(), AuthError> {
+    let parent = bin_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("binary path '{}' has no parent directory", bin_path.display()),
+        )
+    })?;
+    let file_name = bin_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tsf");
+    let tmp_path = parent.join(format!(".{file_name}.codesign.tmp.{}", std::process::id()));
+
+    fs::copy(bin_path, &tmp_path)?;
+    let sign_res = kc.codesign_binary(cert_sha1, &tmp_path);
+    if let Err(err) = sign_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    fs::rename(&tmp_path, bin_path)?;
+    Ok(())
+}
+
+fn ensure_ssh_signing_key(kc: &FactoryKeychain, bin_path: &Path) -> Result<String, AuthError> {
+    match kc.read_generic_password(DEFAULT_SSH_SIGNING_ACCOUNT) {
+        Ok(existing_bytes) => {
+            let pem = Zeroizing::new(String::from_utf8(existing_bytes.to_vec()).map_err(|_| {
+                AuthError::Toml("stored SSH signing key is not valid UTF-8".into())
+            })?);
+            let signer = SshCommitSigner::from_openssh_pem(&pem)?;
+            Ok(signer.public_key_openssh()?)
+        }
+        Err(KeychainError::NotFound(_)) => {
+            let generated = generate_ed25519_signing_key("tsf-mac-studio-signing")?;
+            kc.set_generic_password(
+                DEFAULT_SSH_SIGNING_ACCOUNT,
+                generated.private_key_openssh_pem.as_bytes(),
+                &[bin_path],
+            )?;
+            Ok(generated.public_key_openssh)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_ui_operator_secret(kc: &FactoryKeychain, bin_path: &Path) -> Result<(), AuthError> {
+    match kc.read_generic_password(DEFAULT_UI_SECRET_ACCOUNT) {
+        Ok(_) => Ok(()),
+        Err(KeychainError::NotFound(_)) => {
+            let secret = random_hex(32)?;
+            kc.set_generic_password(DEFAULT_UI_SECRET_ACCOUNT, secret.as_bytes(), &[bin_path])?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn resolve_secret(
+    flag_value: Option<&str>,
+    from_stdin: bool,
+    env_var: &str,
+    hint: &str,
+) -> Result<Zeroizing<String>, AuthError> {
+    if let Some(val) = flag_value {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Zeroizing::new(trimmed.to_string()));
+        }
+    }
+    if let Ok(env_val) = std::env::var(env_var) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Zeroizing::new(trimmed.to_string()));
+        }
+    }
+    if from_stdin {
+        let mut buf = Zeroizing::new(String::new());
+        std::io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            return Ok(Zeroizing::new(trimmed.to_string()));
+        }
+    }
+    Err(AuthError::MissingArgument(hint.to_string()))
+}
+
+/// Overwrite file contents with zeros, fsync, and unlink (spec §3.2 Stage 6).
+fn shred_and_remove_file(path: &Path) -> Result<(), std::io::Error> {
+    let len = fs::metadata(path)?.len() as usize;
+    if len > 0 {
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        let zeros = vec![0u8; len];
+        file.write_all(&zeros)?;
+        file.sync_all()?;
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn capture_agy_credentials(
+    state_dir: &Path,
+    token_src: Option<&Path>,
+    scope_src: Option<&Path>,
+) -> Result<(), AuthError> {
+    let home = std::env::var_os("HOME").ok_or(KeychainError::HomeDirUnavailable)?;
+    let home = PathBuf::from(home);
+
+    let default_token_src = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    let default_scope_src = home
+        .join(".config")
+        .join("antigravity")
+        .join("credential-user-scope");
+
+    let token_src = token_src.unwrap_or(&default_token_src);
+    let scope_src = scope_src.unwrap_or(&default_scope_src);
+
+    let dest_dir = state_dir.join("auth").join("agy-runner");
+    fs::create_dir_all(&dest_dir)?;
+    fs::set_permissions(&dest_dir, fs::Permissions::from_mode(0o700))?;
+
+    copy_secret_file_0600(token_src, &dest_dir.join("antigravity-oauth-token"))?;
+    copy_secret_file_0600(scope_src, &dest_dir.join("credential-user-scope"))?;
+    Ok(())
+}
+
+fn copy_secret_file_0600(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    let bytes = Zeroizing::new(fs::read(src)?);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(dst)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Probe `agy usage --json` with `DBUS_SESSION_BUS_ADDRESS` unset (spec §1.4, §3.2).
+fn probe_agy_usage_json() -> Result<(), AuthError> {
+    let agy_bin = std::env::var("TSF_AGY_BIN").unwrap_or_else(|_| DEFAULT_AGY_BIN.to_string());
+    let output = Command::new(&agy_bin)
+        .args(["usage", "--json"])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .map_err(|e| AuthError::AgyProbeFailed(format!("failed to spawn '{agy_bin}': {e}")))?;
+
+    if !output.status.success() {
+        return Err(AuthError::AgyProbeFailed(format!(
+            "exit {}: {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+        AuthError::AgyProbeFailed(format!("invalid JSON from `agy usage --json`: {e}"))
+    })?;
+    if val.get("status").and_then(|s| s.as_str()) != Some("SUCCESS") {
+        return Err(AuthError::AgyProbeFailed(format!(
+            "unexpected status in `agy usage --json`: {val}"
+        )));
+    }
+    Ok(())
+}
+
+fn default_temporal_config_path() -> Result<PathBuf, AuthError> {
+    let home = std::env::var_os("HOME").ok_or(KeychainError::HomeDirUnavailable)?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("temporalio")
+        .join("temporal.toml"))
+}
+
+fn write_temporal_factory_profile(path: &Path) -> Result<(), AuthError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut root: toml::Table = if path.exists() {
+        let raw = fs::read_to_string(path)?;
+        toml::from_str(&raw).map_err(|e| AuthError::Toml(e.to_string()))?
+    } else {
+        toml::Table::new()
+    };
+
+    let profiles = root
+        .entry("profile")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let profiles_table = profiles
+        .as_table_mut()
+        .ok_or_else(|| AuthError::Toml("'profile' in temporal.toml is not a table".into()))?;
+
+    let mut factory = toml::Table::new();
+    factory.insert("address".into(), toml::Value::String("127.0.0.1:7333".into()));
+    factory.insert("namespace".into(), toml::Value::String("factory".into()));
+    profiles_table.insert("factory".into(), toml::Value::Table(factory));
+
+    let rendered = toml::to_string_pretty(&root).map_err(|e| AuthError::Toml(e.to_string()))?;
+    fs::write(path, rendered)?;
+    Ok(())
+}
+
+pub fn default_host_config() -> HostConfig {
+    HostConfig {
+        version: 1,
+        temporal: TemporalHostConfig {
+            profile: "factory".into(),
+        },
+        ingress: IngressHostConfig {
+            webhook_bind: "0.0.0.0:7335".into(),
+            ui_bind: "0.0.0.0:7334".into(),
+            trusted_webhook_proxies: vec!["127.0.0.1".into(), "192.168.101.240".into()],
+            ui_allowed_cidrs: vec![
+                "127.0.0.0/8".into(),
+                "192.168.3.0/24".into(),
+                "192.168.101.0/24".into(),
+            ],
+        },
+        capacity: CapacityHostConfig {
+            total_ram_gib: 128,
+            host_reserve_gib: 32,
+            linux_pool_gib: 48,
+            macos_slot_gib: 24,
+            macos_slots: 1,
+            tart_base_image: "tsf-macos-xcode-27.2".into(),
+            runner_cache_ceiling_gib: 40,
+            run_archive_ceiling_gib: 10,
+            free_ssd_floor_gib: 80,
+            max_concurrent_agy: 2,
+            max_concurrent_claude: 2,
+            reserve_pct_agy_gemini: 15,
+            reserve_pct_claude_max: 0,
+            reserve_pct_agy_3p: 0,
+        },
+        signing: SigningHostConfig {
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            ssh_signing_keychain_account: DEFAULT_SSH_SIGNING_ACCOUNT.into(),
+            codesign_cert_sha1: String::new(),
+        },
+        github: GitHubHostConfig {
+            apps: BTreeMap::new(),
+        },
+        observability: ObservabilityHostConfig {
+            ops_repo: "mikeacjones/temporal-software-factory".into(),
+            desktop_notifications: true,
+            otlp_endpoint: None,
+        },
+    }
+}
+
+fn load_or_default_host_config(state_dir: &Path) -> Result<HostConfig, AuthError> {
+    let path = state_dir.join("host.toml");
+    if path.exists() {
+        let raw = fs::read_to_string(&path)?;
+        Ok(HostConfig::from_toml_str(&raw)?)
+    } else {
+        Ok(default_host_config())
+    }
+}
+
+fn write_host_config(state_dir: &Path, cfg: &HostConfig) -> Result<(), AuthError> {
+    cfg.validate()?;
+    let path = state_dir.join("host.toml");
+    let rendered = toml::to_string_pretty(cfg).map_err(|e| AuthError::Toml(e.to_string()))?;
+    let tmp = state_dir.join(format!(".host.toml.tmp.{}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(rendered.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn ensure_projects_config(state_dir: &Path) -> Result<(), AuthError> {
+    let path = state_dir.join("projects.toml");
+    if path.exists() {
+        return Ok(());
+    }
+    let cfg = ProjectsConfig {
+        version: 1,
+        projects: Vec::new(),
+    };
+    cfg.validate()?;
+    let rendered = toml::to_string_pretty(&cfg).map_err(|e| AuthError::Toml(e.to_string()))?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(rendered.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
