@@ -3777,9 +3777,15 @@ name = "tsf-activities"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "rusqlite",
+ "tempfile",
+ "temporalio-client",
  "temporalio-common",
  "temporalio-macros",
  "temporalio-sdk",
+ "tokio",
+ "tracing",
+ "tsf-adapters",
  "tsf-workflows",
 ]
 
@@ -3815,10 +3821,12 @@ dependencies = [
  "aws-lc-rs",
  "clap",
  "futures",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "temporalio-client",
+ "temporalio-common",
  "temporalio-sdk",
  "thiserror",
  "tokio",

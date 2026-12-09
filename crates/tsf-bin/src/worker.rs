@@ -1,0 +1,774 @@
+//! Single-process `tokio::task::LocalSet` multi-worker supervisor (`orchestrator`,
+//! `runner-linux`, `runner-macos`), Temporal control-plane reconciliation,
+//! `200ms x 25` `AutoUpgrade` self-promotion, and two-stage `40m` phased drain
+//! (ADR-0002, ADR-0008, Spec §1.2).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use temporalio_client::schedules::{
+    CreateScheduleOptions, ScheduleAction, ScheduleError, ScheduleOverlapPolicy, ScheduleSpec,
+};
+use temporalio_client::tonic::{Code, Request};
+use temporalio_client::{
+    Client, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+};
+use temporalio_common::protos::temporal::api::enums::v1::IndexedValueType;
+use temporalio_common::protos::temporal::api::namespace::v1::NamespaceConfig;
+use temporalio_common::protos::temporal::api::operatorservice::v1::AddSearchAttributesRequest;
+use temporalio_common::protos::temporal::api::workflowservice::v1::{
+    SetWorkerDeploymentCurrentVersionRequest, UpdateNamespaceRequest,
+};
+use temporalio_common::worker::{
+    VersioningBehavior, WorkerDeploymentOptions, WorkerDeploymentVersion,
+};
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use thiserror::Error;
+use tokio::sync::oneshot;
+use tokio::task::LocalSet;
+use tsf_activities::{
+    MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
+};
+use tsf_adapters::backup::BackupDate;
+use tsf_adapters::github::{OpsFaultClass, OpsFaultReport};
+use tsf_adapters::harness::contracts::{
+    CliVersionDriftStatus, VerifiedCliVersions, check_cli_version_drift, detect_cli_version,
+    save_verified_cli_versions, verify_golden_contracts,
+};
+use tsf_workflows::activities::RunHotBackupsInput;
+use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::run::RunWorkflow;
+use tsf_workflows::scheduled::{
+    ScheduledTaskKind, ScheduledTriggerInput, ScheduledTriggerWorkflow,
+};
+use tsf_workflows::upgrade::UpgradeWorkflow;
+use tsf_workflows::workitem::WorkItemWorkflow;
+use tsf_workflows::{
+    COORDINATOR_WORKFLOW_ID, HOT_BACKUPS_SCHEDULE_ID, ORCHESTRATOR_TASK_QUEUE,
+    RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE, TSF_DEPLOYMENT_NAME, TSF_SEARCH_ATTRIBUTES,
+    WorkflowTimingConfig,
+};
+
+/// Default `factory` namespace workflow history retention (`30d`, ADR-0002).
+pub const FACTORY_NAMESPACE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Default Stage-A runner graceful shutdown window (`40m`, ADR-0008).
+pub const DEFAULT_RUNNER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(40 * 60);
+
+/// Default Stage-B orchestrator graceful shutdown window (`2m`, ADR-0008).
+pub const DEFAULT_ORCHESTRATOR_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(2 * 60);
+
+/// Bounded reap window after `drain_deadline_expired` flips at `t = 40m` (`45s`, ADR-0008).
+pub const DEFAULT_REAP_GRACE_PERIOD: Duration = Duration::from_secs(45);
+
+/// Self-promotion retry loop parameters (`200ms x 25 = 5s`, ADR-0008).
+pub const SELF_PROMOTE_ATTEMPTS: usize = 25;
+pub const SELF_PROMOTE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Schedule catchup window (`2h = 7200s`, Spec §1.1 & ADR-0004).
+pub const SCHEDULE_CATCHUP_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Default daily cron expression for `sched/_factory/hot-backups` (03:00 UTC + 15m jitter).
+pub const HOT_BACKUPS_CRON: &str = "0 3 * * *";
+pub const SCHEDULE_JITTER: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Error)]
+pub enum WorkerSupervisorError {
+    #[error("CLI contract verification failed on startup: {0}")]
+    ContractCheckFailed(String),
+
+    #[error("failed to reconcile Temporal namespace '{namespace}': {message}")]
+    NamespaceReconcile { namespace: String, message: String },
+
+    #[error("failed to register Tsf* Search Attributes on '{namespace}': {message}")]
+    SearchAttributeRegistration { namespace: String, message: String },
+
+    #[error("failed to initialize Temporal SDK runtime/worker: {0}")]
+    WorkerInit(String),
+
+    #[error("worker deployment self-promotion failed after {attempts} attempts for '{build_id}': {message}")]
+    SelfPromotionFailed {
+        build_id: String,
+        attempts: usize,
+        message: String,
+    },
+
+    #[error("failed to start/clear drain on CapacityCoordinatorWorkflow: {0}")]
+    CoordinatorInit(String),
+
+    #[error("failed to reconcile schedule '{schedule_id}': {message}")]
+    ScheduleReconcile {
+        schedule_id: String,
+        message: String,
+    },
+
+    #[error("worker '{queue}' exited with error: {message}")]
+    WorkerRun { queue: String, message: String },
+}
+
+/// Configuration for [`run_worker_supervisor`].
+pub struct WorkerSupervisorConfig {
+    pub build_id: String,
+    pub namespace: String,
+    pub state_dir: PathBuf,
+    /// When `Some`, checks CLI binary version drift on startup and verifies golden contracts if changed.
+    pub contracts_dir: Option<PathBuf>,
+    pub runner_graceful_shutdown_period: Duration,
+    pub orchestrator_graceful_shutdown_period: Duration,
+    pub reap_grace_period: Duration,
+    pub coordinator_timing: WorkflowTimingConfig,
+    pub enable_runner_macos: bool,
+    pub reconcile_hot_backups_schedule: bool,
+    pub drain_deadline_expired: Arc<AtomicBool>,
+    pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
+}
+
+impl WorkerSupervisorConfig {
+    pub fn production(build_id: String, namespace: String, state_dir: PathBuf) -> Self {
+        Self {
+            build_id,
+            namespace,
+            state_dir,
+            contracts_dir: Some(PathBuf::from("testdata/contracts")),
+            runner_graceful_shutdown_period: DEFAULT_RUNNER_GRACEFUL_SHUTDOWN,
+            orchestrator_graceful_shutdown_period: DEFAULT_ORCHESTRATOR_GRACEFUL_SHUTDOWN,
+            reap_grace_period: DEFAULT_REAP_GRACE_PERIOD,
+            coordinator_timing: WorkflowTimingConfig::production(),
+            enable_runner_macos: true,
+            reconcile_hot_backups_schedule: true,
+            drain_deadline_expired: Arc::new(AtomicBool::new(false)),
+            ops_sink: None,
+        }
+    }
+}
+
+/// Summary returned when [`run_worker_supervisor`] exits cleanly after phased drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerShutdownReport {
+    pub promoted_build_id: String,
+    pub drain_stalled: bool,
+    pub cli_contracts_reverified: bool,
+}
+
+/// Idempotently reconcile `factory` namespace workflow execution retention to `retention` (`30d`).
+pub async fn reconcile_namespace_retention(
+    client: &Client,
+    namespace: &str,
+    retention: Duration,
+) -> Result<(), WorkerSupervisorError> {
+    let mut svc = client.connection().workflow_service();
+    let req = UpdateNamespaceRequest {
+        namespace: namespace.to_string(),
+        config: Some(NamespaceConfig {
+            workflow_execution_retention_ttl: retention.try_into().ok(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    svc.update_namespace(Request::new(req))
+        .await
+        .map_err(|status| WorkerSupervisorError::NamespaceReconcile {
+            namespace: namespace.to_string(),
+            message: status.to_string(),
+        })?;
+    Ok(())
+}
+
+/// Idempotently register all 7 canonical `Tsf*` `Keyword` Search Attributes in `namespace` (Spec §1.6).
+pub async fn register_tsf_search_attributes(
+    client: &Client,
+    namespace: &str,
+) -> Result<(), WorkerSupervisorError> {
+    let mut op_svc = client.connection().operator_service();
+    let mut attrs = HashMap::with_capacity(TSF_SEARCH_ATTRIBUTES.len());
+    for name in TSF_SEARCH_ATTRIBUTES {
+        attrs.insert((*name).to_string(), IndexedValueType::Keyword as i32);
+    }
+
+    let res = op_svc
+        .add_search_attributes(Request::new(AddSearchAttributesRequest {
+            namespace: namespace.to_string(),
+            search_attributes: attrs,
+        }))
+        .await;
+
+    match res {
+        Ok(_) => Ok(()),
+        Err(status) if status.code() == Code::AlreadyExists => {
+            // Fall back to per-attribute registration so newly introduced attributes
+            // still register cleanly when older ones already exist.
+            for name in TSF_SEARCH_ATTRIBUTES {
+                let mut single = HashMap::with_capacity(1);
+                single.insert((*name).to_string(), IndexedValueType::Keyword as i32);
+                match op_svc
+                    .add_search_attributes(Request::new(AddSearchAttributesRequest {
+                        namespace: namespace.to_string(),
+                        search_attributes: single,
+                    }))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(s) if s.code() == Code::AlreadyExists => {}
+                    Err(s) => {
+                        return Err(WorkerSupervisorError::SearchAttributeRegistration {
+                            namespace: namespace.to_string(),
+                            message: s.to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(status) => Err(WorkerSupervisorError::SearchAttributeRegistration {
+            namespace: namespace.to_string(),
+            message: status.to_string(),
+        }),
+    }
+}
+
+/// Bounded `200ms x 25` (`5s`) `SetWorkerDeploymentCurrentVersion` self-promotion loop
+/// (`deployment_name = "tsf"`, `allow_no_pollers = false`) awaiting initial gRPC poller registration.
+pub async fn promote_worker_deployment_version(
+    client: &Client,
+    namespace: &str,
+    deployment_name: &str,
+    build_id: &str,
+    identity: &str,
+) -> Result<(), WorkerSupervisorError> {
+    let mut wf_svc = client.connection().workflow_service();
+    let mut last_err = String::new();
+
+    for attempt in 1..=SELF_PROMOTE_ATTEMPTS {
+        #[allow(deprecated)]
+        let req = SetWorkerDeploymentCurrentVersionRequest {
+            namespace: namespace.to_string(),
+            deployment_name: deployment_name.to_string(),
+            build_id: build_id.to_string(),
+            allow_no_pollers: false,
+            ignore_missing_task_queues: false,
+            identity: identity.to_string(),
+            ..Default::default()
+        };
+
+        match wf_svc
+            .set_worker_deployment_current_version(Request::new(req))
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    deployment = deployment_name,
+                    build_id,
+                    attempt,
+                    "promoted worker deployment current version"
+                );
+                return Ok(());
+            }
+            Err(status) => {
+                last_err = status.to_string();
+                let retryable = matches!(
+                    status.code(),
+                    Code::NotFound
+                        | Code::FailedPrecondition
+                        | Code::Unavailable
+                        | Code::DeadlineExceeded
+                );
+                if !retryable || attempt == SELF_PROMOTE_ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(SELF_PROMOTE_INTERVAL).await;
+            }
+        }
+    }
+
+    Err(WorkerSupervisorError::SelfPromotionFailed {
+        build_id: build_id.to_string(),
+        attempts: SELF_PROMOTE_ATTEMPTS,
+        message: last_err,
+    })
+}
+
+/// Ensure `coordinator/mac-studio` is running and clear drain mode (`SetDraining(false)`).
+pub async fn ensure_coordinator_started_and_clear_drain(
+    client: &Client,
+    timing: WorkflowTimingConfig,
+) -> Result<(), WorkerSupervisorError> {
+    client
+        .signal_with_start_workflow(
+            CapacityCoordinatorWorkflow::run,
+            CoordinatorInput { timing },
+            CapacityCoordinatorWorkflow::set_draining,
+            false,
+            WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID).build(),
+        )
+        .await
+        .map_err(|e| WorkerSupervisorError::CoordinatorInit(e.to_string()))?;
+    Ok(())
+}
+
+/// Idempotently ensure the `sched/_factory/hot-backups` daily Temporal Schedule exists
+/// with `ScheduleOverlapPolicy::Skip` and `catchup_window = 2h` (`7200s`).
+pub async fn ensure_hot_backups_schedule(
+    client: &Client,
+    state_dir: &std::path::Path,
+) -> Result<(), WorkerSupervisorError> {
+    let action = ScheduleAction::start_workflow(
+        ScheduledTriggerWorkflow::run,
+        ScheduledTriggerInput {
+            schedule_name: "hot-backups".into(),
+            project_id: "_factory".into(),
+            task_kind: ScheduledTaskKind::HotBackups(RunHotBackupsInput {
+                state_dir: state_dir.display().to_string(),
+                date_ymd: None,
+                daily_retention: None,
+                weekly_retention: None,
+            }),
+            timing: WorkflowTimingConfig::production(),
+        },
+        ORCHESTRATOR_TASK_QUEUE,
+        HOT_BACKUPS_SCHEDULE_ID,
+    );
+
+    let spec = ScheduleSpec::builder()
+        .cron_strings(vec![HOT_BACKUPS_CRON.to_string()])
+        .jitter(SCHEDULE_JITTER)
+        .build();
+
+    let opts = CreateScheduleOptions::builder()
+        .action(action)
+        .spec(spec)
+        .overlap_policy(ScheduleOverlapPolicy::Skip)
+        .note("Daily VACUUM INTO hot backup of temporal.db, runs-ledger.db, host.toml, and projects.toml")
+        .build();
+
+    let handle = match client.create_schedule(HOT_BACKUPS_SCHEDULE_ID, opts).await {
+        Ok(h) => h,
+        Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => {
+            client.get_schedule_handle(HOT_BACKUPS_SCHEDULE_ID)
+        }
+        Err(err) => {
+            return Err(WorkerSupervisorError::ScheduleReconcile {
+                schedule_id: HOT_BACKUPS_SCHEDULE_ID.into(),
+                message: err.to_string(),
+            });
+        }
+    };
+
+    // Reconcile catchup_window = 2h (temporalio-client CreateScheduleOptions omits catchup_window).
+    handle
+        .update(
+            |u| {
+                u.set_catchup_window(SCHEDULE_CATCHUP_WINDOW);
+                u.set_overlap_policy(ScheduleOverlapPolicy::Skip);
+            },
+            Default::default(),
+        )
+        .await
+        .map_err(|err| WorkerSupervisorError::ScheduleReconcile {
+            schedule_id: HOT_BACKUPS_SCHEDULE_ID.into(),
+            message: err.to_string(),
+        })?;
+
+    Ok(())
+}
+
+/// Check installed CLI binary versions against `<state_dir>/verified-cli-versions.json`
+/// and run golden contract verification whenever versions drifted (Spec §1.2).
+pub async fn verify_cli_contracts_if_drifted(
+    state_dir: &std::path::Path,
+    contracts_dir: &std::path::Path,
+    ops_sink: Option<&Arc<dyn OpsAlertSink>>,
+) -> Result<bool, WorkerSupervisorError> {
+    if !contracts_dir.exists() {
+        return Ok(false);
+    }
+
+    let current_claude = detect_cli_version("claude").await.ok();
+    let current_agy = detect_cli_version("agy").await.ok();
+
+    let status = check_cli_version_drift(
+        state_dir,
+        current_claude.as_deref(),
+        current_agy.as_deref(),
+    )
+    .map_err(|e| WorkerSupervisorError::ContractCheckFailed(e.to_string()))?;
+
+    match status {
+        CliVersionDriftStatus::UpToDate { .. } => Ok(false),
+        CliVersionDriftStatus::NotVerified | CliVersionDriftStatus::UpgradeDetected { .. } => {
+            tracing::info!("CLI binary version drift detected; running golden contract check");
+            let report = verify_golden_contracts(contracts_dir);
+            if !report.passed() {
+                let detail = format!(
+                    "startup CLI contract verification failed ({} check(s) failed)",
+                    report.failed_count()
+                );
+                if let Some(sink) = ops_sink {
+                    let _ = sink
+                        .report_ops_fault(OpsFaultReport {
+                            class: OpsFaultClass::DoctorContractFailed,
+                            summary: "tsf worker startup CLI contract verification failed".into(),
+                            detail: detail.clone(),
+                            occurred_at_utc: current_utc_rfc3339(),
+                        })
+                        .await;
+                }
+                return Err(WorkerSupervisorError::ContractCheckFailed(detail));
+            }
+
+            let state = VerifiedCliVersions {
+                claude_version: current_claude,
+                agy_version: current_agy,
+                verified_at_epoch_secs: current_epoch_secs(),
+                golden_passed: true,
+                live_verified: false,
+            };
+            save_verified_cli_versions(state_dir, &state)
+                .map_err(|e| WorkerSupervisorError::ContractCheckFailed(e.to_string()))?;
+            Ok(true)
+        }
+    }
+}
+
+/// Run the single-process `LocalSet` multi-worker supervisor (`orchestrator`,
+/// `runner-linux`, and optional `runner-macos`) over one shared gRPC `Client`
+/// until `shutdown_rx` fires, then execute the two-stage sequential drain.
+pub async fn run_worker_supervisor(
+    client: Client,
+    cfg: WorkerSupervisorConfig,
+    orch_activities: OrchestratorActivitiesImpl,
+    maintenance_activities: MaintenanceActivitiesImpl,
+    runner_activities: RunnerActivitiesImpl,
+    ready_tx: Option<oneshot::Sender<()>>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<WorkerShutdownReport, WorkerSupervisorError> {
+    // 1. Check CLI binary version drift and verify golden contracts if needed.
+    let cli_contracts_reverified = if let Some(contracts_dir) = &cfg.contracts_dir {
+        verify_cli_contracts_if_drifted(&cfg.state_dir, contracts_dir, cfg.ops_sink.as_ref())
+            .await?
+    } else {
+        false
+    };
+
+    // 2. Reconcile `factory` namespace retention (30d) and register `Tsf*` Search Attributes.
+    reconcile_namespace_retention(&client, &cfg.namespace, FACTORY_NAMESPACE_RETENTION).await?;
+    register_tsf_search_attributes(&client, &cfg.namespace).await?;
+
+    // 3. Construct shared Temporal SDK runtime and all workers over the single Client connection.
+    let runtime = Runtime::from_current_tokio(Default::default())
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
+
+    let deployment_version = WorkerDeploymentVersion::builder()
+        .deployment_name(TSF_DEPLOYMENT_NAME)
+        .build_id(cfg.build_id.clone())
+        .build();
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .deployment_options(
+            WorkerDeploymentOptions::new(deployment_version.clone())
+                .use_worker_versioning(true)
+                .default_versioning_behavior(VersioningBehavior::AutoUpgrade)
+                .build(),
+        )
+        .detect_nondeterministic_futures(true)
+        .graceful_shutdown_period(cfg.orchestrator_graceful_shutdown_period)
+        .register_workflow::<UpgradeWorkflow>()
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
+        .register_workflow::<ScheduledTriggerWorkflow>()
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
+        .register_workflow::<RunWorkflow>()
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
+        .register_workflow::<WorkItemWorkflow>()
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
+        .register_activities(orch_activities)
+        .register_activities(maintenance_activities)
+        .build();
+
+    // Give the SDK's graceful_shutdown_period a tiny cushion beyond our Stage-A deadline timer
+    // so `drain_deadline_expired` is guaranteed to flip `true` BEFORE `WorkerShutdown` cancels activities.
+    let sdk_runner_graceful = cfg
+        .runner_graceful_shutdown_period
+        .saturating_add(Duration::from_millis(25));
+
+    let linux_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .deployment_options(
+            WorkerDeploymentOptions::new(deployment_version.clone())
+                .use_worker_versioning(false)
+                .build(),
+        )
+        .graceful_shutdown_period(sdk_runner_graceful)
+        .register_activities(runner_activities.clone())
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts)
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
+    let mut linux_worker = Worker::new(&runtime, client.clone(), linux_opts)
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
+
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let linux_shutdown = linux_worker.shutdown_handle();
+
+    let macos_worker_pair = if cfg.enable_runner_macos {
+        let macos_opts = WorkerOptions::new(RUNNER_MACOS_TASK_QUEUE)
+            .deployment_options(
+                WorkerDeploymentOptions::new(deployment_version)
+                    .use_worker_versioning(false)
+                    .build(),
+            )
+            .graceful_shutdown_period(sdk_runner_graceful)
+            .register_activities(runner_activities)
+            .build();
+        let w = Worker::new(&runtime, client.clone(), macos_opts)
+            .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
+        let sh = w.shutdown_handle();
+        Some((w, sh))
+    } else {
+        None
+    };
+
+    let local = LocalSet::new();
+    let identity = format!("tsf-worker:{}", cfg.build_id);
+
+    local
+        .run_until(async move {
+            let mut orch_task = tokio::task::spawn_local(async move {
+                orch_worker.run().await.map_err(|e| WorkerSupervisorError::WorkerRun {
+                    queue: ORCHESTRATOR_TASK_QUEUE.into(),
+                    message: e.to_string(),
+                })
+            });
+            let mut linux_task = tokio::task::spawn_local(async move {
+                linux_worker.run().await.map_err(|e| WorkerSupervisorError::WorkerRun {
+                    queue: RUNNER_LINUX_TASK_QUEUE.into(),
+                    message: e.to_string(),
+                })
+            });
+
+            let (mut macos_task, macos_shutdown) = match macos_worker_pair {
+                Some((mut w, sh)) => {
+                    let handle = tokio::task::spawn_local(async move {
+                        w.run().await.map_err(|e| WorkerSupervisorError::WorkerRun {
+                            queue: RUNNER_MACOS_TASK_QUEUE.into(),
+                            message: e.to_string(),
+                        })
+                    });
+                    (Some(handle), Some(sh))
+                }
+                None => (None, None),
+            };
+
+            // 4. Bounded 200ms x 25 (5s) self-promotion waiting for initial poller registration.
+            if let Err(err) = promote_worker_deployment_version(
+                &client,
+                &cfg.namespace,
+                TSF_DEPLOYMENT_NAME,
+                &cfg.build_id,
+                &identity,
+            )
+            .await
+            {
+                linux_shutdown();
+                if let Some(sh) = &macos_shutdown {
+                    sh();
+                }
+                orch_shutdown();
+                let _ = linux_task.await;
+                if let Some(t) = macos_task.take() {
+                    let _ = t.await;
+                }
+                let _ = orch_task.await;
+                return Err(err);
+            }
+
+            // 5. Ensure CapacityCoordinatorWorkflow is running and clear drain mode.
+            ensure_coordinator_started_and_clear_drain(&client, cfg.coordinator_timing).await?;
+
+            // 6. Ensure `sched/_factory/hot-backups` schedule exists (2h catchup_window).
+            if cfg.reconcile_hot_backups_schedule {
+                ensure_hot_backups_schedule(&client, &cfg.state_dir).await?;
+            }
+
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(());
+            }
+
+            // 7. Await shutdown trigger (SIGTERM / SIGINT / test oneshot).
+            let _ = shutdown_rx.await;
+
+            // ── Stage A: Pause Leases & Drain Runner Workers (<= 40m) ───────────────
+            tracing::info!("Stage-A phased drain started: signaling SetDraining(true) and draining runners");
+            let coord_handle =
+                client.get_workflow_handle::<CapacityCoordinatorWorkflow>(COORDINATOR_WORKFLOW_ID);
+            if let Err(err) = coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::set_draining,
+                    true,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+            {
+                tracing::warn!(error = %err, "failed to signal SetDraining(true) on coordinator/mac-studio");
+            }
+
+            linux_shutdown();
+            if let Some(sh) = &macos_shutdown {
+                sh();
+            }
+
+            let mut drain_stalled = false;
+            let stage_a_join = async {
+                let linux_res = (&mut linux_task).await;
+                let macos_res = match macos_task.as_mut() {
+                    Some(t) => Some(t.await),
+                    None => None,
+                };
+                (linux_res, macos_res)
+            };
+
+            let deadline_sleep = tokio::time::sleep(cfg.runner_graceful_shutdown_period);
+            tokio::pin!(stage_a_join);
+            tokio::pin!(deadline_sleep);
+
+            tokio::select! {
+                _ = &mut stage_a_join => {
+                    tracing::info!("Stage-A runner drain completed cleanly ahead of deadline");
+                }
+                _ = &mut deadline_sleep => {
+                    drain_stalled = true;
+                    cfg.drain_deadline_expired.store(true, Ordering::SeqCst);
+                    tracing::error!(
+                        deadline_secs = cfg.runner_graceful_shutdown_period.as_secs(),
+                        "Stage-A drain deadline expired; flipping drain_deadline_expired=true and raising DrainStalled"
+                    );
+                    if let Some(sink) = &cfg.ops_sink {
+                        let _ = sink
+                            .report_ops_fault(OpsFaultReport {
+                                class: OpsFaultClass::DrainStalled,
+                                summary: format!(
+                                    "Stage-A runner drain exceeded {:?}; reaping stalled Runner activities",
+                                    cfg.runner_graceful_shutdown_period
+                                ),
+                                detail: format!(
+                                    "build_id={} deadline={:?} reap_grace={:?}",
+                                    cfg.build_id,
+                                    cfg.runner_graceful_shutdown_period,
+                                    cfg.reap_grace_period
+                                ),
+                                occurred_at_utc: current_utc_rfc3339(),
+                            })
+                            .await;
+                    }
+                    // Allow bounded reap window (`45s` in prod) for activities to observe
+                    // `ctx.cancelled()` + `drain_deadline_expired == true` and classify RunnerReaped.
+                    let _ = tokio::time::timeout(cfg.reap_grace_period, &mut stage_a_join).await;
+                }
+            }
+
+            // Wait for in-flight finishing runs to complete `PublishRunEffects` & `release_lease`
+            // on the still-ACTIVE `orchestrator` worker before starting Stage B.
+            wait_for_active_leases_to_clear(
+                &client,
+                cfg.orchestrator_graceful_shutdown_period.min(Duration::from_secs(30)),
+            )
+            .await;
+
+            // ── Stage B: Shut Down `orchestrator` Worker (<= 2m) ────────────────────
+            tracing::info!("Stage-B drain started: shutting down orchestrator worker");
+            orch_shutdown();
+            let _ = tokio::time::timeout(
+                cfg.orchestrator_graceful_shutdown_period,
+                &mut orch_task,
+            )
+            .await;
+
+            Ok(WorkerShutdownReport {
+                promoted_build_id: cfg.build_id,
+                drain_stalled,
+                cli_contracts_reverified,
+            })
+        })
+        .await
+}
+
+/// Poll `coordinator/mac-studio` until all active Runner leases have been released
+/// (guaranteeing `PublishRunEffects` and `release_lease` completed on `orchestrator`).
+async fn wait_for_active_leases_to_clear(client: &Client, timeout: Duration) {
+    let coord_handle =
+        client.get_workflow_handle::<CapacityCoordinatorWorkflow>(COORDINATOR_WORKFLOW_ID);
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < timeout {
+        match coord_handle
+            .query(
+                CapacityCoordinatorWorkflow::status,
+                (),
+                WorkflowQueryOptions::default(),
+            )
+            .await
+        {
+            Ok(status) if status.active_leases.is_empty() => return,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Spawn a task that listens for Unix `SIGTERM` or `SIGINT` and triggers `shutdown_tx`.
+pub fn spawn_unix_shutdown_listener() -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            tokio::select! {
+                _ = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    tracing::info!("received SIGTERM; initiating two-stage phased drain");
+                }
+                _ = async {
+                    if let Some(s) = sigint.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    tracing::info!("received SIGINT; initiating two-stage phased drain");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = tx.send(());
+    });
+    rx
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn current_utc_rfc3339() -> String {
+    let secs = current_epoch_secs();
+    let date = BackupDate::from_days_since_epoch((secs as i64).div_euclid(86_400));
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{}T{:02}:{:02}:{:02}Z", date.format_ymd(), h, m, s)
+}

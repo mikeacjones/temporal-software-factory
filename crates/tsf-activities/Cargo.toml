@@ -11,4 +11,13 @@ futures.workspace = true
 temporalio-common.workspace = true
 temporalio-macros.workspace = true
 temporalio-sdk.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tsf-adapters.workspace = true
 tsf-workflows.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+temporalio-client.workspace = true
+temporalio-sdk = { version = "1.4.0", features = ["testing"] }
