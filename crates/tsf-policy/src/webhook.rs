@@ -1,0 +1,883 @@
+//! Pure, deterministic GitHub webhook routing and IP/CIDR ingress policy
+//! (Spec §1.2, §1.4, §2.1, ADR-0004).
+//!
+//! Zero I/O, zero `HashMap`/`HashSet`, zero `SystemTime` — designed to run in
+//! `< 0.5s` in `tsf-policy` tests and share canonical routing rules across both
+//! `:7335` live webhook ingress and 3-minute `GET /app/hook/deliveries` replay.
+
+use std::net::IpAddr;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::config::{ProjectEntry, ProjectsConfig, RepoRole};
+use crate::workitem::{SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command};
+
+/// Canonical `workitem/<owner>/<repo>/issue/<n>` workflow ID format.
+pub fn workitem_issue_workflow_id(owner: &str, repo: &str, issue_number: u64) -> String {
+    format!("workitem/{owner}/{repo}/issue/{issue_number}")
+}
+
+/// Canonical `workitem/<owner>/<repo>/pr/<m>` workflow ID format.
+pub fn workitem_pr_workflow_id(owner: &str, repo: &str, pr_number: u64) -> String {
+    format!("workitem/{owner}/{repo}/pr/{pr_number}")
+}
+
+/// Errors returned when parsing IP/CIDR allowlist entries.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum IpPolicyError {
+    #[error("invalid CIDR '{input}': {reason}")]
+    InvalidCidr { input: String, reason: String },
+}
+
+/// Parsed IPv4 or IPv6 CIDR range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CidrRange {
+    V4 { network: u32, prefix_len: u8 },
+    V6 { network: u128, prefix_len: u8 },
+}
+
+impl CidrRange {
+    /// Parse a CIDR string (`"127.0.0.0/8"`, `"192.168.1.0/24"`, `"::1/128"`).
+    pub fn parse(input: &str) -> Result<Self, IpPolicyError> {
+        let trimmed = input.trim();
+        let (addr_str, prefix_str) =
+            trimmed
+                .split_once('/')
+                .ok_or_else(|| IpPolicyError::InvalidCidr {
+                    input: input.to_string(),
+                    reason: "expected '<ip>/<prefix_len>'".into(),
+                })?;
+
+        let ip = IpAddr::from_str(addr_str.trim()).map_err(|err| IpPolicyError::InvalidCidr {
+            input: input.to_string(),
+            reason: err.to_string(),
+        })?;
+        let prefix_len =
+            prefix_str
+                .trim()
+                .parse::<u8>()
+                .map_err(|err| IpPolicyError::InvalidCidr {
+                    input: input.to_string(),
+                    reason: err.to_string(),
+                })?;
+
+        match normalize_ip(ip) {
+            IpAddr::V4(v4) => {
+                if prefix_len > 32 {
+                    return Err(IpPolicyError::InvalidCidr {
+                        input: input.to_string(),
+                        reason: format!("IPv4 prefix length {prefix_len} exceeds 32"),
+                    });
+                }
+                let mask = ipv4_mask(prefix_len);
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                if prefix_len > 128 {
+                    return Err(IpPolicyError::InvalidCidr {
+                        input: input.to_string(),
+                        reason: format!("IPv6 prefix length {prefix_len} exceeds 128"),
+                    });
+                }
+                let mask = ipv6_mask(prefix_len);
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    prefix_len,
+                })
+            }
+        }
+    }
+
+    /// Return `true` if `ip` (after normalizing IPv4-mapped IPv6) lies within this CIDR range.
+    pub fn contains(self, ip: IpAddr) -> bool {
+        match (self, normalize_ip(ip)) {
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V4(v4),
+            ) => (u32::from(v4) & ipv4_mask(prefix_len)) == network,
+            (
+                Self::V6 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(v6),
+            ) => (u128::from(v6) & ipv6_mask(prefix_len)) == network,
+            _ => false,
+        }
+    }
+}
+
+/// Ordered collection of CIDR ranges governing `:7334` operator UI/health access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CidrAllowlist {
+    ranges: Vec<CidrRange>,
+}
+
+impl CidrAllowlist {
+    /// Parse all configured CIDR strings into a reusable allowlist.
+    pub fn from_strings(entries: &[String]) -> Result<Self, IpPolicyError> {
+        let mut ranges = Vec::with_capacity(entries.len());
+        for entry in entries {
+            ranges.push(CidrRange::parse(entry)?);
+        }
+        Ok(Self { ranges })
+    }
+
+    /// Return `true` if `ip` matches any configured CIDR range.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let normalized = normalize_ip(ip);
+        self.ranges.iter().any(|range| range.contains(normalized))
+    }
+
+    /// Return parsed CIDR ranges.
+    pub fn ranges(&self) -> &[CidrRange] {
+        &self.ranges
+    }
+}
+
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:192.168.1.240`) to `IpAddr::V4`.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Check whether `peer_ip` matches one of `host.toml`'s exact `trusted_webhook_proxies`.
+pub fn is_trusted_webhook_proxy(peer_ip: IpAddr, trusted_proxies: &[String]) -> bool {
+    let normalized_peer = normalize_ip(peer_ip);
+    trusted_proxies.iter().any(|entry| {
+        IpAddr::from_str(entry.trim())
+            .map(normalize_ip)
+            .is_ok_and(|trusted| trusted == normalized_peer)
+    })
+}
+
+fn ipv4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    }
+}
+
+fn ipv6_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix_len)
+    }
+}
+
+/// Extract a factory-linked ticket number `<n>` from either a factory branch name
+/// (`tsf/issue-<n>-<slug>` or `tsf/issue-<n>`) or an embedded PR description marker
+/// (`<!-- tsf-workitem: issue/<n> -->`).
+pub fn extract_factory_issue_number(
+    branch_name: Option<&str>,
+    pr_body: Option<&str>,
+) -> Option<u64> {
+    if let Some(branch) = branch_name
+        && let Some(num) = parse_factory_branch_issue_number(branch)
+    {
+        return Some(num);
+    }
+    if let Some(body) = pr_body
+        && let Some(num) = parse_body_workitem_marker(body)
+    {
+        return Some(num);
+    }
+    None
+}
+
+fn parse_factory_branch_issue_number(branch: &str) -> Option<u64> {
+    let trimmed = branch.trim();
+    let stripped = trimmed
+        .strip_prefix("refs/heads/")
+        .unwrap_or(trimmed)
+        .strip_prefix("tsf/issue-")?;
+
+    let digits_len = stripped
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return None;
+    }
+
+    let rest = &stripped[digits_len..];
+    if !rest.is_empty() && !rest.starts_with('-') {
+        return None;
+    }
+
+    let num = stripped[..digits_len].parse::<u64>().ok()?;
+    (num > 0).then_some(num)
+}
+
+fn parse_body_workitem_marker(body: &str) -> Option<u64> {
+    let mut cursor = body;
+    while let Some(start) = cursor.find("<!--") {
+        let after_open = &cursor[start + 4..];
+        let Some(end) = after_open.find("-->") else {
+            break;
+        };
+        let inner = after_open[..end].trim();
+        if let Some(rest) = inner.strip_prefix("tsf-workitem:") {
+            let token = rest.trim();
+            if let Some(num_str) = token.strip_prefix("issue/") {
+                let num_str = num_str.trim();
+                if !num_str.is_empty()
+                    && num_str.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(num) = num_str.parse::<u64>()
+                    && num > 0
+                {
+                    return Some(num);
+                }
+            }
+        }
+        cursor = &after_open[end + 3..];
+    }
+    None
+}
+
+/// Errors returned when a webhook payload is missing required structural fields.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WebhookRouteError {
+    #[error("missing required field '{field}' in '{event_type}' webhook payload")]
+    MissingField {
+        event_type: String,
+        field: &'static str,
+    },
+}
+
+/// Reasons a valid GitHub webhook was intentionally dropped without dispatching a workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookDropReason {
+    UnenrolledOrPausedRepo,
+    PassivePublicReleaseRepo,
+    IgnoredStandaloneReviewComment,
+    UnsupportedEvent { event_type: String },
+    IgnoredAction { event_type: String, action: String },
+    UnauthorizedSlashCommand { author: String },
+    InvalidSlashCommand { message: String },
+    UnroutableCheckEvent,
+}
+
+/// Typed event detail extracted from a routed GitHub webhook payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoutedWebhookDetail {
+    Issue {
+        issue_number: u64,
+    },
+    PullRequest {
+        pr_number: u64,
+        linked_issue: Option<u64>,
+        head_branch: Option<String>,
+        head_sha: Option<String>,
+    },
+    PullRequestReview {
+        pr_number: u64,
+        review_id: u64,
+        state: Option<String>,
+        linked_issue: Option<u64>,
+    },
+    IssueComment {
+        issue_number: u64,
+        comment_id: Option<u64>,
+        is_pr_comment: bool,
+        linked_issue: Option<u64>,
+        slash_command: Option<SlashCommand>,
+    },
+    CheckRerequested {
+        check_name: Option<String>,
+        head_branch: Option<String>,
+        head_sha: Option<String>,
+        pr_number: Option<u64>,
+        linked_issue: Option<u64>,
+    },
+}
+
+/// Routed workflow dispatch directive produced by [`route_github_webhook`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedWebhookDispatch {
+    pub workflow_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub source_repo: String,
+    pub workitem_kind: WorkItemKind,
+    pub event_type: String,
+    pub action: Option<String>,
+    pub sender: Option<String>,
+    pub detail: RoutedWebhookDetail,
+    pub payload_summary: String,
+}
+
+/// Outcome of pure deterministic webhook routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum WebhookRouteDecision {
+    AcknowledgePing {
+        zen: Option<String>,
+        hook_id: Option<u64>,
+    },
+    Drop {
+        reason: WebhookDropReason,
+    },
+    Dispatch(Box<RoutedWebhookDispatch>),
+}
+
+/// Deterministically route a verified GitHub webhook event into a single serialized
+/// `WorkItemWorkflow` (`workitem/<owner>/<primary>/issue/<n>` or `workitem/<owner>/<repo>/pr/<m>`),
+/// acknowledging `ping` and quietly dropping unenrolled/paused repositories and ignored events.
+pub fn route_github_webhook(
+    event_type: &str,
+    payload: &Value,
+    projects: &ProjectsConfig,
+    operator_login: &str,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    if event_type == "ping" {
+        return Ok(WebhookRouteDecision::AcknowledgePing {
+            zen: str_at(payload, &["zen"]).map(str::to_string),
+            hook_id: u64_at(payload, &["hook_id"]),
+        });
+    }
+
+    if event_type == "pull_request_review_comment" {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::IgnoredStandaloneReviewComment,
+        });
+    }
+
+    let Some((repo_owner, repo_name)) = extract_repository(payload) else {
+        return Err(WebhookRouteError::MissingField {
+            event_type: event_type.to_string(),
+            field: "repository.owner.login / repository.name",
+        });
+    };
+
+    let Some((project, enrolled_repo)) = projects.find_enrolled_repo(repo_owner, repo_name) else {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::UnenrolledOrPausedRepo,
+        });
+    };
+
+    if enrolled_repo.role == RepoRole::PublicRelease {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        });
+    }
+
+    let primary_repo = find_primary_repo(project);
+    let source_repo = format!("{}/{}", enrolled_repo.owner, enrolled_repo.name);
+    let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
+    let action = str_at(payload, &["action"]).map(str::to_string);
+
+    match event_type {
+        "issues" => {
+            let act = action.as_deref().unwrap_or("");
+            if !matches!(
+                act,
+                "opened" | "reopened" | "labeled" | "unlabeled" | "edited" | "closed"
+            ) {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: act.into(),
+                    },
+                });
+            }
+
+            let issue_number =
+                u64_at(payload, &["issue", "number"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "issue.number",
+                })?;
+
+            let detail = RoutedWebhookDetail::Issue { issue_number };
+            let workflow_id =
+                workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
+            let payload_summary = render_summary(&detail);
+
+            Ok(WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner: primary_repo.0,
+                repo: primary_repo.1,
+                source_repo,
+                workitem_kind: WorkItemKind::Delivery,
+                event_type: event_type.into(),
+                action,
+                sender,
+                detail,
+                payload_summary,
+            })))
+        }
+
+        "pull_request" => {
+            let act = action.as_deref().unwrap_or("");
+            if !matches!(
+                act,
+                "opened"
+                    | "reopened"
+                    | "synchronize"
+                    | "ready_for_review"
+                    | "converted_to_draft"
+                    | "labeled"
+                    | "unlabeled"
+                    | "edited"
+                    | "closed"
+            ) {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: act.into(),
+                    },
+                });
+            }
+
+            let pr_number = u64_at(payload, &["pull_request", "number"]).ok_or(
+                WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "pull_request.number",
+                },
+            )?;
+            let head_branch = str_at(payload, &["pull_request", "head", "ref"]).map(str::to_string);
+            let head_sha = str_at(payload, &["pull_request", "head", "sha"]).map(str::to_string);
+            let pr_body = str_at(payload, &["pull_request", "body"]);
+            let linked_issue = extract_factory_issue_number(head_branch.as_deref(), pr_body);
+
+            let (owner, repo, workflow_id, workitem_kind) = match linked_issue {
+                Some(issue_num) => {
+                    let wf_id =
+                        workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_num);
+                    (
+                        primary_repo.0,
+                        primary_repo.1,
+                        wf_id,
+                        WorkItemKind::Delivery,
+                    )
+                }
+                None => {
+                    let wf_id = workitem_pr_workflow_id(
+                        &enrolled_repo.owner,
+                        &enrolled_repo.name,
+                        pr_number,
+                    );
+                    (
+                        enrolled_repo.owner.clone(),
+                        enrolled_repo.name.clone(),
+                        wf_id,
+                        WorkItemKind::PrReview,
+                    )
+                }
+            };
+
+            let detail = RoutedWebhookDetail::PullRequest {
+                pr_number,
+                linked_issue,
+                head_branch,
+                head_sha,
+            };
+            let payload_summary = render_summary(&detail);
+
+            Ok(WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner,
+                repo,
+                source_repo,
+                workitem_kind,
+                event_type: event_type.into(),
+                action,
+                sender,
+                detail,
+                payload_summary,
+            })))
+        }
+
+        "pull_request_review" => {
+            let act = action.as_deref().unwrap_or("");
+            if act != "submitted" {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: act.into(),
+                    },
+                });
+            }
+
+            let pr_number = u64_at(payload, &["pull_request", "number"]).ok_or(
+                WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "pull_request.number",
+                },
+            )?;
+            let review_id =
+                u64_at(payload, &["review", "id"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "review.id",
+                })?;
+            let state = str_at(payload, &["review", "state"]).map(str::to_string);
+            let head_branch = str_at(payload, &["pull_request", "head", "ref"]);
+            let pr_body = str_at(payload, &["pull_request", "body"]);
+            let linked_issue = extract_factory_issue_number(head_branch, pr_body);
+
+            let (owner, repo, workflow_id, workitem_kind) = match linked_issue {
+                Some(issue_num) => {
+                    let wf_id =
+                        workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_num);
+                    (
+                        primary_repo.0,
+                        primary_repo.1,
+                        wf_id,
+                        WorkItemKind::Delivery,
+                    )
+                }
+                None => {
+                    let wf_id = workitem_pr_workflow_id(
+                        &enrolled_repo.owner,
+                        &enrolled_repo.name,
+                        pr_number,
+                    );
+                    (
+                        enrolled_repo.owner.clone(),
+                        enrolled_repo.name.clone(),
+                        wf_id,
+                        WorkItemKind::PrReview,
+                    )
+                }
+            };
+
+            let detail = RoutedWebhookDetail::PullRequestReview {
+                pr_number,
+                review_id,
+                state,
+                linked_issue,
+            };
+            let payload_summary = render_summary(&detail);
+
+            Ok(WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner,
+                repo,
+                source_repo,
+                workitem_kind,
+                event_type: event_type.into(),
+                action,
+                sender,
+                detail,
+                payload_summary,
+            })))
+        }
+
+        "issue_comment" => {
+            let act = action.as_deref().unwrap_or("");
+            if act != "created" {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: act.into(),
+                    },
+                });
+            }
+
+            let issue_number =
+                u64_at(payload, &["issue", "number"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "issue.number",
+                })?;
+            let comment_body =
+                str_at(payload, &["comment", "body"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "comment.body",
+                })?;
+            let comment_id = u64_at(payload, &["comment", "id"]);
+            let comment_author = str_at(payload, &["comment", "user", "login"])
+                .or(sender.as_deref())
+                .unwrap_or("");
+
+            let slash_command = match parse_slash_command(comment_body) {
+                Ok(cmd) => {
+                    if !comment_author.eq_ignore_ascii_case(operator_login) {
+                        return Ok(WebhookRouteDecision::Drop {
+                            reason: WebhookDropReason::UnauthorizedSlashCommand {
+                                author: comment_author.to_string(),
+                            },
+                        });
+                    }
+                    Some(cmd)
+                }
+                Err(SlashCommandParseError::NotACommand) => None,
+                Err(err) => {
+                    if !comment_author.eq_ignore_ascii_case(operator_login) {
+                        return Ok(WebhookRouteDecision::Drop {
+                            reason: WebhookDropReason::UnauthorizedSlashCommand {
+                                author: comment_author.to_string(),
+                            },
+                        });
+                    }
+                    return Ok(WebhookRouteDecision::Drop {
+                        reason: WebhookDropReason::InvalidSlashCommand {
+                            message: err.to_string(),
+                        },
+                    });
+                }
+            };
+
+            let is_pr_comment = payload
+                .get("issue")
+                .and_then(|i| i.get("pull_request"))
+                .is_some_and(|v| !v.is_null());
+
+            let pr_head_ref = str_at(payload, &["issue", "pull_request", "head", "ref"]);
+            let issue_body = str_at(payload, &["issue", "body"]);
+
+            let (linked_issue, owner, repo, workflow_id, workitem_kind) = if is_pr_comment {
+                let linked = extract_factory_issue_number(pr_head_ref, issue_body);
+                match linked {
+                    Some(ticket_num) => {
+                        let wf_id = workitem_issue_workflow_id(
+                            &primary_repo.0,
+                            &primary_repo.1,
+                            ticket_num,
+                        );
+                        (
+                            Some(ticket_num),
+                            primary_repo.0,
+                            primary_repo.1,
+                            wf_id,
+                            WorkItemKind::Delivery,
+                        )
+                    }
+                    None => {
+                        let wf_id = workitem_pr_workflow_id(
+                            &enrolled_repo.owner,
+                            &enrolled_repo.name,
+                            issue_number,
+                        );
+                        (
+                            None,
+                            enrolled_repo.owner.clone(),
+                            enrolled_repo.name.clone(),
+                            wf_id,
+                            WorkItemKind::PrReview,
+                        )
+                    }
+                }
+            } else {
+                let wf_id =
+                    workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
+                (
+                    Some(issue_number),
+                    primary_repo.0,
+                    primary_repo.1,
+                    wf_id,
+                    WorkItemKind::Delivery,
+                )
+            };
+
+            let detail = RoutedWebhookDetail::IssueComment {
+                issue_number,
+                comment_id,
+                is_pr_comment,
+                linked_issue,
+                slash_command,
+            };
+            let payload_summary = render_summary(&detail);
+
+            Ok(WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner,
+                repo,
+                source_repo,
+                workitem_kind,
+                event_type: event_type.into(),
+                action,
+                sender: if comment_author.is_empty() {
+                    sender
+                } else {
+                    Some(comment_author.to_string())
+                },
+                detail,
+                payload_summary,
+            })))
+        }
+
+        "check_run" | "check_suite" => {
+            let act = action.as_deref().unwrap_or("");
+            if act != "rerequested" {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: act.into(),
+                    },
+                });
+            }
+
+            let (check_name, head_branch, head_sha, pr_number, pr_head_ref) =
+                if event_type == "check_run" {
+                    let name = str_at(payload, &["check_run", "name"]).map(str::to_string);
+                    let branch = str_at(payload, &["check_run", "check_suite", "head_branch"])
+                        .map(str::to_string);
+                    let sha = str_at(payload, &["check_run", "head_sha"]).map(str::to_string);
+                    let first_pr = payload
+                        .get("check_run")
+                        .and_then(|c| c.get("pull_requests"))
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first());
+                    let pr_num = first_pr.and_then(|p| p.get("number")).and_then(Value::as_u64);
+                    let pr_ref = first_pr
+                        .and_then(|p| p.get("head"))
+                        .and_then(|h| h.get("ref"))
+                        .and_then(Value::as_str);
+                    (name, branch, sha, pr_num, pr_ref)
+                } else {
+                    let branch =
+                        str_at(payload, &["check_suite", "head_branch"]).map(str::to_string);
+                    let sha = str_at(payload, &["check_suite", "head_sha"]).map(str::to_string);
+                    let first_pr = payload
+                        .get("check_suite")
+                        .and_then(|c| c.get("pull_requests"))
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first());
+                    let pr_num = first_pr.and_then(|p| p.get("number")).and_then(Value::as_u64);
+                    let pr_ref = first_pr
+                        .and_then(|p| p.get("head"))
+                        .and_then(|h| h.get("ref"))
+                        .and_then(Value::as_str);
+                    (None, branch, sha, pr_num, pr_ref)
+                };
+
+            let linked_issue = extract_factory_issue_number(head_branch.as_deref(), None)
+                .or_else(|| extract_factory_issue_number(pr_head_ref, None));
+
+            let (owner, repo, workflow_id, workitem_kind) = if let Some(issue_num) = linked_issue {
+                let wf_id =
+                    workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_num);
+                (
+                    primary_repo.0,
+                    primary_repo.1,
+                    wf_id,
+                    WorkItemKind::Delivery,
+                )
+            } else if let Some(pr_num) = pr_number {
+                let wf_id =
+                    workitem_pr_workflow_id(&enrolled_repo.owner, &enrolled_repo.name, pr_num);
+                (
+                    enrolled_repo.owner.clone(),
+                    enrolled_repo.name.clone(),
+                    wf_id,
+                    WorkItemKind::PrReview,
+                )
+            } else {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::UnroutableCheckEvent,
+                });
+            };
+
+            let detail = RoutedWebhookDetail::CheckRerequested {
+                check_name,
+                head_branch,
+                head_sha,
+                pr_number,
+                linked_issue,
+            };
+            let payload_summary = render_summary(&detail);
+
+            Ok(WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
+                workflow_id,
+                project_id: project.project_id.clone(),
+                owner,
+                repo,
+                source_repo,
+                workitem_kind,
+                event_type: event_type.into(),
+                action,
+                sender,
+                detail,
+                payload_summary,
+            })))
+        }
+
+        _ => Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::UnsupportedEvent {
+                event_type: event_type.into(),
+            },
+        }),
+    }
+}
+
+fn find_primary_repo(project: &ProjectEntry) -> (String, String) {
+    project
+        .repos
+        .iter()
+        .find(|r| r.role == RepoRole::Primary)
+        .map(|r| (r.owner.clone(), r.name.clone()))
+        .unwrap_or_else(|| {
+            let first = &project.repos[0];
+            (first.owner.clone(), first.name.clone())
+        })
+}
+
+fn extract_repository(payload: &Value) -> Option<(&str, &str)> {
+    let owner = str_at(payload, &["repository", "owner", "login"])?;
+    let name = str_at(payload, &["repository", "name"])?;
+    Some((owner, name))
+}
+
+fn str_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut current = value;
+    for segment in path {
+        current = current.get(*segment)?;
+    }
+    current.as_str()
+}
+
+fn u64_at(value: &Value, path: &[&str]) -> Option<u64> {
+    let mut current = value;
+    for segment in path {
+        current = current.get(*segment)?;
+    }
+    current.as_u64()
+}
+
+fn render_summary(detail: &RoutedWebhookDetail) -> String {
+    serde_json::to_string(detail).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    #[test]
+    fn ipv4_and_ipv6_cidr_edge_cases_work() {
+        let any_v4 = CidrRange::parse("0.0.0.0/0").unwrap();
+        assert!(any_v4.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+        assert!(!any_v4.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        let loopback_v6 = CidrRange::parse("::1/128").unwrap();
+        assert!(loopback_v6.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!loopback_v6.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        assert!(CidrRange::parse("192.168.1.0/33").is_err());
+        assert!(CidrRange::parse("not-a-cidr").is_err());
+    }
+}

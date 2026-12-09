@@ -1,0 +1,17 @@
+//! Host-side service adapters for the Temporal Software Factory.
+//!
+//! Physically excludes `temporalio-sdk` and `temporalio-workflow` (ADR-0010).
+
+pub mod backup;
+pub mod crypto;
+pub mod github;
+pub mod harness;
+pub mod host_checks;
+pub mod keychain;
+pub mod launchd;
+pub mod ledger;
+pub mod signing;
+pub mod time;
+
+// Re-export policy config error/types seam for downstream adapters.
+pub use tsf_policy::config::ConfigError;

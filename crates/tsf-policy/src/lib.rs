@@ -1,0 +1,12 @@
+//! Pure, deterministic policy and configuration models for the Temporal Software Factory.
+//!
+//! This crate physically excludes `tokio`, `temporalio-*`, and host I/O crates,
+//! and enforces `BTreeMap`/`BTreeSet`-only determinism bans via `clippy.toml`.
+
+pub mod config;
+pub mod fault;
+pub mod harness;
+pub mod id;
+pub mod triage;
+pub mod webhook;
+pub mod workitem;

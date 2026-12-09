@@ -1,0 +1,527 @@
+//! Host readiness checks for `tsf doctor` (Keychain partition-list read test, `softnet` root SUID,
+//! `statvfs` `80 GiB` free-SSD floor, GitHub App JWT/installation health, `gh auth status`,
+//! and factory `agy` credentials).
+
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+
+use crate::github::GitHubAppClient;
+use crate::keychain::FactoryKeychain;
+
+pub const DEFAULT_SOFTNET_PATH: &str = "/opt/homebrew/opt/softnet/bin/softnet";
+pub const DEFAULT_GH_BIN: &str = "/opt/homebrew/bin/gh";
+pub const DEFAULT_SSD_FLOOR_GIB: u64 = 80;
+pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "https://tsf-hooks.example.com/webhooks/github";
+pub const DEFAULT_TEMPORAL_ADDR: &str = "127.0.0.1:7333";
+pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    Warn,
+    Skip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCheckResult {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+/// Pure evaluation of `softnet` ownership & SUID bits (`st_uid == 0 && (st_mode & 0o4000) != 0`).
+pub fn evaluate_softnet_permissions(uid: u32, mode: u32, resolved_path: &Path) -> HostCheckResult {
+    let has_suid = (mode & 0o4000) != 0;
+    let mode_octal = mode & 0o7777;
+    if uid == 0 && has_suid {
+        HostCheckResult {
+            name: "softnet_suid".into(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} owned by root (uid=0) with mode {:04o}",
+                resolved_path.display(),
+                mode_octal
+            ),
+        }
+    } else {
+        HostCheckResult {
+            name: "softnet_suid".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{} has uid={} mode={:04o}; expected uid=0 and SUID bit (04755). Run: sudo chown root:wheel \"{}\" && sudo chmod 4755 \"{}\"",
+                resolved_path.display(),
+                uid,
+                mode_octal,
+                resolved_path.display(),
+                resolved_path.display(),
+            ),
+        }
+    }
+}
+
+/// Check `softnet` binary canonical target for `root` ownership (`st_uid == 0`) and SUID bit (`0o4000`).
+pub fn check_softnet_suid(path: &Path) -> HostCheckResult {
+    let resolved = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(err) => {
+            return HostCheckResult {
+                name: "softnet_suid".into(),
+                status: CheckStatus::Fail,
+                detail: format!("softnet binary '{}' unavailable: {err}", path.display()),
+            };
+        }
+    };
+
+    match fs::metadata(&resolved) {
+        Ok(meta) => evaluate_softnet_permissions(meta.uid(), meta.mode(), &resolved),
+        Err(err) => HostCheckResult {
+            name: "softnet_suid".into(),
+            status: CheckStatus::Fail,
+            detail: format!("failed to stat '{}': {err}", resolved.display()),
+        },
+    }
+}
+
+/// Query available unprivileged disk space in bytes at `path` via `libc::statvfs`.
+pub fn free_bytes_at(path: &Path) -> Result<u64, std::io::Error> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })?;
+
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let avail_blocks = stat.f_bavail as u64;
+    let frag_size = stat.f_frsize as u64;
+    Ok(avail_blocks.saturating_mul(frag_size))
+}
+
+/// Pure evaluation of available disk space against the `free_ssd_floor_gib` floor (default `80 GiB`).
+pub fn evaluate_ssd_floor(avail_bytes: u64, floor_gib: u64) -> HostCheckResult {
+    let floor_bytes = floor_gib.saturating_mul(GIB_BYTES);
+    let avail_gib = avail_bytes as f64 / (GIB_BYTES as f64);
+
+    if avail_bytes >= floor_bytes {
+        HostCheckResult {
+            name: "free_ssd_floor".into(),
+            status: CheckStatus::Pass,
+            detail: format!("{avail_gib:.1} GiB free (floor: {floor_gib} GiB)"),
+        }
+    } else {
+        HostCheckResult {
+            name: "free_ssd_floor".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{avail_gib:.1} GiB free is below required {floor_gib} GiB floor (DiskFloorRefused)"
+            ),
+        }
+    }
+}
+
+/// Check free SSD space at `path` against `floor_gib` using `statvfs`.
+pub fn check_free_ssd_floor(path: &Path, floor_gib: u64) -> HostCheckResult {
+    match free_bytes_at(path) {
+        Ok(avail) => evaluate_ssd_floor(avail, floor_gib),
+        Err(err) => HostCheckResult {
+            name: "free_ssd_floor".into(),
+            status: CheckStatus::Fail,
+            detail: format!("statvfs('{}') failed: {err}", path.display()),
+        },
+    }
+}
+
+/// Verify `tsf.keychain-db` (`0600`), `keychain.pass` (`0400`), and headless partition-list read
+/// of `account` with `SecKeychainSetUserInteractionAllowed(0)`.
+pub fn check_keychain_read(kc: &FactoryKeychain, account: &str) -> HostCheckResult {
+    let kc_meta = match fs::metadata(kc.keychain_path()) {
+        Ok(m) => m,
+        Err(err) => {
+            return HostCheckResult {
+                name: "keychain_read".into(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "factory Keychain '{}' missing: {err}",
+                    kc.keychain_path().display()
+                ),
+            };
+        }
+    };
+    let kc_mode = kc_meta.permissions().mode() & 0o777;
+    if kc_mode != 0o600 {
+        return HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "factory Keychain '{}' mode is {:04o}; expected 0600",
+                kc.keychain_path().display(),
+                kc_mode
+            ),
+        };
+    }
+
+    let pass_meta = match fs::metadata(kc.pass_path()) {
+        Ok(m) => m,
+        Err(err) => {
+            return HostCheckResult {
+                name: "keychain_read".into(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "keychain unlock key '{}' missing: {err}",
+                    kc.pass_path().display()
+                ),
+            };
+        }
+    };
+    let pass_mode = pass_meta.permissions().mode() & 0o777;
+    if pass_mode != 0o400 {
+        return HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "keychain unlock key '{}' mode is {:04o}; expected 0400",
+                kc.pass_path().display(),
+                pass_mode
+            ),
+        };
+    }
+
+    match kc.read_generic_password(account) {
+        Ok(bytes) if !bytes.is_empty() => HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "headlessly unlocked '{}' (0600) and read account '{account}' ({} bytes) with UI disabled",
+                kc.keychain_path().display(),
+                bytes.len()
+            ),
+        },
+        Ok(_) => HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Fail,
+            detail: format!("keychain account '{account}' exists but is empty"),
+        },
+        Err(err) => HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Fail,
+            detail: format!("headless read of '{account}' failed: {err}"),
+        },
+    }
+}
+
+/// Verify GitHub App RS256 JWT authentication, installation presence, and token minting for `owner`.
+pub async fn check_github_app_health(
+    client: &GitHubAppClient,
+    owner: &str,
+    now_secs: u64,
+) -> HostCheckResult {
+    let name = format!("github_app:{owner}");
+    match client.verify_app_health(owner, now_secs).await {
+        Ok(info) => HostCheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "app '{}' (id={}, installation={}) authenticated and minted token (expires_at={})",
+                info.app_slug, info.app_id, info.installation_id, info.token_expires_at_secs
+            ),
+        },
+        Err(err) => HostCheckResult {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!("GitHub App health check failed for '{owner}': {err}"),
+        },
+    }
+}
+
+/// Verify operator `gh` CLI authentication status (`gh auth status`).
+pub fn check_gh_auth_status(gh_bin: &Path) -> HostCheckResult {
+    let output = match Command::new(gh_bin).args(["auth", "status"]).output() {
+        Ok(out) => out,
+        Err(err) => {
+            return HostCheckResult {
+                name: "gh_auth_status".into(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to execute '{}': {err}", gh_bin.display()),
+            };
+        }
+    };
+
+    if output.status.success() {
+        let combined = format!(
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let first_line = combined
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("gh auth status succeeded");
+        HostCheckResult {
+            name: "gh_auth_status".into(),
+            status: CheckStatus::Pass,
+            detail: first_line.to_string(),
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        HostCheckResult {
+            name: "gh_auth_status".into(),
+            status: CheckStatus::Fail,
+            detail: if stderr.is_empty() {
+                format!(
+                    "gh auth status exited with status {}",
+                    output.status.code().unwrap_or(-1)
+                )
+            } else {
+                stderr
+            },
+        }
+    }
+}
+
+/// Verify factory-owned `agy` runner credentials exist under `<state_dir>/auth/agy-runner/` at `0600`.
+pub fn check_agy_credentials(state_dir: &Path) -> HostCheckResult {
+    let agy_dir = state_dir.join("auth").join("agy-runner");
+    let required = ["antigravity-oauth-token", "credential-user-scope"];
+    for file in required {
+        let path = agy_dir.join(file);
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => {
+                return HostCheckResult {
+                    name: "agy_credentials".into(),
+                    status: CheckStatus::Fail,
+                    detail: format!("missing factory agy credential file '{}'", path.display()),
+                };
+            }
+        };
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return HostCheckResult {
+                name: "agy_credentials".into(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "factory agy credential '{}' mode is {:04o}; expected 0600",
+                    path.display(),
+                    mode
+                ),
+            };
+        }
+    }
+
+    HostCheckResult {
+        name: "agy_credentials".into(),
+        status: CheckStatus::Pass,
+        detail: format!(
+            "factory agy credentials present (0600) in '{}'",
+            agy_dir.display()
+        ),
+    }
+}
+
+/// Probe live SWAG HTTPS reachability against `webhook_url` (Spec §3.1, §3.2 Stage 3/8):
+/// 1. `GET <origin>/` must return HTTP `404` (non-webhook paths rejected).
+/// 2. Unsigned `POST <webhook_url>` must return HTTP `401` (SWAG forwards POST to `:7335`,
+///    and `:7335` rejects missing HMAC signature before JSON parsing).
+pub async fn check_swag_webhook_reachability(
+    webhook_url: &str,
+    timeout: Duration,
+) -> HostCheckResult {
+    let client = match reqwest::Client::builder()
+        .user_agent("tsf-doctor/0.1")
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return HostCheckResult {
+                name: "swag_webhook_reachability".into(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to build HTTP client for SWAG probe: {err}"),
+            };
+        }
+    };
+
+    let Some(root_url) = derive_origin_root_url(webhook_url) else {
+        return HostCheckResult {
+            name: "swag_webhook_reachability".into(),
+            status: CheckStatus::Fail,
+            detail: format!("invalid webhook URL '{webhook_url}' (expected http(s)://host/path)"),
+        };
+    };
+
+    let get_resp = match client.get(&root_url).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return HostCheckResult {
+                name: "swag_webhook_reachability".into(),
+                status: CheckStatus::Fail,
+                detail: format!("GET {root_url} failed: {err}"),
+            };
+        }
+    };
+    let get_status = get_resp.status().as_u16();
+    if get_status != 404 {
+        return HostCheckResult {
+            name: "swag_webhook_reachability".into(),
+            status: CheckStatus::Fail,
+            detail: format!("GET {root_url} returned HTTP {get_status}; expected 404"),
+        };
+    }
+
+    let post_resp = match client
+        .post(webhook_url)
+        .header("Content-Type", "application/json")
+        .header("X-GitHub-Event", "ping")
+        .header("X-GitHub-Delivery", "tsf-doctor-probe")
+        .body(r#"{"zen":"tsf-doctor-probe"}"#)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return HostCheckResult {
+                name: "swag_webhook_reachability".into(),
+                status: CheckStatus::Fail,
+                detail: format!("unsigned POST {webhook_url} failed: {err}"),
+            };
+        }
+    };
+    let post_status = post_resp.status().as_u16();
+    if post_status != 401 {
+        return HostCheckResult {
+            name: "swag_webhook_reachability".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "unsigned POST {webhook_url} returned HTTP {post_status}; expected 401 (HMAC rejected by :7335)"
+            ),
+        };
+    }
+
+    HostCheckResult {
+        name: "swag_webhook_reachability".into(),
+        status: CheckStatus::Pass,
+        detail: format!(
+            "GET {root_url} -> 404 and unsigned POST {webhook_url} -> 401 verified"
+        ),
+    }
+}
+
+fn derive_origin_root_url(webhook_url: &str) -> Option<String> {
+    let trimmed = webhook_url.trim();
+    let scheme_end = trimmed.find("://")?;
+    let after_scheme = &trimmed[scheme_end + 3..];
+    if after_scheme.is_empty() {
+        return None;
+    }
+    let authority = after_scheme.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{authority}/", &trimmed[..scheme_end]))
+}
+
+/// Verify that `temporal.db` exists and has SQLite `PRAGMA journal_mode == wal` (Spec §3.1).
+pub fn check_temporal_sqlite_wal(db_path: &Path) -> HostCheckResult {
+    if !db_path.exists() {
+        return HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Fail,
+            detail: format!("temporal.db missing at '{}'", db_path.display()),
+        };
+    }
+
+    let conn = match Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return HostCheckResult {
+                name: "temporal_db_wal".into(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to open '{}' read-only: {err}", db_path.display()),
+            };
+        }
+    };
+
+    match conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0)) {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Pass,
+            detail: format!("'{}' journal_mode=wal", db_path.display()),
+        },
+        Ok(mode) => HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "'{}' journal_mode={mode}; expected wal",
+                db_path.display()
+            ),
+        },
+        Err(err) => HostCheckResult {
+            name: "temporal_db_wal".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "failed to query PRAGMA journal_mode on '{}': {err}",
+                db_path.display()
+            ),
+        },
+    }
+}
+
+/// Probe Temporal gRPC TCP reachability (`127.0.0.1:7333` or configured address) (Spec §3.1).
+pub async fn check_temporal_endpoint(addr: &str, timeout: Duration) -> HostCheckResult {
+    let trimmed = addr.trim();
+    let host_port = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+
+    if host_port.is_empty() {
+        return HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Fail,
+            detail: "Temporal endpoint address is empty".into(),
+        };
+    }
+
+    match tokio::time::timeout(timeout, TcpStream::connect(host_port)).await {
+        Ok(Ok(_stream)) => HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Pass,
+            detail: format!("Temporal gRPC endpoint '{host_port}' reachable"),
+        },
+        Ok(Err(err)) => HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Fail,
+            detail: format!("Temporal gRPC endpoint '{host_port}' unreachable: {err}"),
+        },
+        Err(_) => HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "Temporal gRPC endpoint '{host_port}' timed out after {:?}",
+                timeout
+            ),
+        },
+    }
+}
