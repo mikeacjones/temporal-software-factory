@@ -1,0 +1,692 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use tempfile::TempDir;
+use tsf_adapters::crypto::sha256_hex;
+use tsf_policy::config::ProjectsConfig;
+
+const TSF_BIN: &str = env!("CARGO_BIN_EXE_tsf");
+
+const VALID_TSF_TOML: &str = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#;
+
+const INVALID_EMPTY_CHECKS_TSF_TOML: &str = r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "TSF Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "TSF Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {:?} in {} failed:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn create_bare_repo_with_files(
+    remotes_dir: &Path,
+    work_dir: &Path,
+    name: &str,
+    files: &[(&str, &str)],
+    submodule: Option<(&str, &str)>,
+) -> PathBuf {
+    let bare = remotes_dir.join(format!("{name}.git"));
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "--initial-branch=main"]);
+
+    let work = work_dir.join(name);
+    git(
+        work_dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            bare.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    git(&work, &["config", "user.name", "TSF Test"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+
+    for (rel, content) in files {
+        let full = work.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, content).unwrap();
+        git(&work, &["add", rel]);
+    }
+    if let Some((sub_url, sub_path)) = submodule {
+        git(
+            &work,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_url,
+                sub_path,
+            ],
+        );
+    }
+    git(&work, &["commit", "-m", &format!("init {name}")]);
+    git(&work, &["push", "origin", "HEAD:main"]);
+    bare
+}
+
+fn create_fake_gh(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let state_path = dir.join("gh_state.json");
+    let log_path = dir.join("gh_calls.ndjson");
+    let script_path = dir.join("fake_gh");
+
+    fs::write(&state_path, r#"{"next_id": 200, "repos": {}, "files": {}}"#).unwrap();
+    fs::write(&log_path, "").unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+STATE = {state:?}
+LOG = {log:?}
+
+def load_state():
+    with open(STATE, "r") as f:
+        return json.load(f)
+
+def save_state(st):
+    with open(STATE, "w") as f:
+        json.dump(st, f)
+
+def log_call(method, endpoint, body):
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "endpoint": endpoint, "body": body}}) + "\n")
+
+args = sys.argv[1:]
+if not args or args[0] != "api":
+    sys.stderr.write("unsupported gh subcommand\n")
+    sys.exit(2)
+
+method = "GET"
+read_stdin = False
+endpoint = None
+i = 1
+while i < len(args):
+    a = args[i]
+    if a in ("-X", "--method"):
+        method = args[i + 1].upper()
+        i += 2
+    elif a in ("-H", "--header"):
+        i += 2
+    elif a == "--input":
+        read_stdin = (args[i + 1] == "-")
+        i += 2
+    else:
+        endpoint = a.lstrip("/")
+        i += 1
+
+body = None
+if read_stdin:
+    raw = sys.stdin.read()
+    body = json.loads(raw) if raw.strip() else None
+
+log_call(method, endpoint, body)
+st = load_state()
+
+parts = endpoint.split("/")
+repo_key = f"{{parts[1]}}/{{parts[2]}}"
+repo = st["repos"].setdefault(repo_key, {{"rulesets": {{}}, "immutable_releases": False}})
+
+if parts[3] == "contents" and method == "GET":
+    fkey = f"{{repo_key}}:{{'/'.join(parts[4:])}}"
+    if fkey in st["files"]:
+        sys.stdout.write(st["files"][fkey])
+        sys.exit(0)
+    sys.stderr.write("gh: Not Found (HTTP 404)\n")
+    sys.exit(1)
+
+if parts[3] == "immutable-releases":
+    if method == "GET":
+        sys.stdout.write(json.dumps({{"enabled": repo["immutable_releases"]}}))
+        sys.exit(0)
+    if method == "PUT":
+        repo["immutable_releases"] = True
+        save_state(st)
+        sys.exit(0)
+
+if parts[3] == "rulesets":
+    if len(parts) == 4 and method == "GET":
+        summaries = [
+            {{"id": int(rid), "name": rs["name"], "target": rs["target"], "enforcement": rs["enforcement"]}}
+            for rid, rs in repo["rulesets"].items()
+        ]
+        sys.stdout.write(json.dumps(summaries))
+        sys.exit(0)
+    if len(parts) == 5 and method == "GET":
+        rid = parts[4]
+        full = dict(repo["rulesets"][rid])
+        full["id"] = int(rid)
+        full["node_id"] = f"RRS_{{rid}}"
+        sys.stdout.write(json.dumps(full))
+        sys.exit(0)
+    if len(parts) == 4 and method == "POST":
+        rid = st["next_id"]
+        st["next_id"] += 1
+        saved = dict(body)
+        saved["id"] = rid
+        repo["rulesets"][str(rid)] = saved
+        save_state(st)
+        sys.stdout.write(json.dumps(saved))
+        sys.exit(0)
+    if len(parts) == 5 and method == "PUT":
+        rid = parts[4]
+        saved = dict(body)
+        saved["id"] = int(rid)
+        repo["rulesets"][rid] = saved
+        save_state(st)
+        sys.stdout.write(json.dumps(saved))
+        sys.exit(0)
+
+sys.stderr.write(f"unhandled {{method}} {{endpoint}}\n")
+sys.exit(1)
+"#,
+        state = state_path.to_str().unwrap(),
+        log = log_path.to_str().unwrap()
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    (script_path, state_path, log_path)
+}
+
+fn read_calls(log_path: &Path) -> Vec<Value> {
+    fs::read_to_string(log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn onboard_rejects_public_release_without_sanitization_and_invalid_working_tsf_toml() {
+    let tmp = TempDir::new().unwrap();
+    let remotes = tmp.path().join("remotes");
+    let work = tmp.path().join("work");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&remotes).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let (gh_bin, _gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    let primary_bad = create_bare_repo_with_files(
+        &remotes,
+        &work,
+        "bad-primary",
+        &[(".tsf.toml", INVALID_EMPTY_CHECKS_TSF_TOML)],
+        None,
+    );
+    let public_bare =
+        create_bare_repo_with_files(&remotes, &work, "public-app", &[("README.md", "hi\n")], None);
+
+    // 1. Public release without sanitization rules is rejected before touching GitHub or projects.toml.
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--project-id",
+            "leaky",
+            "--primary",
+            "mikeacjones/bad-primary",
+            "--public-release",
+            "mikeacjones/public-app",
+            "--repo-url",
+            &format!("mikeacjones/bad-primary={}", primary_bad.display()),
+            "--repo-url",
+            &format!("mikeacjones/public-app={}", public_bare.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must fail without sanitization rules");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("public_sanitization"),
+        "expected public_sanitization error, got: {stderr}"
+    );
+    assert!(read_calls(&gh_log).is_empty(), "must fail before calling gh");
+    assert!(!state_dir.join("projects.toml").exists());
+
+    // 2. Working repo with invalid .tsf.toml (empty [[checks]]) fails before touching GitHub or projects.toml.
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--project-id",
+            "bad-checks",
+            "--primary",
+            "mikeacjones/bad-primary",
+            "--repo-url",
+            &format!("mikeacjones/bad-primary={}", primary_bad.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must fail on invalid .tsf.toml");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[[checks]]"),
+        "expected empty [[checks]] error, got: {stderr}"
+    );
+    assert!(
+        read_calls(&gh_log).is_empty(),
+        "must fail on .tsf.toml before mutating GitHub"
+    );
+    assert!(!state_dir.join("projects.toml").exists());
+
+    // 3. Working repo missing .tsf.toml completely also fails cleanly in --dry-run and live.
+    let out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--dry-run",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--project-id",
+            "missing-cfg",
+            "--primary",
+            "mikeacjones/public-app",
+            "--repo-url",
+            &format!("mikeacjones/public-app={}", public_bare.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must fail when working repo lacks .tsf.toml");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing required '.tsf.toml'"),
+        "expected missing .tsf.toml error, got: {stderr}"
+    );
+    assert!(read_calls(&gh_log).is_empty());
+}
+
+#[test]
+fn onboard_dry_run_live_idempotency_and_list_pause_resume_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let remotes = tmp.path().join("remotes");
+    let work = tmp.path().join("work");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&remotes).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let (gh_bin, gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    // Build 1 submodule + 3 project repos: primary (with submodule), companion_working, public_release (no .tsf.toml!)
+    let sub_bare = create_bare_repo_with_files(
+        &remotes,
+        &work,
+        "shared-sub",
+        &[("lib.txt", "sub\n")],
+        None,
+    );
+    let primary_bare = create_bare_repo_with_files(
+        &remotes,
+        &work,
+        "audiobookshelf-ios",
+        &[(".tsf.toml", VALID_TSF_TOML), ("README.md", "private\n")],
+        Some(("../shared-sub.git", "deps/shared-sub")),
+    );
+    let companion_bare = create_bare_repo_with_files(
+        &remotes,
+        &work,
+        "audiobookshelf-companion",
+        &[(".tsf.toml", VALID_TSF_TOML)],
+        None,
+    );
+    let public_bare = create_bare_repo_with_files(
+        &remotes,
+        &work,
+        "SpokenShelf",
+        &[("LICENSE", "MIT\n"), ("README.md", "public\n")],
+        None,
+    );
+
+    let common_args = vec![
+        "ctl".to_string(),
+        "project".to_string(),
+        "onboard".to_string(),
+        "--state-dir".to_string(),
+        state_dir.to_str().unwrap().to_string(),
+        "--gh-bin".to_string(),
+        gh_bin.to_str().unwrap().to_string(),
+        "--project-id".to_string(),
+        "audiobookshelf-ios".to_string(),
+        "--primary".to_string(),
+        "mikeacjones/audiobookshelf-ios".to_string(),
+        "--companion".to_string(),
+        "mikeacjones/audiobookshelf-companion".to_string(),
+        "--public-release".to_string(),
+        "mikeacjones/SpokenShelf".to_string(),
+        "--include-path".to_string(),
+        "SpokenShelf/**".to_string(),
+        "--public-owned-path".to_string(),
+        "LICENSE".to_string(),
+        "--forbidden-pattern".to_string(),
+        "audiobookshelf-ios".to_string(),
+        "--public-pages-url".to_string(),
+        "https://mikeacjones.github.io/SpokenShelf/".to_string(),
+        "--ingest-public-issues".to_string(),
+        "--repo-url".to_string(),
+        format!("mikeacjones/audiobookshelf-ios={}", primary_bare.display()),
+        "--repo-url".to_string(),
+        format!(
+            "mikeacjones/audiobookshelf-companion={}",
+            companion_bare.display()
+        ),
+        "--repo-url".to_string(),
+        format!("mikeacjones/SpokenShelf={}", public_bare.display()),
+        "--json".to_string(),
+    ];
+
+    // 1. --dry-run succeeds with ZERO mutations to mirrors/, GitHub, or projects.toml
+    let dry_out = Command::new(TSF_BIN)
+        .args(&common_args)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).expect("parse dry-run JSON");
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["repos"].as_array().unwrap().len(), 3);
+    assert!(!state_dir.join("projects.toml").exists());
+    assert!(!state_dir.join("mirrors").exists());
+    assert!(
+        read_calls(&gh_log).iter().all(|c| c["method"] == "GET"),
+        "dry-run must issue only GET calls to gh"
+    );
+
+    // 2. Live onboard executes mirrors + .tsf.toml check + Rulesets + projects.toml registration
+    fs::write(&gh_log, "").unwrap();
+    let live_out = Command::new(TSF_BIN).args(&common_args).output().unwrap();
+    assert!(
+        live_out.status.success(),
+        "live onboard failed: {}",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live_json: Value = serde_json::from_slice(&live_out.stdout).expect("parse live JSON");
+    assert_eq!(live_json["dry_run"], false);
+    assert_eq!(live_json["registry_action"], "registered");
+
+    // Mirrors + cached submodule mirror exist with zero host worktrees.
+    let mirrors_dir = state_dir.join("mirrors");
+    assert!(mirrors_dir.join("mikeacjones__audiobookshelf-ios.git").exists());
+    assert!(
+        mirrors_dir
+            .join("mikeacjones__audiobookshelf-companion.git")
+            .exists()
+    );
+    assert!(mirrors_dir.join("mikeacjones__SpokenShelf.git").exists());
+    let expected_sub_mirror = mirrors_dir
+        .join("_submodules")
+        .join(format!("{}.git", sha256_hex(sub_bare.to_str().unwrap().as_bytes())));
+    assert!(expected_sub_mirror.exists());
+    assert!(
+        !mirrors_dir
+            .join("mikeacjones__audiobookshelf-ios.git")
+            .join("worktrees")
+            .exists()
+    );
+
+    // GitHub state: working repos have tsf/check + tsf/automated-review; public_release has ZERO tsf/* checks!
+    let gh_st: Value = serde_json::from_str(&fs::read_to_string(&gh_state).unwrap()).unwrap();
+    for working in [
+        "mikeacjones/audiobookshelf-ios",
+        "mikeacjones/audiobookshelf-companion",
+    ] {
+        let repo_st = &gh_st["repos"][working];
+        assert_eq!(repo_st["immutable_releases"], true);
+        let raw = serde_json::to_string(&repo_st["rulesets"]).unwrap();
+        assert!(raw.contains("tsf-default-branch"));
+        assert!(raw.contains("tsf-immutable-tags"));
+        assert!(raw.contains("tsf/check"));
+        assert!(raw.contains("tsf/automated-review"));
+    }
+    let pub_st = &gh_st["repos"]["mikeacjones/SpokenShelf"];
+    assert_eq!(pub_st["immutable_releases"], true);
+    let pub_raw = serde_json::to_string(&pub_st["rulesets"]).unwrap();
+    assert!(pub_raw.contains("tsf-default-branch"));
+    assert!(pub_raw.contains("tsf-immutable-tags"));
+    assert!(
+        !pub_raw.contains("tsf/"),
+        "public_release must have zero tsf/* bot status checks: {pub_raw}"
+    );
+
+    // projects.toml written atomically with mode 0600 and valid schema.
+    let projects_path = state_dir.join("projects.toml");
+    let mode = fs::metadata(&projects_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let parsed_cfg =
+        ProjectsConfig::from_toml_str(&fs::read_to_string(&projects_path).unwrap()).unwrap();
+    assert_eq!(parsed_cfg.projects.len(), 1);
+    assert!(parsed_cfg.projects[0].enabled);
+
+    // 3. Re-running live onboard is idempotent (zero POST/PUT calls to GitHub!).
+    fs::write(&gh_log, "").unwrap();
+    let rerun_out = Command::new(TSF_BIN).args(&common_args).output().unwrap();
+    assert!(
+        rerun_out.status.success(),
+        "idempotent re-onboard failed: {}",
+        String::from_utf8_lossy(&rerun_out.stderr)
+    );
+    assert!(
+        read_calls(&gh_log).iter().all(|c| c["method"] == "GET"),
+        "re-onboard must not POST/PUT unchanged rulesets"
+    );
+
+    // 4. list, pause, resume inspect and toggle enrollment cleanly.
+    let list_out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "list",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json.as_array().unwrap().len(), 1);
+    assert_eq!(list_json[0]["project_id"], "audiobookshelf-ios");
+    assert_eq!(list_json[0]["enabled"], true);
+
+    let pause_out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "pause",
+            "audiobookshelf-ios",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pause_out.status.success());
+    let pause_json: Value = serde_json::from_slice(&pause_out.stdout).unwrap();
+    assert_eq!(pause_json["enabled"], false);
+    assert_eq!(pause_json["previously_enabled"], true);
+
+    let cfg_paused =
+        ProjectsConfig::from_toml_str(&fs::read_to_string(&projects_path).unwrap()).unwrap();
+    assert!(!cfg_paused.projects[0].enabled);
+
+    let resume_out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "resume",
+            "audiobookshelf-ios",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(resume_out.status.success());
+    let resume_json: Value = serde_json::from_slice(&resume_out.stdout).unwrap();
+    assert_eq!(resume_json["enabled"], true);
+    assert_eq!(resume_json["previously_enabled"], false);
+
+    let cfg_resumed =
+        ProjectsConfig::from_toml_str(&fs::read_to_string(&projects_path).unwrap()).unwrap();
+    assert!(cfg_resumed.projects[0].enabled);
+
+    // Unknown project_id fails cleanly.
+    let unknown_out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "pause",
+            "does-not-exist",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!unknown_out.status.success());
+
+    // Human-readable list / pause / resume output works cleanly.
+    let list_text = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "list",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(list_text.status.success());
+    let stdout = String::from_utf8_lossy(&list_text.stdout);
+    assert!(stdout.contains("audiobookshelf-ios"));
+    assert!(stdout.contains("mikeacjones/SpokenShelf (public_release)"));
+}
+
+#[test]
+fn dry_run_validates_remote_tsf_toml_via_gh_and_enforces_project_timeout_ceiling() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let (gh_bin, gh_state, gh_log) = create_fake_gh(tmp.path());
+
+    // Seed fake gh with a remote .tsf.toml (timeout_minutes = 20) — no local --repo-url!
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&gh_state).unwrap()).unwrap();
+    st["files"]["mikeacjones/temporal-sdk-zig:.tsf.toml"] = Value::String(VALID_TSF_TOML.into());
+    fs::write(&gh_state, serde_json::to_string(&st).unwrap()).unwrap();
+
+    // 1. Timeout ceiling below repo's timeout_minutes (15 < 20) must be rejected before rulesets.
+    let too_tight = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--dry-run",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/temporal-sdk-zig",
+            "--max-timeout-minutes",
+            "15",
+        ])
+        .output()
+        .unwrap();
+    assert!(!too_tight.status.success());
+    let stderr = String::from_utf8_lossy(&too_tight.stderr);
+    assert!(
+        stderr.contains("max_timeout_minutes"),
+        "expected timeout ceiling validation error, got: {stderr}"
+    );
+
+    // 2. Valid ceiling (default 35 >= 20) succeeds in --dry-run with default project_id = "temporal-sdk-zig".
+    fs::write(&gh_log, "").unwrap();
+    let ok = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "onboard",
+            "--dry-run",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gh-bin",
+            gh_bin.to_str().unwrap(),
+            "--primary",
+            "mikeacjones/temporal-sdk-zig",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "remote dry-run failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let report: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(report["project_id"], "temporal-sdk-zig");
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["repos"][0]["repo_config"]["status"], "valid");
+    assert_eq!(report["repos"][0]["repo_config"]["checks_count"], 1);
+    assert!(read_calls(&gh_log).iter().all(|c| c["method"] == "GET"));
+    assert!(!state_dir.join("projects.toml").exists());
+    assert!(!state_dir.join("mirrors").exists());
+}

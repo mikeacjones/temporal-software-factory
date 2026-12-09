@@ -7,6 +7,7 @@ pub mod activities;
 pub mod coordinator;
 pub mod run;
 pub mod scheduled;
+pub(crate) mod select;
 pub mod timing;
 pub mod upgrade;
 pub mod workitem;
@@ -25,6 +26,8 @@ pub const COORDINATOR_WORKFLOW_ID: &str = "coordinator/mac-studio";
 pub const HOT_BACKUPS_SCHEDULE_ID: &str = "sched/_factory/hot-backups";
 /// Canonical Temporal Schedule ID for 3-minute missed-webhook replay (ticket #27).
 pub const WEBHOOK_REPLAY_SCHEDULE_ID: &str = "sched/_factory/webhook-replay";
+/// Canonical Temporal Schedule ID for 15-minute fail-closed orphan resource reaping (ADR-0008, ticket #29).
+pub const RECONCILE_ORPHANS_SCHEDULE_ID: &str = "sched/_factory/reconcile-orphans";
 
 /// Canonical custom `Keyword` Search Attributes registered in the `factory` namespace (Spec §1.6).
 pub const TSF_SEARCH_ATTRIBUTES: &[&str] = &[

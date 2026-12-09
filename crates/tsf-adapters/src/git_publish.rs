@@ -1,0 +1,583 @@
+//! Host-side bundle unbundling, defense-in-depth `ForbiddenPath` & `.tsf.toml` validation,
+//! in-memory Ed25519 SSH commit signing (`SshCommitSigner`), parent-tip-guarded git push,
+//! and `_tsf-artifacts/pr-<m>` orphan branch upload (Spec §1.5, §2.1 #1, ADR-0004).
+//!
+//! Operates directly on the host bare mirror with zero host `git worktree`s and zero SSH
+//! private keys written to disk or exposed to Runners.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use thiserror::Error;
+use tsf_policy::id::RunId;
+use tsf_policy::mcp::{validate_changed_paths, validate_tsf_toml_update};
+
+use crate::git_mirror::{GitAuth, read_blob_from_git_dir};
+use crate::signing::{CommitMetadata, SigningError, SshCommitSigner};
+
+/// Errors produced during host-side bundle validation, signing, and guarded push.
+#[derive(Debug, Error)]
+pub enum GitPublishError {
+    #[error("bundle file not found at '{0}'")]
+    BundleNotFound(PathBuf),
+
+    #[error("bare mirror not found at '{0}'")]
+    MirrorNotFound(PathBuf),
+
+    #[error("bundle contains zero commits ahead of base '{base_sha}'")]
+    EmptyDiff { base_sha: String },
+
+    #[error("ForbiddenPath violation(s): {}", .0.join("; "))]
+    ForbiddenPath(Vec<String>),
+
+    #[error("invalid .tsf.toml update: {0}")]
+    InvalidTsfToml(String),
+
+    #[error("remote branch '{branch}' tip mismatch (expected {expected:?}, remote refused lease): {stderr}")]
+    ParentTipMismatch {
+        branch: String,
+        expected: Option<String>,
+        stderr: String,
+    },
+
+    #[error("in-memory SSH commit signing failed: {0}")]
+    Signing(#[from] SigningError),
+
+    #[error("git command failed (`git {args}`): {stderr}")]
+    GitCommandFailed { args: String, stderr: String },
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Request to validate, re-author & sign in memory, and push a Run's `workspace-<repo>.bundle`.
+#[derive(Debug, Clone)]
+pub struct BundlePublishRequest {
+    pub mirror_path: PathBuf,
+    pub bundle_path: PathBuf,
+    pub run_id: RunId,
+    pub base_sha: String,
+    pub branch_name: String,
+    /// Expected remote tip SHA on `refs/heads/<branch_name>` (`None` enforces brand-new branch creation).
+    pub expected_remote_tip: Option<String>,
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub committer_name: String,
+    pub committer_email: String,
+    /// Deterministic Unix seconds timestamp used for re-authored commits so retries produce
+    /// byte-for-byte identical commit SHAs.
+    pub timestamp_secs: i64,
+    pub immutable_globs: Vec<String>,
+}
+
+/// Result of signing and pushing a bundle to the remote delivery branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundlePublishResult {
+    pub head_sha: String,
+    pub base_sha: String,
+    pub branch_name: String,
+    pub signed_commit_count: usize,
+    pub changed_paths: Vec<String>,
+    /// `true` when the remote branch already pointed to `head_sha` (idempotent retry).
+    pub already_pushed: bool,
+}
+
+/// Request to push staged screenshot artifacts to orphan branch `_tsf-artifacts/pr-<m>`.
+#[derive(Debug, Clone)]
+pub struct ArtifactBranchPublishRequest {
+    pub mirror_path: PathBuf,
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+    pub artifacts_dir: PathBuf,
+    pub artifact_ids: Vec<String>,
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub timestamp_secs: i64,
+    /// Optional raw URL base override (defaults to `https://raw.githubusercontent.com`).
+    pub raw_url_base: Option<String>,
+}
+
+/// Result of publishing staged artifacts to `_tsf-artifacts/pr-<m>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactBranchPublishResult {
+    pub branch_name: String,
+    pub commit_sha: String,
+    pub url_rewrites: BTreeMap<String, String>,
+}
+
+struct StagingRefGuard {
+    mirror_path: PathBuf,
+    ref_name: String,
+}
+
+impl Drop for StagingRefGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&self.mirror_path)
+            .args(["update-ref", "-d", &self.ref_name])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+    }
+}
+
+/// Unbundle `req.bundle_path` into the host bare mirror, enforce host-side `ForbiddenPath`
+/// (`.github/workflows/**`, `.agents/**`, `immutable_globs`) and non-empty `.tsf.toml` `[[checks]]`,
+/// re-author and Ed25519-sign every commit in memory via [`SshCommitSigner`], and push
+/// `refs/heads/<branch_name>` guarded by `--force-with-lease` against `expected_remote_tip`.
+pub fn publish_bundle_signed_and_guarded(
+    req: &BundlePublishRequest,
+    signer: &SshCommitSigner,
+) -> Result<BundlePublishResult, GitPublishError> {
+    if !req.mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
+    }
+    if !req.bundle_path.exists() {
+        return Err(GitPublishError::BundleNotFound(req.bundle_path.clone()));
+    }
+
+    let staging_ref = format!("refs/tsf-staging/{}", req.run_id);
+    let _guard = StagingRefGuard {
+        mirror_path: req.mirror_path.clone(),
+        ref_name: staging_ref.clone(),
+    };
+
+    // 1. Unbundle HEAD from the Runner's git bundle directly into bare mirror staging ref.
+    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+    fetch_cmd
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args(["fetch", "--quiet", "--no-tags", "--force"])
+        .arg(&req.bundle_path)
+        .arg(format!("HEAD:{staging_ref}"));
+    run_git_checked(fetch_cmd, "fetch bundle into staging ref")?;
+
+    // 2. Enumerate commits in chronological order.
+    //    When pushing onto an existing branch tip (`expected_remote_tip`) that is an ancestor
+    //    of `staging_ref`, walk strictly `<expected_remote_tip>..staging_ref` so previously
+    //    landed commits are NOT re-authored and duplicated on the branch.
+    let commit_walk_base = if let Some(expected_tip) = req.expected_remote_tip.as_deref()
+        && is_ancestor_in_git_dir(&req.mirror_path, expected_tip, &staging_ref)
+    {
+        expected_tip
+    } else {
+        req.base_sha.as_str()
+    };
+
+    let rev_list_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["rev-list", "--reverse", &format!("{commit_walk_base}..{staging_ref}")]);
+        run_git_checked(cmd, "rev-list base..staging")?
+    };
+    let commits: Vec<String> = rev_list_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.is_empty() {
+        return Err(GitPublishError::EmptyDiff {
+            base_sha: commit_walk_base.to_string(),
+        });
+    }
+
+    // 3. Defense-in-depth host validation across the newly pushed diff AND final tree.
+    let diff_names_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["diff", "--name-only", &format!("{commit_walk_base}..{staging_ref}")]);
+        run_git_checked(cmd, "diff --name-only base..staging")?
+    };
+    let changed_paths: Vec<String> = diff_names_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if changed_paths.is_empty() {
+        return Err(GitPublishError::EmptyDiff {
+            base_sha: commit_walk_base.to_string(),
+        });
+    }
+
+    validate_changed_paths(&changed_paths, &req.immutable_globs)
+        .map_err(GitPublishError::ForbiddenPath)?;
+
+    // Also verify zero `.agents/*` files exist anywhere in the final commit tree.
+    let tree_files_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["ls-tree", "-r", "--name-only", &staging_ref]);
+        run_git_checked(cmd, "ls-tree -r --name-only staging")?
+    };
+    let leaked_agents: Vec<String> = tree_files_out
+        .lines()
+        .map(str::trim)
+        .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
+        .map(|p| format!("ForbiddenPath: ephemeral harness file '{p}' present in commit tree"))
+        .collect();
+    if !leaked_agents.is_empty() {
+        return Err(GitPublishError::ForbiddenPath(leaked_agents));
+    }
+
+    // Re-validate `.tsf.toml` if it was added/modified (enforces non-empty `[[checks]]`).
+    if changed_paths.iter().any(|p| p == ".tsf.toml") {
+        let raw_bytes = read_blob_from_git_dir(&req.mirror_path, &staging_ref, ".tsf.toml")
+            .map_err(|e| GitPublishError::InvalidTsfToml(e.to_string()))?
+            .ok_or_else(|| {
+                GitPublishError::InvalidTsfToml(".tsf.toml may not be deleted by an agent Run".into())
+            })?;
+        let raw_toml = String::from_utf8(raw_bytes)
+            .map_err(|e| GitPublishError::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {e}")))?;
+        validate_tsf_toml_update(&raw_toml).map_err(GitPublishError::InvalidTsfToml)?;
+    }
+
+    // 4. Re-author & Ed25519-sign every commit in memory via SshCommitSigner (zero disk keys!).
+    let mut current_parent = req
+        .expected_remote_tip
+        .clone()
+        .unwrap_or_else(|| req.base_sha.clone());
+    let mut signed_head_sha = current_parent.clone();
+
+    for (idx, orig_sha) in commits.iter().enumerate() {
+        let tree_sha = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["rev-parse", &format!("{orig_sha}^{{tree}}")]);
+            run_git_checked(cmd, "rev-parse commit tree")?.trim().to_string()
+        };
+        let raw_msg = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["log", "-1", "--format=%B", orig_sha]);
+            run_git_checked(cmd, "read commit message")?
+        };
+        let message = if raw_msg.trim().is_empty() {
+            format!("Implement changes ({})\n", req.branch_name)
+        } else if raw_msg.ends_with('\n') {
+            raw_msg
+        } else {
+            format!("{raw_msg}\n")
+        };
+
+        let commit_ts = req.timestamp_secs.saturating_add(idx as i64);
+        let meta = CommitMetadata {
+            tree: tree_sha,
+            parents: vec![current_parent.clone()],
+            author_name: req.committer_name.clone(),
+            author_email: req.committer_email.clone(),
+            author_timestamp_secs: commit_ts,
+            author_tz: "+0000".into(),
+            committer_name: req.committer_name.clone(),
+            committer_email: req.committer_email.clone(),
+            committer_timestamp_secs: commit_ts,
+            committer_tz: "+0000".into(),
+            message,
+        };
+
+        signed_head_sha = signer.write_signed_commit(&req.mirror_path, &meta)?;
+        current_parent = signed_head_sha.clone();
+    }
+
+    // Point staging ref at signed HEAD so push can reference it cleanly.
+    {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["update-ref", &staging_ref, &signed_head_sha]);
+        run_git_checked(cmd, "update staging ref to signed head")?;
+    }
+
+    // 5. Idempotency check: if remote branch ALREADY equals `signed_head_sha`, skip re-pushing!
+    let target_ref = format!("refs/heads/{}", req.branch_name);
+    let is_local = is_local_git_url(&req.remote_url);
+    if let Ok(Some(remote_sha)) =
+        ls_remote_ref(&req.mirror_path, &req.remote_url, &target_ref, &req.auth, is_local)
+        && remote_sha == signed_head_sha
+    {
+        // Keep local bare mirror ref updated so subsequent local Check runs can find it immediately.
+        let _ = Command::new("git")
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .args(["update-ref", &target_ref, &signed_head_sha])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+        return Ok(BundlePublishResult {
+            head_sha: signed_head_sha,
+            base_sha: req.base_sha.clone(),
+            branch_name: req.branch_name.clone(),
+            signed_commit_count: commits.len(),
+            changed_paths,
+            already_pushed: true,
+        });
+    }
+
+    // 6. Push guarded by `--force-with-lease=refs/heads/<branch>:<expected_sha>` (empty lease = must be new).
+    let expected_lease = req.expected_remote_tip.as_deref().unwrap_or("");
+    let lease_arg = format!("--force-with-lease={target_ref}:{expected_lease}");
+    let refspec = format!("{signed_head_sha}:{target_ref}");
+
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args(["push", "--quiet", &lease_arg, &req.remote_url, &refspec]);
+
+    let output = push_cmd.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("stale info")
+            || lower.contains("rejected")
+            || lower.contains("non-fast-forward")
+            || lower.contains("fetch first")
+            || lower.contains("cannot lock ref")
+        {
+            return Err(GitPublishError::ParentTipMismatch {
+                branch: req.branch_name.clone(),
+                expected: req.expected_remote_tip.clone(),
+                stderr,
+            });
+        }
+        return Err(GitPublishError::GitCommandFailed {
+            args: format!("push {lease_arg} {} {refspec}", req.branch_name),
+            stderr,
+        });
+    }
+
+    // Update local bare mirror's branch ref so immediate follow-on Check sees `signed_head_sha`.
+    let _ = Command::new("git")
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args(["update-ref", &target_ref, &signed_head_sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+
+    Ok(BundlePublishResult {
+        head_sha: signed_head_sha,
+        base_sha: req.base_sha.clone(),
+        branch_name: req.branch_name.clone(),
+        signed_commit_count: commits.len(),
+        changed_paths,
+        already_pushed: false,
+    })
+}
+
+/// Publish staged screenshot artifacts onto orphan branch `_tsf-artifacts/pr-<pr_number>`
+/// and return the `artifact_id -> raw_url` rewrite table for the Draft PR description.
+pub fn publish_staged_artifacts_branch(
+    req: &ArtifactBranchPublishRequest,
+    signer: &SshCommitSigner,
+) -> Result<ArtifactBranchPublishResult, GitPublishError> {
+    if !req.mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
+    }
+
+    let branch_name = format!("_tsf-artifacts/pr-{}", req.pr_number);
+    let mut mktree_input = String::new();
+    let mut url_rewrites = BTreeMap::new();
+    let raw_base = req
+        .raw_url_base
+        .as_deref()
+        .unwrap_or("https://raw.githubusercontent.com")
+        .trim_end_matches('/');
+
+    for artifact_id in &req.artifact_ids {
+        let file_path = req.artifacts_dir.join(artifact_id);
+        let bytes = fs::read(&file_path)?;
+        let blob_sha = write_blob_to_git_dir(&req.mirror_path, &bytes)?;
+        mktree_input.push_str(&format!("100644 blob {blob_sha}\t{artifact_id}\n"));
+        url_rewrites.insert(
+            artifact_id.clone(),
+            format!("{raw_base}/{}/{}/{branch_name}/{artifact_id}", req.owner, req.repo),
+        );
+    }
+
+    let tree_sha = write_tree_to_git_dir(&req.mirror_path, mktree_input.as_bytes())?;
+
+    let meta = CommitMetadata {
+        tree: tree_sha,
+        parents: vec![],
+        author_name: req.committer_name.clone(),
+        author_email: req.committer_email.clone(),
+        author_timestamp_secs: req.timestamp_secs,
+        author_tz: "+0000".into(),
+        committer_name: req.committer_name.clone(),
+        committer_email: req.committer_email.clone(),
+        committer_timestamp_secs: req.timestamp_secs,
+        committer_tz: "+0000".into(),
+        message: format!("Upload staged artifacts for PR #{}\n", req.pr_number),
+    };
+    let commit_sha = signer.write_signed_commit(&req.mirror_path, &meta)?;
+
+    let target_ref = format!("refs/heads/{branch_name}");
+    let is_local = is_local_git_url(&req.remote_url);
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args([
+            "push",
+            "--quiet",
+            "--force",
+            &req.remote_url,
+            &format!("{commit_sha}:{target_ref}"),
+        ]);
+    run_git_checked(push_cmd, &format!("push artifacts branch {branch_name}"))?;
+
+    Ok(ArtifactBranchPublishResult {
+        branch_name,
+        commit_sha,
+        url_rewrites,
+    })
+}
+
+fn is_ancestor_in_git_dir(mirror_path: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn ls_remote_ref(
+    mirror_path: &Path,
+    remote_url: &str,
+    full_ref: &str,
+    auth: &GitAuth,
+    is_local: bool,
+) -> Result<Option<String>, GitPublishError> {
+    let mut cmd = git_cmd(auth, is_local);
+    cmd.arg("--git-dir")
+        .arg(mirror_path)
+        .args(["ls-remote", "--refs", remote_url, full_ref]);
+    let out = run_git_checked(cmd, "ls-remote")?;
+    for line in out.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(ref_name)) = (parts.next(), parts.next())
+            && ref_name == full_ref
+        {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn write_blob_to_git_dir(git_dir: &Path, bytes: &[u8]) -> Result<String, GitPublishError> {
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["hash-object", "-w", "--stdin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(GitPublishError::GitCommandFailed {
+            args: "hash-object -w --stdin".into(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn write_tree_to_git_dir(git_dir: &Path, mktree_entries: &[u8]) -> Result<String, GitPublishError> {
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["mktree"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(mktree_entries)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(GitPublishError::GitCommandFailed {
+            args: "mktree".into(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn git_cmd(auth: &GitAuth, allow_file_protocol: bool) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if allow_file_protocol {
+        cmd.args(["-c", "protocol.file.allow=always"]);
+    }
+    if let GitAuth::HttpsBearerToken(token) = auth {
+        let encoded = encode_base64(format!("x-access-token:{}", token.as_str()).as_bytes());
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "http.extraHeader");
+        cmd.env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {encoded}"));
+    }
+    cmd
+}
+
+fn run_git_checked(mut cmd: Command, label: &str) -> Result<String, GitPublishError> {
+    let output = cmd.output()?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(GitPublishError::GitCommandFailed {
+            args: label.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
+    }
+}
+
+fn is_local_git_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("file://")
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}

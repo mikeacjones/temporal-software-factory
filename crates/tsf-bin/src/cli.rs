@@ -7,6 +7,15 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use temporalio_client::{Client, NamespacedClient as _};
 use thiserror::Error;
+use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
+use tsf_activities::check::{
+    LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
+    OrbStackReapOrphanExecutor,
+};
+use tsf_activities::implement::{
+    ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
+};
+use tsf_activities::reaper::LiveOrphanReconcileExecutor;
 use tsf_activities::webhook::{
     FileProjectsProvider, GitHubWebhookReplayer, TemporalTriggerClient, WebhookProcessor,
 };
@@ -14,10 +23,17 @@ use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, ReporterOpsAlertSink,
     RunnerActivitiesImpl, WebhookReplayExecutor,
 };
-use tsf_adapters::github::{GitHubAppClient, NoopNotifier, OpsFaultReporter, TerminalNotifier};
+use tsf_adapters::github::{
+    CheckPublishSurface, GitHubAppClient, ImplementGitHubSurface, NoopNotifier, OpsFaultReporter,
+    TerminalNotifier,
+};
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
+use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
+use tsf_policy::harness::QuotaReserves;
+use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 
 use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
 use crate::build_id::current_build_id;
@@ -25,6 +41,7 @@ use crate::ctl_deploy::{DeployArgs, DeployError, DrainArgs, run_ctl_deploy, run_
 use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::ingress::{IngressArgs, IngressError, run_ingress_daemon};
+use crate::project::{ProjectArgs, ProjectCliError, run_ctl_project};
 use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
 };
@@ -71,6 +88,9 @@ pub enum CliError {
     Deploy(#[from] DeployError),
 
     #[error("{0}")]
+    Project(#[from] ProjectCliError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -89,7 +109,7 @@ pub enum Commands {
     /// Run the always-up dual-listener GitHub webhook (:7335) and operator UI/health (:7334) daemon.
     Ingress(IngressArgs),
 
-    /// Orchestrator operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`, `deploy`, `drain`).
+    /// Orchestrator operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`, `project`, `deploy`, `drain`).
     Ctl {
         #[command(subcommand)]
         command: CtlCommands,
@@ -170,6 +190,9 @@ pub enum CtlCommands {
 
     /// Inspect and full-text search persisted Runs in `runs-ledger.db` (`list`, `show`, `search`).
     Runs(RunsArgs),
+
+    /// Onboard, list, pause, and resume enrolled Projects (`onboard`, `list`, `pause`, `resume`).
+    Project(ProjectArgs),
 
     /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
     Deploy(DeployArgs),
@@ -296,11 +319,20 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     .await?;
     let namespace = client.namespace();
 
+    let host_cfg = std::fs::read_to_string(state_dir.join("host.toml"))
+        .ok()
+        .and_then(|raw| HostConfig::from_toml_str(&raw).ok());
+    let cache_dir = default_cache_dir().unwrap_or_else(|_| state_dir.join("cache"));
+
     let ops_sink = build_ops_alert_sink(&state_dir);
     let webhook_replayer =
         build_webhook_replayer(&state_dir, client.clone(), ops_sink.clone());
 
-    let mut cfg = WorkerSupervisorConfig::production(build_id, namespace, state_dir);
+    let mut cfg = WorkerSupervisorConfig::production(build_id, namespace.clone(), state_dir.clone());
+    cfg.cache_dir = cache_dir.clone();
+    if let Some(hc) = &host_cfg {
+        cfg.coordinator_budget = CapacityBudget::from(&hc.capacity);
+    }
     cfg.contracts_dir = args.contracts_dir;
     if let Some(secs) = args.drain_timeout_secs {
         cfg.runner_graceful_shutdown_period = Duration::from_secs(secs);
@@ -310,12 +342,106 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     }
     cfg.ops_sink = ops_sink.clone();
 
-    let runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone());
-    let orch_impl = OrchestratorActivitiesImpl::default();
+    let gh_client: Option<Arc<GitHubAppClient>> = host_cfg.as_ref().and_then(|hc| {
+        if hc.github.apps.is_empty() {
+            return None;
+        }
+        let kc = Arc::new(FactoryKeychain::in_dir(&state_dir));
+        GitHubAppClient::new(hc.github.apps.clone(), kc).ok().map(Arc::new)
+    });
+
+    let shared_ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))
+        .ok()
+        .map(|l| Arc::new(Mutex::new(l)));
+
+    let docker = DockerRunner::new(DockerRunnerConfig::default());
+    let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+    if let Some(hc) = &host_cfg {
+        check_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+    }
+    check_cfg.github_client = gh_client.clone();
+
+    let mut runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
+        .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(check_cfg)))
+        .with_reap_executor(Arc::new(OrbStackReapOrphanExecutor::new(
+            docker.clone(),
+            cache_dir.clone(),
+        )));
+
+    if let Some(ledger) = &shared_ledger {
+        let host_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.clone());
+        let mut agent_cfg = OrbStackAgentRunConfig::new(
+            state_dir.clone(),
+            cache_dir.clone(),
+            host_home,
+            docker,
+            Arc::clone(ledger),
+        );
+        if let Some(hc) = &host_cfg {
+            agent_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+            agent_cfg.max_concurrent_agy = hc.capacity.max_concurrent_agy;
+            agent_cfg.max_concurrent_claude = hc.capacity.max_concurrent_claude;
+            agent_cfg.quota_reserves = QuotaReserves::from(&hc.capacity);
+        }
+        agent_cfg.github_client = gh_client.clone();
+        agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
+        agent_cfg.embedded_linux_musl_relay =
+            Some(Arc::from(crate::relay_assets::EMBEDDED_LINUX_MUSL_RELAY));
+        runner_impl = runner_impl.with_agent_executor(Arc::new(OrbStackAgentRunExecutor::new(
+            agent_cfg,
+        )));
+    }
+
+    let mut orch_impl = OrchestratorActivitiesImpl::default();
+    if let Some(ledger) = shared_ledger {
+        let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
+        orch_impl = orch_impl.with_check_publisher(Arc::new(LiveCheckEffectsPublisher::new(
+            Arc::clone(&ledger),
+            gh_surface,
+            ops_sink.clone(),
+        )));
+
+        if let Some(gh) = gh_client {
+            let impl_gh: Arc<dyn ImplementGitHubSurface> = gh;
+            orch_impl = orch_impl.with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                Arc::clone(&impl_gh),
+            )));
+            if let Some(hc) = &host_cfg {
+                orch_impl = orch_impl.with_implement_publisher(Arc::new(
+                    LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
+                        state_dir: state_dir.clone(),
+                        ledger,
+                        github: impl_gh,
+                        secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                        signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                        committer_name: hc.signing.committer_name.clone(),
+                        committer_email: hc.signing.committer_email.clone(),
+                        git_remote_base_url: None,
+                        raw_artifact_url_base: None,
+                        ops_sink: ops_sink.clone(),
+                    }),
+                ));
+            }
+        }
+    }
+
+    let orphan_reconciler = Arc::new(LiveOrphanReconcileExecutor::for_host(
+        client.clone(),
+        namespace,
+        &state_dir,
+        cache_dir,
+    ));
     let mut maint_impl = match ops_sink {
         Some(sink) => MaintenanceActivitiesImpl::with_ops_sink(sink),
         None => MaintenanceActivitiesImpl::default(),
-    };
+    }
+    .with_orphan_reconciler(orphan_reconciler);
     if let Some(replayer) = webhook_replayer {
         maint_impl = maint_impl.with_webhook_replayer(replayer);
     }
@@ -357,7 +483,9 @@ fn build_webhook_replayer(
         RunsLedger::open(state_dir.join("runs-ledger.db")).ok()?,
     ));
     let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
-    let trigger_client = Arc::new(TemporalTriggerClient::new(client));
+    let trigger_client = Arc::new(
+        TemporalTriggerClient::new(client).with_coordinator(COORDINATOR_WORKFLOW_ID),
+    );
     let processor = Arc::new(WebhookProcessor::new(ledger, projects, trigger_client));
     let mut replayer = GitHubWebhookReplayer::new(gh, processor);
     if let Some(sink) = ops_sink {
@@ -425,6 +553,7 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
             Ok(())
         }
         CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
+        CtlCommands::Project(args) => Ok(run_ctl_project(args)?),
         CtlCommands::Deploy(args) => {
             let report = run_ctl_deploy(args)?;
             println!(

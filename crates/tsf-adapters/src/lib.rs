@@ -4,13 +4,21 @@
 
 pub mod backup;
 pub mod crypto;
+pub mod gh_rulesets;
+pub mod git_mirror;
+pub mod git_publish;
 pub mod github;
 pub mod harness;
 pub mod host_checks;
 pub mod keychain;
 pub mod launchd;
 pub mod ledger;
+pub mod mcp_broker;
+pub mod process;
+pub mod reaper;
+pub mod runner;
 pub mod signing;
+pub mod stage_home;
 pub mod time;
 
 // Re-export policy config error/types seam for downstream adapters.

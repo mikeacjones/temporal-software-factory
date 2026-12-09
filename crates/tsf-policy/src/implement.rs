@@ -1,0 +1,396 @@
+//! Pure, deterministic policy helpers for the `Implement` Task:
+//! - `<= 32 KiB` prompt packet builder (stripping bot pinned status comments and capping
+//!   active `<project>/discoveries` at `<= 20` entries / `<= 8 KiB`),
+//! - `tsf/issue-<n>-<slug>` delivery branch naming,
+//! - silent Draft PR Markdown rendering (`<!-- tsf-workitem: issue/<n> -->`, `Closes #<n>`,
+//!   `tsf-artifact://` link rewriting),
+//! - `(prompt_rev, issue_body_sha256)` `NeedsClarification` markers & rendering, and
+//! - `<= 24h` `QuotaExhausted` timer evaluation (Spec §1.5, §2.1 #1, §2.4).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::mcp::{CodeChangeProposal, NeedsClarificationProposal};
+use crate::triage::sha256_hex;
+
+/// Hard UTF-8 byte ceiling for `/run/context/workitem.md` (`32 KiB`, Spec §2.1 #1).
+pub const MAX_PROMPT_PACKET_BYTES: usize = 32 * 1024;
+
+/// Hard UTF-8 byte ceiling for the active `<project>/discoveries` section (`8 KiB`, Spec §1.5).
+pub const MAX_DISCOVERIES_BYTES: usize = 8 * 1024;
+
+/// Hard entry count ceiling for active `<project>/discoveries` injected into a prompt (`20`).
+pub const MAX_DISCOVERIES_COUNT: usize = 20;
+
+/// Maximum ASCII kebab-case slug length appended to `tsf/issue-<n>-<slug>`.
+pub const MAX_BRANCH_SLUG_LEN: usize = 48;
+
+/// Prefix of the hidden HTML marker identifying TSF's single pinned status comment.
+pub const PINNED_STATUS_COMMENT_PREFIX: &str = "<!-- tsf-status-comment";
+
+/// Prefix of the hidden HTML marker stamping `NeedsClarification` comments.
+pub const CLARIFICATION_MARKER_PREFIX: &str = "<!-- tsf-clarification:";
+
+/// Compute the deterministic lowercase hex SHA-256 digest of a ticket body.
+pub fn compute_issue_body_sha256(body: &str) -> String {
+    sha256_hex(body.as_bytes())
+}
+
+/// Return `true` if a comment body is a factory pinned status comment that must be stripped
+/// from agent prompt packets (Spec §2.1 #1).
+pub fn is_bot_status_comment(body: &str) -> bool {
+    body.contains(PINNED_STATUS_COMMENT_PREFIX)
+}
+
+/// One comment fetched from the Ticket tracker for prompt packet assembly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCommentInput {
+    pub id: u64,
+    pub author: String,
+    #[serde(default)]
+    pub is_bot: bool,
+    pub body: String,
+}
+
+/// One active `<project>/discoveries` row fetched from `RunsLedger`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptDiscoveryInput {
+    pub kind: String,
+    pub repo: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    pub summary: String,
+}
+
+/// Input to [`build_implement_prompt_packet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptPacketInput {
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub comments: Vec<PromptCommentInput>,
+    #[serde(default)]
+    pub discoveries: Vec<PromptDiscoveryInput>,
+}
+
+/// Bounded `/run/context/workitem.md` prompt packet built for `Implement`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptPacket {
+    pub markdown: String,
+    pub issue_body_sha256: String,
+    pub included_comments: usize,
+    pub stripped_bot_comments: usize,
+    pub included_discoveries: usize,
+    pub discoveries_bytes: usize,
+}
+
+/// Build a deterministic `<= 32 KiB` prompt packet containing:
+/// - Ticket title and body (`issue_body_sha256` computed over raw `input.body`),
+/// - Human clarifications (with bot pinned status comments stripped), and
+/// - Active `<project>/discoveries` capped at `<= 20` entries and `<= 8 KiB`.
+pub fn build_implement_prompt_packet(input: &PromptPacketInput) -> PromptPacket {
+    let issue_body_sha256 = compute_issue_body_sha256(&input.body);
+
+    // 1. Format active discoveries bounded strictly to <= 20 entries and <= 8 KiB.
+    let mut discoveries_section = String::new();
+    let mut included_discoveries = 0usize;
+    if !input.discoveries.is_empty() {
+        let header = "## Project Discoveries\n\n";
+        discoveries_section.push_str(header);
+        for d in input.discoveries.iter().take(MAX_DISCOVERIES_COUNT) {
+            let mut line = String::new();
+            let _ = write!(&mut line, "- **[{}]** `{}`", d.kind, d.repo);
+            if !d.paths.is_empty() {
+                let _ = write!(&mut line, " ({})", d.paths.join(", "));
+            }
+            if let Some(sym) = &d.symbol
+                && !sym.trim().is_empty()
+            {
+                let _ = write!(&mut line, " `{}`", sym.trim());
+            }
+            let _ = writeln!(&mut line, ": {}", d.summary.trim());
+
+            if discoveries_section.len() + line.len() > MAX_DISCOVERIES_BYTES {
+                break;
+            }
+            discoveries_section.push_str(&line);
+            included_discoveries += 1;
+        }
+        if included_discoveries == 0 {
+            discoveries_section.clear();
+        }
+    }
+    let discoveries_bytes = discoveries_section.len();
+
+    // 2. Partition human comments vs bot pinned status comments.
+    let mut stripped_bot_comments = 0usize;
+    let mut human_comments: Vec<&PromptCommentInput> = Vec::new();
+    for comment in &input.comments {
+        if is_bot_status_comment(&comment.body) {
+            stripped_bot_comments += 1;
+        } else if !comment.body.trim().is_empty() {
+            human_comments.push(comment);
+        }
+    }
+
+    // 3. Assemble header + ticket body + human comments + discoveries within <= 32 KiB.
+    let mut header = String::new();
+    let _ = writeln!(
+        &mut header,
+        "# Ticket #{}: {}\n",
+        input.issue_number,
+        input.title.trim()
+    );
+    let _ = writeln!(&mut header, "- **Repository**: `{}/{}`", input.owner, input.repo);
+    let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{issue_body_sha256}`\n");
+    header.push_str("## Ticket Specification\n\n");
+
+    let mut comments_section = String::new();
+    let mut included_comments = 0usize;
+    if !human_comments.is_empty() {
+        comments_section.push_str("\n## Clarifications & Comments\n\n");
+        for c in &human_comments {
+            let _ = writeln!(
+                &mut comments_section,
+                "### @{} (comment #{})\n\n{}\n",
+                c.author,
+                c.id,
+                c.body.trim()
+            );
+            included_comments += 1;
+        }
+    }
+
+    let trailer = if discoveries_section.is_empty() {
+        String::new()
+    } else {
+        format!("\n{discoveries_section}")
+    };
+
+    // Reserve budget for header, comments, and discoveries so human clarifications and
+    // bounded discoveries are preserved even on large ticket bodies; if comments themselves
+    // exceed remaining budget, truncate comments safely at UTF-8 boundaries too.
+    let mut markdown = String::new();
+    let fixed_reserve = header.len() + trailer.len();
+    let remaining_for_body_and_comments = MAX_PROMPT_PACKET_BYTES.saturating_sub(fixed_reserve);
+
+    let body_trimmed = input.body.trim();
+    if body_trimmed.len() + comments_section.len() <= remaining_for_body_and_comments {
+        markdown.push_str(&header);
+        markdown.push_str(body_trimmed);
+        markdown.push('\n');
+        markdown.push_str(&comments_section);
+        markdown.push_str(&trailer);
+    } else {
+        markdown.push_str(&header);
+        // Reserve up to half of remaining budget (capped at comments_section.len()) for comments.
+        let comments_budget = comments_section
+            .len()
+            .min(remaining_for_body_and_comments / 2);
+        let body_budget = remaining_for_body_and_comments
+            .saturating_sub(comments_budget)
+            .saturating_sub(32);
+        if body_trimmed.len() > body_budget {
+            let truncated = truncate_utf8_bytes(body_trimmed, body_budget);
+            markdown.push_str(truncated);
+            markdown.push_str("\n...[truncated]\n");
+        } else {
+            markdown.push_str(body_trimmed);
+            markdown.push('\n');
+        }
+
+        if comments_section.len() > comments_budget {
+            let truncated = truncate_utf8_bytes(&comments_section, comments_budget.saturating_sub(16));
+            markdown.push_str(truncated);
+            markdown.push_str("\n...[truncated]\n");
+        } else {
+            markdown.push_str(&comments_section);
+        }
+
+        markdown.push_str(&trailer);
+    }
+
+    // Final hard safety clamp at exact <= 32 KiB UTF-8 boundary.
+    if markdown.len() > MAX_PROMPT_PACKET_BYTES {
+        let clamped = truncate_utf8_bytes(&markdown, MAX_PROMPT_PACKET_BYTES).to_string();
+        markdown = clamped;
+    }
+
+    PromptPacket {
+        markdown,
+        issue_body_sha256,
+        included_comments,
+        stripped_bot_comments,
+        included_discoveries,
+        discoveries_bytes,
+    }
+}
+
+/// Format a deterministic factory delivery branch name `<prefix>/issue-<n>-<slug>`
+/// (default `tsf/issue-<n>-<slug>`) guaranteed to round-trip through
+/// `tsf_policy::webhook::extract_factory_issue_number`.
+pub fn build_delivery_branch_name(
+    issue_number: u64,
+    issue_title: &str,
+    branch_prefix: &str,
+) -> String {
+    let prefix = branch_prefix.trim().trim_end_matches('/');
+    let prefix = if prefix.is_empty() { "tsf" } else { prefix };
+
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in issue_title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= MAX_BRANCH_SLUG_LEN {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "task" } else { slug };
+
+    format!("{prefix}/issue-{issue_number}-{slug}")
+}
+
+/// Rewrite all `tsf-artifact://<id>` occurrences in `text` using `rewrites`.
+pub fn rewrite_tsf_artifact_links(text: &str, rewrites: &BTreeMap<String, String>) -> String {
+    let mut out = text.to_string();
+    for (artifact_id, url) in rewrites {
+        let needle = format!("tsf-artifact://{artifact_id}");
+        out = out.replace(&needle, url);
+    }
+    out
+}
+
+/// Render the structured silent Draft PR body embedding `<!-- tsf-workitem: issue/<n> -->`,
+/// `Closes #<n>`, and `## Summary`, `## Evidence`, and `## Merge Danger` sections (Spec §2.1 #1).
+pub fn render_draft_pr_body(
+    issue_number: u64,
+    proposal: &CodeChangeProposal,
+    artifact_url_rewrites: &BTreeMap<String, String>,
+) -> String {
+    let summary = rewrite_tsf_artifact_links(proposal.summary_md.trim(), artifact_url_rewrites);
+    let evidence = rewrite_tsf_artifact_links(proposal.evidence_md.trim(), artifact_url_rewrites);
+    let merge_danger =
+        rewrite_tsf_artifact_links(proposal.merge_danger_md.trim(), artifact_url_rewrites);
+
+    format!(
+        "<!-- tsf-workitem: issue/{issue_number} -->\nCloses #{issue_number}\n\n## Summary\n\n{summary}\n\n## Evidence\n\n{evidence}\n\n## Merge Danger\n\n{merge_danger}\n"
+    )
+}
+
+/// Build the hidden HTML marker stamping a `NeedsClarification` escalation comment with
+/// `(prompt_rev, issue_body_sha256)`.
+pub fn clarification_marker(prompt_rev: u32, issue_body_sha256: &str) -> String {
+    format!("<!-- tsf-clarification: prompt_rev={prompt_rev} issue_body_sha256={issue_body_sha256} -->")
+}
+
+/// Parse `<!-- tsf-clarification: prompt_rev=<rev> issue_body_sha256=<sha> -->` from text.
+pub fn parse_clarification_marker(text: &str) -> Option<(u32, String)> {
+    let start = text.find(CLARIFICATION_MARKER_PREFIX)?;
+    let after = &text[start + CLARIFICATION_MARKER_PREFIX.len()..];
+    let end = after.find("-->")?;
+    let inner = after[..end].trim();
+
+    let mut prompt_rev: Option<u32> = None;
+    let mut body_sha: Option<String> = None;
+    for token in inner.split_whitespace() {
+        if let Some(val) = token.strip_prefix("prompt_rev=") {
+            prompt_rev = val.parse::<u32>().ok();
+        } else if let Some(val) = token.strip_prefix("issue_body_sha256=")
+            && !val.is_empty()
+        {
+            body_sha = Some(val.to_string());
+        }
+    }
+
+    match (prompt_rev, body_sha) {
+        (Some(rev), Some(sha)) => Some((rev, sha)),
+        _ => None,
+    }
+}
+
+/// Render a loud `@operator` `NeedsClarification` comment stamped with `(prompt_rev, issue_body_sha256)`
+/// and numbered options (Spec §2.1 #1, §2.4).
+pub fn render_clarification_comment(
+    operator_login: &str,
+    prompt_rev: u32,
+    issue_body_sha256: &str,
+    proposal: &NeedsClarificationProposal,
+) -> String {
+    let marker = clarification_marker(prompt_rev, issue_body_sha256);
+    let mut out = String::new();
+    let _ = writeln!(&mut out, "{marker}\n");
+    let _ = writeln!(
+        &mut out,
+        "@{operator_login} Clarification needed before `Implement` can proceed (revision `{prompt_rev}`):\n"
+    );
+    let _ = writeln!(&mut out, "{}", proposal.question_md.trim());
+    if !proposal.options.is_empty() {
+        out.push_str("\n### Options\n\n");
+        for (idx, option) in proposal.options.iter().enumerate() {
+            let _ = writeln!(&mut out, "{}. {}", idx + 1, option.trim());
+        }
+    }
+    out.push_str("\nReply on this issue or update the issue description to resume automatically.\n");
+    out
+}
+
+/// Policy decision for `QuotaExhausted` (Spec §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPauseDecision {
+    SleepUntil { wait_ms: u64, resume_at_ms: u64 },
+    EscalateNeedsHuman { reason: String },
+}
+
+/// Evaluate whether `QuotaExhausted` should sleep on a zero-slot Temporal timer under
+/// `tsf:paused-quota` (`<= max_quota_wait_ms`, `24h` in production) or escalate `needs-human`.
+pub fn evaluate_quota_pause(
+    now_ms: u64,
+    resets_at_ms: Option<u64>,
+    max_quota_wait_ms: u64,
+) -> QuotaPauseDecision {
+    let Some(resume_at_ms) = resets_at_ms else {
+        return QuotaPauseDecision::EscalateNeedsHuman {
+            reason: "quota exhausted without a known reset timestamp".into(),
+        };
+    };
+
+    let wait_ms = resume_at_ms.saturating_sub(now_ms);
+    if wait_ms <= max_quota_wait_ms {
+        QuotaPauseDecision::SleepUntil {
+            wait_ms,
+            resume_at_ms,
+        }
+    } else {
+        QuotaPauseDecision::EscalateNeedsHuman {
+            reason: format!(
+                "quota reset window ({wait_ms}ms) exceeds {max_quota_wait_ms}ms ceiling"
+            ),
+        }
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}

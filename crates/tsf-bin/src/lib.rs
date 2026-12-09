@@ -8,6 +8,8 @@ pub mod doctor;
 pub mod doctor_host;
 pub mod history;
 pub mod ingress;
+pub mod project;
+pub mod relay_assets;
 pub mod replay;
 pub mod runs;
 pub mod temporal;
