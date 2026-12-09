@@ -1,0 +1,807 @@
+//! Kind-polymorphic parent `WorkItemWorkflow` (`workitem/<owner>/<repo>/issue/<n>`
+//! and `workitem/<owner>/<repo>/pr/<m>`) coordinating serialized child `RunWorkflow`
+//! executions (`run/<ulid>`), superseded-SHA cancellation (`< 1s`), six-gate
+//! deterministic pre-fix failure triage for the `Check` Brake, `8h` human-review
+//! stall timer, and proactive `Continue-As-New` (ADR-0003, Spec §1.2, §2.1, §2.3).
+
+mod check;
+mod implement;
+mod mailbox;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use temporalio_macros::{workflow, workflow_methods};
+use temporalio_workflow::{
+    ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
+    WorkflowResult,
+};
+use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
+use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::harness::UsageStats;
+use tsf_policy::id::RunId;
+use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+
+use crate::WorkflowTimingConfig;
+use crate::activities::{ImplementEffectKind, PublishImplementEffectsInput};
+use crate::select::{RaceOutcome, race_biased};
+
+use check::run_check_with_six_gate_triage;
+use implement::{publish_implement_effects, run_implement_task};
+
+/// Canonical Workflow ID helpers (`workitem/<owner>/<repo>/issue/<n>` and `/pr/<m>`),
+/// defined once in `tsf_policy::webhook` and re-exported here.
+pub use tsf_policy::webhook::{workitem_issue_workflow_id, workitem_pr_workflow_id};
+
+/// Proactive `Continue-As-New` history length threshold (Spec §1.2: `>= 500` events).
+pub const DEFAULT_CONTINUE_AS_NEW_EVENTS: u32 = 500;
+
+/// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
+/// and preserved across proactive `Continue-As-New`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemWorkflowInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    #[serde(default)]
+    pub timing: WorkflowTimingConfig,
+    /// When `Some("coordinator/mac-studio")` (or `enable_check_execution == true`),
+    /// PR push & Check `rerequested` triggers actively run `Check` Brake child `RunWorkflow`s.
+    #[serde(default)]
+    pub coordinator_workflow_id: Option<String>,
+    #[serde(default)]
+    pub enable_check_execution: bool,
+    /// When `true` (set by production `TemporalTriggerClient` or tests), `tsf:ready` Delivery
+    /// triggers actively run `FetchWorkItemContext` -> `ExecuteAgentRun(Implement)` ->
+    /// `PublishImplementEffects` -> automatic fresh-Runner `Check`.
+    #[serde(default)]
+    pub enable_implement_execution: bool,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
+    #[serde(default = "default_runner_pool")]
+    pub default_pool: RunnerPool,
+    #[serde(default = "default_max_project_workitems")]
+    pub max_project_workitems: u32,
+    #[serde(default = "default_operator_login")]
+    pub operator_login: String,
+    #[serde(default = "default_base_branch")]
+    pub base_branch: String,
+    #[serde(default = "default_branch_prefix")]
+    pub branch_prefix: String,
+    /// Optional event-count threshold overriding [`DEFAULT_CONTINUE_AS_NEW_EVENTS`] (for tests).
+    #[serde(default)]
+    pub continue_as_new_event_threshold: Option<u32>,
+    /// Lossless workflow state carried across proactive `Continue-As-New` boundaries.
+    #[serde(default)]
+    pub carried_state: Option<WorkItemCarryOverState>,
+}
+
+const fn default_autonomy_mode() -> AutonomyMode {
+    AutonomyMode::HumanMerge
+}
+
+const fn default_runner_pool() -> RunnerPool {
+    RunnerPool::LinuxStandard
+}
+
+const fn default_max_project_workitems() -> u32 {
+    DEFAULT_MAX_PROJECT_WORKITEMS
+}
+
+fn default_operator_login() -> String {
+    DEFAULT_OPERATOR_LOGIN.into()
+}
+
+fn default_base_branch() -> String {
+    "main".into()
+}
+
+fn default_branch_prefix() -> String {
+    "tsf/".into()
+}
+
+/// Serializable state preserved across proactive `Continue-As-New` in [`WorkItemWorkflow`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemCarryOverState {
+    #[serde(default)]
+    pub mailbox: Vec<WorkItemSignal>,
+    #[serde(default)]
+    pub received_signals: u64,
+    #[serde(default)]
+    pub last_delivery_id: Option<String>,
+    #[serde(default)]
+    pub active_head_sha: Option<String>,
+    #[serde(default)]
+    pub last_base_sha: Option<String>,
+    #[serde(default)]
+    pub last_pr_number: Option<u64>,
+    #[serde(default)]
+    pub last_issue_number: Option<u64>,
+    #[serde(default)]
+    pub last_check_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub last_fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub completed_check_runs: u64,
+    #[serde(default)]
+    pub cancelled_check_runs: u64,
+    #[serde(default)]
+    pub halted: bool,
+    #[serde(default)]
+    pub epoch_id: u32,
+    #[serde(default)]
+    pub rework_attempts_in_epoch: u8,
+    #[serde(default)]
+    pub consecutive_runner_faults: u8,
+    #[serde(default)]
+    pub seen_signatures_in_epoch: BTreeSet<String>,
+    #[serde(default)]
+    pub pending_check: Option<PendingCheck>,
+    #[serde(default)]
+    pub phase_label: String,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub open_blockers: u32,
+    #[serde(default)]
+    pub prompt_rev: u32,
+    #[serde(default)]
+    pub issue_body_sha256: Option<String>,
+    #[serde(default)]
+    pub completed_implement_runs: u64,
+    #[serde(default)]
+    pub pending_implement: Option<u64>,
+    #[serde(default)]
+    pub awaiting_clarification: bool,
+    #[serde(default)]
+    pub pending_clarification_resumed: Option<u64>,
+    #[serde(default)]
+    pub pending_rejected_clarification: Option<RejectedClarificationNotice>,
+    #[serde(default)]
+    pub quota_resume_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_auto_checked_sha: Option<String>,
+    #[serde(default)]
+    pub stall_deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub stall_reminded: bool,
+    #[serde(default)]
+    pub stall_reminders_sent: u32,
+    #[serde(default)]
+    pub continue_as_new_count: u32,
+}
+
+/// Trigger envelope delivered into `WorkItemWorkflow::on_trigger` by `tsf ingress` or CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemSignal {
+    pub delivery_id: String,
+    pub event_type: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub sender: Option<String>,
+    #[serde(default)]
+    pub payload_summary: String,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    #[serde(default)]
+    pub is_draft: Option<bool>,
+    #[serde(default)]
+    pub check_name: Option<String>,
+    #[serde(default)]
+    pub by_human: Option<bool>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub has_tsf_ready_label: Option<bool>,
+    #[serde(default)]
+    pub issue_body_sha256: Option<String>,
+    #[serde(default)]
+    pub comment_body: Option<String>,
+}
+
+/// Queryable snapshot of a `WorkItemWorkflow`'s mailbox, active Check Brake state, and lifecycle status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemWorkflowSnapshot {
+    pub workitem_id: String,
+    pub kind: WorkItemKind,
+    pub received_signals: u64,
+    pub last_delivery_id: Option<String>,
+    pub closed: bool,
+    #[serde(default)]
+    pub active_head_sha: Option<String>,
+    #[serde(default)]
+    pub last_check_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub last_fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub completed_check_runs: u64,
+    #[serde(default)]
+    pub cancelled_check_runs: u64,
+    #[serde(default)]
+    pub halted: bool,
+    #[serde(default)]
+    pub epoch_id: u32,
+    #[serde(default)]
+    pub rework_attempts_in_epoch: u8,
+    #[serde(default)]
+    pub phase_label: String,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub open_blockers: u32,
+    #[serde(default)]
+    pub prompt_rev: u32,
+    #[serde(default)]
+    pub issue_body_sha256: Option<String>,
+    #[serde(default)]
+    pub completed_implement_runs: u64,
+    #[serde(default)]
+    pub quota_resume_at_ms: Option<u64>,
+    #[serde(default)]
+    pub stall_reminders_sent: u32,
+    #[serde(default)]
+    pub continue_as_new_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCheck {
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedClarificationNotice {
+    pub issue_number: u64,
+    pub expected_prompt_rev: u32,
+    #[serde(default)]
+    pub observed_prompt_rev: Option<u32>,
+    pub reason: String,
+}
+
+/// Single-writer parent Work item workflow (`orchestrator` queue, `AutoUpgrade`).
+#[workflow]
+#[derive(Default)]
+pub struct WorkItemWorkflow {
+    pub(crate) workitem_id: String,
+    pub(crate) kind: Option<WorkItemKind>,
+    pub(crate) operator_login: String,
+    pub(crate) mailbox: Vec<WorkItemSignal>,
+    pub(crate) received_signals: u64,
+    pub(crate) last_delivery_id: Option<String>,
+    pub(crate) closed: bool,
+    pub(crate) active_head_sha: Option<String>,
+    pub(crate) last_base_sha: Option<String>,
+    pub(crate) last_pr_number: Option<u64>,
+    pub(crate) last_issue_number: Option<u64>,
+    pub(crate) last_check_conclusion: Option<CheckRunConclusion>,
+    pub(crate) last_fault_code: Option<FaultCode>,
+    pub(crate) completed_check_runs: u64,
+    pub(crate) cancelled_check_runs: u64,
+    pub(crate) halted: bool,
+    pub(crate) epoch_id: u32,
+    pub(crate) rework_attempts_in_epoch: u8,
+    pub(crate) consecutive_runner_faults: u8,
+    pub(crate) seen_signatures_in_epoch: BTreeSet<String>,
+    pub(crate) pending_check: Option<PendingCheck>,
+    // Implement lifecycle state
+    pub(crate) phase_label: String,
+    pub(crate) branch_name: Option<String>,
+    pub(crate) open_blockers: u32,
+    pub(crate) prompt_rev: u32,
+    pub(crate) issue_body_sha256: Option<String>,
+    pub(crate) completed_implement_runs: u64,
+    pub(crate) pending_implement: Option<u64>,
+    pub(crate) awaiting_clarification: bool,
+    pub(crate) pending_clarification_resumed: Option<u64>,
+    pub(crate) pending_rejected_clarification: Option<RejectedClarificationNotice>,
+    pub(crate) quota_resume_at_ms: Option<u64>,
+    pub(crate) last_auto_checked_sha: Option<String>,
+    pub(crate) stall_deadline_ms: Option<u64>,
+    pub(crate) stall_reminded: bool,
+    pub(crate) stall_reminders_sent: u32,
+    pub(crate) continue_as_new_count: u32,
+}
+
+#[allow(clippy::disallowed_types)]
+pub(crate) fn deterministic_workflow_time_ms(ctx: &WorkflowContext<WorkItemWorkflow>) -> u64 {
+    ctx.workflow_time()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn allocate_deterministic_run_id(ctx: &mut WorkflowContext<WorkItemWorkflow>) -> RunId {
+    let now_ms = deterministic_workflow_time_ms(ctx);
+    let entropy_hi = u128::from(ctx.random::<u64>());
+    let entropy_lo = u128::from(ctx.random::<u64>());
+    let random_80 = ((entropy_hi << 16) | (entropy_lo & 0xFFFF)) & ((1u128 << 80) - 1);
+    RunId::from_parts(now_ms, random_80)
+}
+
+impl WorkItemWorkflow {
+    fn restore_carried_state(&mut self, carried: WorkItemCarryOverState) {
+        // Prepend carried mailbox items ahead of any new signals already buffered during start.
+        if !carried.mailbox.is_empty() {
+            let mut merged = carried.mailbox;
+            merged.append(&mut self.mailbox);
+            self.mailbox = merged;
+        }
+        self.received_signals = self.received_signals.saturating_add(carried.received_signals);
+        if self.last_delivery_id.is_none() {
+            self.last_delivery_id = carried.last_delivery_id;
+        }
+        self.active_head_sha = carried.active_head_sha;
+        self.last_base_sha = carried.last_base_sha;
+        self.last_pr_number = carried.last_pr_number;
+        self.last_issue_number = carried.last_issue_number;
+        self.last_check_conclusion = carried.last_check_conclusion;
+        self.last_fault_code = carried.last_fault_code;
+        self.completed_check_runs = carried.completed_check_runs;
+        self.cancelled_check_runs = carried.cancelled_check_runs;
+        self.halted = carried.halted;
+        self.epoch_id = carried.epoch_id;
+        self.rework_attempts_in_epoch = carried.rework_attempts_in_epoch;
+        self.consecutive_runner_faults = carried.consecutive_runner_faults;
+        self.seen_signatures_in_epoch = carried.seen_signatures_in_epoch;
+        self.pending_check = carried.pending_check;
+        self.phase_label = carried.phase_label;
+        self.branch_name = carried.branch_name;
+        self.open_blockers = carried.open_blockers;
+        self.prompt_rev = carried.prompt_rev;
+        self.issue_body_sha256 = carried.issue_body_sha256;
+        self.completed_implement_runs = carried.completed_implement_runs;
+        self.pending_implement = carried.pending_implement;
+        self.awaiting_clarification = carried.awaiting_clarification;
+        self.pending_clarification_resumed = carried.pending_clarification_resumed;
+        self.pending_rejected_clarification = carried.pending_rejected_clarification;
+        self.quota_resume_at_ms = carried.quota_resume_at_ms;
+        self.last_auto_checked_sha = carried.last_auto_checked_sha;
+        self.stall_deadline_ms = carried.stall_deadline_ms;
+        self.stall_reminded = carried.stall_reminded;
+        self.stall_reminders_sent = carried.stall_reminders_sent;
+        self.continue_as_new_count = carried.continue_as_new_count;
+    }
+
+    fn export_carried_state(&self) -> WorkItemCarryOverState {
+        WorkItemCarryOverState {
+            mailbox: self.mailbox.clone(),
+            received_signals: self.received_signals,
+            last_delivery_id: self.last_delivery_id.clone(),
+            active_head_sha: self.active_head_sha.clone(),
+            last_base_sha: self.last_base_sha.clone(),
+            last_pr_number: self.last_pr_number,
+            last_issue_number: self.last_issue_number,
+            last_check_conclusion: self.last_check_conclusion,
+            last_fault_code: self.last_fault_code,
+            completed_check_runs: self.completed_check_runs,
+            cancelled_check_runs: self.cancelled_check_runs,
+            halted: self.halted,
+            epoch_id: self.epoch_id,
+            rework_attempts_in_epoch: self.rework_attempts_in_epoch,
+            consecutive_runner_faults: self.consecutive_runner_faults,
+            seen_signatures_in_epoch: self.seen_signatures_in_epoch.clone(),
+            pending_check: self.pending_check.clone(),
+            phase_label: self.phase_label.clone(),
+            branch_name: self.branch_name.clone(),
+            open_blockers: self.open_blockers,
+            prompt_rev: self.prompt_rev,
+            issue_body_sha256: self.issue_body_sha256.clone(),
+            completed_implement_runs: self.completed_implement_runs,
+            pending_implement: self.pending_implement,
+            awaiting_clarification: self.awaiting_clarification,
+            pending_clarification_resumed: self.pending_clarification_resumed,
+            pending_rejected_clarification: self.pending_rejected_clarification.clone(),
+            quota_resume_at_ms: self.quota_resume_at_ms,
+            last_auto_checked_sha: self.last_auto_checked_sha.clone(),
+            stall_deadline_ms: self.stall_deadline_ms,
+            stall_reminded: self.stall_reminded,
+            stall_reminders_sent: self.stall_reminders_sent,
+            continue_as_new_count: self.continue_as_new_count.saturating_add(1),
+        }
+    }
+
+    fn snapshot_state(&self, fallback_kind: WorkItemKind) -> WorkItemWorkflowSnapshot {
+        let phase_label = if self.phase_label.is_empty() {
+            if self.closed {
+                "completed".into()
+            } else if self.halted {
+                "halted".into()
+            } else {
+                "idle".into()
+            }
+        } else {
+            self.phase_label.clone()
+        };
+        WorkItemWorkflowSnapshot {
+            workitem_id: self.workitem_id.clone(),
+            kind: self.kind.unwrap_or(fallback_kind),
+            received_signals: self.received_signals,
+            last_delivery_id: self.last_delivery_id.clone(),
+            closed: self.closed,
+            active_head_sha: self.active_head_sha.clone(),
+            last_check_conclusion: self.last_check_conclusion,
+            last_fault_code: self.last_fault_code,
+            completed_check_runs: self.completed_check_runs,
+            cancelled_check_runs: self.cancelled_check_runs,
+            halted: self.halted,
+            epoch_id: self.epoch_id,
+            rework_attempts_in_epoch: self.rework_attempts_in_epoch,
+            phase_label,
+            pr_number: self.last_pr_number,
+            branch_name: self.branch_name.clone(),
+            open_blockers: self.open_blockers,
+            prompt_rev: self.prompt_rev,
+            issue_body_sha256: self.issue_body_sha256.clone(),
+            completed_implement_runs: self.completed_implement_runs,
+            quota_resume_at_ms: self.quota_resume_at_ms,
+            stall_reminders_sent: self.stall_reminders_sent,
+            continue_as_new_count: self.continue_as_new_count,
+        }
+    }
+}
+
+#[workflow_methods]
+impl WorkItemWorkflow {
+    #[run]
+    pub async fn run(
+        ctx: &mut WorkflowContext<Self>,
+        input: WorkItemWorkflowInput,
+    ) -> WorkflowResult<WorkItemWorkflowSnapshot> {
+        let initial_kind = input.kind;
+        let checks_enabled =
+            input.enable_check_execution || input.coordinator_workflow_id.is_some();
+        let implement_enabled = input.enable_implement_execution;
+        let can_threshold = input
+            .continue_as_new_event_threshold
+            .unwrap_or(DEFAULT_CONTINUE_AS_NEW_EVENTS)
+            .max(1);
+
+        ctx.state_mut(|s| {
+            s.workitem_id = input.workitem_id.clone();
+            s.kind = Some(initial_kind);
+            s.operator_login = if input.operator_login.is_empty() {
+                DEFAULT_OPERATOR_LOGIN.into()
+            } else {
+                input.operator_login.clone()
+            };
+            if let Some(carried) = input.carried_state.clone() {
+                s.restore_carried_state(carried);
+            }
+            if s.epoch_id == 0 {
+                s.epoch_id = 1;
+            }
+            if s.phase_label.is_empty() {
+                s.phase_label = "idle".into();
+            }
+        });
+
+        loop {
+            // Proactive `Continue-As-New` at a clean quiescent boundary (zero active child Runs)
+            // when history reaches >= 500 events (or configured threshold) or server suggests it (Spec §1.2).
+            let should_can = !ctx.state(|s| s.closed)
+                && (ctx.history_length() >= can_threshold || ctx.continue_as_new_suggested());
+            if should_can {
+                let carried = ctx.state(Self::export_carried_state);
+                let mut next_input = input.clone();
+                next_input.carried_state = Some(carried);
+                return Err(ctx
+                    .continue_as_new(next_input, ContinueAsNewOptions::default())
+                    .unwrap_err());
+            }
+
+            let has_immediate_work = ctx.state(|s| {
+                !s.mailbox.is_empty()
+                    || s.pending_check.is_some()
+                    || s.pending_implement.is_some()
+                    || s.pending_clarification_resumed.is_some()
+                    || s.pending_rejected_clarification.is_some()
+                    || s.quota_resume_at_ms.is_some()
+                    || s.closed
+            });
+
+            if !has_immediate_work {
+                if let Some(stall_deadline_ms) = ctx.state(|s| s.stall_deadline_ms) {
+                    let now_ms = deterministic_workflow_time_ms(ctx);
+                    let wait_ms = stall_deadline_ms.saturating_sub(now_ms);
+                    let timer_fut = ctx.timer(Duration::from_millis(wait_ms));
+                    let wakeup_fut = ctx.wait_condition(|s| {
+                        !s.mailbox.is_empty()
+                            || s.pending_check.is_some()
+                            || s.pending_implement.is_some()
+                            || s.pending_clarification_resumed.is_some()
+                            || s.pending_rejected_clarification.is_some()
+                            || s.quota_resume_at_ms.is_some()
+                            || s.closed
+                    });
+
+                    if matches!(race_biased(timer_fut, wakeup_fut).await, RaceOutcome::First(_)) {
+                        let (issue_num, pr_number, head_sha, operator_login, epoch_id) =
+                            ctx.state_mut(|s| {
+                                s.stall_deadline_ms = None;
+                                s.stall_reminded = true;
+                                s.stall_reminders_sent = s.stall_reminders_sent.saturating_add(1);
+                                (
+                                    s.resolve_issue_number(None).unwrap_or(0),
+                                    s.last_pr_number,
+                                    s.active_head_sha.clone(),
+                                    s.operator_login.clone(),
+                                    s.epoch_id,
+                                )
+                            });
+                        if implement_enabled && issue_num > 0 {
+                            let run_id = allocate_deterministic_run_id(ctx);
+                            publish_implement_effects(
+                                ctx,
+                                PublishImplementEffectsInput {
+                                    run_id,
+                                    workitem_id: input.workitem_id.clone(),
+                                    project_id: input.project_id.clone(),
+                                    owner: input.owner.clone(),
+                                    repo: input.repo.clone(),
+                                    issue_number: issue_num,
+                                    epoch_id,
+                                    harness: None,
+                                    model: None,
+                                    duration_ms: 0,
+                                    started_at_ms: 0,
+                                    finished_at_ms: 0,
+                                    usage: UsageStats::default(),
+                                    effect: ImplementEffectKind::StallReminder {
+                                        pr_number,
+                                        head_sha,
+                                        operator_login,
+                                        stall_secs: input.timing.stall_deadline_secs,
+                                    },
+                                },
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
+                } else {
+                    ctx.wait_condition(|s| {
+                        !s.mailbox.is_empty()
+                            || s.pending_check.is_some()
+                            || s.pending_implement.is_some()
+                            || s.pending_clarification_resumed.is_some()
+                            || s.pending_rejected_clarification.is_some()
+                            || s.quota_resume_at_ms.is_some()
+                            || s.closed
+                    })
+                    .await?;
+                }
+            }
+
+            ctx.state_mut(|s| {
+                s.process_mailbox(checks_enabled, implement_enabled, None, false);
+            });
+
+            if ctx.state(|s| s.closed) {
+                break;
+            }
+
+            // 1. Emit quiet pinned-comment notice if a stale HITL clarification reply was rejected.
+            if let Some(rejected) = ctx.state_mut(|s| s.pending_rejected_clarification.take()) {
+                let run_id = allocate_deterministic_run_id(ctx);
+                let epoch_id = ctx.state(|s| s.epoch_id);
+                publish_implement_effects(
+                    ctx,
+                    PublishImplementEffectsInput {
+                        run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        issue_number: rejected.issue_number,
+                        epoch_id,
+                        harness: None,
+                        model: None,
+                        duration_ms: 0,
+                        started_at_ms: 0,
+                        finished_at_ms: 0,
+                        usage: UsageStats::default(),
+                        effect: ImplementEffectKind::ClarificationReplyRejected {
+                            expected_prompt_rev: rejected.expected_prompt_rev,
+                            observed_prompt_rev: rejected.observed_prompt_rev,
+                            reason: rejected.reason,
+                        },
+                    },
+                )
+                .await?;
+            }
+
+            // 2. Remove `needs-human` label when a valid clarification reply / ticket edit resumed work.
+            if let Some(issue_num) = ctx.state_mut(|s| s.pending_clarification_resumed.take()) {
+                let run_id = allocate_deterministic_run_id(ctx);
+                let epoch_id = ctx.state(|s| s.epoch_id);
+                publish_implement_effects(
+                    ctx,
+                    PublishImplementEffectsInput {
+                        run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        issue_number: issue_num,
+                        epoch_id,
+                        harness: None,
+                        model: None,
+                        duration_ms: 0,
+                        started_at_ms: 0,
+                        finished_at_ms: 0,
+                        usage: UsageStats::default(),
+                        effect: ImplementEffectKind::ClarificationResumed,
+                    },
+                )
+                .await?;
+            }
+
+            // 3. Priority: run Check Brake before starting a new Implement if a Check is queued.
+            if let Some(pending) = ctx.state_mut(|s| s.pending_check.take()) {
+                ctx.state_mut(|s| {
+                    s.phase_label = "running_check".into();
+                    s.stall_deadline_ms = None;
+                });
+                run_check_with_six_gate_triage(ctx, &input, pending).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                // Arm 8h human-review stall timer when a Delivery PR passes Check cleanly.
+                if implement_enabled
+                    && initial_kind == WorkItemKind::Delivery
+                    && input.timing.stall_deadline_secs > 0
+                    && ctx.state(|s| {
+                        s.last_pr_number.is_some()
+                            && s.last_check_conclusion == Some(CheckRunConclusion::Success)
+                            && !s.halted
+                            && !s.awaiting_clarification
+                            && s.quota_resume_at_ms.is_none()
+                    })
+                {
+                    let now_ms = deterministic_workflow_time_ms(ctx);
+                    let stall_ms = input.timing.stall_deadline_secs.saturating_mul(1_000);
+                    ctx.state_mut(|s| {
+                        s.phase_label = "awaiting_human_review".into();
+                        s.stall_deadline_ms = Some(now_ms.saturating_add(stall_ms));
+                        s.stall_reminded = false;
+                    });
+                }
+                continue;
+            }
+
+            // 4. Zero-slot Temporal quota pause timer (`<= 24h` ceiling, 0 strikes).
+            if let Some(resume_at_ms) = ctx.state(|s| s.quota_resume_at_ms)
+                && ctx.state(|s| s.pending_implement.is_none())
+            {
+                let now_ms = deterministic_workflow_time_ms(ctx);
+                let wait_ms = resume_at_ms.saturating_sub(now_ms);
+                let timer_fut = ctx.timer(Duration::from_millis(wait_ms));
+                let wakeup_fut = ctx.wait_condition(|s| s.closed || !s.mailbox.is_empty());
+
+                match race_biased(timer_fut, wakeup_fut).await {
+                    RaceOutcome::First(_) => {
+                        let issue_num = ctx
+                            .state(|s| s.resolve_issue_number(None))
+                            .unwrap_or(0);
+                        ctx.state_mut(|s| {
+                            s.quota_resume_at_ms = None;
+                            if issue_num > 0 {
+                                s.pending_implement = Some(issue_num);
+                            }
+                        });
+                        if issue_num > 0 {
+                            let run_id = allocate_deterministic_run_id(ctx);
+                            let epoch_id = ctx.state(|s| s.epoch_id);
+                            publish_implement_effects(
+                                ctx,
+                                PublishImplementEffectsInput {
+                                    run_id,
+                                    workitem_id: input.workitem_id.clone(),
+                                    project_id: input.project_id.clone(),
+                                    owner: input.owner.clone(),
+                                    repo: input.repo.clone(),
+                                    issue_number: issue_num,
+                                    epoch_id,
+                                    harness: None,
+                                    model: None,
+                                    duration_ms: 0,
+                                    started_at_ms: 0,
+                                    finished_at_ms: 0,
+                                    usage: UsageStats::default(),
+                                    effect: ImplementEffectKind::QuotaResumed,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    RaceOutcome::Second(_) => {
+                        ctx.state_mut(|s| {
+                            s.process_mailbox(checks_enabled, implement_enabled, None, false);
+                        });
+                        if ctx.state(|s| s.closed) {
+                            break;
+                        }
+                        if ctx.state(|s| s.pending_implement.is_some()) {
+                            let issue_num = ctx.state(|s| s.pending_implement).unwrap_or(0);
+                            ctx.state_mut(|s| s.quota_resume_at_ms = None);
+                            let run_id = allocate_deterministic_run_id(ctx);
+                            let epoch_id = ctx.state(|s| s.epoch_id);
+                            publish_implement_effects(
+                                ctx,
+                                PublishImplementEffectsInput {
+                                    run_id,
+                                    workitem_id: input.workitem_id.clone(),
+                                    project_id: input.project_id.clone(),
+                                    owner: input.owner.clone(),
+                                    repo: input.repo.clone(),
+                                    issue_number: issue_num,
+                                    epoch_id,
+                                    harness: None,
+                                    model: None,
+                                    duration_ms: 0,
+                                    started_at_ms: 0,
+                                    finished_at_ms: 0,
+                                    usage: UsageStats::default(),
+                                    effect: ImplementEffectKind::QuotaResumed,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 5. Execute serialized `Implement` Task (at most 1 active child `run/<ulid>`).
+            if let Some(issue_num) = ctx.state_mut(|s| s.pending_implement.take()) {
+                ctx.state_mut(|s| s.stall_deadline_ms = None);
+                run_implement_task(ctx, &input, issue_num).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+            }
+        }
+
+        Ok(ctx.state(|s| s.snapshot_state(initial_kind)))
+    }
+
+    /// Deliver an incoming GitHub webhook or operator Trigger into the Work item mailbox.
+    #[signal(name = "on_trigger")]
+    pub fn on_trigger(&mut self, _ctx: &mut SyncWorkflowContext<Self>, signal: WorkItemSignal) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        self.last_delivery_id = Some(signal.delivery_id.clone());
+        self.mailbox.push(signal);
+    }
+
+    /// Close and complete the Work item workflow cleanly.
+    #[signal(name = "close")]
+    pub fn close(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
+        self.closed = true;
+    }
+
+    /// Query the current Work item workflow snapshot.
+    #[query(name = "snapshot")]
+    pub fn snapshot(&self, _ctx: &WorkflowContextView) -> WorkItemWorkflowSnapshot {
+        self.snapshot_state(WorkItemKind::Delivery)
+    }
+}

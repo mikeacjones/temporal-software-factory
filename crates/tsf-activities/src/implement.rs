@@ -26,13 +26,14 @@ use tsf_adapters::time::current_utc_rfc3339;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, PromptPacketInput,
-    build_delivery_branch_name, build_implement_prompt_packet, render_clarification_comment,
-    render_draft_pr_body,
+    build_delivery_branch_name, build_implement_prompt_packet, is_bot_status_comment,
+    render_clarification_comment, render_draft_pr_body,
 };
 use tsf_policy::mcp::{NeedsClarificationProposal, RunProposal};
 use tsf_workflows::activities::{
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
-    PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    BrokerContextItemDto, BrokerContextSnapshot, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, ImplementEffectKind, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput,
 };
 
 use crate::{OpsAlertSink, github_error_to_activity_error};
@@ -130,7 +131,26 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     .collect()
             };
 
-            // 3. Build deterministic `<= 32 KiB` prompt packet (bot status stripped, `<= 8 KiB` discoveries).
+            // 3. Build deterministic `<= 32 KiB` prompt packet (bot status stripped, `<= 8 KiB` discoveries)
+            //    and populate structured `BrokerContextSnapshot` for live `HostMcpBroker` queries.
+            let broker_issue_comments: Vec<BrokerContextItemDto> = gh_comments
+                .iter()
+                .filter(|c| !c.is_bot && !is_bot_status_comment(&c.body))
+                .map(|c| {
+                    let trimmed = c.body.trim();
+                    let excerpt = if trimmed.len() > 1024 {
+                        format!("{}...", &trimmed[..trimmed.floor_char_boundary(1024)])
+                    } else {
+                        trimmed.to_string()
+                    };
+                    BrokerContextItemDto {
+                        id: format!("comment-{}", c.id),
+                        summary: format!("@{}: {excerpt}", c.author),
+                        unresolved: false,
+                    }
+                })
+                .collect();
+
             let packet = build_implement_prompt_packet(&PromptPacketInput {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
@@ -195,6 +215,15 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     .map_err(|err| github_error_to_activity_error("get_branch_sha(delivery)", err))?,
             };
 
+            let mut broker_commits = Vec::new();
+            if let Some(ref head_sha) = existing_head_sha {
+                broker_commits.push(BrokerContextItemDto {
+                    id: head_sha.clone(),
+                    summary: format!("delivery branch '{branch_name}' head on base '{base_sha}'"),
+                    unresolved: false,
+                });
+            }
+
             Ok(FetchWorkItemContextOutput {
                 issue_number: input.issue_number,
                 issue_title: issue.title,
@@ -208,6 +237,13 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                 prompt_packet_md: packet.markdown,
                 included_discoveries: packet.included_discoveries,
                 stripped_bot_comments: packet.stripped_bot_comments,
+                broker_context: BrokerContextSnapshot {
+                    issue_comments: broker_issue_comments,
+                    pr_threads: Vec::new(),
+                    commits: broker_commits,
+                    pr_prose: Vec::new(),
+                    check_logs: BTreeMap::new(),
+                },
             })
         })
     }
@@ -289,19 +325,10 @@ impl LiveImplementEffectsPublisher {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_ledger_run(
         &self,
         input: &PublishImplementEffectsInput,
-        base_sha: Option<String>,
-        head_sha: Option<String>,
-        fault_code: Option<FaultCode>,
-        summary: &str,
-        block_schema: &str,
-        actionable: bool,
-        prompt_rev: Option<i64>,
-        issue_body_sha256: Option<String>,
-        event_payload: serde_json::Value,
+        entry: ImplementLedgerEntry<'_>,
     ) -> Result<(), ActivityError> {
         let now_ms = if input.finished_at_ms > 0 {
             input.finished_at_ms
@@ -314,7 +341,7 @@ impl LiveImplementEffectsPublisher {
             now_ms
         };
         let repo_slug = format!("{}/{}", input.owner, input.repo);
-        let landed_at_ms = head_sha.as_ref().map(|_| now_ms);
+        let landed_at_ms = entry.head_sha.as_ref().map(|_| now_ms);
         let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
         let record = RunRecord {
             run_ulid: input.run_id.to_string(),
@@ -328,10 +355,10 @@ impl LiveImplementEffectsPublisher {
             model: input.model.clone(),
             effort: Some("high".into()),
             epoch_id: i64::from(input.epoch_id),
-            base_sha,
-            head_sha,
-            failure_bucket: fault_code.map(|f| f.bucket().as_str().to_string()),
-            fault_code: fault_code.map(|f| f.as_str().to_string()),
+            base_sha: entry.base_sha,
+            head_sha: entry.head_sha,
+            failure_bucket: entry.fault_code.map(|f| f.bucket().as_str().to_string()),
+            fault_code: entry.fault_code.map(|f| f.as_str().to_string()),
             failure_sig_hash: None,
             duration_ms: Some(input.duration_ms as i64),
             turns: None,
@@ -345,8 +372,11 @@ impl LiveImplementEffectsPublisher {
             finished_at_ms: Some(now_ms),
         };
         let fts = RunFtsEntry {
-            summary_text: summary.to_string(),
-            findings_text: fault_code.map(|f| f.as_str().to_string()).unwrap_or_default(),
+            summary_text: entry.summary.to_string(),
+            findings_text: entry
+                .fault_code
+                .map(|f| f.as_str().to_string())
+                .unwrap_or_default(),
             check_excerpt: String::new(),
             tool_signatures: String::new(),
         };
@@ -362,15 +392,27 @@ impl LiveImplementEffectsPublisher {
             thread_id: input.workitem_id.clone(),
             workitem_id: Some(input.workitem_id.clone()),
             run_ulid: Some(input.run_id.to_string()),
-            block_schema: block_schema.into(),
-            actionable,
-            prompt_rev,
-            issue_body_sha256,
-            payload_json: event_payload.to_string(),
+            block_schema: entry.block_schema.into(),
+            actionable: entry.actionable,
+            prompt_rev: entry.prompt_rev,
+            issue_body_sha256: entry.issue_body_sha256,
+            payload_json: entry.event_payload.to_string(),
             created_at_ms: now_ms,
         });
         Ok(())
     }
+}
+
+struct ImplementLedgerEntry<'a> {
+    base_sha: Option<String>,
+    head_sha: Option<String>,
+    fault_code: Option<FaultCode>,
+    summary: &'a str,
+    block_schema: &'a str,
+    actionable: bool,
+    prompt_rev: Option<i64>,
+    issue_body_sha256: Option<String>,
+    event_payload: serde_json::Value,
 }
 
 impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
@@ -557,18 +599,20 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .await;
                             self.record_ledger_run(
                                 &input,
-                                Some(base_sha.clone()),
-                                None,
-                                Some(fault_code),
-                                &detail,
-                                "implement-refused@1",
-                                true,
-                                None,
-                                None,
-                                serde_json::json!({
-                                    "fault_code": fault_code.as_str(),
-                                    "detail": detail,
-                                }),
+                                ImplementLedgerEntry {
+                                    base_sha: Some(base_sha.clone()),
+                                    head_sha: None,
+                                    fault_code: Some(fault_code),
+                                    summary: &detail,
+                                    block_schema: "implement-refused@1",
+                                    actionable: true,
+                                    prompt_rev: None,
+                                    issue_body_sha256: None,
+                                    event_payload: serde_json::json!({
+                                        "fault_code": fault_code.as_str(),
+                                        "detail": detail,
+                                    }),
+                                },
                             )?;
                             return Ok(PublishImplementEffectsOutput {
                                 run_id: input.run_id,
@@ -601,15 +645,17 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .ok();
                             self.record_ledger_run(
                                 &input,
-                                Some(base_sha.clone()),
-                                None,
-                                Some(FaultCode::NeedsClarification),
-                                &detail,
-                                "implement-push-rejected@1",
-                                true,
-                                None,
-                                None,
-                                serde_json::json!({ "detail": detail }),
+                                ImplementLedgerEntry {
+                                    base_sha: Some(base_sha.clone()),
+                                    head_sha: None,
+                                    fault_code: Some(FaultCode::NeedsClarification),
+                                    summary: &detail,
+                                    block_schema: "implement-push-rejected@1",
+                                    actionable: true,
+                                    prompt_rev: None,
+                                    issue_body_sha256: None,
+                                    event_payload: serde_json::json!({ "detail": detail }),
+                                },
                             )?;
                             return Ok(PublishImplementEffectsOutput {
                                 run_id: input.run_id,
@@ -751,26 +797,29 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         })?;
 
                     // 7. Record `runs`, `runs_fts`, and `events` in `RunsLedger`.
+                    let summary = format!(
+                        "Opened silent Draft PR #{} ({}) at {}",
+                        pr.number, branch_name, push_result.head_sha
+                    );
                     self.record_ledger_run(
                         &input,
-                        Some(push_result.base_sha.clone()),
-                        Some(push_result.head_sha.clone()),
-                        None,
-                        &format!(
-                            "Opened silent Draft PR #{} ({}) at {}",
-                            pr.number, branch_name, push_result.head_sha
-                        ),
-                        "implement-landed@1",
-                        false,
-                        None,
-                        None,
-                        serde_json::json!({
-                            "pr_number": pr.number,
-                            "branch": branch_name,
-                            "head_sha": push_result.head_sha,
-                            "base_sha": push_result.base_sha,
-                            "signed_commit_count": push_result.signed_commit_count,
-                        }),
+                        ImplementLedgerEntry {
+                            base_sha: Some(push_result.base_sha.clone()),
+                            head_sha: Some(push_result.head_sha.clone()),
+                            fault_code: None,
+                            summary: &summary,
+                            block_schema: "implement-landed@1",
+                            actionable: false,
+                            prompt_rev: None,
+                            issue_body_sha256: None,
+                            event_payload: serde_json::json!({
+                                "pr_number": pr.number,
+                                "branch": branch_name,
+                                "head_sha": push_result.head_sha,
+                                "base_sha": push_result.base_sha,
+                                "signed_commit_count": push_result.signed_commit_count,
+                            }),
+                        },
                     )?;
 
                     Ok(PublishImplementEffectsOutput {
@@ -844,18 +893,20 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
 
                     self.record_ledger_run(
                         &input,
-                        None,
-                        None,
-                        Some(FaultCode::NeedsClarification),
-                        question_md,
-                        "needs-clarification@1",
-                        true,
-                        Some(i64::from(*prompt_rev)),
-                        Some(issue_body_sha256.clone()),
-                        serde_json::json!({
-                            "prompt_rev": prompt_rev,
-                            "issue_body_sha256": issue_body_sha256,
-                        }),
+                        ImplementLedgerEntry {
+                            base_sha: None,
+                            head_sha: None,
+                            fault_code: Some(FaultCode::NeedsClarification),
+                            summary: question_md,
+                            block_schema: "needs-clarification@1",
+                            actionable: true,
+                            prompt_rev: Some(i64::from(*prompt_rev)),
+                            issue_body_sha256: Some(issue_body_sha256.clone()),
+                            event_payload: serde_json::json!({
+                                "prompt_rev": prompt_rev,
+                                "issue_body_sha256": issue_body_sha256,
+                            }),
+                        },
                     )?;
 
                     Ok(PublishImplementEffectsOutput {
@@ -1002,18 +1053,20 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
 
                     self.record_ledger_run(
                         &input,
-                        None,
-                        None,
-                        Some(FaultCode::QuotaExhausted),
-                        reason,
-                        "quota-paused@1",
-                        *escalate_needs_human,
-                        None,
-                        None,
-                        serde_json::json!({
-                            "resets_at_ms": resets_at_ms,
-                            "escalate_needs_human": escalate_needs_human,
-                        }),
+                        ImplementLedgerEntry {
+                            base_sha: None,
+                            head_sha: None,
+                            fault_code: Some(FaultCode::QuotaExhausted),
+                            summary: reason,
+                            block_schema: "quota-paused@1",
+                            actionable: *escalate_needs_human,
+                            prompt_rev: None,
+                            issue_body_sha256: None,
+                            event_payload: serde_json::json!({
+                                "resets_at_ms": resets_at_ms,
+                                "escalate_needs_human": escalate_needs_human,
+                            }),
+                        },
                     )?;
 
                     Ok(PublishImplementEffectsOutput {
@@ -1061,6 +1114,46 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pr_number: None,
                         pr_url: None,
                         head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: None,
+                        fault_detail: None,
+                    })
+                }
+
+                ImplementEffectKind::StallReminder {
+                    pr_number,
+                    head_sha,
+                    operator_login,
+                    stall_secs,
+                } => {
+                    let target_num = pr_number.unwrap_or(input.issue_number);
+                    let reminder = format!(
+                        "@{operator_login} Friendly reminder: PR #{target_num} has been awaiting human review for {}s (head `{}`).",
+                        stall_secs,
+                        head_sha.as_deref().unwrap_or("unknown")
+                    );
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &reminder,
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: *pr_number,
+                        pr_url: None,
+                        head_sha: head_sha.clone(),
                         base_sha: None,
                         branch_name: None,
                         pinned_comment_id: Some(pinned_id),
@@ -1133,18 +1226,20 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     }
                     self.record_ledger_run(
                         &input,
-                        None,
-                        None,
-                        Some(*fault_code),
-                        message,
-                        "implement-fault@1",
-                        *loud_escalation,
-                        None,
-                        None,
-                        serde_json::json!({
-                            "fault_code": fault_code.as_str(),
-                            "message": message,
-                        }),
+                        ImplementLedgerEntry {
+                            base_sha: None,
+                            head_sha: None,
+                            fault_code: Some(*fault_code),
+                            summary: message,
+                            block_schema: "implement-fault@1",
+                            actionable: *loud_escalation,
+                            prompt_rev: None,
+                            issue_body_sha256: None,
+                            event_payload: serde_json::json!({
+                                "fault_code": fault_code.as_str(),
+                                "message": message,
+                            }),
+                        },
                     )?;
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,

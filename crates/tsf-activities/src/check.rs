@@ -11,23 +11,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::crypto::sha256_hex;
-use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest, GitAuth, MirrorSyncRequest};
+use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
 use tsf_adapters::github::{
-    CheckPublishSurface, CreateCheckRunRequest, GitHubAppClient, OpsFaultReport, TokenScope,
+    CheckPublishSurface, CreateCheckRunRequest, GitHubAppClient, OpsFaultReport,
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::ledger::{
     BaseCheckCacheRow, CiHealthRow, EventInsert, RunFtsEntry, RunRecord, RunsLedger,
 };
-use tsf_adapters::reaper::{
-    ActiveRunLease, current_boot_session_uuid, process_start_time_secs, wipe_active_run_dir,
-    write_active_run_lease,
-};
+use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
-    DockerContainerSpec, DockerRunner, EgressGuardStatus, RunArchiveManifest,
-    write_check_archive_zst,
+    DockerContainerSpec, EgressGuardStatus, RunArchiveManifest, Runner, write_check_archive_zst,
 };
-use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
+use tsf_adapters::time::current_utc_rfc3339;
 use tsf_policy::capacity::runner_pool_as_str;
 use tsf_policy::config::RepoConfig;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
@@ -38,6 +34,10 @@ use tsf_workflows::activities::{
     ReapOrphanRunInput, ReapOrphanRunOutput,
 };
 
+use crate::runner_common::{
+    MirrorRunSyncParams, make_lease_pgid_updater, sync_bare_mirror_for_run,
+    write_initial_active_run_lease,
+};
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
 /// Default heartbeat interval for `ExecuteCheckRun` (`500ms` so server-initiated superseded-SHA
@@ -86,7 +86,7 @@ pub trait CheckEffectsPublisher: Send + Sync {
 pub struct OrbStackCheckRunConfig {
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
-    pub docker: DockerRunner,
+    pub runner: Arc<dyn Runner>,
     pub free_ssd_floor_gib: u64,
     pub heartbeat_interval: Duration,
     /// Optional override remote URL base for local/test git mirrors (defaults to `https://github.com`).
@@ -100,11 +100,15 @@ pub struct OrbStackCheckRunConfig {
 }
 
 impl OrbStackCheckRunConfig {
-    pub fn new(state_dir: PathBuf, cache_dir: PathBuf, docker: DockerRunner) -> Self {
+    pub fn new(
+        state_dir: PathBuf,
+        cache_dir: PathBuf,
+        runner: impl Into<Arc<dyn Runner>>,
+    ) -> Self {
         Self {
             state_dir,
             cache_dir,
-            docker,
+            runner: runner.into(),
             free_ssd_floor_gib: DEFAULT_FREE_SSD_FLOOR_GIB,
             heartbeat_interval: RUNNER_HEARTBEAT_INTERVAL,
             git_remote_base_url: None,
@@ -123,23 +127,6 @@ pub struct OrbStackCheckRunExecutor {
 impl OrbStackCheckRunExecutor {
     pub fn new(cfg: OrbStackCheckRunConfig) -> Self {
         Self { cfg }
-    }
-
-    async fn resolve_git_auth(&self, owner: &str, repo: &str) -> GitAuth {
-        let Some(gh) = &self.cfg.github_client else {
-            return GitAuth::None;
-        };
-        let scope = TokenScope::for_repo(repo).with_permission("contents", "read");
-        match gh
-            .installation_token(owner, &scope, current_unix_secs())
-            .await
-        {
-            Ok(tok) => GitAuth::HttpsBearerToken(tok),
-            Err(err) => {
-                tracing::warn!(owner, repo, error = %err, "failed to mint contents:read token for mirror sync; attempting unauthenticated fetch");
-                GitAuth::None
-            }
-        }
     }
 }
 
@@ -188,7 +175,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
 
             // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` sentinel!
             if self.cfg.verify_egress_guard {
-                match self.cfg.docker.verify_egress_guard().await {
+                match self.cfg.runner.verify_egress_guard().await {
                     Ok(EgressGuardStatus::Verified) => {}
                     Ok(EgressGuardStatus::Missing { missing_rules }) => {
                         let finished_at_ms = now_unix_ms();
@@ -219,31 +206,16 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             // 3. Sync bare mirror (when configured) and read/validate `<head_sha>:.tsf.toml`.
             let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
             if self.cfg.sync_mirror_before_checkout {
-                let remote_url = match &self.cfg.git_remote_base_url {
-                    Some(base) => format!("{}/{}/{}.git", base.trim_end_matches('/'), input.owner, input.repo),
-                    None => format!("https://github.com/{}/{}.git", input.owner, input.repo),
-                };
-                let auth = self.resolve_git_auth(&input.owner, &input.repo).await;
-                let mut refspecs = input.extra_refspecs.clone();
-                if !refspecs.iter().any(|r| r.contains(&input.head_sha)) {
-                    refspecs.push(input.head_sha.clone());
-                }
-                let sync_req = MirrorSyncRequest {
-                    owner: input.owner.clone(),
-                    repo: input.repo.clone(),
-                    remote_url,
-                    auth,
-                    extra_refspecs: refspecs,
-                    target_rev: Some(input.head_sha.clone()),
-                };
-                let mirrors_clone = mirrors.clone();
-                let sync_res = tokio::task::spawn_blocking(move || mirrors_clone.sync_repo(&sync_req))
-                    .await
-                    .map_err(|e| {
-                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
-                            format!("mirror sync task panicked: {e}"),
-                        )))
-                    })?;
+                let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                    state_dir: &self.cfg.state_dir,
+                    github_client: self.cfg.github_client.as_ref(),
+                    git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    target_sha: &input.head_sha,
+                    extra_refspecs: &input.extra_refspecs,
+                })
+                .await?;
                 if let Err(err) = sync_res {
                     let finished_at_ms = now_unix_ms();
                     return Ok(runner_failed_output(
@@ -348,30 +320,28 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 }
             };
 
-            // 5. Write ephemeral `active-runs/<ulid>/lease.json` and start OrbStack container.
+            // 5. Write ephemeral `active-runs/<ulid>/lease.json` (`pgid: 0` until an isolated
+            //    `process_group(0)` child spawns — NEVER record the worker daemon's own PID!)
+            //    and start OrbStack container.
             let container_name = input.run_id.runner_name();
-            let pid = std::process::id() as i32;
-            let active_lease = ActiveRunLease {
-                run_id: input.run_id,
-                pgid: pid,
-                boot_session_uuid: current_boot_session_uuid().unwrap_or_default(),
-                pbi_start_tvsec: process_start_time_secs(pid).ok().flatten().unwrap_or(0),
-                runner_kind: "docker".into(),
-                runner_id: container_name.clone(),
-                created_at_ms: started_at_ms as u64,
-            };
-            let _ = write_active_run_lease(&self.cfg.cache_dir, &active_lease);
+            let active_lease = write_initial_active_run_lease(
+                &self.cfg.cache_dir,
+                input.run_id,
+                "docker",
+                &container_name,
+                started_at_ms,
+            );
 
             let container_spec = DockerContainerSpec {
                 run_id: input.run_id,
                 workitem_id: input.workitem_id.clone(),
                 pool: repo_cfg.runner.pool,
-                image: self.cfg.docker.config().image.clone(),
+                image: self.cfg.runner.image().to_string(),
                 caches: repo_cfg.runner.caches.clone(),
                 env: vec![("CI".into(), "true".into()), ("TSF_CHECK".into(), "1".into())],
             };
 
-            if let Err(err) = self.cfg.docker.start_container(&container_spec).await {
+            if let Err(err) = self.cfg.runner.start_container(&container_spec).await {
                 let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
                 let finished_at_ms = now_unix_ms();
                 return Ok(runner_failed_output(
@@ -406,7 +376,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             // 6. Stream checkout tar into `/workspace/<repo>` via `docker exec -i`.
             if let Err(err) = self
                 .cfg
-                .docker
+                .runner
                 .stream_tar_to_workspace(&container_name, &tar_bytes)
                 .await
             {
@@ -420,14 +390,16 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             {
                 for bin in &pf.require_bins {
                     let cmd = format!("command -v {}", shell_single_quote(bin));
-                    match exec_cancellable(
-                        &self.cfg.docker,
-                        &container_name,
-                        Some(&workdir),
-                        &cmd,
-                        &ctx,
-                        &drain_deadline_expired,
-                    )
+                    match exec_cancellable_params(CancellableExecParams {
+                        runner: &self.cfg.runner,
+                        container_name: &container_name,
+                        workdir: Some(&workdir),
+                        script: &cmd,
+                        cache_dir: &self.cfg.cache_dir,
+                        active_lease: &active_lease,
+                        ctx: &ctx,
+                        drain_deadline_expired: &drain_deadline_expired,
+                    })
                     .await
                     {
                         Ok(out) if out.exit_code == Some(0) => {
@@ -453,14 +425,16 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
 
                 if preflight_failure.is_none() && cancelled_err.is_none() {
                     for pf_cmd in &pf.commands {
-                        match exec_cancellable(
-                            &self.cfg.docker,
-                            &container_name,
-                            Some(&workdir),
-                            pf_cmd,
-                            &ctx,
-                            &drain_deadline_expired,
-                        )
+                        match exec_cancellable_params(CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: pf_cmd,
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx: &ctx,
+                            drain_deadline_expired: &drain_deadline_expired,
+                        })
                         .await
                         {
                             Ok(out) if out.exit_code == Some(0) => {
@@ -497,14 +471,16 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 for step in &repo_cfg.checks {
                     let step_start = now_unix_ms();
                     full_log.push_str(&format!("=== check step: {} ===\n$ {}\n", step.name, step.cmd));
-                    match exec_cancellable(
-                        &self.cfg.docker,
-                        &container_name,
-                        Some(&workdir),
-                        &step.cmd,
-                        &ctx,
-                        &drain_deadline_expired,
-                    )
+                    match exec_cancellable_params(CancellableExecParams {
+                        runner: &self.cfg.runner,
+                        container_name: &container_name,
+                        workdir: Some(&workdir),
+                        script: &step.cmd,
+                        cache_dir: &self.cfg.cache_dir,
+                        active_lease: &active_lease,
+                        ctx: &ctx,
+                        drain_deadline_expired: &drain_deadline_expired,
+                    })
                     .await
                     {
                         Ok(out) => {
@@ -527,7 +503,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                                 let oom_hit = out.exit_code == Some(137)
                                     || self
                                         .cfg
-                                        .docker
+                                        .runner
                                         .inspect_oom(&container_name)
                                         .await
                                         .is_ok_and(|insp| insp.is_oom());
@@ -548,7 +524,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             hb_task.abort();
 
             // 9. Always destroy disposable container and wipe `active-runs/<ulid>/`!
-            let _ = self.cfg.docker.remove_container(&container_name).await;
+            let _ = self.cfg.runner.remove_container(&container_name).await;
             let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
 
             if let Some(act_err) = cancelled_err {
@@ -612,16 +588,23 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
     }
 }
 
-async fn exec_cancellable(
-    docker: &DockerRunner,
-    container_name: &str,
-    workdir: Option<&str>,
-    script: &str,
-    ctx: &ActivityContext,
-    drain_deadline_expired: &Arc<AtomicBool>,
+struct CancellableExecParams<'a> {
+    runner: &'a Arc<dyn Runner>,
+    container_name: &'a str,
+    workdir: Option<&'a str>,
+    script: &'a str,
+    cache_dir: &'a PathBuf,
+    active_lease: &'a ActiveRunLease,
+    ctx: &'a ActivityContext,
+    drain_deadline_expired: &'a Arc<AtomicBool>,
+}
+
+async fn exec_cancellable_params(
+    p: CancellableExecParams<'_>,
 ) -> Result<tsf_adapters::runner::ContainerExecOutput, ActivityError> {
+    let on_spawn = make_lease_pgid_updater(p.cache_dir.clone(), p.active_lease.clone());
     tokio::select! {
-        res = docker.exec_shell(container_name, workdir, script) => {
+        res = p.runner.exec_shell_isolated(p.container_name, p.workdir, p.script, Some(on_spawn)) => {
             res.map_err(|err| {
                 ActivityError::Application(Box::new(
                     ApplicationFailure::builder(format!("docker exec failed: {err}"))
@@ -631,8 +614,8 @@ async fn exec_cancellable(
                 ))
             })
         }
-        _ = ctx.cancelled() => {
-            if drain_deadline_expired.load(Ordering::SeqCst) {
+        _ = p.ctx.cancelled() => {
+            if p.drain_deadline_expired.load(Ordering::SeqCst) {
                 Err(ActivityError::Application(Box::new(
                     ApplicationFailure::builder(
                         "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
@@ -648,15 +631,18 @@ async fn exec_cancellable(
     }
 }
 
-/// Production `ReapAndClassifyOrphanRun` executor for OrbStack Linux containers (ADR-0008).
+/// Production `ReapAndClassifyOrphanRun` executor for disposable Runners (ADR-0005, ADR-0008).
 pub struct OrbStackReapOrphanExecutor {
-    docker: DockerRunner,
+    runner: Arc<dyn Runner>,
     cache_dir: PathBuf,
 }
 
 impl OrbStackReapOrphanExecutor {
-    pub fn new(docker: DockerRunner, cache_dir: PathBuf) -> Self {
-        Self { docker, cache_dir }
+    pub fn new(runner: impl Into<Arc<dyn Runner>>, cache_dir: PathBuf) -> Self {
+        Self {
+            runner: runner.into(),
+            cache_dir,
+        }
     }
 }
 
@@ -667,11 +653,11 @@ impl ReapOrphanRunExecutor for OrbStackReapOrphanExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ReapOrphanRunOutput, ActivityError>> + Send + 'a>> {
         Box::pin(async move {
             let name = input.run_id.runner_name();
-            let failure_kind = match self.docker.inspect_oom(&name).await {
+            let failure_kind = match self.runner.inspect_oom(&name).await {
                 Ok(insp) if insp.is_oom() => RunnerFailureKind::RunnerOom,
                 _ => RunnerFailureKind::RunnerReaped,
             };
-            let removed = self.docker.remove_container(&name).await.is_ok();
+            let removed = self.runner.remove_container(&name).await.is_ok();
             let _ = wipe_active_run_dir(&self.cache_dir, input.run_id);
 
             Ok(ReapOrphanRunOutput {

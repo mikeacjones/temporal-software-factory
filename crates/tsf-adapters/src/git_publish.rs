@@ -158,12 +158,23 @@ pub fn publish_bundle_signed_and_guarded(
         .arg(format!("HEAD:{staging_ref}"));
     run_git_checked(fetch_cmd, "fetch bundle into staging ref")?;
 
-    // 2. Enumerate commits in chronological order (`base_sha..staging_ref`).
+    // 2. Enumerate commits in chronological order.
+    //    When pushing onto an existing branch tip (`expected_remote_tip`) that is an ancestor
+    //    of `staging_ref`, walk strictly `<expected_remote_tip>..staging_ref` so previously
+    //    landed commits are NOT re-authored and duplicated on the branch.
+    let commit_walk_base = if let Some(expected_tip) = req.expected_remote_tip.as_deref()
+        && is_ancestor_in_git_dir(&req.mirror_path, expected_tip, &staging_ref)
+    {
+        expected_tip
+    } else {
+        req.base_sha.as_str()
+    };
+
     let rev_list_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
         cmd.arg("--git-dir")
             .arg(&req.mirror_path)
-            .args(["rev-list", "--reverse", &format!("{}..{staging_ref}", req.base_sha)]);
+            .args(["rev-list", "--reverse", &format!("{commit_walk_base}..{staging_ref}")]);
         run_git_checked(cmd, "rev-list base..staging")?
     };
     let commits: Vec<String> = rev_list_out
@@ -174,16 +185,16 @@ pub fn publish_bundle_signed_and_guarded(
         .collect();
     if commits.is_empty() {
         return Err(GitPublishError::EmptyDiff {
-            base_sha: req.base_sha.clone(),
+            base_sha: commit_walk_base.to_string(),
         });
     }
 
-    // 3. Defense-in-depth host validation across the full diff AND final tree.
+    // 3. Defense-in-depth host validation across the newly pushed diff AND final tree.
     let diff_names_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
         cmd.arg("--git-dir")
             .arg(&req.mirror_path)
-            .args(["diff", "--name-only", &format!("{}..{staging_ref}", req.base_sha)]);
+            .args(["diff", "--name-only", &format!("{commit_walk_base}..{staging_ref}")]);
         run_git_checked(cmd, "diff --name-only base..staging")?
     };
     let changed_paths: Vec<String> = diff_names_out
@@ -194,7 +205,7 @@ pub fn publish_bundle_signed_and_guarded(
         .collect();
     if changed_paths.is_empty() {
         return Err(GitPublishError::EmptyDiff {
-            base_sha: req.base_sha.clone(),
+            base_sha: commit_walk_base.to_string(),
         });
     }
 
@@ -431,6 +442,16 @@ pub fn publish_staged_artifacts_branch(
         commit_sha,
         url_rewrites,
     })
+}
+
+fn is_ancestor_in_git_dir(mirror_path: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 fn ls_remote_ref(

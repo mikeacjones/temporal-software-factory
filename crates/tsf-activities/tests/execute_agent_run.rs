@@ -195,6 +195,8 @@ async fn execute_agent_run_maximum_attempts_one_routes_crash_to_reap_and_classif
                     max_screenshots: Some(5),
                     agy_in_flight: 0,
                     claude_in_flight: 0,
+                    cli_slot: None,
+                    broker_context: Default::default(),
                     priority: tsf_policy::capacity::LeasePriority::P3,
                     max_project_workitems: 2,
                 }),
@@ -327,6 +329,8 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
                 max_screenshots: Some(5),
                 agy_in_flight: 0,
                 claude_in_flight: 0,
+                granted_cli_slot: None,
+                broker_context: Default::default(),
             },
             None,
         )
@@ -577,6 +581,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 max_screenshots: Some(5),
                 agy_in_flight: 0,
                 claude_in_flight: 0,
+                granted_cli_slot: None,
+                broker_context: Default::default(),
             },
             None,
         )
@@ -793,6 +799,8 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
                 max_screenshots: Some(5),
                 agy_in_flight: 0,
                 claude_in_flight: 0,
+                granted_cli_slot: None,
+                broker_context: Default::default(),
             },
             None,
         )
@@ -828,4 +836,412 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
     assert!(tree.contains("hello_tsf.txt"), "bundle missing hello_tsf.txt:\n{tree}");
     assert!(!tree.contains(".agents"), "bundle MUST NOT leak .agents/*:\n{tree}");
     let _ = BTreeMap::<String, String>::new();
+}
+
+#[test]
+fn build_broker_context_data_hydrates_input_slices_prior_attempts_and_archived_check_logs() {
+    use tsf_activities::agent::build_broker_context_data;
+    use tsf_adapters::ledger::RunRecord;
+    use tsf_adapters::runner::{RunArchiveManifest, write_check_archive_zst};
+    use tsf_workflows::activities::{BrokerContextItemDto, BrokerContextSnapshot};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+
+    let prior_check_run = RunId::from_parts(1_765_400_000_000, 11);
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .upsert_run(
+                &RunRecord {
+                    run_ulid: prior_check_run.to_string(),
+                    workitem_id: "workitem/mikeacjones/demo/issue/7".into(),
+                    project_id: "demo".into(),
+                    repo: "mikeacjones/demo".into(),
+                    task: "check".into(),
+                    tier: "standard".into(),
+                    runner_pool: "linux-standard".into(),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    epoch_id: 1,
+                    base_sha: Some("base000".into()),
+                    head_sha: Some("head111".into()),
+                    failure_bucket: Some("task_failure".into()),
+                    fault_code: Some("CheckFailed".into()),
+                    failure_sig_hash: Some("sig123".into()),
+                    duration_ms: Some(1200),
+                    turns: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    thinking_tokens: None,
+                    landed_at_ms: None,
+                    archive_pruned_stage: 0,
+                    started_at_ms: 1_765_400_000_000,
+                    finished_at_ms: Some(1_765_400_001_200),
+                },
+                None,
+            )
+            .unwrap();
+    }
+    write_check_archive_zst(
+        &state_dir,
+        prior_check_run,
+        b"FAIL src/parser.rs:42 expected token ';'\n",
+        &RunArchiveManifest {
+            run_id: prior_check_run.to_string(),
+            workitem_id: Some("workitem/mikeacjones/demo/issue/7".into()),
+            project_id: "demo".into(),
+            task: "check".into(),
+            head_sha: Some("head111".into()),
+            base_sha: Some("base000".into()),
+            passed: false,
+            fault_code: Some("CheckFailed".into()),
+            duration_ms: 1200,
+            started_at_ms: 1_765_400_000_000,
+            finished_at_ms: 1_765_400_001_200,
+        },
+    )
+    .unwrap();
+
+    let input = ExecuteAgentRunInput {
+        run_id: RunId::from_parts(1_765_400_010_000, 12),
+        workitem_id: Some("workitem/mikeacjones/demo/issue/7".into()),
+        project_id: "demo".into(),
+        owner: "mikeacjones".into(),
+        repo: "demo".into(),
+        role: AgentTaskRole::Implement,
+        tier: RoutingTier::Standard,
+        base_sha: "base000".into(),
+        head_sha: Some("head111".into()),
+        system_prompt: "sys".into(),
+        prompt: "fix parser".into(),
+        context_markdown: None,
+        pool: RunnerPool::LinuxStandard,
+        timeout_minutes: Some(5),
+        extra_refspecs: vec![],
+        immutable_globs: vec![],
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        granted_cli_slot: None,
+        broker_context: BrokerContextSnapshot {
+            issue_comments: vec![BrokerContextItemDto {
+                id: "comment-1".into(),
+                summary: "@mikeacjones: please preserve backwards compatibility".into(),
+                unresolved: false,
+            }],
+            pr_threads: vec![BrokerContextItemDto {
+                id: "thread-1".into(),
+                summary: "Add missing semicolon handling".into(),
+                unresolved: true,
+            }],
+            commits: vec![BrokerContextItemDto {
+                id: "head111".into(),
+                summary: "wip commit".into(),
+                unresolved: false,
+            }],
+            pr_prose: vec![],
+            check_logs: BTreeMap::new(),
+        },
+    };
+
+    let hydrated = build_broker_context_data(&input, &ledger, &state_dir);
+    assert_eq!(hydrated.issue_comments.len(), 1);
+    assert!(hydrated.issue_comments[0].summary.contains("backwards compatibility"));
+    assert_eq!(hydrated.pr_threads.len(), 1);
+    assert!(hydrated.pr_threads[0].unresolved);
+    assert_eq!(hydrated.commits.len(), 1);
+    assert_eq!(hydrated.prior_attempts.len(), 1);
+    assert_eq!(hydrated.prior_attempts[0].id, prior_check_run.to_string());
+    assert!(
+        hydrated
+            .check_logs
+            .values()
+            .any(|log| log.contains("FAIL src/parser.rs:42")),
+        "expected archived check.log.zst hydrated into check_logs: {:?}",
+        hydrated.check_logs
+    );
+}
+
+#[tokio::test]
+async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_never_writes_worker_pid() {
+    use std::path::PathBuf;
+    use tsf_adapters::mcp_broker::{HostMcpBroker, McpRelaySession, RelayError, locate_or_build_native_relay_binary};
+    use tsf_adapters::process::OnSpawnCallback;
+    use tsf_adapters::reaper::ActiveRunLease;
+    use tsf_adapters::runner::{
+        ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        RunnerCliExecRequest, RunnerError,
+    };
+
+    struct SpawnFailMockRunner {
+        cache_dir: PathBuf,
+        observed_lease: Arc<Mutex<Option<ActiveRunLease>>>,
+    }
+
+    impl Runner for SpawnFailMockRunner {
+        fn image(&self) -> &str {
+            "mock-image"
+        }
+        fn reconcile_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn verify_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(EgressGuardStatus::Verified) })
+        }
+        fn start_container<'a>(
+            &'a self,
+            spec: &'a DockerContainerSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+            let lease_path = self
+                .cache_dir
+                .join("active-runs")
+                .join(spec.run_id.to_string())
+                .join("lease.json");
+            let observed = Arc::clone(&self.observed_lease);
+            let name = spec.run_id.runner_name();
+            Box::pin(async move {
+                if let Ok(bytes) = std::fs::read(&lease_path)
+                    && let Ok(lease) = serde_json::from_slice::<ActiveRunLease>(&bytes)
+                {
+                    *observed.lock().unwrap() = Some(lease);
+                }
+                Ok(name)
+            })
+        }
+        fn stream_tar_to_workspace<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _tar_bytes: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_file_to_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_path: &'a str,
+            _bytes: &'a [u8],
+            _mode: &'a str,
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_tar_to_path<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _target_dir: &'a str,
+            _tar_bytes: &'a [u8],
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn read_file_from_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_path: &'a str,
+            _max_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn exec_shell<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _workdir: Option<&'a str>,
+            _script: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(ContainerExecOutput {
+                    exit_code: Some(0),
+                    combined_output: String::new(),
+                })
+            })
+        }
+        fn exec_shell_isolated<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _workdir: Option<&'a str>,
+            _script: &'a str,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(ContainerExecOutput {
+                    exit_code: Some(0),
+                    combined_output: String::new(),
+                })
+            })
+        }
+        fn exec_cli_with_deadline<'a>(
+            &'a self,
+            _req: RunnerCliExecRequest<'a>,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Err(RunnerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "simulated docker exec spawn failure",
+                )))
+            })
+        }
+        fn spawn_mcp_relay<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _user: Option<&'a str>,
+            _relay_guest_path: &'a str,
+            _sock_path: &'a str,
+            broker: HostMcpBroker,
+        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+            let sock = self.cache_dir.join("mock-relay.sock");
+            Box::pin(async move {
+                let relay_bin = locate_or_build_native_relay_binary()?;
+                let mut cmd = tokio::process::Command::new(relay_bin);
+                cmd.arg("serve").arg(&sock);
+                McpRelaySession::spawn_command(cmd, broker).await
+            })
+        }
+        fn inspect_oom<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(DockerOomInspect {
+                    oom_killed: false,
+                    exit_code: Some(0),
+                })
+            })
+        }
+        fn remove_container<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let host_home = tmp.path().join("home");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&host_home).unwrap();
+
+    // Seed bare mirror with 1 commit
+    let origin_dir = tmp.path().join("origin.git");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&work_dir, &["init", "--initial-branch=main"]);
+    std::fs::write(work_dir.join("a.txt"), "hi\n").unwrap();
+    run_git(&work_dir, &["add", "."]);
+    run_git(&work_dir, &["commit", "-m", "init"]);
+    let base_sha = run_git(&work_dir, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(&origin_dir).unwrap();
+    run_git(&origin_dir, &["init", "--bare"]);
+    run_git(&work_dir, &["push", origin_dir.to_str().unwrap(), "main"]);
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "mock-repo".into(),
+            remote_url: origin_dir.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: None,
+        })
+        .unwrap();
+
+    // Stage fake agy auth files so StageRunnerHome succeeds
+    let agy_auth = state_dir.join("auth").join("agy-runner");
+    std::fs::create_dir_all(&agy_auth).unwrap();
+    std::fs::write(agy_auth.join("antigravity-oauth-token"), "tok").unwrap();
+    std::fs::write(agy_auth.join("credential-user-scope"), "{}").unwrap();
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let observed_lease = Arc::new(Mutex::new(None));
+    let mock_runner: Arc<dyn Runner> = Arc::new(SpawnFailMockRunner {
+        cache_dir: cache_dir.clone(),
+        observed_lease: Arc::clone(&observed_lease),
+    });
+
+    let mut cfg = OrbStackAgentRunConfig::new(
+        state_dir,
+        cache_dir,
+        host_home,
+        mock_runner,
+        ledger,
+    );
+    cfg.free_ssd_floor_gib = 0;
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    cfg.embedded_linux_musl_relay = Some(Arc::from(&b"\x7fELFmock"[..]));
+    cfg.agy_usage_runner = Arc::new(HealthyAgyUsageRunner);
+
+    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let out = executor
+        .run_without_temporal_ctx(
+            ExecuteAgentRunInput {
+                run_id: RunId::from_parts(1_765_400_020_000, 15),
+                workitem_id: Some("workitem/mikeacjones/mock-repo/issue/1".into()),
+                project_id: "mock-repo".into(),
+                owner: "mikeacjones".into(),
+                repo: "mock-repo".into(),
+                role: AgentTaskRole::Implement,
+                tier: RoutingTier::Standard,
+                base_sha,
+                head_sha: None,
+                system_prompt: "sys".into(),
+                prompt: "do".into(),
+                context_markdown: None,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: vec![],
+                immutable_globs: vec![],
+                max_screenshots: None,
+                agy_in_flight: 0,
+                claude_in_flight: 0,
+                granted_cli_slot: None,
+                broker_context: Default::default(),
+            },
+            None,
+        )
+        .await
+        .expect("ADR-0010: CLI spawn failure MUST return Ok(ExecuteAgentRunOutput), NOT Err(ActivityError)");
+
+    assert!(!out.succeeded);
+    assert_eq!(out.failure_bucket, Some(FailureBucket::RunnerFault));
+    assert_eq!(out.fault_code, Some(FaultCode::StartFailed));
+    assert_eq!(out.runner_failure, Some(RunnerFailureKind::StartFailed));
+
+    // Verify lease.json recorded pgid: 0 initially and NEVER recorded std::process::id()!
+    let lease = observed_lease
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("initial lease.json must have been written");
+    assert_eq!(lease.pgid, 0, "initial lease.json must have pgid == 0 (never worker PID)");
+    assert_ne!(lease.pgid, std::process::id() as i32);
 }

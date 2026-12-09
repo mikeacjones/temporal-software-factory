@@ -5,6 +5,7 @@ pub mod agent;
 pub mod check;
 pub mod implement;
 pub mod reaper;
+pub mod runner_common;
 pub mod webhook;
 
 use std::future::Future;

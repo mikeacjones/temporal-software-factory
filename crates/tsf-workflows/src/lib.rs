@@ -7,6 +7,7 @@ pub mod activities;
 pub mod coordinator;
 pub mod run;
 pub mod scheduled;
+pub(crate) mod select;
 pub mod timing;
 pub mod upgrade;
 pub mod workitem;

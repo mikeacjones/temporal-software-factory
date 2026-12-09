@@ -34,7 +34,8 @@ use tsf_policy::mcp::{
 
 use crate::crypto::sha256_hex;
 use crate::ledger::{DiscoveryRow, RunsLedger};
-use crate::runner::DockerRunner;
+use crate::process::configure_isolated_process_group;
+use crate::runner::Runner;
 
 /// Exact 8-byte readiness magic emitted by `tsf-mcp-relay serve` once the guest socket is listening.
 pub const RELAY_READY_MAGIC: &[u8; 8] = b"TSFMCP01";
@@ -179,17 +180,17 @@ impl GuestProposalValidator for NoopGuestProposalValidator {
     }
 }
 
-/// Live OrbStack container `GuestFileReader` reading artifacts over `docker exec`.
+/// Live Runner `GuestFileReader` reading artifacts over the [`Runner`] trait seam.
 pub struct DockerGuestFileReader {
-    docker: DockerRunner,
+    runner: Arc<dyn Runner>,
     container_name: String,
     allowed_prefixes: Vec<String>,
 }
 
 impl DockerGuestFileReader {
-    pub fn new(docker: DockerRunner, container_name: impl Into<String>) -> Self {
+    pub fn new(runner: impl Into<Arc<dyn Runner>>, container_name: impl Into<String>) -> Self {
         Self {
-            docker,
+            runner: runner.into(),
             container_name: container_name.into(),
             allowed_prefixes: vec![
                 "/workspace/".into(),
@@ -209,7 +210,7 @@ impl GuestFileReader for DockerGuestFileReader {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
         Box::pin(async move {
             validate_guest_artifact_path(guest_path, &self.allowed_prefixes)?;
-            self.docker
+            self.runner
                 .read_file_from_guest(&self.container_name, guest_path, max_bytes)
                 .await
                 .map_err(|e| e.to_string())
@@ -217,9 +218,9 @@ impl GuestFileReader for DockerGuestFileReader {
     }
 }
 
-/// Live OrbStack container `GuestProposalValidator` inspecting `/workspace/<repo>` via `docker exec`.
+/// Live Runner `GuestProposalValidator` inspecting `/workspace/<repo>` via the [`Runner`] trait seam.
 pub struct DockerGuestProposalValidator {
-    docker: DockerRunner,
+    runner: Arc<dyn Runner>,
     container_name: String,
     repo_workdir: String,
     base_sha: String,
@@ -227,13 +228,13 @@ pub struct DockerGuestProposalValidator {
 
 impl DockerGuestProposalValidator {
     pub fn new(
-        docker: DockerRunner,
+        runner: impl Into<Arc<dyn Runner>>,
         container_name: impl Into<String>,
         repo_workdir: impl Into<String>,
         base_sha: impl Into<String>,
     ) -> Self {
         Self {
-            docker,
+            runner: runner.into(),
             container_name: container_name.into(),
             repo_workdir: repo_workdir.into(),
             base_sha: base_sha.into(),
@@ -248,7 +249,7 @@ impl GuestProposalValidator for DockerGuestProposalValidator {
         Box::pin(async move {
             // 1. Check working tree cleanliness (ignoring ephemeral `.agents/` directory).
             let status_out = self
-                .docker
+                .runner
                 .exec_shell(
                     &self.container_name,
                     Some(&self.repo_workdir),
@@ -278,7 +279,7 @@ impl GuestProposalValidator for DockerGuestProposalValidator {
                 shell_single_quote(&self.base_sha),
             );
             let diff_out = self
-                .docker
+                .runner
                 .exec_shell(&self.container_name, Some(&self.repo_workdir), &diff_script)
                 .await
                 .map_err(|e| format!("failed to inspect git commits inside Runner: {e}"))?;
@@ -303,7 +304,7 @@ impl GuestProposalValidator for DockerGuestProposalValidator {
             // 3. If `.tsf.toml` was modified, read HEAD:.tsf.toml for schema/non-empty checks validation.
             let modified_tsf_toml = if changed_paths.iter().any(|p| p == ".tsf.toml") {
                 let show = self
-                    .docker
+                    .runner
                     .exec_shell(
                         &self.container_name,
                         Some(&self.repo_workdir),
@@ -344,7 +345,7 @@ impl GuestProposalValidator for DockerGuestProposalValidator {
                 shell_single_quote(path),
             );
             let out = self
-                .docker
+                .runner
                 .exec_shell(&self.container_name, Some(&self.repo_workdir), &script)
                 .await
                 .map_err(|e| format!("failed to inspect git diff for '{path}': {e}"))?;
@@ -1025,6 +1026,7 @@ impl McpRelaySession {
         mut cmd: TokioCommand,
         broker: HostMcpBroker,
     ) -> Result<Self, RelayError> {
+        configure_isolated_process_group(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -387,6 +387,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         }
         agent_cfg.github_client = gh_client.clone();
         agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
+        agent_cfg.embedded_linux_musl_relay =
+            Some(Arc::from(crate::relay_assets::EMBEDDED_LINUX_MUSL_RELAY));
         runner_impl = runner_impl.with_agent_executor(Arc::new(OrbStackAgentRunExecutor::new(
             agent_cfg,
         )));
