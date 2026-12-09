@@ -1048,6 +1048,28 @@ impl RunsLedger {
         Ok(inserted > 0)
     }
 
+    /// Return `true` if `delivery_guid` is already recorded in `webhook_deliveries`.
+    pub fn has_webhook_delivery(&self, delivery_guid: &str) -> Result<bool, LedgerError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM webhook_deliveries WHERE delivery_guid = ?1",
+                params![delivery_guid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Delete a specific `delivery_guid` row (used to release a claim if workflow dispatch fails).
+    pub fn delete_webhook_delivery(&self, delivery_guid: &str) -> Result<usize, LedgerError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM webhook_deliveries WHERE delivery_guid = ?1",
+            params![delivery_guid],
+        )?;
+        Ok(deleted)
+    }
+
     /// Delete webhook delivery deduplication rows older than `cutoff_ms` (`7d` TTL).
     pub fn prune_webhook_deliveries(&self, cutoff_ms: i64) -> Result<usize, LedgerError> {
         let deleted = self.conn.execute(
