@@ -39,11 +39,21 @@ temporalio-client = { version = "1.4.0", features = ["envconfig", "vendored-prot
 temporalio-sdk = "1.4.0"
 
 # Async, CLI, crypto, storage, logging
-tokio = { version = "1.54", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+tokio = { version = "1.54", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time", "io-util", "net"] }
 futures = "0.3"
 clap = { version = "4.6", features = ["derive", "string"] }
 aws-lc-rs = "1.19"
 rusqlite = { version = "0.43", features = ["bundled"] }
+http = "1"
+httpdate = "1"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+libc = "0.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
+security-framework = "3.7.0"
+security-framework-sys = "2.17.0"
+ssh-key = { version = "0.7.0", default-features = false, features = ["ed25519", "std"] }
+zeroize = { version = "1.9", features = ["derive"] }
+axum = "0.8.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

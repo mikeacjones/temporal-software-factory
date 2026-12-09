@@ -11,7 +11,12 @@ use tsf_adapters::harness::contracts::{
     VerifiedCliVersions, check_cli_version_drift, detect_cli_version, save_verified_cli_versions,
     verify_golden_contracts, verify_live_contracts,
 };
+use tsf_adapters::host_checks::CheckStatus;
 use tsf_policy::fault::FaultCode;
+
+use crate::doctor_host::{
+    DoctorHostError, HostDoctorOptions, collect_host_checks, run_host_doctor,
+};
 
 #[derive(Debug, Error)]
 pub enum DoctorError {
@@ -20,6 +25,9 @@ pub enum DoctorError {
 
     #[error("contract verification failed ({failed} check(s) failed)")]
     ContractFailed { failed: usize },
+
+    #[error("{0}")]
+    Host(#[from] DoctorHostError),
 }
 
 #[derive(Debug, Args)]
@@ -28,7 +36,14 @@ pub struct DoctorArgs {
     #[arg(long)]
     pub verify_contracts: bool,
 
-    /// Run opt-in live 1-turn headless probes against installed `claude` and `agy` binaries.
+    /// Explicitly run host readiness checks (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI)
+    /// alongside contract verification. Enabled by default when neither `--verify-contracts` nor
+    /// `--check-upgrade` is passed.
+    #[arg(long)]
+    pub verify_host: bool,
+
+    /// Run opt-in live probes (1-turn `claude`/`agy` probes when `--verify-contracts` is set,
+    /// and GitHub App JWT/installation health when host checks run).
     #[arg(long = "verify-live", alias = "live")]
     pub verify_live: bool,
 
@@ -40,9 +55,26 @@ pub struct DoctorArgs {
     #[arg(long, default_value = "testdata/contracts")]
     pub contracts_dir: PathBuf,
 
-    /// State directory for `verified-cli-versions.json` (defaults to `~/Library/Application Support/tsf`).
+    /// State directory for `tsf.keychain-db`, `host.toml`, and `verified-cli-versions.json`
+    /// (defaults to `~/Library/Application Support/tsf`).
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
+
+    /// Path to Homebrew `softnet` binary (defaults to `/opt/homebrew/opt/softnet/bin/softnet`).
+    #[arg(long)]
+    pub softnet_path: Option<PathBuf>,
+
+    /// Path to `gh` CLI executable (defaults to `/opt/homebrew/bin/gh`).
+    #[arg(long)]
+    pub gh_bin: Option<PathBuf>,
+
+    /// Override minimum free SSD floor in GiB (defaults to `host.toml` or `80`).
+    #[arg(long)]
+    pub ssd_floor_gib: Option<u64>,
+
+    /// Optional GitHub API base URL override (primarily for tests).
+    #[arg(long, hide = true)]
+    pub github_api_base_url: Option<String>,
 
     /// Path or executable name for `claude` CLI.
     #[arg(long, default_value = "claude")]
@@ -88,15 +120,31 @@ fn current_epoch_secs() -> u64 {
 
 /// Execute `tsf doctor` checks and emit a human-readable or JSON report.
 pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
+    let run_contracts = args.verify_contracts || args.check_upgrade;
+    let run_host = args.verify_host || !run_contracts;
+
+    let host_opts = HostDoctorOptions {
+        state_dir: args.state_dir.clone(),
+        softnet_path: args.softnet_path.clone(),
+        gh_bin: args.gh_bin.clone(),
+        ssd_floor_gib: args.ssd_floor_gib,
+        verify_live: args.verify_live,
+        github_api_base_url: args.github_api_base_url.clone(),
+        json: args.json,
+    };
+
+    if run_host && !run_contracts {
+        return Ok(run_host_doctor(host_opts).await?);
+    }
+
     let state_dir = args.state_dir.clone().or_else(default_state_dir);
 
-    let run_contracts = args.verify_contracts || args.verify_live || !args.check_upgrade;
     let mut report = ContractVerificationReport {
         checks: Vec::new(),
         verified_versions: None,
     };
 
-    if run_contracts {
+    if args.verify_contracts {
         let golden = verify_golden_contracts(&args.contracts_dir);
         let golden_passed = golden.passed();
         report.merge(golden);
@@ -185,6 +233,21 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
             ),
         };
         report.checks.push(check);
+    }
+
+    if run_host {
+        let host_checks = collect_host_checks(&host_opts).await?;
+        for hc in host_checks {
+            if hc.status == CheckStatus::Fail {
+                report.checks.push(ContractCheckResult::fail(
+                    hc.name,
+                    FaultCode::DoctorContractFailed,
+                    hc.detail,
+                ));
+            } else {
+                report.checks.push(ContractCheckResult::pass(hc.name, hc.detail));
+            }
+        }
     }
 
     if args.json {
