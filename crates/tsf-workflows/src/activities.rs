@@ -6,8 +6,10 @@
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
 use tsf_policy::config::RunnerPool;
-use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
+use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
+use tsf_policy::mcp::{AgentTaskRole, RunProposal};
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
@@ -123,6 +125,90 @@ pub struct ReapOrphanRunOutput {
     pub failure_kind: RunnerFailureKind,
     pub container_removed: bool,
     pub detail: String,
+}
+
+/// Input to `RunnerActivities::execute_agent_run` (`maximum_attempts = 1` on `runner-linux` / `runner-macos`,
+/// Spec §1.5, ADR-0006, ADR-0011).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteAgentRunInput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub workitem_id: Option<String>,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub role: AgentTaskRole,
+    pub tier: RoutingTier,
+    pub base_sha: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    pub system_prompt: String,
+    pub prompt: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub extra_refspecs: Vec<String>,
+    #[serde(default)]
+    pub immutable_globs: Vec<String>,
+    #[serde(default)]
+    pub max_screenshots: Option<u32>,
+    #[serde(default)]
+    pub agy_in_flight: u32,
+    #[serde(default)]
+    pub claude_in_flight: u32,
+}
+
+/// Structured outcome returned by `RunnerActivities::execute_agent_run` after atomically
+/// fsyncing `transcript.ndjson.zst`, `hooks.ndjson`, `proposal.json`, `workspace-<repo>.bundle`,
+/// and `manifest.json` on the host before destroying the Runner (ADR-0003, ADR-0006).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecuteAgentRunOutput {
+    pub run_id: RunId,
+    pub succeeded: bool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub proposal: Option<RunProposal>,
+    #[serde(default)]
+    pub failure_bucket: Option<FailureBucket>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub error_detail: Option<String>,
+    #[serde(default)]
+    pub quota_exhausted_reset_ms: Option<u64>,
+    #[serde(default)]
+    pub runner_failure: Option<RunnerFailureKind>,
+    #[serde(default)]
+    pub disk_floor_refused: Option<DiskFloorRefusal>,
+    #[serde(default)]
+    pub bundle_path: Option<String>,
+    #[serde(default)]
+    pub proposal_path: Option<String>,
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub hooks_path: Option<String>,
+    #[serde(default)]
+    pub manifest_path: Option<String>,
+    #[serde(default)]
+    pub staged_artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub discoveries_recorded: u32,
+    #[serde(default)]
+    pub num_turns: u32,
+    #[serde(default)]
+    pub usage: UsageStats,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
 }
 
 /// Input to `OrchestratorActivities::lookup_base_check_cache` (Gate 5 `base_check_cache`).
@@ -286,6 +372,14 @@ impl RunnerActivities {
     /// (`maximum_attempts = 1`, `15s` heartbeat / `60s` timeout, ADR-0003 & ADR-0005).
     #[activity(name = "execute_check_run")]
     pub fn execute_check_run(input: ExecuteCheckRunInput) -> ExecuteCheckRunOutput {
+        unimplemented!()
+    }
+
+    /// Execute one headless subscription-CLI Agent Run on a disposable Runner bridged over
+    /// zero-port `tsf-mcp-relay` + 5-tool `HostMcpBroker` (`maximum_attempts = 1`, `15s` heartbeat
+    /// / `60s` timeout, ADR-0006 & ADR-0011).
+    #[activity(name = "execute_agent_run")]
+    pub fn execute_agent_run(input: ExecuteAgentRunInput) -> ExecuteAgentRunOutput {
         unimplemented!()
     }
 

@@ -1,6 +1,7 @@
 //! Temporal activity implementations bound to `tsf-workflows` activity contracts
 //! via `#[activity(definition = ...)]` (ADR-0010).
 
+pub mod agent;
 pub mod check;
 pub mod reaper;
 pub mod webhook;
@@ -18,16 +19,18 @@ use tsf_adapters::github::{
     GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
 };
 use tsf_adapters::time::current_utc_rfc3339;
-use tsf_policy::fault::FaultCode;
+use tsf_policy::fault::{FailureBucket, FaultCode};
+use tsf_policy::harness::UsageStats;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    ExecuteCheckRunInput, ExecuteCheckRunOutput, LookupBaseCheckCacheInput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
 
+use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::reaper::OrphanReconcileExecutor;
 
@@ -108,6 +111,7 @@ pub struct RunnerActivitiesImpl {
     drain_deadline_expired: Arc<AtomicBool>,
     executor: Option<Arc<dyn RunnerStepExecutor>>,
     check_executor: Option<Arc<dyn CheckRunExecutor>>,
+    agent_executor: Option<Arc<dyn AgentRunExecutor>>,
     reap_executor: Option<Arc<dyn ReapOrphanRunExecutor>>,
 }
 
@@ -117,6 +121,7 @@ impl Default for RunnerActivitiesImpl {
             drain_deadline_expired: Arc::new(AtomicBool::new(false)),
             executor: None,
             check_executor: None,
+            agent_executor: None,
             reap_executor: None,
         }
     }
@@ -129,6 +134,7 @@ impl RunnerActivitiesImpl {
             drain_deadline_expired,
             executor: None,
             check_executor: None,
+            agent_executor: None,
             reap_executor: None,
         }
     }
@@ -142,6 +148,12 @@ impl RunnerActivitiesImpl {
     /// Attach a concrete `ExecuteCheckRun` executor (`OrbStackCheckRunExecutor` in production).
     pub fn with_check_executor(mut self, check_executor: Arc<dyn CheckRunExecutor>) -> Self {
         self.check_executor = Some(check_executor);
+        self
+    }
+
+    /// Attach a concrete `ExecuteAgentRun` executor (`OrbStackAgentRunExecutor` in production).
+    pub fn with_agent_executor(mut self, agent_executor: Arc<dyn AgentRunExecutor>) -> Self {
+        self.agent_executor = Some(agent_executor);
         self
     }
 
@@ -214,6 +226,45 @@ impl RunnerActivitiesImpl {
             duration_ms: 0,
             step_results: Vec::new(),
             archive_path: None,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
+    pub async fn execute_agent_run(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ExecuteAgentRunInput,
+    ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        if let Some(exec) = &self.agent_executor {
+            return exec
+                .execute_agent(ctx, input, self.drain_deadline_expired.clone())
+                .await;
+        }
+
+        Ok(ExecuteAgentRunOutput {
+            run_id: input.run_id,
+            succeeded: false,
+            harness: None,
+            model: None,
+            proposal: None,
+            failure_bucket: Some(FailureBucket::RunnerFault),
+            fault_code: Some(FaultCode::StartFailed),
+            error_detail: Some("ExecuteAgentRun executor not configured on this worker".into()),
+            quota_exhausted_reset_ms: None,
+            runner_failure: Some(RunnerFailureKind::StartFailed),
+            disk_floor_refused: None,
+            bundle_path: None,
+            proposal_path: None,
+            transcript_path: None,
+            hooks_path: None,
+            manifest_path: None,
+            staged_artifact_ids: Vec::new(),
+            discoveries_recorded: 0,
+            num_turns: 0,
+            usage: UsageStats::default(),
+            duration_ms: 0,
             started_at_ms: 0,
             finished_at_ms: 0,
         })
