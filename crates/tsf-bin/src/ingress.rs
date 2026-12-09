@@ -1,0 +1,524 @@
+//! Always-up dual-listener `tsf ingress` daemon (`axum 0.8.9`) hosting two
+//! physically isolated TCP listeners in one lightweight process (Spec §1.2, §1.4, ADR-0004):
+//!
+//! 1. **Webhook listener (`:7335`)**: Serves strictly `POST /webhooks/github` (`404` on all
+//!    other methods/paths), checks `ConnectInfo<SocketAddr>` against `trusted_webhook_proxies`
+//!    (`403`), verifies raw-`Bytes` `X-Hub-Signature-256` HMAC-SHA256 across all configured
+//!    owner App secrets before JSON deserialization (`401`), deduplicates `X-GitHub-Delivery`
+//!    in `runs-ledger.db` (`7d` TTL), drops unenrolled/paused repos quietly, and dispatches
+//!    Temporal `signal_with_start` (`202`).
+//! 2. **Operator UI & health listener (`:7334`)**: Enforces `ConnectInfo<SocketAddr>` subnet
+//!    allowlisting (`ui_allowed_cidrs` → `403` otherwise), serves `GET /ui/health` (`200`),
+//!    and returns `404` on `/webhooks/*`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Json;
+use clap::Args;
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tsf_activities::webhook::{
+    FileProjectsProvider, GitHubWebhookReplayer, IncomingWebhookDelivery,
+    TemporalWebhookDispatcher, WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
+};
+use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
+use tsf_adapters::crypto::verify_webhook_signature_across_secrets;
+use tsf_adapters::github::GitHubAppClient;
+use tsf_adapters::keychain::{FactoryKeychain, SecretStore, default_state_dir};
+use tsf_adapters::ledger::RunsLedger;
+use tsf_policy::config::HostConfig;
+use tsf_policy::webhook::{CidrAllowlist, IpPolicyError, is_trusted_webhook_proxy};
+use tsf_workflows::activities::ReplayMissedWebhooksInput;
+use zeroize::Zeroizing;
+
+use crate::temporal::connect_temporal_client;
+use crate::worker::spawn_unix_shutdown_listener;
+
+/// Default lookback window (`2h = 120m`) for startup missed-delivery reconciliation (ADR-0004).
+pub const DEFAULT_STARTUP_REPLAY_LOOKBACK_MINUTES: u32 = 120;
+
+#[derive(Debug, Error)]
+pub enum IngressError {
+    #[error("unable to resolve state directory: {0}")]
+    StateDir(String),
+
+    #[error("configuration error in '{path}': {message}")]
+    Config { path: PathBuf, message: String },
+
+    #[error("invalid ingress CIDR configuration: {0}")]
+    IpPolicy(#[from] IpPolicyError),
+
+    #[error("failed to bind listener on '{addr}': {source}")]
+    Bind {
+        addr: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("runs-ledger.db error: {0}")]
+    Ledger(#[from] tsf_adapters::ledger::LedgerError),
+
+    #[error("keychain secret load error: {0}")]
+    Keychain(#[from] tsf_adapters::keychain::KeychainError),
+
+    #[error("GitHub client initialization error: {0}")]
+    GitHub(#[from] tsf_adapters::github::GitHubError),
+
+    #[error("Temporal connection error: {0}")]
+    Temporal(#[from] crate::temporal::TemporalConnectError),
+
+    #[error("ingress HTTP server error: {0}")]
+    Serve(String),
+}
+
+/// CLI arguments for `tsf ingress`.
+#[derive(Debug, Args)]
+pub struct IngressArgs {
+    /// Host state directory (`~/Library/Application Support/tsf`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Temporal envconfig profile name (default: factory).
+    #[arg(long, default_value = "factory")]
+    pub profile: String,
+
+    /// Explicit Temporal gRPC server address (overrides --profile).
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Explicit Temporal namespace (defaults to profile namespace or `factory`).
+    #[arg(long)]
+    pub namespace: Option<String>,
+
+    /// Override webhook listener bind address (defaults to `host.toml` `[ingress].webhook_bind`).
+    #[arg(long)]
+    pub webhook_bind: Option<String>,
+
+    /// Override UI/health listener bind address (defaults to `host.toml` `[ingress].ui_bind`).
+    #[arg(long)]
+    pub ui_bind: Option<String>,
+
+    /// Skip startup `GET /app/hook/deliveries` reconciliation on launch.
+    #[arg(long)]
+    pub skip_startup_replay: bool,
+}
+
+/// Shared state for the `:7335` GitHub webhook listener.
+pub struct WebhookListenerState {
+    pub trusted_webhook_proxies: Vec<String>,
+    pub webhook_secrets: Vec<(String, Zeroizing<Vec<u8>>)>,
+    pub processor: Arc<WebhookProcessor>,
+}
+
+/// Shared state for the `:7334` operator UI & health listener.
+pub struct UiListenerState {
+    pub ui_allowed_cidrs: CidrAllowlist,
+}
+
+/// Configuration for [`run_ingress_servers`].
+pub struct IngressRuntimeConfig {
+    pub webhook_bind: String,
+    pub ui_bind: String,
+    pub trusted_webhook_proxies: Vec<String>,
+    pub ui_allowed_cidrs: Vec<String>,
+    pub webhook_secrets: Vec<(String, Zeroizing<Vec<u8>>)>,
+    pub processor: Arc<WebhookProcessor>,
+    pub startup_replayer: Option<Arc<GitHubWebhookReplayer>>,
+    pub startup_replay_lookback_minutes: u32,
+}
+
+/// Handle returned by [`run_ingress_servers`] once both TCP sockets are bound and serving.
+pub struct BoundIngressServers {
+    pub webhook_addr: SocketAddr,
+    pub ui_addr: SocketAddr,
+    pub server_task: JoinHandle<Result<(), IngressError>>,
+}
+
+/// Build the physically isolated `:7335` webhook router serving ONLY `POST /webhooks/github`.
+pub fn build_webhook_router(state: Arc<WebhookListenerState>) -> Router {
+    Router::new()
+        .route("/webhooks/github", post(handle_github_webhook))
+        .method_not_allowed_fallback(not_found_handler)
+        .fallback(not_found_handler)
+        .with_state(state)
+}
+
+/// Build the physically isolated `:7334` operator UI & health router (`GET /ui/health`, `404` on `/webhooks/*`).
+pub fn build_ui_router(state: Arc<UiListenerState>) -> Router {
+    Router::new()
+        .route("/ui/health", get(handle_ui_health))
+        .method_not_allowed_fallback(not_found_handler)
+        .fallback(not_found_handler)
+        .layer(middleware::from_fn_with_state(state, enforce_ui_cidr))
+}
+
+/// Bind and serve both isolated listeners concurrently until `shutdown_rx` fires,
+/// optionally launching startup missed-delivery reconciliation.
+pub async fn run_ingress_servers(
+    cfg: IngressRuntimeConfig,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<BoundIngressServers, IngressError> {
+    let ui_allowed_cidrs = CidrAllowlist::from_strings(&cfg.ui_allowed_cidrs)?;
+
+    let webhook_listener =
+        TcpListener::bind(&cfg.webhook_bind)
+            .await
+            .map_err(|source| IngressError::Bind {
+                addr: cfg.webhook_bind.clone(),
+                source,
+            })?;
+    let ui_listener = TcpListener::bind(&cfg.ui_bind)
+        .await
+        .map_err(|source| IngressError::Bind {
+            addr: cfg.ui_bind.clone(),
+            source,
+        })?;
+
+    let webhook_addr = webhook_listener
+        .local_addr()
+        .map_err(|source| IngressError::Bind {
+            addr: cfg.webhook_bind.clone(),
+            source,
+        })?;
+    let ui_addr = ui_listener
+        .local_addr()
+        .map_err(|source| IngressError::Bind {
+            addr: cfg.ui_bind.clone(),
+            source,
+        })?;
+
+    let webhook_router = build_webhook_router(Arc::new(WebhookListenerState {
+        trusted_webhook_proxies: cfg.trusted_webhook_proxies,
+        webhook_secrets: cfg.webhook_secrets,
+        processor: cfg.processor,
+    }));
+    let ui_router = build_ui_router(Arc::new(UiListenerState { ui_allowed_cidrs }));
+
+    if let Some(replayer) = cfg.startup_replayer {
+        let lookback_minutes = cfg.startup_replay_lookback_minutes;
+        tokio::spawn(async move {
+            match replayer
+                .replay(ReplayMissedWebhooksInput {
+                    owner_filter: None,
+                    lookback_minutes,
+                })
+                .await
+            {
+                Ok(out) => {
+                    tracing::info!(
+                        scanned = out.scanned,
+                        replayed = out.replayed,
+                        deduplicated = out.deduplicated,
+                        "tsf ingress startup missed-webhook reconciliation completed"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = ?err,
+                        "tsf ingress startup missed-webhook reconciliation failed (3-minute schedule will retry)"
+                    );
+                }
+            }
+        });
+    }
+
+    let (wh_tx, wh_rx) = oneshot::channel::<()>();
+    let (ui_tx, ui_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+        let _ = wh_tx.send(());
+        let _ = ui_tx.send(());
+    });
+
+    let server_task = tokio::spawn(async move {
+        let wh_srv = axum::serve(
+            webhook_listener,
+            webhook_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = wh_rx.await;
+        });
+
+        let ui_srv = axum::serve(
+            ui_listener,
+            ui_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = ui_rx.await;
+        });
+
+        let (wh_res, ui_res) = tokio::join!(wh_srv, ui_srv);
+        wh_res.map_err(|e| IngressError::Serve(format!("webhook listener: {e}")))?;
+        ui_res.map_err(|e| IngressError::Serve(format!("ui listener: {e}")))?;
+        Ok(())
+    });
+
+    Ok(BoundIngressServers {
+        webhook_addr,
+        ui_addr,
+        server_task,
+    })
+}
+
+/// Entrypoint for `tsf ingress` CLI daemon.
+pub async fn run_ingress_daemon(
+    args: IngressArgs,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+) -> Result<(), IngressError> {
+    let state_dir = match args.state_dir {
+        Some(dir) => dir,
+        None => default_state_dir().map_err(|e| IngressError::StateDir(e.to_string()))?,
+    };
+
+    let host_toml_path = state_dir.join("host.toml");
+    let raw_host = std::fs::read_to_string(&host_toml_path).map_err(|e| IngressError::Config {
+        path: host_toml_path.clone(),
+        message: e.to_string(),
+    })?;
+    let host_cfg = HostConfig::from_toml_str(&raw_host).map_err(|e| IngressError::Config {
+        path: host_toml_path,
+        message: e.to_string(),
+    })?;
+
+    let kc = Arc::new(FactoryKeychain::in_dir(&state_dir));
+    let mut webhook_secrets = Vec::new();
+    for (owner, app_cfg) in &host_cfg.github.apps {
+        match kc.read_secret(&app_cfg.webhook_secret_keychain_account) {
+            Ok(secret) => webhook_secrets.push((owner.clone(), secret)),
+            Err(err) => {
+                tracing::warn!(
+                    owner = %owner,
+                    account = %app_cfg.webhook_secret_keychain_account,
+                    error = %err,
+                    "webhook secret unavailable in keychain for owner"
+                );
+            }
+        }
+    }
+
+    let temporal_client = connect_temporal_client(
+        args.address.as_deref(),
+        args.namespace.as_deref(),
+        &args.profile,
+    )
+    .await?;
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(
+        state_dir.join("runs-ledger.db"),
+    )?));
+    let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
+    let dispatcher = Arc::new(TemporalWebhookDispatcher::new(temporal_client));
+    let processor = Arc::new(WebhookProcessor::new(ledger, projects, dispatcher));
+
+    let startup_replayer = if !args.skip_startup_replay && !host_cfg.github.apps.is_empty() {
+        let gh_client = Arc::new(GitHubAppClient::new(host_cfg.github.apps.clone(), kc)?);
+        let mut replayer = GitHubWebhookReplayer::new(gh_client, processor.clone());
+        if let Some(sink) = ops_sink {
+            replayer = replayer.with_ops_sink(sink);
+        }
+        Some(Arc::new(replayer))
+    } else {
+        None
+    };
+
+    let webhook_bind = args.webhook_bind.unwrap_or(host_cfg.ingress.webhook_bind);
+    let ui_bind = args.ui_bind.unwrap_or(host_cfg.ingress.ui_bind);
+
+    let shutdown_rx = spawn_unix_shutdown_listener();
+    let bound = run_ingress_servers(
+        IngressRuntimeConfig {
+            webhook_bind,
+            ui_bind,
+            trusted_webhook_proxies: host_cfg.ingress.trusted_webhook_proxies,
+            ui_allowed_cidrs: host_cfg.ingress.ui_allowed_cidrs,
+            webhook_secrets,
+            processor,
+            startup_replayer,
+            startup_replay_lookback_minutes: DEFAULT_STARTUP_REPLAY_LOOKBACK_MINUTES,
+        },
+        shutdown_rx,
+    )
+    .await?;
+
+    tracing::info!(
+        webhook_addr = %bound.webhook_addr,
+        ui_addr = %bound.ui_addr,
+        "tsf ingress dual listeners active"
+    );
+
+    bound
+        .server_task
+        .await
+        .map_err(|e| IngressError::Serve(format!("server task join failed: {e}")))??;
+    Ok(())
+}
+
+async fn not_found_handler() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+async fn handle_ui_health() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "tsf-ingress",
+            "listener": "ui",
+        })),
+    )
+}
+
+async fn enforce_ui_cidr(
+    State(state): State<Arc<UiListenerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.ui_allowed_cidrs.contains(peer.ip()) {
+        tracing::warn!(peer_ip = %peer.ip(), "rejected :7334 request outside ui_allowed_cidrs");
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+
+async fn handle_github_webhook(
+    State(state): State<Arc<WebhookListenerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    // 1. Enforce ConnectInfo peer IP check against host.toml trusted_webhook_proxies (403).
+    if !is_trusted_webhook_proxy(peer.ip(), &state.trusted_webhook_proxies) {
+        tracing::warn!(peer_ip = %peer.ip(), "rejected :7335 webhook from untrusted peer");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "untrusted webhook proxy" })),
+        );
+    }
+
+    // 2. Verify raw-Bytes X-Hub-Signature-256 HMAC BEFORE JSON deserialization (401).
+    let Some(sig_header) = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing X-Hub-Signature-256 header" })),
+        );
+    };
+
+    let Some(owner_app) =
+        verify_webhook_signature_across_secrets(&state.webhook_secrets, &body, sig_header)
+    else {
+        tracing::warn!(peer_ip = %peer.ip(), "rejected :7335 webhook with invalid HMAC signature");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid webhook signature" })),
+        );
+    };
+
+    // 3. Require X-GitHub-Event and X-GitHub-Delivery headers.
+    let Some(event_type) = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing X-GitHub-Event header" })),
+        );
+    };
+
+    let Some(delivery_guid) = headers
+        .get("x-github-delivery")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing X-GitHub-Delivery header" })),
+        );
+    };
+
+    // 4. Deserialize JSON ONLY after HMAC verification passed.
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid JSON payload: {err}") })),
+            );
+        }
+    };
+
+    let received_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    // 5. Deduplicate, route against enrolled projects, and dispatch via signal_with_start.
+    match state
+        .processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: delivery_guid.to_string(),
+            owner_app,
+            event_type: event_type.to_string(),
+            payload,
+            received_at_ms,
+        })
+        .await
+    {
+        Ok(WebhookProcessOutcome::Dispatched { workflow_id, .. }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "dispatched",
+                "workflow_id": workflow_id,
+            })),
+        ),
+        Ok(WebhookProcessOutcome::Duplicate) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "duplicate",
+                "delivery_id": delivery_guid,
+            })),
+        ),
+        Ok(WebhookProcessOutcome::AcknowledgePing) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "status": "ping_acknowledged" })),
+        ),
+        Ok(WebhookProcessOutcome::Dropped { reason }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "dropped",
+                "reason": reason,
+            })),
+        ),
+        Err(WebhookProcessError::Route(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        ),
+        Err(err) => {
+            tracing::error!(delivery_id = delivery_guid, error = %err, "webhook processing failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "temporal dispatch unavailable; will replay" })),
+            )
+        }
+    }
+}

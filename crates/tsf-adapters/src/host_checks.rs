@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,7 @@ use crate::keychain::FactoryKeychain;
 pub const DEFAULT_SOFTNET_PATH: &str = "/opt/homebrew/opt/softnet/bin/softnet";
 pub const DEFAULT_GH_BIN: &str = "/opt/homebrew/bin/gh";
 pub const DEFAULT_SSD_FLOOR_GIB: u64 = 80;
+pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "https://tsf-hooks.example.com/webhooks/github";
 pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,4 +330,107 @@ pub fn check_agy_credentials(state_dir: &Path) -> HostCheckResult {
             agy_dir.display()
         ),
     }
+}
+
+/// Probe live SWAG HTTPS reachability against `webhook_url` (Spec §3.1, §3.2 Stage 3/8):
+/// 1. `GET <origin>/` must return HTTP `404` (non-webhook paths rejected).
+/// 2. Unsigned `POST <webhook_url>` must return HTTP `401` (SWAG forwards POST to `:7335`,
+///    and `:7335` rejects missing HMAC signature before JSON parsing).
+pub async fn check_swag_webhook_reachability(
+    webhook_url: &str,
+    timeout: Duration,
+) -> HostCheckResult {
+    let client = match reqwest::Client::builder()
+        .user_agent("tsf-doctor/0.1")
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return HostCheckResult {
+                name: "swag_webhook_reachability".into(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to build HTTP client for SWAG probe: {err}"),
+            };
+        }
+    };
+
+    let Some(root_url) = derive_origin_root_url(webhook_url) else {
+        return HostCheckResult {
+            name: "swag_webhook_reachability".into(),
+            status: CheckStatus::Fail,
+            detail: format!("invalid webhook URL '{webhook_url}' (expected http(s)://host/path)"),
+        };
+    };
+
+    let get_resp = match client.get(&root_url).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return HostCheckResult {
+                name: "swag_webhook_reachability".into(),
+                status: CheckStatus::Fail,
+                detail: format!("GET {root_url} failed: {err}"),
+            };
+        }
+    };
+    let get_status = get_resp.status().as_u16();
+    if get_status != 404 {
+        return HostCheckResult {
+            name: "swag_webhook_reachability".into(),
+            status: CheckStatus::Fail,
+            detail: format!("GET {root_url} returned HTTP {get_status}; expected 404"),
+        };
+    }
+
+    let post_resp = match client
+        .post(webhook_url)
+        .header("Content-Type", "application/json")
+        .header("X-GitHub-Event", "ping")
+        .header("X-GitHub-Delivery", "tsf-doctor-probe")
+        .body(r#"{"zen":"tsf-doctor-probe"}"#)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return HostCheckResult {
+                name: "swag_webhook_reachability".into(),
+                status: CheckStatus::Fail,
+                detail: format!("unsigned POST {webhook_url} failed: {err}"),
+            };
+        }
+    };
+    let post_status = post_resp.status().as_u16();
+    if post_status != 401 {
+        return HostCheckResult {
+            name: "swag_webhook_reachability".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "unsigned POST {webhook_url} returned HTTP {post_status}; expected 401 (HMAC rejected by :7335)"
+            ),
+        };
+    }
+
+    HostCheckResult {
+        name: "swag_webhook_reachability".into(),
+        status: CheckStatus::Pass,
+        detail: format!(
+            "GET {root_url} -> 404 and unsigned POST {webhook_url} -> 401 verified"
+        ),
+    }
+}
+
+fn derive_origin_root_url(webhook_url: &str) -> Option<String> {
+    let trimmed = webhook_url.trim();
+    let scheme_end = trimmed.find("://")?;
+    let after_scheme = &trimmed[scheme_end + 3..];
+    if after_scheme.is_empty() {
+        return None;
+    }
+    let authority = after_scheme.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{authority}/", &trimmed[..scheme_end]))
 }

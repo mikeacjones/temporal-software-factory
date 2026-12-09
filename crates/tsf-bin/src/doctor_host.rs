@@ -4,14 +4,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
     check_agy_credentials, check_free_ssd_floor, check_gh_auth_status, check_github_app_health,
-    check_keychain_read, check_softnet_suid,
+    check_keychain_read, check_softnet_suid, check_swag_webhook_reachability,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
 use tsf_policy::config::{ConfigError, HostConfig};
@@ -41,6 +41,7 @@ pub struct HostDoctorOptions {
     pub ssd_floor_gib: Option<u64>,
     pub verify_live: bool,
     pub github_api_base_url: Option<String>,
+    pub swag_webhook_url: String,
     pub json: bool,
 }
 
@@ -172,6 +173,10 @@ pub async fn collect_host_checks(
                 ),
             }),
         }
+
+        results.push(
+            check_swag_webhook_reachability(&args.swag_webhook_url, Duration::from_secs(10)).await,
+        );
     }
 
     Ok(results)
