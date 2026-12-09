@@ -11,6 +11,6 @@ The **Orchestrator** uses Temporal as the sole authoritative execution-state eng
 ## Consequences
 
 - Every **Run** has a globally unique, chronologically sortable ULID/UUIDv7 identity independent of retry counters, so reopens and retries never collide.
-- Repo-wide scheduled **Tasks** bypass **Work item** workflows and launch ephemeral **Run** workflows directly from Temporal Schedules.
+- Repo-wide and factory maintenance scheduled **Tasks** bypass **Work item** workflows via a thin scheduled-trigger workflow (`sched/<project>/<name>` or `sched/_factory/<name>` on `orchestrator`) that allocates a true ULID and launches ephemeral `run/<ulid>` workflows, preserving ULID resource fencing despite Temporal's RFC3339-suffixed scheduled workflow IDs.
 - Making **Work item** workflows kind-polymorphic and surface-agnostic lets Phase 1 focus strictly on `delivery` and `pr-review` while supporting conversational planning **Tasks** and alternate human interfaces cleanly in later phases.
 - Running `tsf ingress` separately from `tsf worker` ensures worker drains and upgrades never drop incoming **Triggers**.

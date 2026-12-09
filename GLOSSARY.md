@@ -55,5 +55,5 @@ The durable execution component that receives **Triggers**, starts **Runs** on *
 _Avoid_: dispatcher, scheduler, control plane
 
 **Observability platform**:
-The optional service where **Runners** send logs, agent traces, and status so the operator can inspect what happened inside each **Run**.
+The optional service where logs, agent traces, and status from **Runs** are sent so the operator can inspect what happened inside each **Run**.
 _Avoid_: observability, logs, monitoring, dashboard
