@@ -163,7 +163,21 @@ fn validate_staged_diff_and_tree(
     validate_changed_paths(&changed_paths, immutable_globs)
         .map_err(GitPublishError::ForbiddenPath)?;
 
-    // Verify zero `.agents/*` files exist anywhere in the final commit tree.
+    // Verify zero TSF-injected ephemeral `.agents/{mcp_config.json,hooks.json}` files exist anywhere
+    // in the final commit tree, and reject any newly introduced `.agents/*` file that was not already
+    // tracked on `commit_walk_base` (preserving pre-existing repo-tracked `.agents/skills/*` files).
+    let base_agents_files: std::collections::BTreeSet<String> = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["ls-tree", "-r", "--name-only", commit_walk_base]);
+        run_git_checked(cmd, "ls-tree -r --name-only base")?
+            .lines()
+            .map(str::trim)
+            .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
+            .map(str::to_string)
+            .collect()
+    };
     let tree_files_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
         cmd.arg("--git-dir")
@@ -175,6 +189,10 @@ fn validate_staged_diff_and_tree(
         .lines()
         .map(str::trim)
         .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
+        .filter(|p| {
+            matches!(*p, ".agents/mcp_config.json" | ".agents/hooks.json")
+                || !base_agents_files.contains(*p)
+        })
         .map(|p| format!("ForbiddenPath: ephemeral harness file '{p}' present in commit tree"))
         .collect();
     if !leaked_agents.is_empty() {

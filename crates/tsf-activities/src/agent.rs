@@ -1094,7 +1094,7 @@ impl RunnerAgentRunExecutor {
                 )
                 .await;
             if input.role != AgentTaskRole::Inception {
-                let exclude_cmd = "mkdir -p .git/info && (grep -qxF '.agents/' .git/info/exclude 2>/dev/null || echo '.agents/' >> .git/info/exclude)";
+                let exclude_cmd = "mkdir -p .git/info && for p in '.agents/mcp_config.json' '.agents/hooks.json'; do grep -qxF \"$p\" .git/info/exclude 2>/dev/null || echo \"$p\" >> .git/info/exclude; done";
                 let _ = self
                     .cfg
                     .runner
@@ -1288,17 +1288,19 @@ impl RunnerAgentRunExecutor {
         //    - For coding roles (`input.role.requires_git_commits()`), extract `workspace-<repo>.bundle`
         //      across all modified working checkouts (`primary` + `companion_working`).
         //    - Read `<guest_run_dir>/hooks.ndjson`.
+        let strip_ephemeral_agents_cmd =
+            "rm -f .agents/mcp_config.json .agents/hooks.json && rmdir .agents 2>/dev/null || true";
         let _ = self
             .cfg
             .runner
-            .exec_shell(container_name, Some(workdir), "rm -rf .agents")
+            .exec_shell(container_name, Some(workdir), strip_ephemeral_agents_cmd)
             .await;
         for comp in companion_checkouts {
             let comp_wd = format!("{workspace_root}/{}", comp.repo);
             let _ = self
                 .cfg
                 .runner
-                .exec_shell(container_name, Some(&comp_wd), "rm -rf .agents")
+                .exec_shell(container_name, Some(&comp_wd), strip_ephemeral_agents_cmd)
                 .await;
         }
 

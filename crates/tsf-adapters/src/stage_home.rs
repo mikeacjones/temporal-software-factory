@@ -528,7 +528,7 @@ pub fn build_claude_mcp_json_for_pool(pool: RunnerPool) -> String {
             json!({
                 "type": "stdio",
                 "command": "mobilebuildmcp",
-                "args": [],
+                "args": ["mcp"],
                 "env": mobilebuildmcp_env_json()
             }),
         );
@@ -566,7 +566,7 @@ pub fn build_agy_workspace_mcp_json_for_pool(pool: RunnerPool) -> String {
             "mobilebuildmcp".into(),
             json!({
                 "command": "mobilebuildmcp",
-                "args": [],
+                "args": ["mcp"],
                 "env": mobilebuildmcp_env_json()
             }),
         );

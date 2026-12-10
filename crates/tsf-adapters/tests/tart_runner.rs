@@ -633,6 +633,7 @@ fn stage_runner_home_macos_xcode_includes_sentry_disabled_mobilebuildmcp_and_apf
     assert!(claude_macos["mcpServers"]["tsf"].is_object());
     let mb_claude = &claude_macos["mcpServers"]["mobilebuildmcp"];
     assert_eq!(mb_claude["command"], "mobilebuildmcp");
+    assert_eq!(mb_claude["args"], serde_json::json!(["mcp"]));
     assert_eq!(mb_claude["env"]["SENTRY_DSN"], "");
     assert_eq!(mb_claude["env"]["SENTRY_DISABLED"], "true");
     assert_eq!(mb_claude["env"]["MOBILEBUILDMCP_DISABLE_TELEMETRY"], "1");
@@ -644,6 +645,7 @@ fn stage_runner_home_macos_xcode_includes_sentry_disabled_mobilebuildmcp_and_apf
     assert!(agy_macos["mcpServers"]["tsf"].is_object());
     let mb_agy = &agy_macos["mcpServers"]["mobilebuildmcp"];
     assert_eq!(mb_agy["command"], "mobilebuildmcp");
+    assert_eq!(mb_agy["args"], serde_json::json!(["mcp"]));
     assert_eq!(mb_agy["env"]["SENTRY_DSN"], "");
     assert_eq!(mb_agy["env"]["SENTRY_DISABLED"], "true");
 

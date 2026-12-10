@@ -324,12 +324,12 @@ async fn inspect_single_checkout_git_state(
     base_sha: &str,
     head_sha: Option<&str>,
 ) -> Result<GuestGitValidation, String> {
-    // 1. Check working tree cleanliness (ignoring ephemeral `.agents/` directory).
+    // 1. Check working tree cleanliness (ignoring only TSF's ephemeral `.agents/{mcp_config.json,hooks.json}`).
     let status_out = runner
         .exec_shell(
             container_name,
             Some(repo_workdir),
-            "git status --porcelain --untracked-files=all -- . ':!.agents' ':!.agents/*'",
+            "git status --porcelain --untracked-files=all -- . ':!.agents/mcp_config.json' ':!.agents/hooks.json'",
         )
         .await
         .map_err(|e| format!("failed to check git status inside Runner ({repo_workdir}): {e}"))?;
