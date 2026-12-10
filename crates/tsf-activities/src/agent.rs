@@ -45,6 +45,9 @@ use tsf_adapters::stage_home::{
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::config::{RepoConfig, RunnerPool, SimulatorDeviceConfig};
+use tsf_policy::contract::{
+    evaluate_base_anchored_repo_config, validate_code_change_against_contract,
+};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{
     AgyInvocationSpec, ClaudeInvocationSpec, CommandSpec, HarnessAvailability, HarnessCandidate,
@@ -197,6 +200,7 @@ struct ContainerRunContext<'a> {
     companion_checkouts: &'a [StagedCompanionCheckout],
     simulator_devices: &'a [SimulatorDeviceConfig],
     require_pr_screenshots_on_globs: &'a [String],
+    base_repo_cfg: Option<&'a RepoConfig>,
     home_tar: &'a [u8],
     relay_bin_bytes: &'a [u8],
     max_screenshots: usize,
@@ -458,6 +462,7 @@ impl RunnerAgentRunExecutor {
             companion_checkouts,
             simulator_devices,
             require_pr_screenshots_on_globs,
+            base_repo_cfg,
         ) = if input.role == AgentTaskRole::Inception {
             (
                 Vec::new(),
@@ -466,6 +471,7 @@ impl RunnerAgentRunExecutor {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                None,
             )
         } else {
             let checkout_sha = input
@@ -500,18 +506,37 @@ impl RunnerAgentRunExecutor {
                 .flatten()
                 .and_then(|b| String::from_utf8(b).ok())
                 .and_then(|s| RepoConfig::from_toml_str(&s).ok());
+            let base_repo_cfg = if checkout_sha == input.base_sha {
+                repo_cfg.clone()
+            } else {
+                mirrors
+                    .read_blob(&input.owner, &input.repo, &input.base_sha, ".tsf.toml")
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|s| RepoConfig::from_toml_str(&s).ok())
+            };
 
             let caches = repo_cfg
                 .as_ref()
                 .map(|c| c.runner.caches.clone())
                 .unwrap_or_default();
+            let effective_evidence = match (&base_repo_cfg, &repo_cfg) {
+                ( base_opt, Some(head_cfg)) => evaluate_base_anchored_repo_config(
+                    base_opt.as_ref(),
+                    head_cfg,
+                    input.autonomy_mode,
+                )
+                .effective_evidence,
+                (Some(base_cfg), None) => base_cfg.evidence.clone(),
+                (None, None) => None,
+            };
             let max_screenshots = input
                 .max_screenshots
                 .map(|v| v as usize)
                 .or_else(|| {
-                    repo_cfg
+                    effective_evidence
                         .as_ref()
-                        .and_then(|c| c.evidence.as_ref())
                         .map(|e| e.max_screenshots as usize)
                 })
                 .unwrap_or(DEFAULT_MAX_SCREENSHOTS);
@@ -520,9 +545,8 @@ impl RunnerAgentRunExecutor {
                 .and_then(|c| c.simulator.as_ref())
                 .map(|s| s.devices.clone())
                 .unwrap_or_default();
-            let require_pr_screenshots_on_globs = repo_cfg
+            let require_pr_screenshots_on_globs = effective_evidence
                 .as_ref()
-                .and_then(|c| c.evidence.as_ref())
                 .map(|e| e.require_pr_screenshots_on_globs.clone())
                 .unwrap_or_default();
             let primary_base_branch = repo_cfg
@@ -694,6 +718,7 @@ impl RunnerAgentRunExecutor {
                 staged_companions,
                 simulator_devices,
                 require_pr_screenshots_on_globs,
+                base_repo_cfg,
             )
         };
 
@@ -842,6 +867,7 @@ impl RunnerAgentRunExecutor {
                 companion_checkouts: &companion_checkouts,
                 simulator_devices: &simulator_devices,
                 require_pr_screenshots_on_globs: &require_pr_screenshots_on_globs,
+                base_repo_cfg: base_repo_cfg.as_ref(),
                 home_tar: &home_tar_bytes,
                 relay_bin_bytes: &relay_bin_bytes,
                 max_screenshots,
@@ -878,6 +904,7 @@ impl RunnerAgentRunExecutor {
             companion_checkouts,
             simulator_devices,
             require_pr_screenshots_on_globs,
+            base_repo_cfg,
             home_tar,
             relay_bin_bytes,
             max_screenshots,
@@ -1194,7 +1221,9 @@ impl RunnerAgentRunExecutor {
             })),
         })
         .with_require_pr_screenshots_on_globs(require_pr_screenshots_on_globs.to_vec())
-        .with_companion_repo_policies(companion_policies);
+        .with_companion_repo_policies(companion_policies)
+        .with_verification_contract(input.verification_contract.clone())
+        .with_base_repo_policy(base_repo_cfg.cloned(), input.autonomy_mode);
 
         let relay_session = match self
             .cfg
@@ -1489,6 +1518,7 @@ impl RunnerAgentRunExecutor {
 
         let mut accepted_proposal = broker.accepted_proposal();
         let mut fallback_error: Option<String> = None;
+        let mut fallback_fault_code: Option<FaultCode> = None;
         if accepted_proposal.is_none() && harness_result.is_success() {
             let parsed_fallback =
                 extract_fallback_proposal::<SubmitProposalParams>(&harness_result)
@@ -1523,15 +1553,31 @@ impl RunnerAgentRunExecutor {
                             }
                         }
                         if let RunProposal::CodeChange(ref cc) = prop {
-                            if let Some(ref gs) = fallback_git_state
-                                && let Err(errs) = validate_required_screenshots(
+                            if let Some(ref gs) = fallback_git_state {
+                                if let Err(errs) = validate_required_screenshots(
                                     &gs.changed_paths,
                                     require_pr_screenshots_on_globs,
                                     cc,
                                     &staged_ids_set,
-                                )
-                            {
-                                collision_errs.extend(errs);
+                                ) {
+                                    collision_errs.extend(errs);
+                                }
+                                if let Some(ref raw_toml) = gs.modified_tsf_toml
+                                    && let Ok(head_cfg) = RepoConfig::from_toml_str(raw_toml)
+                                {
+                                    let floor = evaluate_base_anchored_repo_config(
+                                        base_repo_cfg,
+                                        &head_cfg,
+                                        input.autonomy_mode,
+                                    );
+                                    if floor.rejected_fault == Some(FaultCode::ForbiddenPath) {
+                                        fallback_fault_code = Some(FaultCode::ForbiddenPath);
+                                        collision_errs.push(format!(
+                                            "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                            floor.relaxations.join("; ")
+                                        ));
+                                    }
+                                }
                             }
                             for comp_st in &fallback_comp_states {
                                 if let Some(comp_cfg) = companion_checkouts
@@ -1545,6 +1591,28 @@ impl RunnerAgentRunExecutor {
                                     )
                                 {
                                     collision_errs.extend(errs);
+                                }
+                            }
+                            if let Some(ref contract) = input.verification_contract {
+                                let mut all_changed_paths = fallback_git_state
+                                    .as_ref()
+                                    .map(|g| g.changed_paths.clone())
+                                    .unwrap_or_default();
+                                for comp_st in &fallback_comp_states {
+                                    for p in &comp_st.git.changed_paths {
+                                        all_changed_paths.push(p.clone());
+                                        all_changed_paths.push(format!("{}/{p}", comp_st.repo));
+                                    }
+                                }
+                                if let Err(failure) = validate_code_change_against_contract(
+                                    cc,
+                                    &all_changed_paths,
+                                    contract,
+                                ) {
+                                    if failure.fault_code == FaultCode::ForbiddenPath {
+                                        fallback_fault_code = Some(FaultCode::ForbiddenPath);
+                                    }
+                                    collision_errs.extend(failure.errors);
                                 }
                             }
                         }
@@ -1596,6 +1664,15 @@ impl RunnerAgentRunExecutor {
                 )
             } else if accepted_proposal.is_some() {
                 (true, None, None, None, None, None)
+            } else if fallback_fault_code == Some(FaultCode::ForbiddenPath) {
+                (
+                    false,
+                    Some(FailureBucket::PolicyStop),
+                    Some(FaultCode::ForbiddenPath),
+                    fallback_error,
+                    None,
+                    None,
+                )
             } else {
                 (
                     false,

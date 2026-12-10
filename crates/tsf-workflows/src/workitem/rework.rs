@@ -94,6 +94,10 @@ pub(crate) async fn run_rework_task(
         if let Some(sha) = &context.issue_body_sha256 {
             s.issue_body_sha256 = Some(sha.clone());
         }
+        if context.verification_contract.is_some() {
+            s.verification_contract = context.verification_contract.clone();
+            s.contract_sha256 = context.contract_sha256.clone();
+        }
         s.pr_is_draft = context.pr_is_draft;
         s.active_head_sha = Some(context.head_sha.clone());
         s.last_base_sha = Some(context.base_sha.clone());
@@ -166,6 +170,9 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         broker_context: Box::new(context.broker_context.clone()),
         priority: LeasePriority::P2,
         max_project_workitems: input.max_project_workitems,
+        verification_contract: context.verification_contract.clone(),
+        contract_sha256: context.contract_sha256.clone(),
+        autonomy_mode: input.autonomy_mode,
     };
 
     let agent_out = match execute_child_agent_run(
@@ -190,6 +197,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
     {
         match proposal {
             RunProposal::CodeChange(cc) => {
+                let proposed_change_kind = cc.change_kind;
                 let pub_out = publish_implement_effects(
                     ctx,
                     PublishImplementEffectsInput {
@@ -221,6 +229,9 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                             task_role: Some(AgentTaskRole::Rework),
                             pr_number_hint: Some(context.pr_number),
                             allow_force_with_lease_rebase: allow_rebase,
+                            verification_contract: context.verification_contract.clone().map(Box::new),
+                            contract_sha256: context.contract_sha256.clone(),
+                            autonomy_mode: input.autonomy_mode,
                         },
                     },
                 )
@@ -277,6 +288,8 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                         s.last_fault_code = None;
                         s.last_halted_rework = None;
                         s.last_coding_family = Some(coding_family);
+                        s.last_proposed_change_kind = Some(proposed_change_kind);
+                        s.force_human_merge |= pub_out.force_human_merge;
                         if let Some(br) = pub_out.branch_name.clone() {
                             s.branch_name = Some(br);
                         }
