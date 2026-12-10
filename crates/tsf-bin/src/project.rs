@@ -1,5 +1,5 @@
-//! `tsf ctl project {onboard,list,pause,resume}` implementation
-//! (Spec §1.4, §3.1, ADR-0004, ADR-0011).
+//! `tsf ctl project {new,onboard,list,pause,resume}` implementation
+//! (Spec §1.4, §2.1 #5, §3.1, ADR-0004, ADR-0011).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -25,6 +25,8 @@ use tsf_policy::config::{
     AutonomyMode, ConfigError, HostConfig, ProjectEntry, ProjectRepoEntry, ProjectUpsertOutcome,
     ProjectsConfig, PublicSanitizationConfig, RepoConfig, RepoRole, ScheduledTicketPolicy,
 };
+
+pub use crate::project_new::{NewProjectReport, ProjectNewArgs, run_project_new_with_io};
 
 #[derive(Debug, Error)]
 pub enum ProjectCliError {
@@ -60,6 +62,12 @@ pub enum ProjectCliError {
     #[error("failed to serialize TOML/JSON: {0}")]
     Serialize(String),
 
+    #[error("Temporal error: {0}")]
+    Temporal(String),
+
+    #[error("greenfield project inception failed: {0}")]
+    Inception(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -76,6 +84,10 @@ pub struct ProjectArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommands {
+    /// Bootstrap a zero-repository greenfield Project in two stages (`workitem/inception/<ulid>`:
+    /// 3 live-collision-checked slug proposals -> operator choice / `--yes` -> `ProvisionRepository`).
+    New(Box<ProjectNewArgs>),
+
     /// Onboard a 1..N repository Project (validate `.tsf.toml` v1, warm bare + submodule mirrors,
     /// reconcile immutable GitHub Rulesets & Releases, and register in `projects.toml`).
     Onboard(Box<ProjectOnboardArgs>),
@@ -224,14 +236,15 @@ pub struct ToggleProjectReport {
     pub registry_path: PathBuf,
 }
 
-/// Dispatch `tsf ctl project {onboard,list,pause,resume}`.
-pub fn run_ctl_project(args: ProjectArgs) -> Result<(), ProjectCliError> {
+/// Dispatch `tsf ctl project {new,onboard,list,pause,resume}`.
+pub async fn run_ctl_project(args: ProjectArgs) -> Result<(), ProjectCliError> {
     let state_dir = match args.state_dir {
         Some(dir) => dir,
         None => default_state_dir()?,
     };
 
     match args.command {
+        ProjectCommands::New(new_args) => crate::project_new::execute_project_new(*new_args).await,
         ProjectCommands::Onboard(onboard_args) => {
             let emit_json = onboard_args.json;
             let report = onboard_project(&state_dir, *onboard_args)?;

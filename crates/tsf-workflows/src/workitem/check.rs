@@ -25,8 +25,10 @@ use crate::activities::{
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
 
+use super::agent_lifecycle::ActiveChildRun;
 use super::{
-    PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
+    FailedCheckContext, PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput,
+    allocate_deterministic_run_id,
 };
 
 pub(crate) enum ChildCheckResult {
@@ -36,6 +38,8 @@ pub(crate) enum ChildCheckResult {
 
 /// Bundled parameters for launching a single child `Check` `RunWorkflow` (`run/<ulid>`).
 pub(crate) struct ChildCheckRequest<'a> {
+    pub owner: &'a str,
+    pub repo: &'a str,
     pub target_sha: &'a str,
     pub base_sha: Option<String>,
     pub pr_number: Option<u64>,
@@ -64,8 +68,8 @@ async fn execute_child_check_run(
         workitem_id: Some(input.workitem_id.clone()),
         project_id: input.project_id.clone(),
         task_kind: RunTaskKind::Check(RunCheckTaskInput {
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
+            owner: req.owner.to_string(),
+            repo: req.repo.to_string(),
             head_sha: req.target_sha.to_string(),
             base_sha: req.base_sha,
             pr_number: req.pr_number,
@@ -130,16 +134,21 @@ async fn execute_child_check_run(
             }
             RaceOutcome::Second(_) => {
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox(
+                    s.process_mailbox_with_rework(
                         true,
                         input.enable_implement_execution,
-                        Some(req.watch_head_sha),
-                        false,
+                        input.enable_rework_execution,
+                        ActiveChildRun::Check {
+                            owner: req.owner,
+                            repo: req.repo,
+                            head_sha: req.watch_head_sha,
+                        },
                     )
                 });
                 if should_cancel {
-                    child_token
-                        .cancel_with_reason("superseded by newer head_sha or workitem closed");
+                    child_token.cancel_with_reason(
+                        "superseded by newer head_sha, /tsf pause, or workitem closed",
+                    );
                     cancelled_by_parent = true;
                 }
             }
@@ -188,7 +197,15 @@ pub(crate) async fn run_check_with_six_gate_triage(
     input: &WorkItemWorkflowInput,
     pending: PendingCheck,
 ) -> WorkflowResult<()> {
-    let repo_slug = format!("{}/{}", input.owner, input.repo);
+    let eff_owner = pending
+        .target_owner
+        .clone()
+        .unwrap_or_else(|| input.owner.clone());
+    let eff_repo = pending
+        .target_repo
+        .clone()
+        .unwrap_or_else(|| input.repo.clone());
+    let repo_slug = format!("{eff_owner}/{eff_repo}");
     let mut flaky_rerun_outcome: Option<FlakyRerunOutcome> = None;
     let mut base_check_cache: Option<BaseCheckResult> = None;
     let mut current_output: Option<ExecuteCheckRunOutput> = None;
@@ -200,6 +217,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 ctx,
                 input,
                 ChildCheckRequest {
+                    owner: &eff_owner,
+                    repo: &eff_repo,
                     target_sha: &pending.head_sha,
                     base_sha: pending.base_sha.clone(),
                     pr_number: pending.pr_number,
@@ -224,8 +243,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     run_id: check_out.run_id,
                     workitem_id: input.workitem_id.clone(),
                     project_id: input.project_id.clone(),
-                    owner: input.owner.clone(),
-                    repo: input.repo.clone(),
+                    owner: eff_owner.clone(),
+                    repo: eff_repo.clone(),
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha.clone(),
@@ -268,6 +287,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.phase_label = "idle".into();
                 s.last_check_conclusion = Some(CheckRunConclusion::Success);
                 s.last_fault_code = None;
+                s.last_failed_check = None;
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
             });
             return Ok(());
@@ -285,8 +305,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     run_id: check_out.run_id,
                     workitem_id: input.workitem_id.clone(),
                     project_id: input.project_id.clone(),
-                    owner: input.owner.clone(),
-                    repo: input.repo.clone(),
+                    owner: eff_owner.clone(),
+                    repo: eff_repo.clone(),
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha.clone(),
@@ -374,6 +394,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     ctx,
                     input,
                     ChildCheckRequest {
+                        owner: &eff_owner,
+                        repo: &eff_repo,
                         target_sha: &pending.head_sha,
                         base_sha: pending.base_sha.clone(),
                         pr_number: pending.pr_number,
@@ -448,6 +470,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.halted = false;
                     s.last_check_conclusion = Some(CheckRunConclusion::Success);
                     s.last_fault_code = None;
+                    s.last_failed_check = None;
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                 });
                 return Ok(());
@@ -474,6 +497,8 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     ctx,
                     input,
                     ChildCheckRequest {
+                        owner: &eff_owner,
+                        repo: &eff_repo,
                         target_sha: &base_sha,
                         base_sha: None,
                         pr_number: pending.pr_number,
@@ -707,11 +732,21 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 )
                 .await?;
 
+                let failed_ctx = FailedCheckContext {
+                    check_run_id: format!("check-{}", check_out.run_id),
+                    failing_step: check_out
+                        .failing_step
+                        .clone()
+                        .unwrap_or_else(|| "check".into()),
+                    exit_code: check_out.exit_code,
+                    excerpt: check_out.raw_excerpt.clone(),
+                };
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
                     s.seen_signatures_in_epoch.insert(failure_sig_hash);
                     s.last_check_conclusion = Some(CheckRunConclusion::Failure);
                     s.last_fault_code = Some(fault);
+                    s.last_failed_check = Some(failed_ctx);
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                 });
                 return Ok(());

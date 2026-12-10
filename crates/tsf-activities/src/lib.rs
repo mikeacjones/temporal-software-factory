@@ -4,7 +4,11 @@
 pub mod agent;
 pub mod check;
 pub mod implement;
+pub mod inception;
+pub mod prune;
 pub mod reaper;
+pub mod review;
+pub mod rework;
 pub mod runner_common;
 pub mod webhook;
 
@@ -20,24 +24,32 @@ use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
 use tsf_adapters::github::{
     GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
 };
-use tsf_adapters::time::current_utc_rfc3339;
+use tsf_adapters::ledger::{EventInsert, RunsLedger};
+use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, LookupBaseCheckCacheInput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
-    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
-    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
-    RunHotBackupsInput, RunHotBackupsOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
+    FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
+    LookupBaseCheckCacheInput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
+    PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
+    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
 };
 
 use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
+use crate::inception::ProvisionRepositoryExecutor;
+use crate::prune::CacheArchivePruneExecutor;
 use crate::reaper::OrphanReconcileExecutor;
+use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
+use crate::rework::ReworkContextFetcher;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
 /// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
@@ -150,19 +162,19 @@ impl RunnerActivitiesImpl {
         self
     }
 
-    /// Attach a concrete `ExecuteCheckRun` executor (`OrbStackCheckRunExecutor` in production).
+    /// Attach a concrete `ExecuteCheckRun` executor (`RunnerCheckRunExecutor` in production).
     pub fn with_check_executor(mut self, check_executor: Arc<dyn CheckRunExecutor>) -> Self {
         self.check_executor = Some(check_executor);
         self
     }
 
-    /// Attach a concrete `ExecuteAgentRun` executor (`OrbStackAgentRunExecutor` in production).
+    /// Attach a concrete `ExecuteAgentRun` executor (`RunnerAgentRunExecutor` in production).
     pub fn with_agent_executor(mut self, agent_executor: Arc<dyn AgentRunExecutor>) -> Self {
         self.agent_executor = Some(agent_executor);
         self
     }
 
-    /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`OrbStackReapOrphanExecutor` in production).
+    /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`RunnerReapOrphanExecutor` in production).
     pub fn with_reap_executor(mut self, reap_executor: Arc<dyn ReapOrphanRunExecutor>) -> Self {
         self.reap_executor = Some(reap_executor);
         self
@@ -304,16 +316,30 @@ pub struct OrchestratorActivitiesImpl {
     check_publisher: Option<Arc<dyn CheckEffectsPublisher>>,
     context_fetcher: Option<Arc<dyn WorkItemContextFetcher>>,
     implement_publisher: Option<Arc<dyn ImplementEffectsPublisher>>,
+    review_context_fetcher: Option<Arc<dyn ReviewContextFetcher>>,
+    review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
+    rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
+    provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
 
 impl OrchestratorActivitiesImpl {
     pub fn with_observer(observer: PublishObserver) -> Self {
         Self {
             observer: Some(observer),
-            check_publisher: None,
-            context_fetcher: None,
-            implement_publisher: None,
+            ..Self::default()
         }
+    }
+
+    pub fn with_ops_sink(mut self, ops_sink: Arc<dyn OpsAlertSink>) -> Self {
+        self.ops_sink = Some(ops_sink);
+        self
+    }
+
+    pub fn with_ledger(mut self, ledger: Arc<std::sync::Mutex<RunsLedger>>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     pub fn with_check_publisher(mut self, publisher: Arc<dyn CheckEffectsPublisher>) -> Self {
@@ -331,6 +357,29 @@ impl OrchestratorActivitiesImpl {
         publisher: Arc<dyn ImplementEffectsPublisher>,
     ) -> Self {
         self.implement_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_review_context_fetcher(mut self, fetcher: Arc<dyn ReviewContextFetcher>) -> Self {
+        self.review_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_review_publisher(mut self, publisher: Arc<dyn ReviewEffectsPublisher>) -> Self {
+        self.review_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_rework_context_fetcher(mut self, fetcher: Arc<dyn ReworkContextFetcher>) -> Self {
+        self.rework_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_provision_repository(
+        mut self,
+        executor: Arc<dyn ProvisionRepositoryExecutor>,
+    ) -> Self {
+        self.provision_repository = Some(executor);
         self
     }
 }
@@ -421,6 +470,122 @@ impl OrchestratorActivitiesImpl {
             ),
         )))
     }
+
+    #[activity(definition = tsf_workflows::activities::FetchReviewContext)]
+    pub async fn fetch_review_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchReviewContextInput,
+    ) -> Result<FetchReviewContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.review_context_fetcher {
+            return fetcher.fetch_review_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "FetchReviewContext fetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishReviewEffects)]
+    pub async fn publish_review_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishReviewEffectsInput,
+    ) -> Result<PublishReviewEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.review_publisher {
+            return pub_impl.publish_review_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublishReviewEffects publisher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchReworkContext)]
+    pub async fn fetch_rework_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchReworkContextInput,
+    ) -> Result<FetchReworkContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.rework_context_fetcher {
+            return fetcher.fetch_rework_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "FetchReworkContext fetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    // --- #35: Greenfield Project Inception ---
+    #[activity(definition = tsf_workflows::activities::ProvisionRepository)]
+    pub async fn provision_repository(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ProvisionRepositoryInput,
+    ) -> Result<ProvisionRepositoryOutput, ActivityError> {
+        if let Some(exec) = &self.provision_repository {
+            return exec.provision_repository(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ProvisionRepository executor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReportOpsFault)]
+    pub async fn report_ops_fault(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReportOpsFaultInput,
+    ) -> Result<bool, ActivityError> {
+        if let Some(ledger) = &self.ledger
+            && let Ok(guard) = ledger.lock()
+        {
+            let _ = guard.append_event(&EventInsert {
+                project_id: "_ops".into(),
+                channel_path: "ops/".into(),
+                thread_id: input
+                    .workitem_id
+                    .clone()
+                    .unwrap_or_else(|| format!("ops/{}", input.fault_code.as_str())),
+                workitem_id: input.workitem_id.clone(),
+                run_ulid: input.run_id.map(|r| r.to_string()),
+                block_schema: "ops-fault@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: serde_json::json!({
+                    "fault_code": input.fault_code.as_str(),
+                    "summary": input.summary,
+                    "detail": input.detail,
+                })
+                .to_string(),
+                created_at_ms: current_unix_ms(),
+            });
+        }
+        if let Some(sink) = &self.ops_sink {
+            sink.report_ops_fault(OpsFaultReport {
+                fault_code: input.fault_code,
+                summary: input.summary,
+                detail: input.detail,
+                occurred_at_utc: current_utc_rfc3339(),
+            })
+            .await
+            .map_err(|err| {
+                ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!("report_ops_fault failed: {err}"))
+                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                        .build(),
+                ))
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 /// Injectable handler for `MaintenanceActivitiesImpl::replay_missed_webhooks` (ticket #27 seam).
@@ -437,6 +602,7 @@ pub struct MaintenanceActivitiesImpl {
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     webhook_replayer: Option<Arc<dyn WebhookReplayExecutor>>,
     orphan_reconciler: Option<Arc<dyn OrphanReconcileExecutor>>,
+    cache_pruner: Option<Arc<dyn CacheArchivePruneExecutor>>,
 }
 
 impl MaintenanceActivitiesImpl {
@@ -445,6 +611,7 @@ impl MaintenanceActivitiesImpl {
             ops_sink: Some(ops_sink),
             webhook_replayer: None,
             orphan_reconciler: None,
+            cache_pruner: None,
         }
     }
 
@@ -455,6 +622,11 @@ impl MaintenanceActivitiesImpl {
 
     pub fn with_orphan_reconciler(mut self, reconciler: Arc<dyn OrphanReconcileExecutor>) -> Self {
         self.orphan_reconciler = Some(reconciler);
+        self
+    }
+
+    pub fn with_cache_pruner(mut self, pruner: Arc<dyn CacheArchivePruneExecutor>) -> Self {
+        self.cache_pruner = Some(pruner);
         self
     }
 }
@@ -557,5 +729,17 @@ impl MaintenanceActivitiesImpl {
             return reconciler.reconcile(input).await;
         }
         Ok(ReconcileOrphanResourcesOutput::default())
+    }
+
+    #[activity(definition = tsf_workflows::activities::PruneCachesAndArchives)]
+    pub async fn prune_caches_and_archives(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PruneCachesAndArchivesInput,
+    ) -> Result<PruneCachesAndArchivesOutput, ActivityError> {
+        if let Some(pruner) = &self.cache_pruner {
+            return pruner.prune(input).await;
+        }
+        Ok(PruneCachesAndArchivesOutput::default())
     }
 }

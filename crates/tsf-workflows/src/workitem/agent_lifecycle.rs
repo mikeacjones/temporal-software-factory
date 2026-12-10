@@ -1,0 +1,468 @@
+//! Shared child Agent `RunWorkflow` execution, mailbox race cancellation,
+//! `<= 24h` zero-slot quota pause routing, and fault classification for
+//! [`WorkItemWorkflow`] (`Implement`, `Rework`, and `AutomatedReview`).
+
+use std::pin::pin;
+
+use temporalio_workflow::{
+    ChildWorkflowCancellationType, ChildWorkflowOptions, WorkflowCancellationToken,
+    WorkflowContext, WorkflowResult,
+};
+use tsf_policy::fault::{
+    FailureBucket, FaultCode, FaultContext, RetryAction, SurfacingMode, classify_fault,
+};
+use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
+use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::workitem::WorkItemKind;
+
+use crate::ORCHESTRATOR_TASK_QUEUE;
+use crate::activities::{
+    ExecuteAgentRunOutput, ImplementEffectKind, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput,
+};
+use crate::run::{RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
+use crate::select::{RaceOutcome, race_biased};
+
+use super::implement::publish_implement_effects;
+use super::{
+    CompanionWorkItemState, PendingCheck, PendingRework, WorkItemWorkflow, WorkItemWorkflowInput,
+    allocate_deterministic_run_id, deterministic_workflow_time_ms,
+};
+
+/// Describes the currently executing child `RunWorkflow` while draining incoming signals.
+///
+/// Per Spec §2.3 (`L537`), `/tsf pause` and superseded-SHA events cancel active `Check` (and
+/// read-only `AutomatedReview`) Brake Runs, whereas paid in-flight coding Runs (`Implement` /
+/// `Rework`) are only cancelled if the entire Work item is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveChildRun<'a> {
+    None,
+    Check {
+        owner: &'a str,
+        repo: &'a str,
+        head_sha: &'a str,
+    },
+    Coding,
+    Review {
+        owner: &'a str,
+        repo: &'a str,
+        head_sha: &'a str,
+    },
+}
+
+pub(crate) enum ChildAgentResult {
+    Completed(Box<ExecuteAgentRunOutput>),
+    Cancelled,
+}
+
+/// Start a serialized child Agent `RunWorkflow` (`run/<ulid>`) and race its completion against
+/// incoming mailbox signals (`process_mailbox_with_rework`).
+pub(crate) async fn execute_child_agent_run(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    agent_task: RunAgentTaskInput,
+    active_run: ActiveChildRun<'_>,
+    cancel_reason: &'static str,
+) -> WorkflowResult<ChildAgentResult> {
+    let role = agent_task.role;
+    let run_id = allocate_deterministic_run_id(ctx);
+    let child_wf_id = run_id.workflow_id();
+    let child_token = WorkflowCancellationToken::new();
+
+    let child_input = RunWorkflowInput {
+        run_id,
+        workitem_id: Some(input.workitem_id.clone()),
+        project_id: input.project_id.clone(),
+        task_kind: RunTaskKind::Agent(agent_task),
+        coordinator_workflow_id: input.coordinator_workflow_id.clone(),
+        timing: input.timing,
+    };
+
+    let started = ctx
+        .start_child_workflow(
+            RunWorkflow::run,
+            child_input,
+            ChildWorkflowOptions::builder()
+                .workflow_id(child_wf_id)
+                .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
+                .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
+                .cancellation_token(child_token.clone())
+                .build(),
+        )
+        .await?;
+
+    let mut result_fut = pin!(started.result());
+    let mut cancelled_by_parent = false;
+
+    loop {
+        if cancelled_by_parent {
+            let _ = (&mut result_fut).await;
+            record_cancelled_agent_run(ctx, role);
+            return Ok(ChildAgentResult::Cancelled);
+        }
+
+        match race_biased(
+            &mut result_fut,
+            ctx.wait_condition(|s| !s.mailbox.is_empty() || s.closed),
+        )
+        .await
+        {
+            RaceOutcome::First(child_res) => {
+                return match child_res {
+                    Ok(run_out) => {
+                        if run_out.cancelled {
+                            record_cancelled_agent_run(ctx, role);
+                            Ok(ChildAgentResult::Cancelled)
+                        } else if let Some(agent_out) = run_out.agent_outcome {
+                            Ok(ChildAgentResult::Completed(Box::new(agent_out)))
+                        } else {
+                            Ok(ChildAgentResult::Cancelled)
+                        }
+                    }
+                    Err(_) => Ok(ChildAgentResult::Cancelled),
+                };
+            }
+            RaceOutcome::Second(_) => {
+                let checks_enabled =
+                    input.enable_check_execution || input.coordinator_workflow_id.is_some();
+                let should_cancel = ctx.state_mut(|s| {
+                    s.process_mailbox_with_rework(
+                        checks_enabled,
+                        input.enable_implement_execution,
+                        input.enable_rework_execution,
+                        active_run,
+                    )
+                });
+                if should_cancel {
+                    child_token.cancel_with_reason(cancel_reason);
+                    cancelled_by_parent = true;
+                }
+            }
+        }
+    }
+}
+
+fn record_cancelled_agent_run(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    role: AgentTaskRole,
+) {
+    match role {
+        AgentTaskRole::AutomatedReview => {
+            ctx.state_mut(|s| {
+                s.cancelled_review_runs = s.cancelled_review_runs.saturating_add(1);
+            });
+        }
+        AgentTaskRole::Rework => {
+            ctx.state_mut(|s| {
+                s.cancelled_rework_runs = s.cancelled_rework_runs.saturating_add(1);
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Record any published `companion_working` repo PRs/SHAs on [`WorkItemWorkflow`], and when the
+/// Run published **only** companion changes (`pub_out.head_sha.is_none()`), queue companion
+/// `Check` Brake runs when `!s.paused` without clobbering `primary` state.
+///
+/// (When `pub_out.head_sha.is_some()`, the primary `PendingCheck` already checks and publishes
+/// across both `primary` and all modified `companion_working` sibling checkouts in one coordinated Run.)
+pub(crate) fn apply_published_companion_repos(
+    s: &mut WorkItemWorkflow,
+    pub_out: &PublishImplementEffectsOutput,
+    issue_number: Option<u64>,
+) {
+    let companion_only_publish = pub_out.head_sha.is_none();
+    for repo_eff in &pub_out.published_repos {
+        if repo_eff.is_primary {
+            continue;
+        }
+        let key = format!("{}/{}", repo_eff.owner, repo_eff.repo);
+        if companion_only_publish {
+            if !s.paused {
+                s.enqueue_companion_check(PendingCheck {
+                    head_sha: repo_eff.head_sha.clone(),
+                    base_sha: Some(repo_eff.base_sha.clone()),
+                    pr_number: Some(repo_eff.pr_number),
+                    issue_number,
+                    target_owner: Some(repo_eff.owner.clone()),
+                    target_repo: Some(repo_eff.repo.clone()),
+                });
+            }
+        } else {
+            // Coordinated multi-repo primary Check covers this companion SHA; clear any stale
+            // pre-publish companion check queued for this repo while Coding was in flight.
+            s.pending_companion_checks.retain(|c| {
+                !(c.target_owner.as_deref() == Some(repo_eff.owner.as_str())
+                    && c.target_repo.as_deref() == Some(repo_eff.repo.as_str()))
+            });
+        }
+        s.companion_repos.insert(
+            key,
+            CompanionWorkItemState {
+                owner: repo_eff.owner.clone(),
+                repo: repo_eff.repo.clone(),
+                pr_number: Some(repo_eff.pr_number),
+                active_head_sha: Some(repo_eff.head_sha.clone()),
+                base_sha: Some(repo_eff.base_sha.clone()),
+                last_auto_checked_sha: Some(repo_eff.head_sha.clone()),
+                pr_is_draft: true,
+            },
+        );
+    }
+}
+
+pub(crate) enum CodingRetryTarget {
+    Implement { issue_number: u64 },
+    Rework(Box<PendingRework>),
+}
+
+/// Surface a disallowed proposal variant returned by a coding Run (`Implement` or `Rework`).
+pub(crate) async fn handle_disallowed_coding_proposal(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    agent_out: &ExecuteAgentRunOutput,
+    proposal: &RunProposal,
+    effective_issue_number: u64,
+    task_role: AgentTaskRole,
+) -> WorkflowResult<()> {
+    let (epoch_id, operator_login) = ctx.state(|s| (s.epoch_id, s.operator_login.clone()));
+    let role_label = match task_role {
+        AgentTaskRole::Rework => "Rework",
+        _ => "Implement",
+    };
+    let msg = format!(
+        "{role_label} received disallowed proposal variant '{}'",
+        proposal.variant_name()
+    );
+    publish_implement_effects(
+        ctx,
+        PublishImplementEffectsInput {
+            run_id: agent_out.run_id,
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            issue_number: effective_issue_number,
+            epoch_id,
+            pool: input.default_pool,
+            task_role: Some(task_role),
+            harness: agent_out.harness,
+            model: agent_out.model.clone(),
+            duration_ms: agent_out.duration_ms,
+            started_at_ms: agent_out.started_at_ms,
+            finished_at_ms: agent_out.finished_at_ms,
+            usage: agent_out.usage.clone(),
+            effect: ImplementEffectKind::Fault {
+                fault_code: FaultCode::SchemaProposalInvalid,
+                message: msg,
+                loud_escalation: true,
+                operator_login,
+                add_labels: vec!["needs-human".into(), "tsf:fault".into()],
+                trigger_global_ops: false,
+            },
+        },
+    )
+    .await?;
+    ctx.state_mut(|s| {
+        s.halted = true;
+        s.phase_label = "halted".into();
+        s.last_fault_code = Some(FaultCode::SchemaProposalInvalid);
+    });
+    Ok(())
+}
+
+/// Unified `QuotaExhausted` (`<= 24h` zero-slot timer), `RunnerFault` (`1x` quiet retry),
+/// `WakeRework` strike accounting, and terminal `ImplementEffectKind::Fault` surfacing for
+/// coding Runs (`Implement` and `Rework`).
+pub(crate) async fn handle_coding_agent_failure(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    agent_out: ExecuteAgentRunOutput,
+    effective_issue_number: u64,
+    task_role: AgentTaskRole,
+    retry_target: CodingRetryTarget,
+) -> WorkflowResult<()> {
+    let (epoch_id, operator_login) = ctx.state(|s| (s.epoch_id, s.operator_login.clone()));
+    let fault_code = agent_out
+        .fault_code
+        .unwrap_or(FaultCode::SchemaProposalInvalid);
+
+    if fault_code == FaultCode::QuotaExhausted {
+        let now_ms = deterministic_workflow_time_ms(ctx);
+        let max_wait_ms = input.timing.max_quota_pause_secs.saturating_mul(1_000);
+        let sleep_reason = match task_role {
+            AgentTaskRole::Rework => "rework harness quota exhausted; sleeping until reset",
+            _ => "all eligible harness quota pools exhausted; sleeping until reset",
+        };
+        match evaluate_quota_pause(now_ms, agent_out.quota_exhausted_reset_ms, max_wait_ms) {
+            QuotaPauseDecision::SleepUntil { resume_at_ms, .. } => {
+                publish_implement_effects(
+                    ctx,
+                    PublishImplementEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        issue_number: effective_issue_number,
+                        epoch_id,
+                        pool: input.default_pool,
+                        task_role: Some(task_role),
+                        harness: agent_out.harness,
+                        model: agent_out.model,
+                        duration_ms: agent_out.duration_ms,
+                        started_at_ms: agent_out.started_at_ms,
+                        finished_at_ms: agent_out.finished_at_ms,
+                        usage: agent_out.usage,
+                        effect: ImplementEffectKind::QuotaPaused {
+                            resets_at_ms: Some(resume_at_ms),
+                            escalate_needs_human: false,
+                            operator_login,
+                            reason: sleep_reason.into(),
+                        },
+                    },
+                )
+                .await?;
+                ctx.state_mut(|s| {
+                    s.phase_label = "paused_quota".into();
+                    s.quota_resume_at_ms = Some(resume_at_ms);
+                    if let CodingRetryTarget::Rework(pending) = retry_target {
+                        s.quota_resume_rework = Some(*pending);
+                    }
+                    s.last_fault_code = Some(FaultCode::QuotaExhausted);
+                });
+            }
+            QuotaPauseDecision::EscalateNeedsHuman { reason } => {
+                publish_implement_effects(
+                    ctx,
+                    PublishImplementEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        issue_number: effective_issue_number,
+                        epoch_id,
+                        pool: input.default_pool,
+                        task_role: Some(task_role),
+                        harness: agent_out.harness,
+                        model: agent_out.model,
+                        duration_ms: agent_out.duration_ms,
+                        started_at_ms: agent_out.started_at_ms,
+                        finished_at_ms: agent_out.finished_at_ms,
+                        usage: agent_out.usage,
+                        effect: ImplementEffectKind::QuotaPaused {
+                            resets_at_ms: agent_out.quota_exhausted_reset_ms,
+                            escalate_needs_human: true,
+                            operator_login,
+                            reason,
+                        },
+                    },
+                )
+                .await?;
+                ctx.state_mut(|s| {
+                    s.halted = true;
+                    s.phase_label = "halted".into();
+                    s.quota_resume_at_ms = None;
+                    s.last_fault_code = Some(FaultCode::QuotaExhausted);
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    let consec = ctx.state(|s| s.consecutive_runner_faults);
+    let policy = classify_fault(
+        fault_code,
+        &FaultContext {
+            consecutive_runner_faults: consec,
+            persistent_transient_duration_ms: 0,
+            quota_wait_duration_ms: None,
+            autonomy_mode: input.autonomy_mode,
+        },
+    );
+    if policy.bucket == FailureBucket::RunnerFault
+        && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
+    {
+        ctx.state_mut(|s| {
+            s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
+            if !s.paused {
+                match retry_target {
+                    CodingRetryTarget::Implement { issue_number } => {
+                        s.pending_implement = Some(issue_number);
+                    }
+                    CodingRetryTarget::Rework(pending) => {
+                        s.pending_rework = Some(*pending);
+                    }
+                }
+            }
+        });
+        return Ok(());
+    }
+
+    if let CodingRetryTarget::Rework(pending) = &retry_target
+        && input.kind == WorkItemKind::Delivery
+        && matches!(policy.retry_action, RetryAction::WakeRework)
+        && !ctx.state(|s| s.paused)
+    {
+        let trigger = pending.trigger.clone();
+        let allow_rebase = pending.allow_force_with_lease_rebase;
+        ctx.state_mut(|s| {
+            s.try_wake_automated_rework(fault_code, trigger, allow_rebase);
+        });
+        return Ok(());
+    }
+
+    let add_labels: Vec<String> = policy
+        .surfacing
+        .add_labels
+        .iter()
+        .map(|l| l.as_str().to_string())
+        .collect();
+    let loud = policy.surfacing.mode == SurfacingMode::LoudEscalation;
+    let role_label = match task_role {
+        AgentTaskRole::Rework => "Rework",
+        _ => "Implement",
+    };
+    let message = agent_out
+        .error_detail
+        .unwrap_or_else(|| format!("{role_label} failed with {}", fault_code.as_str()));
+
+    publish_implement_effects(
+        ctx,
+        PublishImplementEffectsInput {
+            run_id: agent_out.run_id,
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            issue_number: effective_issue_number,
+            epoch_id,
+            pool: input.default_pool,
+            task_role: Some(task_role),
+            harness: agent_out.harness,
+            model: agent_out.model,
+            duration_ms: agent_out.duration_ms,
+            started_at_ms: agent_out.started_at_ms,
+            finished_at_ms: agent_out.finished_at_ms,
+            usage: agent_out.usage,
+            effect: ImplementEffectKind::Fault {
+                fault_code,
+                message,
+                loud_escalation: loud,
+                operator_login,
+                add_labels,
+                trigger_global_ops: policy.global_ops.file_tsf_ops_ticket,
+            },
+        },
+    )
+    .await?;
+
+    ctx.state_mut(|s| {
+        s.halted = true;
+        s.phase_label = "halted".into();
+        s.last_fault_code = Some(fault_code);
+    });
+    Ok(())
+}

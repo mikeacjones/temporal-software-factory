@@ -29,7 +29,7 @@ use tsf_policy::mcp::{
     MAX_ARTIFACT_FILE_BYTES, MAX_ARTIFACT_RUN_BYTES, MAX_DISCOVERY_SUMMARY_BYTES, McpToolKind,
     RecordDiscoveryParams, RunProposal, StageArtifactParams, SubmitProposalParams, can_call_tool,
     can_read_context_stream, detect_artifact_format, validate_changed_paths,
-    validate_proposal_structure, validate_tsf_toml_update,
+    validate_proposal_structure, validate_required_screenshots, validate_tsf_toml_update,
 };
 
 use crate::crypto::sha256_hex;
@@ -135,11 +135,42 @@ pub struct GuestGitValidation {
     pub modified_tsf_toml: Option<String>,
 }
 
+/// Companion working checkout (`companion_working`) staged alongside `primary` inside a Runner (`#34` AC 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionCheckoutSpec {
+    pub owner: String,
+    pub repo: String,
+    pub workdir: String,
+    pub base_sha: String,
+    pub head_sha: Option<String>,
+}
+
+/// Git validation state for one staged `companion_working` checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoGitValidation {
+    pub owner: String,
+    pub repo: String,
+    pub git: GuestGitValidation,
+}
+
+/// Per-companion-repo path boundary and screenshot evidence policy enforced by [`HostMcpBroker`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompanionRepoBrokerPolicy {
+    pub immutable_globs: Vec<String>,
+    pub require_pr_screenshots_on_globs: Vec<String>,
+}
+
 /// Pluggable live in-guest validator invoked synchronously by `submit_proposal`.
 pub trait GuestProposalValidator: Send + Sync {
     fn validate_git_state<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>>;
+
+    fn validate_companion_git_states<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RepoGitValidation>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     fn validate_review_anchor<'a>(
         &'a self,
@@ -148,6 +179,13 @@ pub trait GuestProposalValidator: Send + Sync {
         start_line: i64,
         end_line: i64,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn validate_inception_slug<'a>(
+        &'a self,
+        _slug: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// No-op validator for read-only/non-git tasks or unit tests.
@@ -181,13 +219,13 @@ impl GuestProposalValidator for NoopGuestProposalValidator {
 }
 
 /// Live Runner `GuestFileReader` reading artifacts over the [`Runner`] trait seam.
-pub struct DockerGuestFileReader {
+pub struct RunnerGuestFileReader {
     runner: Arc<dyn Runner>,
     container_name: String,
     allowed_prefixes: Vec<String>,
 }
 
-impl DockerGuestFileReader {
+impl RunnerGuestFileReader {
     pub fn new(runner: impl Into<Arc<dyn Runner>>, container_name: impl Into<String>) -> Self {
         Self {
             runner: runner.into(),
@@ -197,12 +235,16 @@ impl DockerGuestFileReader {
                 "/tmp/".into(),
                 "/run/".into(),
                 "/home/runner/".into(),
+                "/Users/admin/".into(),
+                "/private/tmp/".into(),
+                "/var/folders/".into(),
+                "/private/var/folders/".into(),
             ],
         }
     }
 }
 
-impl GuestFileReader for DockerGuestFileReader {
+impl GuestFileReader for RunnerGuestFileReader {
     fn read_guest_file<'a>(
         &'a self,
         guest_path: &'a str,
@@ -218,15 +260,20 @@ impl GuestFileReader for DockerGuestFileReader {
     }
 }
 
-/// Live Runner `GuestProposalValidator` inspecting `/workspace/<repo>` via the [`Runner`] trait seam.
-pub struct DockerGuestProposalValidator {
+/// Live Runner `GuestProposalValidator` inspecting `/workspace/<repo>` (plus any staged
+/// `companion_working` sibling checkouts) via the [`Runner`] trait seam.
+pub struct RunnerGuestProposalValidator {
     runner: Arc<dyn Runner>,
     container_name: String,
     repo_workdir: String,
     base_sha: String,
+    head_sha: Option<String>,
+    expected_owner: Option<String>,
+    expected_repo: Option<String>,
+    companions: Vec<CompanionCheckoutSpec>,
 }
 
-impl DockerGuestProposalValidator {
+impl RunnerGuestProposalValidator {
     pub fn new(
         runner: impl Into<Arc<dyn Runner>>,
         container_name: impl Into<String>,
@@ -238,115 +285,243 @@ impl DockerGuestProposalValidator {
             container_name: container_name.into(),
             repo_workdir: repo_workdir.into(),
             base_sha: base_sha.into(),
+            head_sha: None,
+            expected_owner: None,
+            expected_repo: None,
+            companions: Vec::new(),
         }
+    }
+
+    /// Pin `validate_review_anchor` diff checks to `head_sha` rather than mutable guest `HEAD`,
+    /// preventing stray guest commits from spoofing review line anchors.
+    pub fn with_head_sha(mut self, head_sha: impl Into<String>) -> Self {
+        self.head_sha = Some(head_sha.into());
+        self
+    }
+
+    /// Enforce that `finding.repo` matches the staged working checkout (`<repo>` or `<owner>/<repo>`).
+    pub fn with_expected_repo(
+        mut self,
+        owner: impl Into<String>,
+        repo: impl Into<String>,
+    ) -> Self {
+        self.expected_owner = Some(owner.into());
+        self.expected_repo = Some(repo.into());
+        self
+    }
+
+    /// Register sibling `companion_working` checkouts staged inside the Runner (`#34` AC 3).
+    pub fn with_companion_checkouts(mut self, companions: Vec<CompanionCheckoutSpec>) -> Self {
+        self.companions = companions;
+        self
     }
 }
 
-impl GuestProposalValidator for DockerGuestProposalValidator {
+async fn inspect_single_checkout_git_state(
+    runner: &dyn Runner,
+    container_name: &str,
+    repo_workdir: &str,
+    base_sha: &str,
+    head_sha: Option<&str>,
+) -> Result<GuestGitValidation, String> {
+    // 1. Check working tree cleanliness (ignoring ephemeral `.agents/` directory).
+    let status_out = runner
+        .exec_shell(
+            container_name,
+            Some(repo_workdir),
+            "git status --porcelain --untracked-files=all -- . ':!.agents' ':!.agents/*'",
+        )
+        .await
+        .map_err(|e| format!("failed to check git status inside Runner ({repo_workdir}): {e}"))?;
+    if status_out.exit_code != Some(0) {
+        return Err(format!(
+            "git status failed inside Runner ({repo_workdir}): {}",
+            status_out.combined_output.trim()
+        ));
+    }
+    let dirty_files: Vec<String> = status_out
+        .combined_output
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let working_tree_clean = dirty_files.is_empty();
+
+    // 2. Check committed diff against starting checkout SHA (for Rework) and base_sha.
+    let count_base = match head_sha {
+        Some(h) if !h.is_empty() && h != base_sha => h,
+        _ => base_sha,
+    };
+    let diff_script = format!(
+        "if git merge-base --is-ancestor {cb} HEAD 2>/dev/null; then git rev-list --count {cb}..HEAD; \
+         elif [ \"$(git rev-parse HEAD)\" != {cb} ]; then git rev-list --count {base}..HEAD; \
+         else echo 0; fi && echo '---TSF-FILES---' && git diff --name-only {base}..HEAD",
+        cb = shell_single_quote(count_base),
+        base = shell_single_quote(base_sha),
+    );
+    let diff_out = runner
+        .exec_shell(container_name, Some(repo_workdir), &diff_script)
+        .await
+        .map_err(|e| {
+            format!("failed to inspect git commits inside Runner ({repo_workdir}): {e}")
+        })?;
+    if diff_out.exit_code != Some(0) {
+        return Err(format!(
+            "git diff against base_sha failed ({repo_workdir}): {}",
+            diff_out.combined_output.trim()
+        ));
+    }
+    let (count_part, files_part) = diff_out
+        .combined_output
+        .split_once("---TSF-FILES---")
+        .unwrap_or((diff_out.combined_output.as_str(), ""));
+    let commit_count = count_part.trim().parse::<u64>().unwrap_or(0);
+    let changed_paths: Vec<String> = files_part
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    // 3. If `.tsf.toml` was modified, read HEAD:.tsf.toml for schema/non-empty checks validation.
+    let modified_tsf_toml = if changed_paths.iter().any(|p| p == ".tsf.toml") {
+        let show = runner
+            .exec_shell(container_name, Some(repo_workdir), "git show HEAD:.tsf.toml")
+            .await
+            .map_err(|e| format!("failed to read HEAD:.tsf.toml ({repo_workdir}): {e}"))?;
+        if show.exit_code == Some(0) {
+            Some(show.combined_output)
+        } else {
+            Some(String::new())
+        }
+    } else {
+        None
+    };
+
+    Ok(GuestGitValidation {
+        working_tree_clean,
+        dirty_files,
+        has_commits_ahead_of_base: commit_count > 0 && !changed_paths.is_empty(),
+        changed_paths,
+        modified_tsf_toml,
+    })
+}
+
+fn repo_matches_slug(trimmed_repo: &str, owner: Option<&str>, repo: &str) -> bool {
+    if trimmed_repo.eq_ignore_ascii_case(repo) {
+        return true;
+    }
+    if let Some(o) = owner
+        && !o.is_empty()
+    {
+        let full = format!("{o}/{repo}");
+        if trimmed_repo.eq_ignore_ascii_case(&full) {
+            return true;
+        }
+    }
+    false
+}
+
+impl GuestProposalValidator for RunnerGuestProposalValidator {
     fn validate_git_state<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>> {
         Box::pin(async move {
-            // 1. Check working tree cleanliness (ignoring ephemeral `.agents/` directory).
-            let status_out = self
-                .runner
-                .exec_shell(
+            inspect_single_checkout_git_state(
+                self.runner.as_ref(),
+                &self.container_name,
+                &self.repo_workdir,
+                &self.base_sha,
+                self.head_sha.as_deref(),
+            )
+            .await
+        })
+    }
+
+    fn validate_companion_git_states<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RepoGitValidation>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(self.companions.len());
+            for comp in &self.companions {
+                let git = inspect_single_checkout_git_state(
+                    self.runner.as_ref(),
                     &self.container_name,
-                    Some(&self.repo_workdir),
-                    "git status --porcelain --untracked-files=all -- . ':!.agents' ':!.agents/*'",
+                    &comp.workdir,
+                    &comp.base_sha,
+                    comp.head_sha.as_deref(),
                 )
-                .await
-                .map_err(|e| format!("failed to check git status inside Runner: {e}"))?;
-            if status_out.exit_code != Some(0) {
-                return Err(format!(
-                    "git status failed inside Runner: {}",
-                    status_out.combined_output.trim()
-                ));
+                .await?;
+                out.push(RepoGitValidation {
+                    owner: comp.owner.clone(),
+                    repo: comp.repo.clone(),
+                    git,
+                });
             }
-            let dirty_files: Vec<String> = status_out
-                .combined_output
-                .lines()
-                .map(str::trim_end)
-                .filter(|l| !l.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            let working_tree_clean = dirty_files.is_empty();
-
-            // 2. Check committed diff against base_sha.
-            let diff_script = format!(
-                "git rev-list --count {}..HEAD && echo '---TSF-FILES---' && git diff --name-only {}..HEAD",
-                shell_single_quote(&self.base_sha),
-                shell_single_quote(&self.base_sha),
-            );
-            let diff_out = self
-                .runner
-                .exec_shell(&self.container_name, Some(&self.repo_workdir), &diff_script)
-                .await
-                .map_err(|e| format!("failed to inspect git commits inside Runner: {e}"))?;
-            if diff_out.exit_code != Some(0) {
-                return Err(format!(
-                    "git diff against base_sha failed: {}",
-                    diff_out.combined_output.trim()
-                ));
-            }
-            let (count_part, files_part) = diff_out
-                .combined_output
-                .split_once("---TSF-FILES---")
-                .unwrap_or((diff_out.combined_output.as_str(), ""));
-            let commit_count = count_part.trim().parse::<u64>().unwrap_or(0);
-            let changed_paths: Vec<String> = files_part
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(ToString::to_string)
-                .collect();
-
-            // 3. If `.tsf.toml` was modified, read HEAD:.tsf.toml for schema/non-empty checks validation.
-            let modified_tsf_toml = if changed_paths.iter().any(|p| p == ".tsf.toml") {
-                let show = self
-                    .runner
-                    .exec_shell(
-                        &self.container_name,
-                        Some(&self.repo_workdir),
-                        "git show HEAD:.tsf.toml",
-                    )
-                    .await
-                    .map_err(|e| format!("failed to read HEAD:.tsf.toml: {e}"))?;
-                if show.exit_code == Some(0) {
-                    Some(show.combined_output)
-                } else {
-                    Some(String::new())
-                }
-            } else {
-                None
-            };
-
-            Ok(GuestGitValidation {
-                working_tree_clean,
-                dirty_files,
-                has_commits_ahead_of_base: commit_count > 0 && !changed_paths.is_empty(),
-                changed_paths,
-                modified_tsf_toml,
-            })
+            Ok(out)
         })
     }
 
     fn validate_review_anchor<'a>(
         &'a self,
-        _repo: &'a str,
+        repo: &'a str,
         path: &'a str,
         start_line: i64,
         end_line: i64,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
+            let trimmed_repo = repo.trim();
+            let (target_workdir, target_base, target_ref) =
+                if let Some(expected_repo) = &self.expected_repo {
+                    if repo_matches_slug(
+                        trimmed_repo,
+                        self.expected_owner.as_deref(),
+                        expected_repo,
+                    ) {
+                        (
+                            self.repo_workdir.as_str(),
+                            self.base_sha.as_str(),
+                            self.head_sha.as_deref().unwrap_or("HEAD"),
+                        )
+                    } else if let Some(comp) = self.companions.iter().find(|c| {
+                        repo_matches_slug(trimmed_repo, Some(c.owner.as_str()), &c.repo)
+                    }) {
+                        (
+                            comp.workdir.as_str(),
+                            comp.base_sha.as_str(),
+                            comp.head_sha.as_deref().unwrap_or("HEAD"),
+                        )
+                    } else {
+                        let mut allowed = vec![match &self.expected_owner {
+                            Some(owner) if !owner.is_empty() => format!("{owner}/{expected_repo}"),
+                            _ => expected_repo.clone(),
+                        }];
+                        for c in &self.companions {
+                            allowed.push(format!("{}/{}", c.owner, c.repo));
+                        }
+                        return Err(format!(
+                            "unknown repository '{trimmed_repo}' in review finding (expected one of working repos: {})",
+                            allowed.join(", ")
+                        ));
+                    }
+                } else {
+                    (
+                        self.repo_workdir.as_str(),
+                        self.base_sha.as_str(),
+                        self.head_sha.as_deref().unwrap_or("HEAD"),
+                    )
+                };
+
             let script = format!(
-                "git diff --unified=0 {}...HEAD -- {}",
-                shell_single_quote(&self.base_sha),
+                "git diff --merge-base --unified=0 {} {} -- {}",
+                shell_single_quote(target_base),
+                shell_single_quote(target_ref),
                 shell_single_quote(path),
             );
             let out = self
                 .runner
-                .exec_shell(&self.container_name, Some(&self.repo_workdir), &script)
+                .exec_shell(&self.container_name, Some(target_workdir), &script)
                 .await
                 .map_err(|e| format!("failed to inspect git diff for '{path}': {e}"))?;
             if out.exit_code != Some(0) || out.combined_output.trim().is_empty() {
@@ -409,6 +584,8 @@ struct BrokerInner {
     state_dir: PathBuf,
     max_screenshots: usize,
     immutable_globs: Vec<String>,
+    require_pr_screenshots_on_globs: Mutex<Vec<String>>,
+    companion_policies: Mutex<BTreeMap<String, CompanionRepoBrokerPolicy>>,
     ledger: Arc<Mutex<RunsLedger>>,
     context_data: BrokerContextData,
     guest_files: Arc<dyn GuestFileReader>,
@@ -435,6 +612,8 @@ impl HostMcpBroker {
                 state_dir: cfg.state_dir,
                 max_screenshots: cfg.max_screenshots,
                 immutable_globs: cfg.immutable_globs,
+                require_pr_screenshots_on_globs: Mutex::new(Vec::new()),
+                companion_policies: Mutex::new(BTreeMap::new()),
                 ledger: cfg.ledger,
                 context_data: cfg.context_data,
                 guest_files: cfg.guest_files,
@@ -444,6 +623,31 @@ impl HostMcpBroker {
             }),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Enforce `.tsf.toml` `[evidence].require_pr_screenshots_on_globs` synchronously inside
+    /// `submit_proposal(CodeChange)` (`#34` AC 2).
+    pub fn with_require_pr_screenshots_on_globs(self, globs: Vec<String>) -> Self {
+        *self
+            .inner
+            .require_pr_screenshots_on_globs
+            .lock()
+            .expect("poisoned screenshot globs lock") = globs;
+        self
+    }
+
+    /// Configure per-repo `immutable_globs` and `require_pr_screenshots_on_globs` for staged
+    /// `companion_working` checkouts (`#34` AC 3).
+    pub fn with_companion_repo_policies(
+        self,
+        policies: BTreeMap<String, CompanionRepoBrokerPolicy>,
+    ) -> Self {
+        *self
+            .inner
+            .companion_policies
+            .lock()
+            .expect("poisoned companion policies lock") = policies;
+        self
     }
 
     /// Return the validated `RunProposal` accepted by `submit_proposal`, if any.
@@ -899,6 +1103,19 @@ impl HostMcpBroker {
                     ))]));
                 }
             };
+            let companion_states = match self
+                .inner
+                .proposal_validator
+                .validate_companion_git_states()
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "companion git validation error: {err}"
+                    ))]));
+                }
+            };
 
             let mut git_errors = Vec::new();
             if !git_state.working_tree_clean {
@@ -907,21 +1124,103 @@ impl HostMcpBroker {
                     git_state.dirty_files.join(", ")
                 ));
             }
-            if !git_state.has_commits_ahead_of_base {
+            for comp in &companion_states {
+                if !comp.git.working_tree_clean {
+                    git_errors.push(format!(
+                        "[{}] working tree is not clean (commit or discard changes before submit_proposal): {}",
+                        comp.repo,
+                        comp.git.dirty_files.join(", ")
+                    ));
+                }
+            }
+
+            let any_commits = git_state.has_commits_ahead_of_base
+                || companion_states
+                    .iter()
+                    .any(|c| c.git.has_commits_ahead_of_base);
+            if !any_commits {
                 git_errors.push(
                     "no committed changes found ahead of base_sha; commit your changes before submit_proposal"
                         .into(),
                 );
             }
-            if let Err(path_errs) =
-                validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
-            {
-                git_errors.extend(path_errs);
+
+            if !git_state.changed_paths.is_empty() {
+                if let Err(path_errs) =
+                    validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
+                {
+                    git_errors.extend(path_errs);
+                }
+                if let Some(raw_toml) = &git_state.modified_tsf_toml
+                    && let Err(toml_err) = validate_tsf_toml_update(raw_toml)
+                {
+                    git_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+                }
+                if let RunProposal::CodeChange(cc) = &proposal {
+                    let primary_screen_globs = self
+                        .inner
+                        .require_pr_screenshots_on_globs
+                        .lock()
+                        .expect("poisoned screenshot globs lock")
+                        .clone();
+                    if let Err(screen_errs) = validate_required_screenshots(
+                        &git_state.changed_paths,
+                        &primary_screen_globs,
+                        cc,
+                        &staged_ids,
+                    ) {
+                        git_errors.extend(screen_errs);
+                    }
+                }
             }
-            if let Some(raw_toml) = &git_state.modified_tsf_toml
-                && let Err(toml_err) = validate_tsf_toml_update(raw_toml)
-            {
-                git_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+
+            let comp_policies = self
+                .inner
+                .companion_policies
+                .lock()
+                .expect("poisoned companion policies lock")
+                .clone();
+            for comp in &companion_states {
+                if comp.git.changed_paths.is_empty() {
+                    continue;
+                }
+                let full_slug = format!("{}/{}", comp.owner, comp.repo);
+                let pol = comp_policies
+                    .get(&comp.repo)
+                    .or_else(|| comp_policies.get(&full_slug))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Err(path_errs) =
+                    validate_changed_paths(&comp.git.changed_paths, &pol.immutable_globs)
+                {
+                    git_errors.extend(
+                        path_errs
+                            .into_iter()
+                            .map(|e| format!("[{}] {e}", comp.repo)),
+                    );
+                }
+                if let Some(raw_toml) = &comp.git.modified_tsf_toml
+                    && let Err(toml_err) = validate_tsf_toml_update(raw_toml)
+                {
+                    git_errors.push(format!(
+                        "[{}] invalid .tsf.toml update: {toml_err}",
+                        comp.repo
+                    ));
+                }
+                if let RunProposal::CodeChange(cc) = &proposal
+                    && let Err(screen_errs) = validate_required_screenshots(
+                        &comp.git.changed_paths,
+                        &pol.require_pr_screenshots_on_globs,
+                        cc,
+                        &staged_ids,
+                    )
+                {
+                    git_errors.extend(
+                        screen_errs
+                            .into_iter()
+                            .map(|e| format!("[{}] {e}", comp.repo)),
+                    );
+                }
             }
 
             if !git_errors.is_empty() {
@@ -953,6 +1252,26 @@ impl HostMcpBroker {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "review verdict anchor validation failed: {}",
                     anchor_errors.join("; ")
+                ))]));
+            }
+        }
+
+        if let RunProposal::InceptionSlugs(slugs) = &proposal {
+            let mut slug_errors = Vec::new();
+            for opt in &slugs.candidates {
+                if let Err(err) = self
+                    .inner
+                    .proposal_validator
+                    .validate_inception_slug(&opt.slug)
+                    .await
+                {
+                    slug_errors.push(err);
+                }
+            }
+            if !slug_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "inception slug availability check failed — replace colliding slugs and call submit_proposal again: {}",
+                    slug_errors.join("; ")
                 ))]));
             }
         }
@@ -1014,6 +1333,24 @@ impl McpRelaySession {
             cmd.args(["-u", u]);
         }
         cmd.arg(container_name)
+            .arg(relay_guest_path)
+            .arg("serve")
+            .arg(sock_path);
+        Self::spawn_command(cmd, broker).await
+    }
+
+    /// Spawn a `tart exec -i <vm_name> <relay_path> serve <sock_path>` `vsock` bridge
+    /// and wait for the exact `TSFMCP01` readiness magic (`#34` AC 1, ADR-0005, ADR-0011).
+    pub async fn spawn_tart_exec(
+        tart_bin: &Path,
+        vm_name: &str,
+        relay_guest_path: &str,
+        sock_path: &str,
+        broker: HostMcpBroker,
+    ) -> Result<Self, RelayError> {
+        let mut cmd = TokioCommand::new(tart_bin);
+        cmd.args(["exec", "-i"])
+            .arg(vm_name)
             .arg(relay_guest_path)
             .arg("serve")
             .arg(sock_path);
@@ -1421,7 +1758,12 @@ fn discover_project_repos(ledger: &RunsLedger, project_id: &str) -> Vec<String> 
 }
 
 fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) -> bool {
-    // Parse unified diff hunk headers: `@@ -a,b +c,d @@`
+    if start_line < 1 || end_line < start_line {
+        return false;
+    }
+    // Parse unified diff hunk headers (`@@ -a,b +c,d @@`):
+    // - Pure deletion hunks (`+c,0`, `hunk_count <= 0`) have zero RIGHT-side lines and trigger GitHub 422.
+    // - Both `start_line` and `end_line` must lie completely inside a single RIGHT-side diff hunk.
     for line in unified_diff.lines() {
         if let Some(rest) = line.strip_prefix("@@ ")
             && let Some(plus_idx) = rest.find('+')
@@ -1434,17 +1776,13 @@ fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) 
             let (hunk_start, hunk_count) = match range_str.split_once(',') {
                 Some((s, c)) => (
                     s.parse::<i64>().unwrap_or(0),
-                    c.parse::<i64>().unwrap_or(1),
+                    c.parse::<i64>().unwrap_or(-1),
                 ),
                 None => (range_str.parse::<i64>().unwrap_or(0), 1),
             };
-            if hunk_start > 0 {
-                let hunk_end = if hunk_count <= 0 {
-                    hunk_start
-                } else {
-                    hunk_start + hunk_count - 1
-                };
-                if start_line <= hunk_end && end_line >= hunk_start {
+            if hunk_start > 0 && hunk_count > 0 {
+                let hunk_end = hunk_start + hunk_count - 1;
+                if start_line >= hunk_start && end_line <= hunk_end {
                     return true;
                 }
             }

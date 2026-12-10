@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
@@ -21,12 +21,15 @@ use tsf_adapters::ledger::{
 };
 use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
-    DockerContainerSpec, EgressGuardStatus, RunArchiveManifest, Runner, write_check_archive_zst,
+    EgressGuardStatus, RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError,
+    write_check_archive_zst,
 };
-use tsf_adapters::time::current_utc_rfc3339;
+use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
+use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::capacity::runner_pool_as_str;
-use tsf_policy::config::RepoConfig;
+use tsf_policy::config::{RepoConfig, RunnerPool};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 use tsf_workflows::activities::{
     CheckStepResult, CiHealthKind, DiskFloorRefusal, ExecuteCheckRunInput, ExecuteCheckRunOutput,
@@ -35,8 +38,9 @@ use tsf_workflows::activities::{
 };
 
 use crate::runner_common::{
-    MirrorRunSyncParams, make_lease_pgid_updater, sync_bare_mirror_for_run,
-    write_initial_active_run_lease,
+    CompanionMirrorState, MirrorRunSyncParams, find_delivery_branch_at_sha,
+    load_companion_working_repos, make_lease_pgid_updater, resolve_companion_mirror_state,
+    sync_bare_mirror_for_run, write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -81,9 +85,9 @@ pub trait CheckEffectsPublisher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<PublishCheckEffectsOutput, ActivityError>> + Send + 'a>>;
 }
 
-/// Configuration for [`OrbStackCheckRunExecutor`].
+/// Configuration for [`RunnerCheckRunExecutor`].
 #[derive(Clone)]
-pub struct OrbStackCheckRunConfig {
+pub struct RunnerCheckRunConfig {
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub runner: Arc<dyn Runner>,
@@ -93,13 +97,15 @@ pub struct OrbStackCheckRunConfig {
     pub git_remote_base_url: Option<String>,
     /// Optional GitHub App client used to mint short-lived `contents: read` tokens for private mirror fetch.
     pub github_client: Option<Arc<GitHubAppClient>>,
-    /// When `true` (default in production), verifies `DOCKER-USER` `tsf-egress-guard` in Gate-0 preflight.
+    /// When `true` (default in production), verifies `DOCKER-USER` `tsf-egress-guard` (or `softnet` SUID on `TartRunner`) in Gate-0 preflight.
     pub verify_egress_guard: bool,
     /// When `true` (default in production), syncs bare mirror from remote before streaming checkout.
     pub sync_mirror_before_checkout: bool,
+    /// Readiness timeout for `xcrun simctl bootstatus <udid> -b` on `macos-xcode` (`90s` default, ADR-0005).
+    pub simctl_boot_timeout: Duration,
 }
 
-impl OrbStackCheckRunConfig {
+impl RunnerCheckRunConfig {
     pub fn new(
         state_dir: PathBuf,
         cache_dir: PathBuf,
@@ -115,22 +121,23 @@ impl OrbStackCheckRunConfig {
             github_client: None,
             verify_egress_guard: true,
             sync_mirror_before_checkout: true,
+            simctl_boot_timeout: Duration::from_secs(SIMCTL_BOOTSTATUS_TIMEOUT_SECS),
         }
     }
 }
 
-/// Production OrbStack Linux `Check` Brake executor (Spec §2.1 #2, ADR-0005, ADR-0008).
-pub struct OrbStackCheckRunExecutor {
-    cfg: OrbStackCheckRunConfig,
+/// Production disposable Runner `Check` Brake executor across Linux (`DockerRunner`) and macOS (`TartRunner`) (Spec §2.1 #2, ADR-0005, ADR-0008).
+pub struct RunnerCheckRunExecutor {
+    cfg: RunnerCheckRunConfig,
 }
 
-impl OrbStackCheckRunExecutor {
-    pub fn new(cfg: OrbStackCheckRunConfig) -> Self {
+impl RunnerCheckRunExecutor {
+    pub fn new(cfg: RunnerCheckRunConfig) -> Self {
         Self { cfg }
     }
 }
 
-impl CheckRunExecutor for OrbStackCheckRunExecutor {
+impl CheckRunExecutor for RunnerCheckRunExecutor {
     fn execute_check<'a>(
         &'a self,
         ctx: ActivityContext,
@@ -139,14 +146,14 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ExecuteCheckRunOutput, ActivityError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let started_at_ms = now_unix_ms();
+            let started_at_ms = current_unix_ms();
 
             // 1. Check host free-SSD floor (`80 GiB` default) BEFORE starting any Runner!
             if let Ok(avail_bytes) = free_bytes_at(&self.cfg.state_dir) {
                 let floor_bytes = self.cfg.free_ssd_floor_gib.saturating_mul(GIB_BYTES);
                 if avail_bytes < floor_bytes {
                     let avail_gib = avail_bytes / GIB_BYTES;
-                    let finished_at_ms = now_unix_ms();
+                    let finished_at_ms = current_unix_ms();
                     return Ok(ExecuteCheckRunOutput {
                         run_id: input.run_id,
                         passed: false,
@@ -173,12 +180,22 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 }
             }
 
-            // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` sentinel!
+            // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet` SUID!
             if self.cfg.verify_egress_guard {
                 match self.cfg.runner.verify_egress_guard().await {
                     Ok(EgressGuardStatus::Verified) => {}
+                    Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+                        let finished_at_ms = current_unix_ms();
+                        return Ok(preflight_failed_output(
+                            input.run_id,
+                            PreflightFailure::SoftnetPermissionsInvalid,
+                            detail,
+                            started_at_ms,
+                            finished_at_ms,
+                        ));
+                    }
                     Ok(EgressGuardStatus::Missing { missing_rules }) => {
-                        let finished_at_ms = now_unix_ms();
+                        let finished_at_ms = current_unix_ms();
                         return Ok(preflight_failed_output(
                             input.run_id,
                             PreflightFailure::EgressGuardMissing,
@@ -191,11 +208,11 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                         ));
                     }
                     Err(err) => {
-                        let finished_at_ms = now_unix_ms();
+                        let finished_at_ms = current_unix_ms();
                         return Ok(preflight_failed_output(
                             input.run_id,
                             PreflightFailure::EgressGuardMissing,
-                            format!("failed to verify DOCKER-USER tsf-egress-guard: {err}"),
+                            format!("failed to verify Runner egress guard: {err}"),
                             started_at_ms,
                             finished_at_ms,
                         ));
@@ -217,7 +234,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 })
                 .await?;
                 if let Err(err) = sync_res {
-                    let finished_at_ms = now_unix_ms();
+                    let finished_at_ms = current_unix_ms();
                     return Ok(runner_failed_output(
                         input.run_id,
                         RunnerFailureKind::StartFailed,
@@ -237,7 +254,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 Ok(Some(bytes)) => match String::from_utf8(bytes) {
                     Ok(s) => s,
                     Err(err) => {
-                        let finished_at_ms = now_unix_ms();
+                        let finished_at_ms = current_unix_ms();
                         return Ok(preflight_failed_output(
                             input.run_id,
                             PreflightFailure::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {err}")),
@@ -248,7 +265,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                     }
                 },
                 Ok(None) => {
-                    let finished_at_ms = now_unix_ms();
+                    let finished_at_ms = current_unix_ms();
                     return Ok(preflight_failed_output(
                         input.run_id,
                         PreflightFailure::InvalidTsfToml(".tsf.toml not found at head_sha".into()),
@@ -258,7 +275,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                     ));
                 }
                 Err(err) => {
-                    let finished_at_ms = now_unix_ms();
+                    let finished_at_ms = current_unix_ms();
                     return Ok(runner_failed_output(
                         input.run_id,
                         RunnerFailureKind::StartFailed,
@@ -273,7 +290,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             let repo_cfg = match RepoConfig::from_toml_str(&raw_tsf_toml) {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    let finished_at_ms = now_unix_ms();
+                    let finished_at_ms = current_unix_ms();
                     return Ok(preflight_failed_output(
                         input.run_id,
                         PreflightFailure::InvalidTsfToml(err.to_string()),
@@ -309,7 +326,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             let tar_bytes = match tar_bytes {
                 Ok(b) => b,
                 Err(err) => {
-                    let finished_at_ms = now_unix_ms();
+                    let finished_at_ms = current_unix_ms();
                     return Ok(runner_failed_output(
                         input.run_id,
                         RunnerFailureKind::StartFailed,
@@ -320,40 +337,161 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 }
             };
 
+            // 4b. Discover sibling `companion_working` repositories (`public_release` physically excluded).
+            let delivery_branch = if input.is_base_check {
+                None
+            } else {
+                find_delivery_branch_at_sha(
+                    &mirrors,
+                    &input.owner,
+                    &input.repo,
+                    &input.head_sha,
+                    &repo_cfg.git.base_branch,
+                )
+            };
+            let companion_entries = load_companion_working_repos(
+                &self.cfg.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            );
+            let mut companion_checkouts: Vec<(String, Vec<u8>, Option<RepoConfig>, bool)> =
+                Vec::new();
+            for comp in &companion_entries {
+                if self.cfg.sync_mirror_before_checkout {
+                    let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                        state_dir: &self.cfg.state_dir,
+                        github_client: self.cfg.github_client.as_ref(),
+                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                        owner: &comp.owner,
+                        repo: &comp.name,
+                        target_sha: "HEAD",
+                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                    })
+                    .await?;
+                    if let Err(err) = sync_res {
+                        let finished_at_ms = current_unix_ms();
+                        return Ok(runner_failed_output(
+                            input.run_id,
+                            RunnerFailureKind::StartFailed,
+                            format!(
+                                "companion bare mirror sync failed ({}/{}): {err}",
+                                comp.owner, comp.name
+                            ),
+                            started_at_ms,
+                            finished_at_ms,
+                        ));
+                    }
+                }
+                if let Ok(CompanionMirrorState {
+                    checkout_sha: comp_sha,
+                    base_sha: comp_base,
+                    existing_delivery_tip: existing_tip,
+                    repo_cfg: comp_cfg,
+                    ..
+                }) = resolve_companion_mirror_state(
+                    &mirrors,
+                    &comp.owner,
+                    &comp.name,
+                    delivery_branch.as_deref(),
+                ) {
+                    let modified_on_branch =
+                        existing_tip.as_deref().is_some_and(|tip| tip != comp_base);
+                    let comp_req = CheckoutStreamRequest {
+                        owner: comp.owner.clone(),
+                        repo: comp.name.clone(),
+                        commit_sha: comp_sha.clone(),
+                        extra_shas: if comp_sha != comp_base {
+                            vec![comp_base]
+                        } else {
+                            vec![]
+                        },
+                        workspace_dir_name: Some(comp.name.clone()),
+                        remote_url: None,
+                    };
+                    let mirrors_c = mirrors.clone();
+                    let comp_tar = tokio::task::spawn_blocking(move || {
+                        let mut buf = Vec::new();
+                        mirrors_c.stream_checkout_tar(&comp_req, &mut buf).map(|_| buf)
+                    })
+                    .await
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("companion checkout tar panicked: {e}"),
+                        )))
+                    })?;
+                    match comp_tar {
+                        Ok(bytes) => companion_checkouts.push((
+                            comp.name.clone(),
+                            bytes,
+                            comp_cfg,
+                            modified_on_branch,
+                        )),
+                        Err(err) => {
+                            let finished_at_ms = current_unix_ms();
+                            return Ok(runner_failed_output(
+                                input.run_id,
+                                RunnerFailureKind::StartFailed,
+                                format!(
+                                    "companion checkout tar streaming failed ({}/{}): {err}",
+                                    comp.owner, comp.name
+                                ),
+                                started_at_ms,
+                                finished_at_ms,
+                            ));
+                        }
+                    }
+                }
+            }
+
             // 5. Write ephemeral `active-runs/<ulid>/lease.json` (`pgid: 0` until an isolated
             //    `process_group(0)` child spawns — NEVER record the worker daemon's own PID!)
-            //    and start OrbStack container.
+            //    and start disposable Runner (`DockerRunner` or `TartRunner`).
             let container_name = input.run_id.runner_name();
             let active_lease = write_initial_active_run_lease(
                 &self.cfg.cache_dir,
                 input.run_id,
-                "docker",
+                self.cfg.runner.runner_kind(),
                 &container_name,
                 started_at_ms,
             );
 
-            let container_spec = DockerContainerSpec {
+            let mut container_env =
+                vec![("CI".into(), "true".into()), ("TSF_CHECK".into(), "1".into())];
+            if repo_cfg.runner.pool == RunnerPool::MacosXcode {
+                for (k, v) in simulator_adhoc_signing_env() {
+                    container_env.push((k.to_string(), v.to_string()));
+                }
+            }
+
+            let container_spec = RunnerContainerSpec {
                 run_id: input.run_id,
                 workitem_id: input.workitem_id.clone(),
                 pool: repo_cfg.runner.pool,
                 image: self.cfg.runner.image().to_string(),
                 caches: repo_cfg.runner.caches.clone(),
-                env: vec![("CI".into(), "true".into()), ("TSF_CHECK".into(), "1".into())],
+                env: container_env,
             };
 
             if let Err(err) = self.cfg.runner.start_container(&container_spec).await {
                 let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
-                let finished_at_ms = now_unix_ms();
+                let finished_at_ms = current_unix_ms();
+                let kind = match err {
+                    RunnerError::ExecReadinessTimeout { .. } => {
+                        RunnerFailureKind::ExecReadinessTimeout
+                    }
+                    _ => RunnerFailureKind::StartFailed,
+                };
                 return Ok(runner_failed_output(
                     input.run_id,
-                    RunnerFailureKind::StartFailed,
-                    format!("failed to start OrbStack container: {err}"),
+                    kind,
+                    format!("failed to start Runner: {err}"),
                     started_at_ms,
                     finished_at_ms,
                 ));
             }
 
-            // Spawn periodic 15s Temporal heartbeat task.
+            // Spawn periodic Temporal heartbeat task.
             let hb_ctx = ctx.clone();
             let hb_interval = self.cfg.heartbeat_interval;
             let hb_task = tokio::spawn(async move {
@@ -364,7 +502,8 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 }
             });
 
-            let workdir = format!("/workspace/{}", input.repo);
+            let workspace_root = self.cfg.runner.guest_workspace_root();
+            let workdir = format!("{workspace_root}/{}", input.repo);
             let mut full_log = String::new();
             let mut step_results = Vec::new();
             let mut failing_step: Option<String> = None;
@@ -373,7 +512,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             let mut runner_failure: Option<RunnerFailureKind> = None;
             let mut cancelled_err: Option<ActivityError> = None;
 
-            // 6. Stream checkout tar into `/workspace/<repo>` via `docker exec -i`.
+            // 6. Stream checkout tar(s) into `<workspace_root>/<repo>` (`primary` + `companion_working`).
             if let Err(err) = self
                 .cfg
                 .runner
@@ -382,6 +521,67 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             {
                 runner_failure = Some(RunnerFailureKind::StartFailed);
                 full_log.push_str(&format!("stream_tar_to_workspace failed: {err}\n"));
+            }
+            if runner_failure.is_none() {
+                for (comp_name, comp_tar, _, _) in &companion_checkouts {
+                    if let Err(err) = self
+                        .cfg
+                        .runner
+                        .stream_tar_to_workspace(&container_name, comp_tar)
+                        .await
+                    {
+                        runner_failure = Some(RunnerFailureKind::StartFailed);
+                        full_log.push_str(&format!(
+                            "stream_tar_to_workspace ({comp_name}) failed: {err}\n"
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            // 6b. Gate-0 macOS Xcode zero-Apple-Developer-certificate check & Simulator provisioning (`90s` bound).
+            if runner_failure.is_none()
+                && (repo_cfg.runner.pool == RunnerPool::MacosXcode
+                    || self.cfg.runner.runner_kind() == "tart")
+            {
+                if let Err(pf_err) =
+                    verify_macos_zero_apple_certs(self.cfg.runner.as_ref(), &container_name).await
+                {
+                    full_log.push_str(&format!("[preflight:codesign] FAILED: {pf_err:?}\n"));
+                    preflight_failure = Some(pf_err);
+                    failing_step = Some("preflight".into());
+                } else {
+                    full_log.push_str("[preflight:codesign] 0 Apple Developer identities OK\n");
+                }
+
+                if preflight_failure.is_none()
+                    && let Some(sim) = &repo_cfg.simulator
+                    && !sim.devices.is_empty()
+                {
+                    match provision_and_boot_simulators(
+                        self.cfg.runner.as_ref(),
+                        &container_name,
+                        &sim.devices,
+                        self.cfg.simctl_boot_timeout,
+                    )
+                    .await
+                    {
+                        Ok(devs) => {
+                            for d in devs {
+                                full_log.push_str(&format!(
+                                    "[preflight:simulator] {} ({}) udid={} booted={} created={}\n",
+                                    d.name, d.runtime, d.udid, d.booted, d.created
+                                ));
+                            }
+                        }
+                        Err(pf_err) => {
+                            full_log
+                                .push_str(&format!("[preflight:simulator] FAILED: {pf_err:?}\n"));
+                            preflight_failure = Some(pf_err);
+                            failing_step = Some("preflight".into());
+                        }
+                    }
+                }
             }
 
             // 7. Gate-0 in-Runner `[preflight]` checks (`require_bins` & `commands`).
@@ -469,7 +669,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
             // 8. Ordered `.tsf.toml` `[[checks]]` execution.
             if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
                 for step in &repo_cfg.checks {
-                    let step_start = now_unix_ms();
+                    let step_start = current_unix_ms();
                     full_log.push_str(&format!("=== check step: {} ===\n$ {}\n", step.name, step.cmd));
                     match exec_cancellable_params(CancellableExecParams {
                         runner: &self.cfg.runner,
@@ -484,7 +684,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                     .await
                     {
                         Ok(out) => {
-                            let step_dur = now_unix_ms().saturating_sub(step_start) as u64;
+                            let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
                             full_log.push_str(&out.combined_output);
                             if !full_log.ends_with('\n') {
                                 full_log.push('\n');
@@ -521,6 +721,70 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 }
             }
 
+            // 8b. Execute `.tsf.toml` `[[checks]]` inside modified `companion_working` sibling checkouts.
+            if runner_failure.is_none()
+                && preflight_failure.is_none()
+                && cancelled_err.is_none()
+                && failing_step.is_none()
+            {
+                for (comp_name, _, comp_cfg_opt, modified_on_branch) in &companion_checkouts {
+                    if !*modified_on_branch {
+                        continue;
+                    }
+                    let Some(comp_cfg) = comp_cfg_opt else {
+                        continue;
+                    };
+                    let comp_workdir = format!("{workspace_root}/{comp_name}");
+                    for step in &comp_cfg.checks {
+                        let step_label = format!("{comp_name}:{}", step.name);
+                        let step_start = current_unix_ms();
+                        full_log.push_str(&format!(
+                            "=== check step: {step_label} ===\n$ {}\n",
+                            step.cmd
+                        ));
+                        match exec_cancellable_params(CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&comp_workdir),
+                            script: &step.cmd,
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx: &ctx,
+                            drain_deadline_expired: &drain_deadline_expired,
+                        })
+                        .await
+                        {
+                            Ok(out) => {
+                                let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                                full_log.push_str(&out.combined_output);
+                                if !full_log.ends_with('\n') {
+                                    full_log.push('\n');
+                                }
+                                let step_ok = out.exit_code == Some(0);
+                                step_results.push(CheckStepResult {
+                                    name: step_label.clone(),
+                                    passed: step_ok,
+                                    exit_code: out.exit_code,
+                                    duration_ms: step_dur,
+                                });
+                                if !step_ok {
+                                    failing_step = Some(step_label);
+                                    failing_exit = out.exit_code;
+                                    break;
+                                }
+                            }
+                            Err(act_err) => {
+                                cancelled_err = Some(act_err);
+                                break;
+                            }
+                        }
+                    }
+                    if failing_step.is_some() || cancelled_err.is_some() {
+                        break;
+                    }
+                }
+            }
+
             hb_task.abort();
 
             // 9. Always destroy disposable container and wipe `active-runs/<ulid>/`!
@@ -531,7 +795,7 @@ impl CheckRunExecutor for OrbStackCheckRunExecutor {
                 return Err(act_err);
             }
 
-            let finished_at_ms = now_unix_ms();
+            let finished_at_ms = current_unix_ms();
             let duration_ms = finished_at_ms.saturating_sub(started_at_ms) as u64;
             let passed =
                 preflight_failure.is_none() && runner_failure.is_none() && failing_step.is_none();
@@ -632,12 +896,12 @@ async fn exec_cancellable_params(
 }
 
 /// Production `ReapAndClassifyOrphanRun` executor for disposable Runners (ADR-0005, ADR-0008).
-pub struct OrbStackReapOrphanExecutor {
+pub struct RunnerReapOrphanExecutor {
     runner: Arc<dyn Runner>,
     cache_dir: PathBuf,
 }
 
-impl OrbStackReapOrphanExecutor {
+impl RunnerReapOrphanExecutor {
     pub fn new(runner: impl Into<Arc<dyn Runner>>, cache_dir: PathBuf) -> Self {
         Self {
             runner: runner.into(),
@@ -646,7 +910,7 @@ impl OrbStackReapOrphanExecutor {
     }
 }
 
-impl ReapOrphanRunExecutor for OrbStackReapOrphanExecutor {
+impl ReapOrphanRunExecutor for RunnerReapOrphanExecutor {
     fn reap_and_classify<'a>(
         &'a self,
         input: ReapOrphanRunInput,
@@ -675,6 +939,7 @@ pub struct LiveCheckEffectsPublisher {
     ledger: Arc<Mutex<RunsLedger>>,
     github: Option<Arc<dyn CheckPublishSurface>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    state_dir: Option<PathBuf>,
 }
 
 impl LiveCheckEffectsPublisher {
@@ -687,7 +952,13 @@ impl LiveCheckEffectsPublisher {
             ledger,
             github,
             ops_sink,
+            state_dir: None,
         }
+    }
+
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
+        self
     }
 }
 
@@ -729,7 +1000,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
             let now_ms = if input.finished_at_ms > 0 {
                 input.finished_at_ms
             } else {
-                now_unix_ms()
+                current_unix_ms()
             };
 
             // 1. Publish fresh GitHub Check Run (`POST /repos/{o}/{r}/check-runs`) when requested.
@@ -755,6 +1026,51 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         .await
                         .map_err(|err| github_error_to_activity_error("create_check_run", err))?;
                     check_run_id = Some(created.id);
+
+                    // Publish `tsf/check` onto open `companion_working` PRs sharing this delivery branch (`#34` AC 3).
+                    if !input.is_base_check
+                        && let Some(state_dir) = &self.state_dir
+                    {
+                        let mirrors = BareMirrorStore::in_state_dir(state_dir);
+                        let base_branch = mirrors
+                            .read_blob(&input.owner, &input.repo, &input.head_sha, ".tsf.toml")
+                            .ok()
+                            .flatten()
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .and_then(|s| RepoConfig::from_toml_str(&s).ok())
+                            .map(|c| c.git.base_branch)
+                            .unwrap_or_else(|| "main".into());
+                        if let Some(delivery_branch) = find_delivery_branch_at_sha(
+                            &mirrors,
+                            &input.owner,
+                            &input.repo,
+                            &input.head_sha,
+                            &base_branch,
+                        ) {
+                            for comp in load_companion_working_repos(
+                                state_dir,
+                                &input.project_id,
+                                &input.owner,
+                                &input.repo,
+                            ) {
+                                if let Ok(Some(comp_pr)) = gh
+                                    .find_open_pr_for_branch(
+                                        &comp.owner,
+                                        &comp.name,
+                                        &delivery_branch,
+                                    )
+                                    .await
+                                    && !comp_pr.head_sha.is_empty()
+                                {
+                                    let mut comp_req = req.clone();
+                                    comp_req.head_sha = comp_pr.head_sha;
+                                    let _ = gh
+                                        .create_check_run(&comp.owner, &comp.name, &comp_req)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if let Some(target_num) = input.pr_number.or(input.issue_number) {
@@ -1013,11 +1329,4 @@ fn truncate_tail(s: &str, max_bytes: usize) -> String {
         start += 1;
     }
     s[start..].to_string()
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

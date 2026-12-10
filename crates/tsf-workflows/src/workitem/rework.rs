@@ -1,0 +1,377 @@
+//! Epoch-bounded `Rework` Task execution (`#33`, Spec §2.1 #4, §2.3, ADR-0009):
+//! - Fetches strictly the active failure packet (`FetchReworkContext`) + `<= 3` prior-attempt
+//!   rollups + `<= 8 KiB` `<project>/discoveries`,
+//! - Runs serialized child `RunWorkflow` (`AgentTaskRole::Rework`, `LeasePriority::P2`),
+//! - Publishes append-only signed commits guarded by expected parent tip SHA (`--force-with-lease`
+//!   permitted solely on pre-review Draft PR base rebase),
+//! - Recovers non-destructively on `ParentTipMismatch` when a direct human commit lands mid-Run
+//!   (incrementing `epoch_id`, resetting `rework_attempts_in_epoch = 0`, and re-entering at `Check`),
+//! - Enforces the `3`-attempt automated cap per epoch (`PolicyStop:ReworkCapReached`).
+
+use std::time::Duration;
+
+use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
+use tsf_policy::capacity::LeasePriority;
+use tsf_policy::fault::FaultCode;
+use tsf_policy::harness::{RoutingTier, preferred_cli_slot};
+use tsf_policy::implement::compute_issue_body_sha256;
+use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::review::infer_coding_model_family;
+
+use crate::ORCHESTRATOR_TASK_QUEUE;
+use crate::activities::{
+    FetchReworkContextInput, FetchReworkContextOutput, ImplementEffectKind, OrchestratorActivities,
+    PublishImplementEffectsInput,
+};
+use crate::run::RunAgentTaskInput;
+
+use super::agent_lifecycle::{
+    ActiveChildRun, ChildAgentResult, CodingRetryTarget, apply_published_companion_repos,
+    execute_child_agent_run, handle_coding_agent_failure, handle_disallowed_coding_proposal,
+};
+use super::implement::publish_implement_effects;
+use super::{PendingCheck, PendingRework, WorkItemWorkflow, WorkItemWorkflowInput};
+
+async fn fetch_rework_context(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: FetchReworkContextInput,
+) -> WorkflowResult<FetchReworkContextOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(OrchestratorActivities::fetch_rework_context, req, opts)
+        .await?;
+    Ok(res)
+}
+
+pub(crate) async fn run_rework_task(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingRework,
+) -> WorkflowResult<()> {
+    let (operator_login, epoch_id, branch_hint, head_hint, base_hint) = ctx.state(|s| {
+        (
+            s.operator_login.clone(),
+            s.epoch_id,
+            s.branch_name.clone(),
+            s.active_head_sha.clone(),
+            s.last_base_sha.clone(),
+        )
+    });
+
+    let context = fetch_rework_context(
+        ctx,
+        FetchReworkContextInput {
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            kind: input.kind,
+            pr_number: pending.pr_number,
+            issue_number: pending.issue_number,
+            branch_name_hint: branch_hint,
+            head_sha_hint: head_hint,
+            base_sha_hint: base_hint,
+            epoch_id,
+            attempt_in_epoch: pending.attempt_in_epoch,
+            max_attempts_in_epoch: pending.max_attempts_in_epoch,
+            trigger: pending.trigger.clone(),
+        },
+    )
+    .await?;
+
+    let effective_issue_number = context
+        .issue_number
+        .or(pending.issue_number)
+        .unwrap_or(context.pr_number);
+
+    ctx.state_mut(|s| {
+        s.last_pr_number = Some(context.pr_number);
+        if let Some(iss) = context.issue_number.or(pending.issue_number) {
+            s.last_issue_number = Some(iss);
+        }
+        if let Some(sha) = &context.issue_body_sha256 {
+            s.issue_body_sha256 = Some(sha.clone());
+        }
+        s.pr_is_draft = context.pr_is_draft;
+        s.active_head_sha = Some(context.head_sha.clone());
+        s.last_base_sha = Some(context.base_sha.clone());
+        if !context.head_branch.is_empty() {
+            s.branch_name = Some(context.head_branch.clone());
+        }
+        s.phase_label = "running_rework".into();
+        s.stall_deadline_ms = None;
+    });
+
+    // Only allow `--force-with-lease` history rewrite if requested AND PR is still a pre-review Draft!
+    let allow_rebase = pending.allow_force_with_lease_rebase && context.pr_is_draft;
+    let commit_rule = if allow_rebase {
+        "Pre-review Draft PR conflict resolution: you may rebase cleanly onto base_sha or author a merge commit, leaving a clean working tree."
+    } else {
+        "Author strictly append-only commit(s) on top of the current PR HEAD (never amend, reset, or rewrite existing commits), leaving a clean working tree."
+    };
+
+    let system_prompt = format!(
+        "You are executing the Rework Task for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
+Read /run/context/workitem.md (strictly the active failure packet, <= 3 prior-attempt rollups, and project discoveries) \
+and inspect failing check output via `get_check_log` when needed. {} \
+Never modify `.github/workflows/**` or empty `.tsf.toml` `[[checks]]`. \
+Finish by calling `submit_proposal(CodeChange)` (including `review_replies` for addressed review threads) \
+or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are genuinely ambiguous.",
+        input.owner,
+        input.repo,
+        context.pr_number,
+        context.head_branch,
+        context.head_sha,
+        context.base_branch,
+        context.base_sha,
+        commit_rule
+    );
+    let user_prompt = format!(
+        "Rework PR #{}: {}\n\nActive failure packet staged at /run/context/workitem.md and inline below:\n\n{}",
+        context.pr_number, context.pr_title, context.prompt_packet_md
+    );
+
+    let mut extra_refspecs = vec![format!(
+        "+refs/pull/{}/head:refs/pull/{}/head",
+        context.pr_number, context.pr_number
+    )];
+    if !context.head_branch.is_empty() {
+        extra_refspecs.push(format!(
+            "+refs/heads/{}:refs/heads/{}",
+            context.head_branch, context.head_branch
+        ));
+    }
+
+    let tier = RoutingTier::Standard;
+    let agent_task = RunAgentTaskInput {
+        owner: input.owner.clone(),
+        repo: input.repo.clone(),
+        role: AgentTaskRole::Rework,
+        tier,
+        base_sha: context.base_sha.clone(),
+        head_sha: Some(context.head_sha.clone()),
+        system_prompt,
+        prompt: user_prompt,
+        context_markdown: Some(context.prompt_packet_md.clone()),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs,
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot(tier)),
+        broker_context: Box::new(context.broker_context.clone()),
+        priority: LeasePriority::P2,
+        max_project_workitems: input.max_project_workitems,
+    };
+
+    let agent_out = match execute_child_agent_run(
+        ctx,
+        input,
+        agent_task,
+        ActiveChildRun::Coding,
+        "workitem closed while Rework running",
+    )
+    .await?
+    {
+        ChildAgentResult::Completed(out) => *out,
+        ChildAgentResult::Cancelled => return Ok(()),
+    };
+
+    if ctx.state(|s| s.closed) {
+        return Ok(());
+    }
+
+    if agent_out.succeeded
+        && let Some(proposal) = agent_out.proposal.clone()
+    {
+        match proposal {
+            RunProposal::CodeChange(cc) => {
+                let pub_out = publish_implement_effects(
+                    ctx,
+                    PublishImplementEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        issue_number: effective_issue_number,
+                        epoch_id,
+                        pool: input.default_pool,
+                        task_role: Some(AgentTaskRole::Rework),
+                        harness: agent_out.harness,
+                        model: agent_out.model.clone(),
+                        duration_ms: agent_out.duration_ms,
+                        started_at_ms: agent_out.started_at_ms,
+                        finished_at_ms: agent_out.finished_at_ms,
+                        usage: agent_out.usage.clone(),
+                        effect: ImplementEffectKind::CodeChange {
+                            proposal: Box::new(cc),
+                            base_branch: context.base_branch.clone(),
+                            base_sha: context.base_sha.clone(),
+                            branch_name: context.head_branch.clone(),
+                            expected_remote_tip: Some(context.head_sha.clone()),
+                            bundle_path: agent_out.bundle_path.clone(),
+                            proposal_path: agent_out.proposal_path.clone(),
+                            staged_artifact_ids: agent_out.staged_artifact_ids.clone(),
+                            immutable_globs: Vec::new(),
+                            task_role: Some(AgentTaskRole::Rework),
+                            pr_number_hint: Some(context.pr_number),
+                            allow_force_with_lease_rebase: allow_rebase,
+                        },
+                    },
+                )
+                .await?;
+
+                // Direct human commit landed on the factory branch while `Rework` was running:
+                // NEVER clobber or halt — reset epoch (`epoch_id += 1`, `0` strikes), clear
+                // `needs-human`, and re-enter cleanly at `Check` on the human's tip SHA!
+                if let Some(remote_sha) = pub_out.observed_remote_head_sha.clone()
+                    && remote_sha != context.head_sha
+                {
+                    let base_sha = pub_out
+                        .base_sha
+                        .clone()
+                        .unwrap_or_else(|| context.base_sha.clone());
+                    let pr_num = pub_out.pr_number.unwrap_or(context.pr_number);
+                    ctx.state_mut(|s| {
+                        s.reset_epoch_with_effects(true);
+                        s.active_head_sha = Some(remote_sha.clone());
+                        s.last_auto_checked_sha = Some(remote_sha.clone());
+                        s.last_base_sha = Some(base_sha.clone());
+                        s.last_pr_number = Some(pr_num);
+                        s.pending_review = None;
+                        s.pending_rework = None;
+                        s.pending_check = Some(PendingCheck {
+                            head_sha: remote_sha,
+                            base_sha: Some(base_sha),
+                            pr_number: Some(pr_num),
+                            issue_number: context.issue_number.or(pending.issue_number),
+                            target_owner: None,
+                            target_repo: None,
+                        });
+                    });
+                    return Ok(());
+                }
+
+                if let Some(fault_code) = pub_out.fault_code {
+                    ctx.state_mut(|s| {
+                        s.halted = true;
+                        s.phase_label = "halted".into();
+                        s.last_fault_code = Some(fault_code);
+                    });
+                    return Ok(());
+                }
+
+                if pub_out.published_pr {
+                    let coding_family =
+                        infer_coding_model_family(agent_out.harness, agent_out.model.as_deref());
+                    let issue_opt = context.issue_number.or(pending.issue_number);
+                    ctx.state_mut(|s| {
+                        apply_published_companion_repos(s, &pub_out, issue_opt);
+                        s.consecutive_runner_faults = 0;
+                        s.halted = false;
+                        s.last_fault_code = None;
+                        s.last_halted_rework = None;
+                        s.last_coding_family = Some(coding_family);
+                        if let Some(br) = pub_out.branch_name.clone() {
+                            s.branch_name = Some(br);
+                        }
+                        s.completed_rework_runs = s.completed_rework_runs.saturating_add(1);
+                        if let Some(head_sha) = pub_out.head_sha.clone() {
+                            let base_sha = pub_out
+                                .base_sha
+                                .clone()
+                                .unwrap_or_else(|| context.base_sha.clone());
+                            let pr_number = pub_out.pr_number.unwrap_or(context.pr_number);
+                            s.active_head_sha = Some(head_sha.clone());
+                            s.last_auto_checked_sha = Some(head_sha.clone());
+                            s.last_base_sha = Some(base_sha.clone());
+                            s.last_pr_number = Some(pr_number);
+                            if !s.paused {
+                                s.pending_check = Some(PendingCheck {
+                                    head_sha,
+                                    base_sha: Some(base_sha),
+                                    pr_number: Some(pr_number),
+                                    issue_number: issue_opt,
+                                    target_owner: None,
+                                    target_repo: None,
+                                });
+                            }
+                        }
+                    });
+                }
+                return Ok(());
+            }
+
+            RunProposal::NeedsClarification(nc) => {
+                let body_sha = context
+                    .issue_body_sha256
+                    .clone()
+                    .unwrap_or_else(|| compute_issue_body_sha256(&context.pr_title));
+                let prompt_rev = ctx.state_mut(|s| {
+                    s.prompt_rev = s.prompt_rev.saturating_add(1);
+                    s.awaiting_clarification = true;
+                    s.phase_label = "awaiting_clarification".into();
+                    s.last_fault_code = Some(FaultCode::NeedsClarification);
+                    s.prompt_rev
+                });
+
+                publish_implement_effects(
+                    ctx,
+                    PublishImplementEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        issue_number: effective_issue_number,
+                        epoch_id,
+                        pool: input.default_pool,
+                        task_role: Some(AgentTaskRole::Rework),
+                        harness: agent_out.harness,
+                        model: agent_out.model,
+                        duration_ms: agent_out.duration_ms,
+                        started_at_ms: agent_out.started_at_ms,
+                        finished_at_ms: agent_out.finished_at_ms,
+                        usage: agent_out.usage,
+                        effect: ImplementEffectKind::NeedsClarification {
+                            prompt_rev,
+                            issue_body_sha256: body_sha,
+                            question_md: nc.question_md,
+                            options: nc.options,
+                            operator_login,
+                        },
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+
+            other => {
+                return handle_disallowed_coding_proposal(
+                    ctx,
+                    input,
+                    &agent_out,
+                    &other,
+                    effective_issue_number,
+                    AgentTaskRole::Rework,
+                )
+                .await;
+            }
+        }
+    }
+
+    handle_coding_agent_failure(
+        ctx,
+        input,
+        agent_out,
+        effective_issue_number,
+        AgentTaskRole::Rework,
+        CodingRetryTarget::Rework(Box::new(pending)),
+    )
+    .await
+}

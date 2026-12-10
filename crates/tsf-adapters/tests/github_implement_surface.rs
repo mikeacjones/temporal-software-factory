@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tsf_adapters::github::{
-    CreatePullRequestRequest, GitHubAppClient, ImplementGitHubSurface,
+    CreatePullRequestRequest, GitHubAppClient, HumanSurface,
 };
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_policy::config::GitHubAppConfig;

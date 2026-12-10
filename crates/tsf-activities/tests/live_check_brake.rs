@@ -15,8 +15,8 @@ use temporalio_sdk::testing::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_activities::check::{
-    LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
-    OrbStackReapOrphanExecutor,
+    LiveCheckEffectsPublisher, RunnerCheckRunConfig, RunnerCheckRunExecutor,
+    RunnerReapOrphanExecutor,
 };
 use tsf_activities::reaper::TemporalWorkflowFence;
 use tsf_activities::{
@@ -182,6 +182,7 @@ fn pr_sig(delivery: &str, action: &str, head_sha: &str, base_sha: &str) -> WorkI
         has_tsf_ready_label: None,
         issue_body_sha256: None,
         comment_body: None,
+        ..Default::default()
     }
 }
 
@@ -319,13 +320,13 @@ flaky_reruns = 0
     let gh_surface = Arc::new(RecordingGitHubSurface::default());
     let ops_sink = Arc::new(RecordingOpsSink::default());
 
-    let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+    let mut check_cfg = RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
     check_cfg.sync_mirror_before_checkout = false; // mirror already synced from isolated temp origin
     check_cfg.heartbeat_interval = Duration::from_secs(1);
 
     let runner_impl = RunnerActivitiesImpl::default()
-        .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(check_cfg)))
-        .with_reap_executor(Arc::new(OrbStackReapOrphanExecutor::new(
+        .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)))
+        .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
             docker.clone(),
             cache_dir.clone(),
         )));
@@ -429,6 +430,7 @@ flaky_reruns = 0
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: false,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -437,6 +439,7 @@ flaky_reruns = 0
                         branch_prefix: "tsf/".into(),
                         continue_as_new_event_threshold: None,
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     pr_sig("deliv-green", "opened", &green_sha, &green_sha),
@@ -479,6 +482,7 @@ flaky_reruns = 0
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -637,14 +641,14 @@ async fn check_brake_refuses_runs_with_disk_floor_refused_and_alerts_ops_below_s
     let ops_sink = Arc::new(RecordingOpsSink::default());
 
     let docker = DockerRunner::new(DockerRunnerConfig::default());
-    let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker);
+    let mut check_cfg = RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker);
     // Set an impossibly high SSD floor so statvfs deterministically triggers DiskFloorRefused without touching Docker!
     check_cfg.free_ssd_floor_gib = 1_000_000;
     check_cfg.verify_egress_guard = false;
     check_cfg.sync_mirror_before_checkout = false;
 
     let runner_impl = RunnerActivitiesImpl::default()
-        .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(check_cfg)));
+        .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)));
     let orch_impl = OrchestratorActivitiesImpl::default().with_check_publisher(Arc::new(
         LiveCheckEffectsPublisher::new(
             ledger.clone(),
@@ -719,6 +723,7 @@ async fn check_brake_refuses_runs_with_disk_floor_refused_and_alerts_ops_below_s
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: false,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -727,6 +732,7 @@ async fn check_brake_refuses_runs_with_disk_floor_refused_and_alerts_ops_below_s
                         branch_prefix: "tsf/".into(),
                         continue_as_new_event_threshold: None,
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     pr_sig("deliv-disk", "opened", "abc1234", "def5678"),

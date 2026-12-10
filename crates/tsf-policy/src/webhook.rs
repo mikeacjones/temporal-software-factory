@@ -14,7 +14,9 @@ use thiserror::Error;
 
 use crate::config::{ProjectEntry, ProjectsConfig, RepoRole};
 use crate::implement::compute_issue_body_sha256;
-use crate::workitem::{SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command};
+use crate::workitem::{
+    BlockerCloseReason, SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command,
+};
 
 /// Canonical `workitem/<owner>/<repo>/issue/<n>` workflow ID format.
 pub fn workitem_issue_workflow_id(owner: &str, repo: &str, issue_number: u64) -> String {
@@ -288,6 +290,8 @@ pub enum RoutedWebhookDetail {
         has_tsf_ready_label: bool,
         #[serde(default)]
         issue_body_sha256: Option<String>,
+        #[serde(default)]
+        close_reason: Option<BlockerCloseReason>,
     },
     PullRequest {
         pr_number: u64,
@@ -298,11 +302,19 @@ pub enum RoutedWebhookDetail {
         base_sha: Option<String>,
         #[serde(default)]
         is_draft: bool,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        has_tsf_review_label: bool,
+        #[serde(default)]
+        mergeable: Option<bool>,
     },
     PullRequestReview {
         pr_number: u64,
         review_id: u64,
         state: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
         linked_issue: Option<u64>,
     },
     IssueComment {
@@ -336,6 +348,8 @@ pub struct RoutedWebhookDispatch {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    pub source_owner: String,
+    pub source_repo_name: String,
     pub source_repo: String,
     pub workitem_kind: WorkItemKind,
     pub event_type: String,
@@ -343,6 +357,15 @@ pub struct RoutedWebhookDispatch {
     pub sender: Option<String>,
     pub detail: RoutedWebhookDetail,
     pub payload_summary: String,
+}
+
+impl RoutedWebhookDispatch {
+    /// Return `true` when this webhook originated on a `companion_working` repository
+    /// rather than the Work item's owning (`primary`) repository.
+    pub fn is_companion_source(&self) -> bool {
+        !self.owner.eq_ignore_ascii_case(&self.source_owner)
+            || !self.repo.eq_ignore_ascii_case(&self.source_repo_name)
+    }
 }
 
 /// Outcome of pure deterministic webhook routing.
@@ -417,7 +440,9 @@ pub fn route_github_webhook(
     }
 
     let primary_repo = find_primary_repo(project);
-    let source_repo = format!("{}/{}", enrolled_repo.owner, enrolled_repo.name);
+    let source_owner = enrolled_repo.owner.clone();
+    let source_repo_name = enrolled_repo.name.clone();
+    let source_repo = format!("{source_owner}/{source_repo_name}");
     let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
     let action = str_at(payload, &["action"]).map(str::to_string);
 
@@ -462,11 +487,24 @@ pub fn route_github_webhook(
                 .and_then(Value::as_str)
                 .map(compute_issue_body_sha256);
 
+            let close_reason = (act == "closed").then(|| {
+                match str_at(payload, &["issue", "state_reason"]) {
+                    Some(r) if r.eq_ignore_ascii_case("not_planned") => {
+                        BlockerCloseReason::NotPlanned
+                    }
+                    Some(r) if r.eq_ignore_ascii_case("duplicate") => {
+                        BlockerCloseReason::Duplicate
+                    }
+                    _ => BlockerCloseReason::Completed,
+                }
+            });
+
             let detail = RoutedWebhookDetail::Issue {
                 issue_number,
                 label,
                 has_tsf_ready_label,
                 issue_body_sha256,
+                close_reason,
             };
             let workflow_id =
                 workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
@@ -477,6 +515,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner: primary_repo.0,
                 repo: primary_repo.1,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind: WorkItemKind::Delivery,
                 event_type: event_type.into(),
@@ -523,6 +563,21 @@ pub fn route_github_webhook(
                 .and_then(|p| p.get("draft"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let label = str_at(payload, &["label", "name"]).map(str::to_string);
+            let has_tsf_review_label = label.as_deref() == Some("tsf:review")
+                || payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("labels"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.get("name").and_then(Value::as_str))
+                            .any(|name| name == "tsf:review")
+                    });
+            let mergeable = payload
+                .get("pull_request")
+                .and_then(|p| p.get("mergeable"))
+                .and_then(Value::as_bool);
             let pr_body = str_at(payload, &["pull_request", "body"]);
             let linked_issue = extract_factory_issue_number(head_branch.as_deref(), pr_body);
 
@@ -559,6 +614,9 @@ pub fn route_github_webhook(
                 head_sha,
                 base_sha,
                 is_draft,
+                label,
+                has_tsf_review_label,
+                mergeable,
             };
             let payload_summary = render_summary(&detail);
 
@@ -567,6 +625,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),
@@ -600,6 +660,7 @@ pub fn route_github_webhook(
                     field: "review.id",
                 })?;
             let state = str_at(payload, &["review", "state"]).map(str::to_string);
+            let body = str_at(payload, &["review", "body"]).map(str::to_string);
             let head_branch = str_at(payload, &["pull_request", "head", "ref"]);
             let pr_body = str_at(payload, &["pull_request", "body"]);
             let linked_issue = extract_factory_issue_number(head_branch, pr_body);
@@ -634,6 +695,7 @@ pub fn route_github_webhook(
                 pr_number,
                 review_id,
                 state,
+                body,
                 linked_issue,
             };
             let payload_summary = render_summary(&detail);
@@ -643,6 +705,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),
@@ -781,6 +845,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),
@@ -892,6 +958,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),

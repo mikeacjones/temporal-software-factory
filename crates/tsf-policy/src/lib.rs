@@ -9,8 +9,24 @@ pub mod fault;
 pub mod harness;
 pub mod id;
 pub mod implement;
+pub mod inception;
+pub mod macos;
 pub mod mcp;
+pub mod review;
+pub mod rework;
 pub mod rulesets;
 pub mod triage;
 pub mod webhook;
 pub mod workitem;
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting multi-byte codepoints.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}

@@ -234,6 +234,7 @@ role = "primary"
                 label,
                 has_tsf_ready_label,
                 issue_body_sha256,
+                ..
             } => {
                 assert_eq!(issue_number, 17);
                 assert_eq!(label.as_deref(), Some("tsf:ready"));
@@ -288,4 +289,52 @@ role = "primary"
         },
         other => panic!("expected dispatch, got {other:?}"),
     }
+}
+
+#[test]
+fn standalone_pr_screenshot_update_preserves_human_pr_body_without_injecting_closes_or_issue_marker() {
+    use tsf_policy::implement::append_standalone_pr_screenshots_body;
+
+    let human_body = "## Human PR\n\nFixes crash in SwiftUI list when scrolling fast.";
+    let proposal1 = CodeChangeProposal {
+        pr_title: "fix: guard index in SwiftUI list".into(),
+        summary_md: "Added bounds check.".into(),
+        evidence_md: "Verified in Simulator:\n![After fix](tsf-artifact://shot1.png)".into(),
+        merge_danger_md: "Low risk.".into(),
+        change_kind: ChangeKind::Bugfix,
+        review_replies: vec![],
+    };
+    let mut rewrites1 = BTreeMap::new();
+    rewrites1.insert(
+        "shot1.png".into(),
+        "https://raw.githubusercontent.com/mikeacjones/IronPath/_tsf-artifacts/pr-12/shot1.png"
+            .into(),
+    );
+
+    let updated1 = append_standalone_pr_screenshots_body(human_body, &proposal1, &rewrites1);
+    assert!(updated1.starts_with(human_body));
+    assert!(!updated1.contains("Closes #"));
+    assert!(!updated1.contains("tsf-workitem: issue/"));
+    assert_eq!(extract_factory_issue_number(None, Some(&updated1)), None);
+    assert!(
+        updated1.contains(
+            "https://raw.githubusercontent.com/mikeacjones/IronPath/_tsf-artifacts/pr-12/shot1.png"
+        )
+    );
+    assert!(!updated1.contains("tsf-artifact://shot1.png"));
+
+    // Second rework round replaces the appended TSF evidence block idempotently instead of duplicating it.
+    let mut proposal2 = proposal1;
+    proposal2.evidence_md = "Updated Simulator capture:\n![Round 2](tsf-artifact://shot2.png)".into();
+    let mut rewrites2 = BTreeMap::new();
+    rewrites2.insert(
+        "shot2.png".into(),
+        "https://raw.githubusercontent.com/mikeacjones/IronPath/_tsf-artifacts/pr-12/shot2.png"
+            .into(),
+    );
+    let updated2 = append_standalone_pr_screenshots_body(&updated1, &proposal2, &rewrites2);
+    assert!(updated2.starts_with(human_body));
+    assert!(!updated2.contains("shot1.png"));
+    assert!(updated2.contains("shot2.png"));
+    assert!(!updated2.contains("Closes #"));
 }

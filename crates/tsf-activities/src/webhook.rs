@@ -13,18 +13,20 @@ use temporalio_client::{Client, WorkflowStartOptions};
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use thiserror::Error;
+use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{
-    GitHubError, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
+    GitHubError, HumanSurface, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
 };
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
-use tsf_policy::config::{AutonomyMode, ProjectsConfig, RunnerPool};
+use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
+use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::webhook::{
     RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
-    route_github_webhook,
+    route_github_webhook, workitem_issue_workflow_id,
 };
-use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+use tsf_policy::workitem::{BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput};
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
@@ -138,6 +140,7 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                 input.coordinator_workflow_id = Some(coord.clone());
                 input.enable_check_execution = true;
                 input.enable_implement_execution = true;
+                input.enable_rework_execution = true;
             }
             let workflow_id = input.workitem_id.clone();
             self.client
@@ -198,13 +201,85 @@ pub enum WebhookProcessError {
     },
 }
 
+/// One open `tsf:ready` dependent issue discovered when a blocking issue `#B` closes (`#33` AC 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBlockedDependent {
+    pub issue_number: u64,
+    pub issue_body_sha256: String,
+    pub remaining_open_blockers: u32,
+}
+
+/// Injectable seam for `GET /repos/{owner}/{repo}/issues/{B}/dependencies/blocking` +
+/// remaining open `blocked_by` checks on `issues.closed` (`#33` AC 3).
+pub trait BlockerDependencyResolver: Send + Sync {
+    fn resolve_ready_dependents<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        blocker_issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ResolvedBlockedDependent>, String>> + Send + 'a>>;
+}
+
+/// Live GitHub-backed reverse-dependency resolver querying `/dependencies/blocking` and
+/// `/dependencies/blocked_by` (`#33` AC 3).
+pub struct LiveBlockerDependencyResolver {
+    github: Arc<dyn HumanSurface>,
+}
+
+impl LiveBlockerDependencyResolver {
+    pub fn new(github: Arc<dyn HumanSurface>) -> Self {
+        Self { github }
+    }
+}
+
+impl BlockerDependencyResolver for LiveBlockerDependencyResolver {
+    fn resolve_ready_dependents<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        blocker_issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ResolvedBlockedDependent>, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let dependents = self
+                .github
+                .list_issues_blocked_by(owner, repo, blocker_issue_number)
+                .await
+                .map_err(|e| format!("list_issues_blocked_by(#{blocker_issue_number}): {e}"))?;
+
+            let mut out = Vec::new();
+            for dep in dependents {
+                if !dep.state.eq_ignore_ascii_case("open") {
+                    continue;
+                }
+                if !dep.labels.iter().any(|l| l == "tsf:ready") {
+                    continue;
+                }
+                let remaining_open_blockers = self
+                    .github
+                    .count_open_blockers(owner, repo, dep.number)
+                    .await
+                    .map_err(|e| format!("count_open_blockers(#{}): {e}", dep.number))?;
+                out.push(ResolvedBlockedDependent {
+                    issue_number: dep.number,
+                    issue_body_sha256: compute_issue_body_sha256(&dep.body),
+                    remaining_open_blockers,
+                });
+            }
+            Ok(out)
+        })
+    }
+}
+
 /// Shared deduplication + routing + Temporal dispatch pipeline used by both
 /// `:7335` live webhook ingress and 3-minute `GET /app/hook/deliveries` replay.
 pub struct WebhookProcessor {
     ledger: Arc<Mutex<RunsLedger>>,
     projects: Arc<dyn ProjectsProvider>,
     trigger_client: Arc<dyn WebhookTriggerClient>,
+    dependency_resolver: Option<Arc<dyn BlockerDependencyResolver>>,
     operator_login: String,
+    state_dir: Option<PathBuf>,
 }
 
 impl WebhookProcessor {
@@ -217,13 +292,52 @@ impl WebhookProcessor {
             ledger,
             projects,
             trigger_client,
+            dependency_resolver: None,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
+            state_dir: None,
         }
     }
 
     pub fn with_operator_login(mut self, login: impl Into<String>) -> Self {
         self.operator_login = login.into();
         self
+    }
+
+    pub fn with_dependency_resolver(
+        mut self,
+        resolver: Arc<dyn BlockerDependencyResolver>,
+    ) -> Self {
+        self.dependency_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach the host state directory so `WorkItemWorkflowInput` auto-detects `default_pool`
+    /// (`RunnerPool::MacosXcode`), `base_branch`, and `branch_prefix` from the primary bare mirror's
+    /// `HEAD:.tsf.toml` (`#34` AC 1).
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
+        self
+    }
+
+    fn resolve_repo_workflow_defaults(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> (RunnerPool, String, String) {
+        if let Some(sd) = &self.state_dir {
+            let mirrors = BareMirrorStore::in_state_dir(sd);
+            if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml")
+                && let Ok(raw) = String::from_utf8(bytes)
+                && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
+            {
+                return (
+                    cfg.runner.pool,
+                    cfg.git.base_branch,
+                    cfg.git.branch_prefix,
+                );
+            }
+        }
+        (RunnerPool::LinuxStandard, "main".into(), "tsf/".into())
     }
 
     /// Check whether `delivery_guid` has already been recorded in `webhook_deliveries`.
@@ -298,6 +412,12 @@ impl WebhookProcessor {
                     .map(|p| p.max_concurrent_workitems)
                     .unwrap_or(2);
 
+                let mut close_reason_opt: Option<BlockerCloseReason> = None;
+                let mut mergeable_opt: Option<bool> = None;
+                let mut review_id_opt: Option<u64> = None;
+                let mut review_state_opt: Option<String> = None;
+                let mut review_body_opt: Option<String> = None;
+
                 let (
                     pr_number,
                     issue_number,
@@ -316,19 +436,23 @@ impl WebhookProcessor {
                         label,
                         has_tsf_ready_label,
                         issue_body_sha256,
-                    } => (
-                        None,
-                        Some(*issue_number),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        label.clone(),
-                        Some(*has_tsf_ready_label),
-                        issue_body_sha256.clone(),
-                        None,
-                    ),
+                        close_reason,
+                    } => {
+                        close_reason_opt = *close_reason;
+                        (
+                            None,
+                            Some(*issue_number),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            label.clone(),
+                            Some(*has_tsf_ready_label),
+                            issue_body_sha256.clone(),
+                            None,
+                        )
+                    }
                     RoutedWebhookDetail::PullRequest {
                         pr_number,
                         linked_issue,
@@ -336,36 +460,51 @@ impl WebhookProcessor {
                         head_sha,
                         base_sha,
                         is_draft,
-                    } => (
-                        Some(*pr_number),
-                        *linked_issue,
-                        head_sha.clone(),
-                        base_sha.clone(),
-                        head_branch.clone(),
-                        Some(*is_draft),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    ),
+                        mergeable,
+                        label,
+                        has_tsf_review_label,
+                    } => {
+                        mergeable_opt = *mergeable;
+                        (
+                            Some(*pr_number),
+                            *linked_issue,
+                            head_sha.clone(),
+                            base_sha.clone(),
+                            head_branch.clone(),
+                            Some(*is_draft),
+                            None,
+                            label
+                                .clone()
+                                .or_else(|| has_tsf_review_label.then(|| "tsf:review".to_string())),
+                            None,
+                            None,
+                            None,
+                        )
+                    }
                     RoutedWebhookDetail::PullRequestReview {
                         pr_number,
                         linked_issue,
-                        ..
-                    } => (
-                        Some(*pr_number),
-                        *linked_issue,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    ),
+                        review_id,
+                        state,
+                        body,
+                    } => {
+                        review_id_opt = Some(*review_id);
+                        review_state_opt = state.clone();
+                        review_body_opt = body.clone();
+                        (
+                            Some(*pr_number),
+                            *linked_issue,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    }
                     RoutedWebhookDetail::IssueComment {
                         issue_number,
                         is_pr_comment,
@@ -412,6 +551,15 @@ impl WebhookProcessor {
                     .sender
                     .as_deref()
                     .map(|s| !s.ends_with("[bot]"));
+                let is_issue_closed =
+                    routed.event_type == "issues" && routed.action.as_deref() == Some("closed");
+                let owner_clone = routed.owner.clone();
+                let repo_clone = routed.repo.clone();
+                let project_id_clone = routed.project_id.clone();
+                let sender_clone = routed.sender.clone();
+
+                let (default_pool, base_branch, branch_prefix) =
+                    self.resolve_repo_workflow_defaults(&routed.owner, &routed.repo);
 
                 let input = WorkItemWorkflowInput {
                     workitem_id: workflow_id.clone(),
@@ -423,14 +571,16 @@ impl WebhookProcessor {
                     coordinator_workflow_id: None,
                     enable_check_execution: false,
                     enable_implement_execution: false,
+                    enable_rework_execution: false,
                     autonomy_mode,
-                    default_pool: RunnerPool::LinuxStandard,
+                    default_pool,
                     max_project_workitems,
                     operator_login: self.operator_login.clone(),
-                    base_branch: "main".into(),
-                    branch_prefix: "tsf/".into(),
+                    base_branch: base_branch.clone(),
+                    branch_prefix: branch_prefix.clone(),
                     continue_as_new_event_threshold: None,
                     carried_state: None,
+                    inception: None,
                 };
                 let signal = WorkItemSignal {
                     delivery_id: delivery.delivery_guid.clone(),
@@ -450,6 +600,15 @@ impl WebhookProcessor {
                     has_tsf_ready_label,
                     issue_body_sha256,
                     comment_body,
+                    close_reason: close_reason_opt,
+                    blocker_issue_number: None,
+                    remaining_open_blockers: None,
+                    mergeable: mergeable_opt,
+                    review_id: review_id_opt,
+                    review_state: review_state_opt,
+                    review_body: review_body_opt,
+                    source_owner: Some(routed.source_owner),
+                    source_repo: Some(routed.source_repo_name),
                 };
 
                 if let Err(message) = self
@@ -464,6 +623,95 @@ impl WebhookProcessor {
                         workflow_id,
                         message,
                     });
+                }
+
+                // Reverse-dependency wakeup on `issues.closed` (`#33` AC 3):
+                // Query `GET /repos/{owner}/{repo}/issues/{B}/dependencies/blocking`, auto-starting
+                // open `tsf:ready` dependents whose remaining open blockers reach `0` when `B`
+                // closed as `completed`, and escalating `needs-human` when `B` closed as
+                // `not_planned` or `duplicate`.
+                if is_issue_closed
+                    && let Some(resolver) = &self.dependency_resolver
+                    && let Some(blocker_num) = issue_number
+                {
+                    let reason = close_reason_opt.unwrap_or(BlockerCloseReason::Completed);
+                    match resolver
+                        .resolve_ready_dependents(&owner_clone, &repo_clone, blocker_num)
+                        .await
+                    {
+                        Ok(dependents) => {
+                            for dep in dependents {
+                                let dep_wf_id = workitem_issue_workflow_id(
+                                    &owner_clone,
+                                    &repo_clone,
+                                    dep.issue_number,
+                                );
+                                let dep_input = WorkItemWorkflowInput {
+                                    workitem_id: dep_wf_id.clone(),
+                                    project_id: project_id_clone.clone(),
+                                    owner: owner_clone.clone(),
+                                    repo: repo_clone.clone(),
+                                    kind: WorkItemKind::Delivery,
+                                    timing: WorkflowTimingConfig::default(),
+                                    coordinator_workflow_id: None,
+                                    enable_check_execution: false,
+                                    enable_implement_execution: false,
+                                    enable_rework_execution: false,
+                                    autonomy_mode,
+                                    default_pool,
+                                    max_project_workitems,
+                                    operator_login: self.operator_login.clone(),
+                                    base_branch: base_branch.clone(),
+                                    branch_prefix: branch_prefix.clone(),
+                                    continue_as_new_event_threshold: None,
+                                    carried_state: None,
+                                    inception: None,
+                                };
+                                let dep_signal = WorkItemSignal {
+                                    delivery_id: format!(
+                                        "{}:unblock-{}",
+                                        delivery.delivery_guid, dep.issue_number
+                                    ),
+                                    event_type: "blocker_closed".into(),
+                                    action: Some("closed".into()),
+                                    sender: sender_clone.clone(),
+                                    payload_summary: format!(
+                                        "blocker #{blocker_num} closed as {reason:?} (remaining={})",
+                                        dep.remaining_open_blockers
+                                    ),
+                                    issue_number: Some(dep.issue_number),
+                                    by_human,
+                                    has_tsf_ready_label: Some(true),
+                                    issue_body_sha256: Some(dep.issue_body_sha256),
+                                    close_reason: Some(reason),
+                                    blocker_issue_number: Some(blocker_num),
+                                    remaining_open_blockers: Some(dep.remaining_open_blockers),
+                                    ..Default::default()
+                                };
+                                if let Err(message) = self
+                                    .trigger_client
+                                    .signal_with_start_workitem(dep_input, dep_signal)
+                                    .await
+                                {
+                                    let guard =
+                                        self.ledger.lock().expect("poisoned RunsLedger mutex");
+                                    let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                                    return Err(WebhookProcessError::Dispatch {
+                                        workflow_id: dep_wf_id,
+                                        message,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err_msg) => {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                            return Err(WebhookProcessError::Dispatch {
+                                workflow_id,
+                                message: format!("reverse-dependency lookup failed: {err_msg}"),
+                            });
+                        }
+                    }
                 }
 
                 Ok(WebhookProcessOutcome::Dispatched {

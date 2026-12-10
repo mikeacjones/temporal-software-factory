@@ -25,15 +25,18 @@ use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::harness::{HarnessKind, ModelFamily, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::implement::compute_issue_body_sha256;
-use tsf_policy::mcp::{AgentTaskRole, ChangeKind, CodeChangeProposal, RunProposal};
+use tsf_policy::mcp::{
+    AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewVerdictProposal, RunProposal,
+};
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
-    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, ImplementEffectKind, LookupBaseCheckCacheInput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
@@ -273,6 +276,8 @@ impl GatedAgentActivities {
             pinned_comment_id: None,
             fault_code: None,
             fault_detail: None,
+            observed_remote_head_sha: None,
+            published_repos: Vec::new(),
         })
     }
 
@@ -622,6 +627,36 @@ impl LifecycleActivities {
         _ctx: ActivityContext,
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        if input.role == AgentTaskRole::AutomatedReview {
+            return Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: true,
+                harness: Some(HarnessKind::Claude),
+                model: Some("opus".into()),
+                proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
+                    blocking: vec![],
+                    judgement_calls: vec![],
+                })),
+                failure_bucket: None,
+                fault_code: None,
+                error_detail: None,
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: vec![],
+                discoveries_recorded: 0,
+                num_turns: 1,
+                usage: UsageStats::default(),
+                duration_ms: 10,
+                started_at_ms: 1,
+                finished_at_ms: 11,
+            });
+        }
         self.state.lock().unwrap().implement_runs += 1;
         Ok(ExecuteAgentRunOutput {
             run_id: input.run_id,
@@ -753,6 +788,8 @@ impl LifecycleActivities {
                 pinned_comment_id: Some(77),
                 fault_code: None,
                 fault_detail: None,
+                observed_remote_head_sha: None,
+                published_repos: Vec::new(),
             }),
             ImplementEffectKind::StallReminder { .. } => {
                 self.state.lock().unwrap().stall_reminders += 1;
@@ -767,6 +804,8 @@ impl LifecycleActivities {
                     pinned_comment_id: Some(77),
                     fault_code: None,
                     fault_detail: None,
+                    observed_remote_head_sha: None,
+                    published_repos: Vec::new(),
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -780,8 +819,55 @@ impl LifecycleActivities {
                 pinned_comment_id: Some(77),
                 fault_code: None,
                 fault_detail: None,
+                observed_remote_head_sha: None,
+                published_repos: Vec::new(),
             }),
         }
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchReviewContext)]
+    async fn fetch_review_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchReviewContextInput,
+    ) -> Result<FetchReviewContextOutput, ActivityError> {
+        Ok(FetchReviewContextOutput {
+            pr_number: input.pr_number,
+            pr_node_id: "PR_node_42".into(),
+            pr_title: "feat: implement".into(),
+            pr_state: "open".into(),
+            pr_is_draft: true,
+            has_tsf_review_label: false,
+            head_branch: "tsf/issue-82-test-ticket".into(),
+            head_sha: input
+                .head_sha_hint
+                .unwrap_or_else(|| "head111111111111111111111111111111111111".into()),
+            base_branch: "main".into(),
+            base_sha: input
+                .base_sha_hint
+                .unwrap_or_else(|| "base111111111111111111111111111111111111".into()),
+            changed_paths: vec!["src/lib.rs".into()],
+            has_tsf_toml_diff: false,
+            prompt_packet_md: "# Cold Automated Review".into(),
+            broker_context: Default::default(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishReviewEffects)]
+    async fn publish_review_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishReviewEffectsInput,
+    ) -> Result<PublishReviewEffectsOutput, ActivityError> {
+        Ok(PublishReviewEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(20),
+            conclusion: Some(CheckRunConclusion::Success),
+            review_id: None,
+            undrafted: true,
+            review_requested: true,
+            pinned_comment_id: Some(77),
+        })
     }
 
     #[activity(definition = tsf_workflows::activities::RunHotBackups)]
@@ -836,6 +922,7 @@ fn trigger_signal(
         has_tsf_ready_label: None,
         issue_body_sha256: None,
         comment_body: None,
+        ..Default::default()
     }
 }
 
@@ -920,6 +1007,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: true,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -928,6 +1016,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         branch_prefix: "tsf/".into(),
                         continue_as_new_event_threshold: None,
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     ready_sig,
@@ -1075,6 +1164,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: true,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -1084,6 +1174,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         // Low threshold so proactive Continue-As-New fires deterministically!
                         continue_as_new_event_threshold: Some(12),
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     ready_b,
