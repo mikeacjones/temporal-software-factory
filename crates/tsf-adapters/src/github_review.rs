@@ -27,6 +27,8 @@ pub struct ReviewPullRequestDetail {
     pub body: String,
     pub state: String,
     pub draft: bool,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
     pub html_url: Option<String>,
     pub author_login: String,
     pub author_is_bot: bool,
@@ -198,6 +200,8 @@ struct ReviewPullRequestApi {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    mergeable: Option<bool>,
+    #[serde(default)]
     html_url: Option<String>,
     #[serde(default)]
     user: Option<ReviewPrUserApi>,
@@ -272,6 +276,7 @@ impl ReviewGitHubSurface for GitHubAppClient {
                 body: parsed.body.unwrap_or_default(),
                 state: parsed.state,
                 draft: parsed.draft,
+                mergeable: parsed.mergeable,
                 html_url: parsed.html_url,
                 author_login,
                 author_is_bot,

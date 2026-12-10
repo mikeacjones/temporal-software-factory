@@ -44,7 +44,8 @@ use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::fault::FaultCode;
 use tsf_workflows::activities::{
-    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+    PruneCachesAndArchivesInput, ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput,
+    RunHotBackupsInput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -55,8 +56,9 @@ use tsf_workflows::upgrade::UpgradeWorkflow;
 use tsf_workflows::workitem::WorkItemWorkflow;
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, HOT_BACKUPS_SCHEDULE_ID, ORCHESTRATOR_TASK_QUEUE,
-    RECONCILE_ORPHANS_SCHEDULE_ID, RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE,
-    TSF_DEPLOYMENT_NAME, TSF_SEARCH_ATTRIBUTES, WEBHOOK_REPLAY_SCHEDULE_ID, WorkflowTimingConfig,
+    PRUNE_CACHES_SCHEDULE_ID, RECONCILE_ORPHANS_SCHEDULE_ID, RUNNER_LINUX_TASK_QUEUE,
+    RUNNER_MACOS_TASK_QUEUE, TSF_DEPLOYMENT_NAME, TSF_SEARCH_ATTRIBUTES,
+    WEBHOOK_REPLAY_SCHEDULE_ID, WorkflowTimingConfig,
 };
 
 /// Default `factory` namespace workflow history retention (`30d`, ADR-0002).
@@ -84,6 +86,8 @@ pub const HOT_BACKUPS_CRON: &str = "0 3 * * *";
 pub const WEBHOOK_REPLAY_CRON: &str = "*/3 * * * *";
 /// Default 15-minute cron expression for `sched/_factory/reconcile-orphans` (Spec §1.2, ADR-0008).
 pub const RECONCILE_ORPHANS_CRON: &str = "*/15 * * * *";
+/// Default daily cron expression for `sched/_factory/prune-caches` (04:15 UTC + 15m jitter, `#33`).
+pub const PRUNE_CACHES_CRON: &str = "15 4 * * *";
 pub const SCHEDULE_JITTER: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Error)]
@@ -143,6 +147,7 @@ pub struct WorkerSupervisorConfig {
     pub reconcile_hot_backups_schedule: bool,
     pub reconcile_webhook_replay_schedule: bool,
     pub reconcile_orphans_schedule: bool,
+    pub reconcile_prune_caches_schedule: bool,
     pub drain_deadline_expired: Arc<AtomicBool>,
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
@@ -168,6 +173,7 @@ impl WorkerSupervisorConfig {
             reconcile_hot_backups_schedule: true,
             reconcile_webhook_replay_schedule: true,
             reconcile_orphans_schedule: true,
+            reconcile_prune_caches_schedule: true,
             drain_deadline_expired: Arc::new(AtomicBool::new(false)),
             ops_sink: None,
         }
@@ -476,6 +482,33 @@ pub async fn ensure_reconcile_orphans_schedule(
     .await
 }
 
+/// Idempotently ensure the daily P4 `sched/_factory/prune-caches` Temporal Schedule exists
+/// with `ScheduleOverlapPolicy::Skip` and `catchup_window = 2h` (`7200s`) (`#33` AC 4).
+pub async fn ensure_prune_caches_schedule(
+    client: &Client,
+    state_dir: &Path,
+) -> Result<(), WorkerSupervisorError> {
+    ensure_factory_schedule(
+        client,
+        PRUNE_CACHES_SCHEDULE_ID,
+        ScheduledTriggerInput {
+            schedule_name: "prune-caches".into(),
+            project_id: "_factory".into(),
+            task_kind: ScheduledTaskKind::PruneCachesAndArchives(PruneCachesAndArchivesInput {
+                state_dir: Some(state_dir.display().to_string()),
+                now_ms: None,
+                runner_cache_ceiling_bytes: None,
+                run_archive_ceiling_bytes: None,
+            }),
+            timing: WorkflowTimingConfig::production(),
+        },
+        PRUNE_CACHES_CRON,
+        Some(SCHEDULE_JITTER),
+        "Daily P4 Runner package cache (<= 40 GiB), Run archive (7d/30d <= 10 GiB), and closed-PR _tsf-artifacts/pr-<m> branch pruning",
+    )
+    .await
+}
+
 /// Check installed CLI binary versions against `<state_dir>/verified-cli-versions.json`
 /// and run golden contract verification whenever versions drifted (Spec §1.2).
 ///
@@ -749,6 +782,9 @@ pub async fn run_worker_supervisor(
             }
             if cfg.reconcile_orphans_schedule {
                 ensure_reconcile_orphans_schedule(&client).await?;
+            }
+            if cfg.reconcile_prune_caches_schedule {
+                ensure_prune_caches_schedule(&client, &cfg.state_dir).await?;
             }
 
             if let Some(tx) = ready_tx {

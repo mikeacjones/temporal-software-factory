@@ -244,6 +244,7 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         ram_gib: 8,
                         cli_slot: None,
                         priority: tsf_policy::capacity::LeasePriority::P3,
+                        maintenance_barrier: false,
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -364,6 +365,7 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         coordinator_workflow_id: None,
                         enable_check_execution: false,
                         enable_implement_execution: false,
+                        enable_rework_execution: false,
                         autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                         default_pool: tsf_policy::config::RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -393,6 +395,7 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         has_tsf_ready_label: Some(true),
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wi_id).build(),
                 )

@@ -25,9 +25,10 @@ use tsf_policy::triage::RunnerFailureKind;
 
 use crate::activities::{
     BrokerContextSnapshot, ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput,
-    ExecuteCheckRunOutput, MaintenanceActivities, OrchestratorActivities, PublishRunEffectsInput,
-    ReapOrphanRunInput, ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput,
-    RunHotBackupsInput, RunnerActivities,
+    ExecuteCheckRunOutput, MaintenanceActivities, OrchestratorActivities,
+    PruneCachesAndArchivesInput, PublishRunEffectsInput, ReapOrphanRunInput,
+    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+    RunnerActivities,
 };
 use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
 use crate::{
@@ -128,6 +129,7 @@ pub enum RunTaskKind {
     HotBackups(RunHotBackupsInput),
     WebhookReplay(ReplayMissedWebhooksInput),
     ReconcileOrphans(ReconcileOrphanResourcesInput),
+    PruneCachesAndArchives(PruneCachesAndArchivesInput),
 }
 
 /// Input to `RunWorkflow` (`run/<ulid>`).
@@ -379,6 +381,7 @@ impl RunWorkflow {
                         ram_gib: pool_ram_gib(pool_enum),
                         cli_slot: None,
                         priority: LeasePriority::P3,
+                        maintenance_barrier: false,
                     };
                     let _ = ctx
                         .external_workflow(coord_id.clone(), None)
@@ -803,6 +806,82 @@ impl RunWorkflow {
                     agent_outcome: None,
                     cancelled: false,
                 })
+            }
+
+            RunTaskKind::PruneCachesAndArchives(req) => {
+                // 1. Acquire P4 maintenance barrier lease (`active_linux_leases == 0`, `#33` AC 4).
+                if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
+                    let lease_req = LeaseRequest {
+                        run_id: input.run_id,
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: None,
+                        workitem_id: None,
+                        project_id: input.project_id.clone(),
+                        max_project_workitems: DEFAULT_MAX_PROJECT_WORKITEMS,
+                        priority: LeasePriority::P4,
+                        maintenance_barrier: true,
+                    };
+                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                        LeaseAcquireOutcome::Acquired => {}
+                        LeaseAcquireOutcome::Cancelled => {
+                            return Ok(cancelled_before_lease_output(input.run_id));
+                        }
+                        LeaseAcquireOutcome::SignalFailed(err_msg) => {
+                            return Ok(RunWorkflowOutput {
+                                run_id: input.run_id,
+                                succeeded: false,
+                                effects_published: false,
+                                lease_released: false,
+                                reaped_on_drain: false,
+                                runner_output: None,
+                                error_summary: Some(err_msg),
+                                check_outcome: None,
+                                agent_outcome: None,
+                                cancelled: false,
+                            });
+                        }
+                    }
+                }
+
+                // 2. Execute daily Runner cache + tiered Run archive + closed-PR artifact branch prune.
+                let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(300))
+                    .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                    .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                    .build();
+
+                let act_res = ctx
+                    .execute_activity(MaintenanceActivities::prune_caches_and_archives, req, opts)
+                    .await;
+
+                // 3. ALWAYS release the P4 maintenance barrier lease in `finally` path!
+                let lease_released = release_coordinator_lease(
+                    ctx,
+                    input.coordinator_workflow_id.as_deref(),
+                    input.run_id,
+                )
+                .await;
+
+                match act_res {
+                    Ok(out) => Ok(RunWorkflowOutput {
+                        run_id: input.run_id,
+                        succeeded: true,
+                        effects_published: true,
+                        lease_released,
+                        reaped_on_drain: false,
+                        runner_output: Some(format!(
+                            "evicted_caches={} stage1={} stage2={} deleted_artifact_branches={}",
+                            out.evicted_runner_caches.len(),
+                            out.stage1_pruned_runs,
+                            out.stage2_pruned_runs,
+                            out.deleted_artifact_branches.len()
+                        )),
+                        error_summary: None,
+                        check_outcome: None,
+                        agent_outcome: None,
+                        cancelled: false,
+                    }),
+                    Err(err) => Err(err.into()),
+                }
             }
         }
     }

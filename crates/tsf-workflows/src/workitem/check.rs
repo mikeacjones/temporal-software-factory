@@ -26,7 +26,8 @@ use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
 
 use super::{
-    PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
+    FailedCheckContext, PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput,
+    allocate_deterministic_run_id,
 };
 
 pub(crate) enum ChildCheckResult {
@@ -130,9 +131,10 @@ async fn execute_child_check_run(
             }
             RaceOutcome::Second(_) => {
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox(
+                    s.process_mailbox_with_rework(
                         true,
                         input.enable_implement_execution,
+                        input.enable_rework_execution,
                         Some(req.watch_head_sha),
                         false,
                     )
@@ -268,6 +270,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.phase_label = "idle".into();
                 s.last_check_conclusion = Some(CheckRunConclusion::Success);
                 s.last_fault_code = None;
+                s.last_failed_check = None;
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
             });
             return Ok(());
@@ -448,6 +451,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.halted = false;
                     s.last_check_conclusion = Some(CheckRunConclusion::Success);
                     s.last_fault_code = None;
+                    s.last_failed_check = None;
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                 });
                 return Ok(());
@@ -707,11 +711,21 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 )
                 .await?;
 
+                let failed_ctx = FailedCheckContext {
+                    check_run_id: format!("check-{}", check_out.run_id),
+                    failing_step: check_out
+                        .failing_step
+                        .clone()
+                        .unwrap_or_else(|| "check".into()),
+                    exit_code: check_out.exit_code,
+                    excerpt: check_out.raw_excerpt.clone(),
+                };
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
                     s.seen_signatures_in_epoch.insert(failure_sig_hash);
                     s.last_check_conclusion = Some(CheckRunConclusion::Failure);
                     s.last_fault_code = Some(fault);
+                    s.last_failed_check = Some(failed_ctx);
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                 });
                 return Ok(());
