@@ -45,6 +45,8 @@ pub struct ActiveLease {
     pub cli_slot: Option<CliSlotKind>,
     #[serde(default)]
     pub priority: LeasePriority,
+    #[serde(default)]
+    pub maintenance_barrier: bool,
 }
 
 impl ActiveLease {
@@ -57,12 +59,15 @@ impl ActiveLease {
             ram_gib: granted.ram_gib,
             cli_slot: granted.cli_slot,
             priority: granted.priority,
+            maintenance_barrier: granted.maintenance_barrier,
         }
     }
 
     fn to_granted(&self) -> GrantedLease {
         let pool = parse_runner_pool_name(&self.pool);
-        let ram_gib = if self.ram_gib > 0 {
+        let ram_gib = if self.maintenance_barrier {
+            0
+        } else if self.ram_gib > 0 {
             self.ram_gib
         } else {
             pool_ram_gib(pool)
@@ -75,7 +80,7 @@ impl ActiveLease {
             workitem_id: self.workitem_id.clone(),
             project_id: self.project_id.clone(),
             priority: self.priority,
-            maintenance_barrier: false,
+            maintenance_barrier: self.maintenance_barrier,
         }
     }
 }

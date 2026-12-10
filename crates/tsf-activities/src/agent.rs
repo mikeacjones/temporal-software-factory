@@ -1353,15 +1353,23 @@ pub fn build_broker_context_data(
             .unwrap_or_default()
     };
 
+    let max_prior_attempts = if input.role == AgentTaskRole::Rework {
+        tsf_policy::rework::MAX_PRIOR_ATTEMPT_ROLLUPS
+    } else {
+        20
+    };
+
     for r in &recent_runs {
-        data.prior_attempts.push(ContextItem {
-            id: r.run_ulid.clone(),
-            summary: format!(
-                "[task={} epoch={} harness={:?} fault={:?}] head={:?}",
-                r.task, r.epoch_id, r.harness, r.fault_code, r.head_sha
-            ),
-            unresolved: r.fault_code.is_some(),
-        });
+        if data.prior_attempts.len() < max_prior_attempts {
+            data.prior_attempts.push(ContextItem {
+                id: r.run_ulid.clone(),
+                summary: format!(
+                    "[task={} epoch={} harness={:?} fault={:?}] head={:?}",
+                    r.task, r.epoch_id, r.harness, r.fault_code, r.head_sha
+                ),
+                unresolved: r.fault_code.is_some(),
+            });
+        }
 
         // If no check logs were passed explicitly, hydrate from the latest failing `check` archive.
         if data.check_logs.is_empty() && r.task == "check" && r.fault_code.is_some() {
@@ -1377,9 +1385,11 @@ pub fn build_broker_context_data(
                 } else {
                     &raw[..]
                 };
-                let key = format!("check-{}", &r.run_ulid[..r.run_ulid.len().min(12)]);
+                let text = String::from_utf8_lossy(slice).into_owned();
                 data.check_logs
-                    .insert(key, String::from_utf8_lossy(slice).into_owned());
+                    .insert(format!("check-{}", r.run_ulid), text.clone());
+                let short_key = format!("check-{}", &r.run_ulid[..r.run_ulid.len().min(12)]);
+                data.check_logs.insert(short_key, text);
             }
         }
     }

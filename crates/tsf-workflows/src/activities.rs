@@ -13,9 +13,11 @@ use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
-use tsf_policy::mcp::{AgentTaskRole, CodeChangeProposal, ReviewVerdictProposal, RunProposal};
+use tsf_policy::mcp::{
+    AgentTaskRole, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal, RunProposal,
+};
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
-use tsf_policy::workitem::WorkItemKind;
+use tsf_policy::workitem::{BlockerCloseReason, WorkItemKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +401,34 @@ pub enum ImplementEffectKind {
         staged_artifact_ids: Vec<String>,
         #[serde(default)]
         immutable_globs: Vec<String>,
+        #[serde(default)]
+        task_role: Option<AgentTaskRole>,
+        #[serde(default)]
+        pr_number_hint: Option<u64>,
+        #[serde(default)]
+        allow_force_with_lease_rebase: bool,
+    },
+    ReworkCapReached {
+        #[serde(default)]
+        pr_number: Option<u64>,
+        triggering_fault: FaultCode,
+        attempts: u8,
+        max_attempts: u8,
+        operator_login: String,
+    },
+    OperatorPaused {
+        #[serde(default)]
+        pr_number: Option<u64>,
+    },
+    ClearLabels {
+        labels: Vec<String>,
+        #[serde(default)]
+        status_message: Option<String>,
+    },
+    BlockerClosedEscalation {
+        blocker_issue_number: u64,
+        reason: BlockerCloseReason,
+        operator_login: String,
     },
     NeedsClarification {
         prompt_rev: u32,
@@ -490,6 +520,10 @@ pub struct PublishImplementEffectsOutput {
     pub fault_code: Option<FaultCode>,
     #[serde(default)]
     pub fault_detail: Option<String>,
+    /// Populated when `GitPublishError::ParentTipMismatch` detects that a direct human commit
+    /// advanced the factory branch while an `Implement` or `Rework` Run was in flight (`#33`).
+    #[serde(default)]
+    pub observed_remote_head_sha: Option<String>,
 }
 
 /// Input to `MaintenanceActivities::run_hot_backups` (`sched/_factory/hot-backups`).
@@ -555,6 +589,113 @@ pub struct ReconcileOrphanResourcesOutput {
     pub released_leases: u64,
     pub skipped_grace_window: u64,
     pub skipped_running: u64,
+}
+
+/// Input to `MaintenanceActivities::prune_caches_and_archives` (`sched/_factory/prune-caches`, `#33`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneCachesAndArchivesInput {
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub now_ms: Option<i64>,
+    #[serde(default)]
+    pub runner_cache_ceiling_bytes: Option<u64>,
+    #[serde(default)]
+    pub run_archive_ceiling_bytes: Option<u64>,
+}
+
+/// Output from `MaintenanceActivities::prune_caches_and_archives`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneCachesAndArchivesOutput {
+    pub runner_cache_bytes_before: u64,
+    pub runner_cache_bytes_after: u64,
+    pub evicted_runner_caches: Vec<String>,
+    pub run_archive_bytes_before: u64,
+    pub run_archive_bytes_after: u64,
+    pub stage1_pruned_runs: u64,
+    pub stage2_pruned_runs: u64,
+    pub ceiling_evicted_runs: u64,
+    pub deleted_artifact_branches: Vec<String>,
+}
+
+// --- #33: Epoch-bounded `Rework` context packet contract ---
+
+/// Trigger reason specifying strictly the single active failure packet for `FetchReworkContext` (`#33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReworkTriggerSpec {
+    CheckFailed {
+        check_run_id: String,
+        failing_step: String,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        excerpt: String,
+    },
+    AutomatedReviewBlocking {
+        findings: Vec<ReviewFinding>,
+    },
+    HumanChangesRequested {
+        review_id: u64,
+        reviewer: String,
+        #[serde(default)]
+        summary_body_hint: Option<String>,
+    },
+    OperatorSlashRework {
+        #[serde(default)]
+        instructions: Option<String>,
+        #[serde(default)]
+        active_blocking_findings: Vec<ReviewFinding>,
+    },
+    BaseMergeConflict {
+        #[serde(default)]
+        rebase_allowed: bool,
+    },
+}
+
+/// Input to `OrchestratorActivities::fetch_rework_context` (`orchestrator` Task Queue, `#33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReworkContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub branch_name_hint: Option<String>,
+    #[serde(default)]
+    pub head_sha_hint: Option<String>,
+    #[serde(default)]
+    pub base_sha_hint: Option<String>,
+    pub epoch_id: u32,
+    pub attempt_in_epoch: u8,
+    pub max_attempts_in_epoch: u8,
+    pub trigger: ReworkTriggerSpec,
+}
+
+/// Output from `OrchestratorActivities::fetch_rework_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReworkContextOutput {
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub pr_title: String,
+    pub pr_is_draft: bool,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    #[serde(default)]
+    pub issue_body_sha256: Option<String>,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub included_prior_attempts: usize,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
 }
 
 /// Activity contract executed on disposable Runner workers (`runner-linux`, `runner-macos`).
@@ -783,6 +924,16 @@ impl OrchestratorActivities {
         unimplemented!()
     }
 
+    // --- #33: Epoch-bounded Rework ---
+    /// Fetch strictly the active failure packet (failing check log, blocking review findings,
+    /// coalesced human `changes_requested` review + inline diff hunks, operator `/tsf rework`
+    /// directive, or base merge conflict) plus `<= 3` prior-attempt rollups and `<= 8 KiB`
+    /// `<project>/discoveries` (`<= 32 KiB` total).
+    #[activity(name = "fetch_rework_context")]
+    pub fn fetch_rework_context(input: FetchReworkContextInput) -> FetchReworkContextOutput {
+        unimplemented!()
+    }
+
     // --- #35: Greenfield Project Inception ---
     /// Atomically reserve `(owner, slug)` in `projects.toml`, invoke `gh repo create`, push a
     /// `Verified` `mikeacjones`-signed seed commit, reconcile all 3 immutability protections,
@@ -815,6 +966,15 @@ impl MaintenanceActivities {
     pub fn reconcile_orphan_resources(
         input: ReconcileOrphanResourcesInput,
     ) -> ReconcileOrphanResourcesOutput {
+        unimplemented!()
+    }
+
+    /// Prune Runner package caches (`<= 40 GiB`, under `active_linux_leases == 0` barrier),
+    /// tiered Run archives (`7d`/`30d` + `<= 10 GiB`), and closed-PR `_tsf-artifacts/pr-<m>` branches (`#33`).
+    #[activity(name = "prune_caches_and_archives")]
+    pub fn prune_caches_and_archives(
+        input: PruneCachesAndArchivesInput,
+    ) -> PruneCachesAndArchivesOutput {
         unimplemented!()
     }
 }

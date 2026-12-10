@@ -462,6 +462,17 @@ pub trait ImplementGitHubSurface: Send + Sync {
         owner: &'a str,
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>>;
+
+    fn reply_to_review_comment<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+        _comment_id: u64,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(0) })
+    }
 }
 
 /// Request payload for `POST /repos/{owner}/{repo}/check-runs` (Spec §2.1 #2).
@@ -1538,6 +1549,19 @@ impl ImplementGitHubSurface for GitHubAppClient {
             let scope = TokenScope::for_repo(repo).with_permission("contents", "write");
             self.installation_token(owner, &scope, now_secs).await
         })
+    }
+
+    fn reply_to_review_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+        comment_id: u64,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        crate::github_rework::ReworkGitHubSurface::reply_to_review_comment(
+            self, owner, repo, pr_number, comment_id, body,
+        )
     }
 }
 

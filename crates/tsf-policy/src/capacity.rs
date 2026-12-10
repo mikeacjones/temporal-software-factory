@@ -284,7 +284,10 @@ impl CapacityAdmissionState {
     pub fn active_linux_count(&self) -> usize {
         self.active
             .values()
-            .filter(|l| matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy))
+            .filter(|l| {
+                !l.maintenance_barrier
+                    && matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy)
+            })
             .count()
     }
 

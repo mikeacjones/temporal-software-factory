@@ -182,6 +182,7 @@ fn pr_sig(delivery: &str, action: &str, head_sha: &str, base_sha: &str) -> WorkI
         has_tsf_ready_label: None,
         issue_body_sha256: None,
         comment_body: None,
+        ..Default::default()
     }
 }
 
@@ -429,6 +430,7 @@ flaky_reruns = 0
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: false,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -480,6 +482,7 @@ flaky_reruns = 0
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -720,6 +723,7 @@ async fn check_brake_refuses_runs_with_disk_floor_refused_and_alerts_ops_below_s
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: false,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,

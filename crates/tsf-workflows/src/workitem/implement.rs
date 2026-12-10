@@ -164,7 +164,13 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                 let checks_enabled =
                     input.enable_check_execution || input.coordinator_workflow_id.is_some();
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox(checks_enabled, input.enable_implement_execution, None, true)
+                    s.process_mailbox_with_rework(
+                        checks_enabled,
+                        input.enable_implement_execution,
+                        input.enable_rework_execution,
+                        None,
+                        true,
+                    )
                 });
                 if should_cancel {
                     child_token.cancel_with_reason("workitem closed while Implement running");
@@ -282,10 +288,38 @@ pub(crate) async fn run_implement_task(
                             proposal_path: agent_out.proposal_path.clone(),
                             staged_artifact_ids: agent_out.staged_artifact_ids.clone(),
                             immutable_globs: Vec::new(),
+                            task_role: Some(AgentTaskRole::Implement),
+                            pr_number_hint: context.existing_pr_number,
+                            allow_force_with_lease_rebase: false,
                         },
                     },
                 )
                 .await?;
+
+                if let Some(remote_sha) = pub_out.observed_remote_head_sha
+                    && context.existing_head_sha.as_deref() != Some(remote_sha.as_str())
+                {
+                    let base_sha = pub_out
+                        .base_sha
+                        .unwrap_or_else(|| context.base_sha.clone());
+                    let pr_number = pub_out.pr_number.or(context.existing_pr_number);
+                    ctx.state_mut(|s| {
+                        s.reset_epoch_with_effects(input.enable_rework_execution);
+                        s.active_head_sha = Some(remote_sha.clone());
+                        s.last_auto_checked_sha = Some(remote_sha.clone());
+                        s.last_base_sha = Some(base_sha.clone());
+                        if let Some(pr) = pr_number {
+                            s.last_pr_number = Some(pr);
+                        }
+                        s.pending_check = Some(PendingCheck {
+                            head_sha: remote_sha,
+                            base_sha: Some(base_sha),
+                            pr_number,
+                            issue_number: Some(issue_number),
+                        });
+                    });
+                    return Ok(());
+                }
 
                 if let Some(fault_code) = pub_out.fault_code {
                     ctx.state_mut(|s| {

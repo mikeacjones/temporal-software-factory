@@ -325,17 +325,33 @@ pub async fn run_ingress_daemon(
     let trigger_client = Arc::new(
         TemporalTriggerClient::new(temporal_client).with_coordinator(COORDINATOR_WORKFLOW_ID),
     );
-    let processor = Arc::new(WebhookProcessor::new(ledger, projects, trigger_client));
-
-    let startup_replayer = if !args.skip_startup_replay && !host_cfg.github.apps.is_empty() {
-        let gh_client = Arc::new(GitHubAppClient::new(host_cfg.github.apps.clone(), kc)?);
-        let mut replayer = GitHubWebhookReplayer::new(gh_client, processor.clone());
-        if let Some(sink) = ops_sink {
-            replayer = replayer.with_ops_sink(sink);
-        }
-        Some(Arc::new(replayer))
+    let gh_client = if !host_cfg.github.apps.is_empty() {
+        Some(Arc::new(GitHubAppClient::new(
+            host_cfg.github.apps.clone(),
+            kc,
+        )?))
     } else {
         None
+    };
+
+    let mut processor_builder = WebhookProcessor::new(ledger, projects, trigger_client);
+    if let Some(gh) = &gh_client {
+        let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
+            Arc::clone(gh) as Arc<dyn tsf_adapters::github_rework::ReworkGitHubSurface>,
+        ));
+        processor_builder = processor_builder.with_dependency_resolver(resolver);
+    }
+    let processor = Arc::new(processor_builder);
+
+    let startup_replayer = match (!args.skip_startup_replay, gh_client) {
+        (true, Some(gh_client)) => {
+            let mut replayer = GitHubWebhookReplayer::new(gh_client, processor.clone());
+            if let Some(sink) = ops_sink {
+                replayer = replayer.with_ops_sink(sink);
+            }
+            Some(Arc::new(replayer))
+        }
+        _ => None,
     };
 
     let webhook_bind = args.webhook_bind.unwrap_or(host_cfg.ingress.webhook_bind);

@@ -320,6 +320,7 @@ fn pr_signal(delivery: &str, action: &str, head_sha: &str, base_sha: &str) -> Wo
         has_tsf_ready_label: None,
         issue_body_sha256: None,
         comment_body: None,
+        ..Default::default()
     }
 }
 
@@ -422,6 +423,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: false,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -579,6 +581,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )

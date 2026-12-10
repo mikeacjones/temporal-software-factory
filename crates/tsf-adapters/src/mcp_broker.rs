@@ -303,11 +303,17 @@ impl GuestProposalValidator for DockerGuestProposalValidator {
                 .collect();
             let working_tree_clean = dirty_files.is_empty();
 
-            // 2. Check committed diff against base_sha.
+            // 2. Check committed diff against starting checkout SHA (for Rework) and base_sha.
+            let count_base = match self.head_sha.as_deref() {
+                Some(h) if !h.is_empty() && h != self.base_sha => h,
+                _ => self.base_sha.as_str(),
+            };
             let diff_script = format!(
-                "git rev-list --count {}..HEAD && echo '---TSF-FILES---' && git diff --name-only {}..HEAD",
-                shell_single_quote(&self.base_sha),
-                shell_single_quote(&self.base_sha),
+                "if git merge-base --is-ancestor {cb} HEAD 2>/dev/null; then git rev-list --count {cb}..HEAD; \
+                 elif [ \"$(git rev-parse HEAD)\" != {cb} ]; then git rev-list --count {base}..HEAD; \
+                 else echo 0; fi && echo '---TSF-FILES---' && git diff --name-only {base}..HEAD",
+                cb = shell_single_quote(count_base),
+                base = shell_single_quote(&self.base_sha),
             );
             let diff_out = self
                 .runner

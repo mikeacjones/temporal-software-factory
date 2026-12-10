@@ -276,6 +276,7 @@ impl GatedAgentActivities {
             pinned_comment_id: None,
             fault_code: None,
             fault_detail: None,
+            observed_remote_head_sha: None,
         })
     }
 
@@ -786,6 +787,7 @@ impl LifecycleActivities {
                 pinned_comment_id: Some(77),
                 fault_code: None,
                 fault_detail: None,
+                observed_remote_head_sha: None,
             }),
             ImplementEffectKind::StallReminder { .. } => {
                 self.state.lock().unwrap().stall_reminders += 1;
@@ -800,6 +802,7 @@ impl LifecycleActivities {
                     pinned_comment_id: Some(77),
                     fault_code: None,
                     fault_detail: None,
+                    observed_remote_head_sha: None,
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -813,6 +816,7 @@ impl LifecycleActivities {
                 pinned_comment_id: Some(77),
                 fault_code: None,
                 fault_detail: None,
+                observed_remote_head_sha: None,
             }),
         }
     }
@@ -914,6 +918,7 @@ fn trigger_signal(
         has_tsf_ready_label: None,
         issue_body_sha256: None,
         comment_body: None,
+        ..Default::default()
     }
 }
 
@@ -998,6 +1003,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: true,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -1154,6 +1160,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: true,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
