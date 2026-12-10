@@ -49,6 +49,18 @@ impl Default for QuietHoursConfig {
     }
 }
 
+impl QuietHoursConfig {
+    /// Operator quiet-hours window (`22:00..08:00` Eastern `UTC-5`, `8` waking hours).
+    pub const fn america_new_york_default() -> Self {
+        Self {
+            tz_offset_minutes: -300,
+            quiet_start_hour: 22,
+            quiet_end_hour: 8,
+            waking_stall_hours: DEFAULT_STALL_WAKING_HOURS,
+        }
+    }
+}
+
 /// Compute the Unix millisecond timestamp when `waking_hours` of non-quiet time have
 /// elapsed starting at `start_ms`, skipping `[quiet_start_hour, quiet_end_hour)` in local time.
 pub fn compute_waking_deadline_ms(
@@ -56,10 +68,24 @@ pub fn compute_waking_deadline_ms(
     waking_hours: u32,
     quiet: &QuietHoursConfig,
 ) -> u64 {
+    compute_waking_deadline_for_budget_ms(
+        start_ms,
+        u64::from(waking_hours).saturating_mul(3_600_000),
+        quiet,
+    )
+}
+
+/// Compute the Unix millisecond timestamp when `waking_budget_ms` of non-quiet time have
+/// elapsed starting at `start_ms`, skipping `[quiet_start_hour, quiet_end_hour)` in local time.
+pub fn compute_waking_deadline_for_budget_ms(
+    start_ms: u64,
+    waking_budget_ms: u64,
+    quiet: &QuietHoursConfig,
+) -> u64 {
     const HOUR_MS: i128 = 3_600_000;
     const DAY_MS: i128 = 24 * HOUR_MS;
 
-    let mut remaining_ms = u64::from(waking_hours).saturating_mul(3_600_000);
+    let mut remaining_ms = waking_budget_ms;
     if remaining_ms == 0 {
         return start_ms;
     }
@@ -201,6 +227,7 @@ pub fn parse_slash_command(comment_body: &str) -> Result<SlashCommand, SlashComm
 pub enum WorkItemKind {
     Delivery,
     PrReview,
+    Inception,
 }
 
 /// Factory Task currently executing or scheduled on a Work item.
@@ -1175,6 +1202,7 @@ impl WorkItemState {
                     });
                 }
             }
+            WorkItemKind::Inception => {}
         }
     }
 
@@ -1311,6 +1339,7 @@ impl WorkItemState {
         let head_sha = self.head_sha.clone().unwrap_or_default();
 
         match self.config.kind {
+            WorkItemKind::Inception => {}
             WorkItemKind::PrReview => {
                 self.phase = WorkItemPhase::ReportOnlyIdle {
                     last_reviewed_sha: Some(head_sha),

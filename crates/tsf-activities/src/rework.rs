@@ -1,0 +1,535 @@
+//! Live `FetchReworkContext` Orchestrator activity assembling strictly the single active
+//! failure packet (failing `tsf/check` log, blocking cold review findings, coalesced human
+//! `changes_requested` review + inline diff hunks, operator `/tsf rework` directive, or
+//! pre-merge base branch conflict) plus `<= 3` prior-attempt rollups and `<= 8 KiB`
+//! `<project>/discoveries` (`#33`, Spec §1.5, §2.1 #4, ADR-0009).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use temporalio_sdk::activities::ActivityError;
+use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::git_mirror::{BareMirrorStore, git_commit_exists};
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
+use tsf_adapters::ledger::{RunListFilter, RunsLedger};
+use tsf_adapters::runner::decode_zstd_bytes;
+use tsf_adapters::time::current_unix_ms;
+use tsf_policy::implement::{
+    MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, is_bot_status_comment,
+};
+use tsf_policy::rework::{
+    ActiveFailurePacket, CoalescedReviewComment, MAX_PRIOR_ATTEMPT_ROLLUPS, PriorAttemptRollup,
+    ReworkOrigin, ReworkPromptInput, build_rework_prompt_packet,
+};
+use tsf_policy::workitem::WorkItemKind;
+use tsf_workflows::activities::{
+    BrokerContextItemDto, BrokerContextSnapshot, FetchReworkContextInput, FetchReworkContextOutput,
+    ReworkTriggerSpec,
+};
+
+use crate::github_error_to_activity_error;
+use crate::runner_common::{MirrorRunSyncParams, sync_bare_mirror_for_run};
+
+const MAX_REWORK_CHECK_LOG_BYTES: usize = 64 * 1024;
+
+/// Injectable execution seam for `OrchestratorActivities::fetch_rework_context`.
+pub trait ReworkContextFetcher: Send + Sync {
+    fn fetch_rework_context<'a>(
+        &'a self,
+        input: FetchReworkContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchReworkContextOutput, ActivityError>> + Send + 'a>>;
+}
+
+/// Production `FetchReworkContext` executor enforcing `Rework`'s bounded read grants (`#33` AC 1).
+pub struct LiveReworkContextFetcher {
+    state_dir: PathBuf,
+    ledger: Arc<Mutex<RunsLedger>>,
+    github: Arc<dyn HumanSurface>,
+    github_app_client: Option<Arc<GitHubAppClient>>,
+    git_remote_base_url: Option<String>,
+}
+
+impl LiveReworkContextFetcher {
+    pub fn new(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        github: Arc<dyn HumanSurface>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
+            github,
+            github_app_client: None,
+            git_remote_base_url: None,
+        }
+    }
+
+    pub fn with_github_app_client(mut self, client: Arc<GitHubAppClient>) -> Self {
+        self.github_app_client = Some(client);
+        self
+    }
+
+    pub fn with_git_remote_base_url(mut self, url: impl Into<String>) -> Self {
+        self.git_remote_base_url = Some(url.into());
+        self
+    }
+}
+
+impl ReworkContextFetcher for LiveReworkContextFetcher {
+    fn fetch_rework_context<'a>(
+        &'a self,
+        input: FetchReworkContextInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchReworkContextOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let pr = self
+                .github
+                .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                .await
+                .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+
+            let head_sha = input
+                .head_sha_hint
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pr.head_sha.clone());
+            let base_sha = input
+                .base_sha_hint
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pr.base_sha.clone());
+            let head_branch = if !pr.head_ref.is_empty() {
+                pr.head_ref.clone()
+            } else {
+                input.branch_name_hint.clone().unwrap_or_default()
+            };
+            let base_branch = if !pr.base_ref.is_empty() {
+                pr.base_ref.clone()
+            } else {
+                "main".into()
+            };
+
+            // 1. Sync bare mirror so `base_sha` and `head_sha` are ready for Runner clone & conflict inspection.
+            let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+            let mirror_dir = mirrors
+                .repo_mirror_path(&input.owner, &input.repo)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("invalid repository identifier: {e}"),
+                    )))
+                })?;
+            let needs_sync = !mirror_dir.exists()
+                || (!head_sha.is_empty() && !git_commit_exists(&mirror_dir, &head_sha))
+                || (!base_sha.is_empty() && !git_commit_exists(&mirror_dir, &base_sha));
+            if needs_sync
+                && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
+            {
+                let mut extra = vec![format!(
+                    "+refs/pull/{}/head:refs/pull/{}/head",
+                    pr.number, pr.number
+                )];
+                if !head_branch.is_empty() {
+                    extra.push(format!(
+                        "+refs/heads/{head_branch}:refs/heads/{head_branch}"
+                    ));
+                }
+                let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                    state_dir: &self.state_dir,
+                    github_client: self.github_app_client.as_ref(),
+                    git_remote_base_url: self.git_remote_base_url.as_deref(),
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    target_sha: &head_sha,
+                    extra_refspecs: &extra,
+                })
+                .await;
+            }
+
+            // 2. Load `<= 8 KiB` active `<project>/discoveries`, `<= 3` prior-attempt rollups,
+            //    and hydrate `check.log.zst` for `HostMcpBroker::get_check_log`.
+            let now_ms = current_unix_ms();
+            let (discoveries, prior_attempts, mut check_logs) = {
+                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                let disc_rows = guard
+                    .list_active_discoveries(&input.project_id, now_ms, MAX_DISCOVERIES_COUNT)
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("list_active_discoveries failed: {e}"),
+                        )))
+                    })?;
+                let discoveries: Vec<PromptDiscoveryInput> = disc_rows
+                    .into_iter()
+                    .map(|r| {
+                        let paths: Vec<String> =
+                            serde_json::from_str(&r.paths_json).unwrap_or_default();
+                        PromptDiscoveryInput {
+                            kind: r.kind,
+                            repo: r.repo,
+                            paths,
+                            symbol: r.symbol,
+                            summary: r.summary,
+                        }
+                    })
+                    .collect();
+
+                let recent_runs = guard
+                    .list_runs(&RunListFilter {
+                        project_id: Some(input.project_id.clone()),
+                        workitem_id: Some(input.workitem_id.clone()),
+                        limit: Some(12),
+                        ..Default::default()
+                    })
+                    .unwrap_or_default();
+
+                let mut rollups = Vec::new();
+                let mut logs = BTreeMap::new();
+                for r in &recent_runs {
+                    if rollups.len() < MAX_PRIOR_ATTEMPT_ROLLUPS {
+                        rollups.push(PriorAttemptRollup {
+                            run_ulid: r.run_ulid.clone(),
+                            task: r.task.clone(),
+                            epoch_id: u32::try_from(r.epoch_id.max(1)).unwrap_or(1),
+                            fault_code: r.fault_code.clone(),
+                            head_sha: r.head_sha.clone(),
+                            summary: format!(
+                                "task={} epoch={} fault={} head={}",
+                                r.task,
+                                r.epoch_id,
+                                r.fault_code.as_deref().unwrap_or("none"),
+                                r.head_sha.as_deref().unwrap_or("none")
+                            ),
+                        });
+                    }
+                    if r.task == "check"
+                        && logs.len() < 4
+                        && let Some(decoded) = read_check_log_zst(&self.state_dir, &r.run_ulid)
+                    {
+                        logs.insert(format!("check-{}", r.run_ulid), decoded.clone());
+                        let short = &r.run_ulid[..r.run_ulid.len().min(12)];
+                        logs.insert(format!("check-{short}"), decoded);
+                    }
+                }
+                (discoveries, rollups, logs)
+            };
+
+            // 3. Build STRICTLY the single active failure packet + active PR thread items.
+            let mut broker_pr_threads = Vec::new();
+            let active_failure = match input.trigger {
+                ReworkTriggerSpec::CheckFailed {
+                    check_run_id,
+                    failing_step,
+                    exit_code,
+                    excerpt,
+                } => {
+                    if let Some(ulid) = check_run_id.strip_prefix("check-")
+                        && let Some(decoded) = read_check_log_zst(&self.state_dir, ulid)
+                    {
+                        check_logs.insert(check_run_id.clone(), decoded);
+                    } else if !check_logs.contains_key(&check_run_id) && !excerpt.is_empty() {
+                        check_logs.insert(check_run_id.clone(), excerpt.clone());
+                    }
+                    ActiveFailurePacket::CheckFailed {
+                        check_run_id,
+                        failing_step,
+                        exit_code,
+                        excerpt,
+                    }
+                }
+
+                ReworkTriggerSpec::AutomatedReviewBlocking { findings } => {
+                    for (idx, f) in findings.iter().enumerate() {
+                        broker_pr_threads.push(BrokerContextItemDto {
+                            id: format!("finding-{}", idx + 1),
+                            summary: format!(
+                                "{}:{}-{}: {}",
+                                f.path, f.start_line, f.end_line, f.message
+                            ),
+                            unresolved: true,
+                        });
+                    }
+                    ActiveFailurePacket::AutomatedReviewBlocking { findings }
+                }
+
+                ReworkTriggerSpec::HumanChangesRequested {
+                    review_id,
+                    reviewer,
+                    summary_body_hint,
+                } => {
+                    let (resolved_reviewer, summary_body) = if review_id > 0 {
+                        match self
+                            .github
+                            .get_pull_request_review(
+                                &input.owner,
+                                &input.repo,
+                                pr.number,
+                                review_id,
+                            )
+                            .await
+                        {
+                            Ok(rev) => (
+                                if rev.author_login.is_empty() {
+                                    reviewer.clone()
+                                } else {
+                                    rev.author_login
+                                },
+                                if rev.body.is_empty() {
+                                    summary_body_hint.unwrap_or_default()
+                                } else {
+                                    rev.body
+                                },
+                            ),
+                            Err(_) => (reviewer.clone(), summary_body_hint.unwrap_or_default()),
+                        }
+                    } else {
+                        (reviewer.clone(), summary_body_hint.unwrap_or_default())
+                    };
+
+                    let raw_inline = if review_id > 0 {
+                        self.github
+                            .list_pull_request_review_comments(
+                                &input.owner,
+                                &input.repo,
+                                pr.number,
+                                review_id,
+                            )
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut inline_comments = Vec::with_capacity(raw_inline.len());
+                    for c in raw_inline {
+                        let author = if c.author_login.is_empty() {
+                            resolved_reviewer.clone()
+                        } else {
+                            c.author_login
+                        };
+                        broker_pr_threads.push(BrokerContextItemDto {
+                            id: c.id.to_string(),
+                            summary: format!("@{author} on {}:{:?}: {}", c.path, c.line, c.body),
+                            unresolved: true,
+                        });
+                        inline_comments.push(CoalescedReviewComment {
+                            comment_id: c.id,
+                            path: c.path,
+                            line: c.line,
+                            diff_hunk: c.diff_hunk,
+                            body: c.body,
+                            author,
+                        });
+                    }
+
+                    ActiveFailurePacket::HumanChangesRequested {
+                        review_id,
+                        reviewer: resolved_reviewer,
+                        summary_body,
+                        inline_comments,
+                    }
+                }
+
+                ReworkTriggerSpec::OperatorSlashRework {
+                    instructions,
+                    active_blocking_findings,
+                } => {
+                    for (idx, f) in active_blocking_findings.iter().enumerate() {
+                        broker_pr_threads.push(BrokerContextItemDto {
+                            id: format!("finding-{}", idx + 1),
+                            summary: format!(
+                                "{}:{}-{}: {}",
+                                f.path, f.start_line, f.end_line, f.message
+                            ),
+                            unresolved: true,
+                        });
+                    }
+                    ActiveFailurePacket::OperatorSlashRework {
+                        instructions,
+                        active_blocking_findings,
+                    }
+                }
+
+                ReworkTriggerSpec::BaseMergeConflict { rebase_allowed } => {
+                    let conflicted_files =
+                        detect_conflicted_files(&mirror_dir, &base_sha, &head_sha);
+                    ActiveFailurePacket::BaseMergeConflict {
+                        base_branch: base_branch.clone(),
+                        base_sha: base_sha.clone(),
+                        head_branch: head_branch.clone(),
+                        head_sha: head_sha.clone(),
+                        conflicted_files,
+                        rebase_allowed: rebase_allowed && pr.draft,
+                    }
+                }
+            };
+
+            // 4. Fetch originating ticket spec + human comments (bot status stripped) for Delivery Work items.
+            let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
+                (WorkItemKind::Delivery, Some(issue_num)) => {
+                    let issue = self
+                        .github
+                        .get_issue(&input.owner, &input.repo, issue_num)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("get_issue", err))?;
+                    let gh_comments = self
+                        .github
+                        .list_issue_comments(&input.owner, &input.repo, issue_num)
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("list_issue_comments", err)
+                        })?;
+
+                    let broker_comments: Vec<BrokerContextItemDto> = gh_comments
+                        .iter()
+                        .filter(|c| !c.is_bot && !is_bot_status_comment(&c.body))
+                        .map(|c| {
+                            let trimmed = c.body.trim();
+                            let excerpt = if trimmed.len() > 1024 {
+                                format!("{}...", &trimmed[..trimmed.floor_char_boundary(1024)])
+                            } else {
+                                trimmed.to_string()
+                            };
+                            BrokerContextItemDto {
+                                id: format!("comment-{}", c.id),
+                                summary: format!("@{}: {excerpt}", c.author),
+                                unresolved: false,
+                            }
+                        })
+                        .collect();
+
+                    let prompt_comments: Vec<PromptCommentInput> = gh_comments
+                        .into_iter()
+                        .map(|c| PromptCommentInput {
+                            id: c.id,
+                            author: c.author,
+                            is_bot: c.is_bot,
+                            body: c.body,
+                        })
+                        .collect();
+
+                    (
+                        ReworkOrigin::Delivery {
+                            issue_number: issue_num,
+                            issue_title: issue.title,
+                            issue_body: issue.body,
+                            comments: prompt_comments,
+                        },
+                        broker_comments,
+                    )
+                }
+                _ => (
+                    ReworkOrigin::StandalonePr {
+                        pr_number: pr.number,
+                        pr_title: pr.title.clone(),
+                    },
+                    Vec::new(),
+                ),
+            };
+
+            let packet = build_rework_prompt_packet(&ReworkPromptInput {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                pr_number: pr.number,
+                head_branch: head_branch.clone(),
+                head_sha: head_sha.clone(),
+                base_branch: base_branch.clone(),
+                base_sha: base_sha.clone(),
+                epoch_id: input.epoch_id,
+                attempt_in_epoch: input.attempt_in_epoch,
+                max_attempts_in_epoch: input.max_attempts_in_epoch,
+                origin,
+                active_failure,
+                prior_attempts,
+                discoveries,
+            });
+
+            let mut broker_commits = Vec::new();
+            if !head_sha.is_empty() {
+                broker_commits.push(BrokerContextItemDto {
+                    id: head_sha.clone(),
+                    summary: format!(
+                        "PR #{} branch '{head_branch}' on base '{base_sha}'",
+                        pr.number
+                    ),
+                    unresolved: false,
+                });
+            }
+
+            Ok(FetchReworkContextOutput {
+                pr_number: pr.number,
+                issue_number: input.issue_number,
+                pr_title: pr.title,
+                pr_is_draft: pr.draft,
+                head_branch,
+                head_sha,
+                base_branch,
+                base_sha,
+                issue_body_sha256: packet.issue_body_sha256,
+                prompt_packet_md: packet.markdown,
+                included_prior_attempts: packet.included_prior_attempts,
+                included_discoveries: packet.included_discoveries,
+                broker_context: BrokerContextSnapshot {
+                    issue_comments: broker_issue_comments,
+                    pr_threads: broker_pr_threads,
+                    commits: broker_commits,
+                    pr_prose: Vec::new(),
+                    check_logs,
+                },
+            })
+        })
+    }
+}
+
+fn read_check_log_zst(state_dir: &Path, run_ulid: &str) -> Option<String> {
+    let path = state_dir.join("runs").join(run_ulid).join("check.log.zst");
+    let compressed = std::fs::read(path).ok()?;
+    let raw = decode_zstd_bytes(&compressed).ok()?;
+    let slice = if raw.len() > MAX_REWORK_CHECK_LOG_BYTES {
+        &raw[raw.len() - MAX_REWORK_CHECK_LOG_BYTES..]
+    } else {
+        &raw[..]
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn detect_conflicted_files(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> Vec<String> {
+    if !mirror_dir.exists() || base_sha.is_empty() || head_sha.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            base_sha,
+            head_sha,
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if out.status.success() {
+        return Vec::new();
+    }
+    // `git merge-tree --write-tree --name-only` outputs tree OID on line 1, followed by conflicted paths,
+    // followed by a blank line and informational messages.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut files = BTreeSet::new();
+    for (idx, line) in stdout.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        files.insert(trimmed.to_string());
+    }
+    files.into_iter().collect()
+}

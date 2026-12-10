@@ -87,6 +87,20 @@ pub struct MirrorSyncRequest {
     pub target_rev: Option<String>,
 }
 
+/// Return `true` when `sha` resolves to an existing commit object inside bare git mirror `mirror_dir`.
+pub fn git_commit_exists(mirror_dir: &Path, sha: &str) -> bool {
+    if sha.is_empty() || !mirror_dir.exists() {
+        return false;
+    }
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 /// Record of one synced cached submodule bare mirror.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedSubmodule {
@@ -654,14 +668,36 @@ fn sync_bare_mirror(
     };
 
     if !extra_refspecs.is_empty() {
-        let mut cmd = git_command(auth, is_local);
-        cmd.arg("--git-dir")
-            .arg(mirror_path)
-            .args(["fetch", "--quiet", "origin"]);
-        for spec in extra_refspecs {
-            cmd.arg(spec);
+        let needed: Vec<&String> = extra_refspecs
+            .iter()
+            .filter(|spec| {
+                let s = spec.trim();
+                let is_raw_sha = s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                !(is_raw_sha && resolve_commit_in_git_dir(mirror_path, s).is_ok())
+            })
+            .collect();
+        if !needed.is_empty() {
+            let mut cmd = git_command(auth, is_local);
+            cmd.arg("--git-dir")
+                .arg(mirror_path)
+                .args(["fetch", "--quiet"]);
+            if is_local {
+                cmd.args([
+                    "--upload-pack",
+                    "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+                ]);
+            }
+            cmd.arg("origin");
+            for spec in &needed {
+                cmd.arg(spec);
+            }
+            let joined = needed
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            run_git_checked(cmd, &format!("fetch origin {joined}"))?;
         }
-        run_git_checked(cmd, &format!("fetch origin {}", extra_refspecs.join(" ")))?;
     }
 
     Ok(created)

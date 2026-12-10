@@ -12,8 +12,12 @@ use tsf_policy::config::RunnerPool;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
-use tsf_policy::mcp::{AgentTaskRole, CodeChangeProposal, RunProposal};
+use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
+use tsf_policy::mcp::{
+    AgentTaskRole, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal, RunProposal,
+};
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
+use tsf_policy::workitem::{BlockerCloseReason, WorkItemKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +401,34 @@ pub enum ImplementEffectKind {
         staged_artifact_ids: Vec<String>,
         #[serde(default)]
         immutable_globs: Vec<String>,
+        #[serde(default)]
+        task_role: Option<AgentTaskRole>,
+        #[serde(default)]
+        pr_number_hint: Option<u64>,
+        #[serde(default)]
+        allow_force_with_lease_rebase: bool,
+    },
+    ReworkCapReached {
+        #[serde(default)]
+        pr_number: Option<u64>,
+        triggering_fault: FaultCode,
+        attempts: u8,
+        max_attempts: u8,
+        operator_login: String,
+    },
+    OperatorPaused {
+        #[serde(default)]
+        pr_number: Option<u64>,
+    },
+    ClearLabels {
+        labels: Vec<String>,
+        #[serde(default)]
+        status_message: Option<String>,
+    },
+    BlockerClosedEscalation {
+        blocker_issue_number: u64,
+        reason: BlockerCloseReason,
+        operator_login: String,
     },
     NeedsClarification {
         prompt_rev: u32,
@@ -452,6 +484,10 @@ pub struct PublishImplementEffectsInput {
     pub repo: String,
     pub issue_number: u64,
     pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub task_role: Option<AgentTaskRole>,
     #[serde(default)]
     pub harness: Option<HarnessKind>,
     #[serde(default)]
@@ -465,6 +501,21 @@ pub struct PublishImplementEffectsInput {
     #[serde(default)]
     pub usage: UsageStats,
     pub effect: ImplementEffectKind,
+}
+
+/// Per-repository push & PR metadata produced by `PublishImplementEffects` across
+/// `primary` and any modified `companion_working` repositories (`#34`, Spec §2.1 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedRepoEffect {
+    pub owner: String,
+    pub repo: String,
+    pub is_primary: bool,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub branch_name: String,
 }
 
 /// Output from `OrchestratorActivities::publish_implement_effects`.
@@ -488,6 +539,13 @@ pub struct PublishImplementEffectsOutput {
     pub fault_code: Option<FaultCode>,
     #[serde(default)]
     pub fault_detail: Option<String>,
+    /// Populated when `GitPublishError::ParentTipMismatch` detects that a direct human commit
+    /// advanced the factory branch while an `Implement` or `Rework` Run was in flight (`#33`).
+    #[serde(default)]
+    pub observed_remote_head_sha: Option<String>,
+    /// Per-repository `(owner, repo, pr_number, head_sha, base_sha)` across all modified working repos.
+    #[serde(default)]
+    pub published_repos: Vec<PublishedRepoEffect>,
 }
 
 /// Input to `MaintenanceActivities::run_hot_backups` (`sched/_factory/hot-backups`).
@@ -551,8 +609,117 @@ pub struct ReconcileOrphanResourcesOutput {
     pub reaped_active_dirs: u64,
     pub killed_process_groups: u64,
     pub released_leases: u64,
+    #[serde(default)]
+    pub reaped_inception_reservations: u64,
     pub skipped_grace_window: u64,
     pub skipped_running: u64,
+}
+
+/// Input to `MaintenanceActivities::prune_caches_and_archives` (`sched/_factory/prune-caches`, `#33`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneCachesAndArchivesInput {
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub now_ms: Option<i64>,
+    #[serde(default)]
+    pub runner_cache_ceiling_bytes: Option<u64>,
+    #[serde(default)]
+    pub run_archive_ceiling_bytes: Option<u64>,
+}
+
+/// Output from `MaintenanceActivities::prune_caches_and_archives`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneCachesAndArchivesOutput {
+    pub runner_cache_bytes_before: u64,
+    pub runner_cache_bytes_after: u64,
+    pub evicted_runner_caches: Vec<String>,
+    pub run_archive_bytes_before: u64,
+    pub run_archive_bytes_after: u64,
+    pub stage1_pruned_runs: u64,
+    pub stage2_pruned_runs: u64,
+    pub ceiling_evicted_runs: u64,
+    pub deleted_artifact_branches: Vec<String>,
+}
+
+// --- #33: Epoch-bounded `Rework` context packet contract ---
+
+/// Trigger reason specifying strictly the single active failure packet for `FetchReworkContext` (`#33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReworkTriggerSpec {
+    CheckFailed {
+        check_run_id: String,
+        failing_step: String,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        excerpt: String,
+    },
+    AutomatedReviewBlocking {
+        findings: Vec<ReviewFinding>,
+    },
+    HumanChangesRequested {
+        review_id: u64,
+        reviewer: String,
+        #[serde(default)]
+        summary_body_hint: Option<String>,
+    },
+    OperatorSlashRework {
+        #[serde(default)]
+        instructions: Option<String>,
+        #[serde(default)]
+        active_blocking_findings: Vec<ReviewFinding>,
+    },
+    BaseMergeConflict {
+        #[serde(default)]
+        rebase_allowed: bool,
+    },
+}
+
+/// Input to `OrchestratorActivities::fetch_rework_context` (`orchestrator` Task Queue, `#33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReworkContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub branch_name_hint: Option<String>,
+    #[serde(default)]
+    pub head_sha_hint: Option<String>,
+    #[serde(default)]
+    pub base_sha_hint: Option<String>,
+    pub epoch_id: u32,
+    pub attempt_in_epoch: u8,
+    pub max_attempts_in_epoch: u8,
+    pub trigger: ReworkTriggerSpec,
+}
+
+/// Output from `OrchestratorActivities::fetch_rework_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReworkContextOutput {
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub pr_title: String,
+    pub pr_is_draft: bool,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    #[serde(default)]
+    pub issue_body_sha256: Option<String>,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub included_prior_attempts: usize,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
 }
 
 /// Activity contract executed on disposable Runner workers (`runner-linux`, `runner-macos`).
@@ -588,6 +755,137 @@ impl RunnerActivities {
     pub fn reap_and_classify_orphan_run(input: ReapOrphanRunInput) -> ReapOrphanRunOutput {
         unimplemented!()
     }
+}
+
+// --- #32: Cross-family cold `Automated review` Brake & standalone `pr-review` ---
+
+/// Input to `OrchestratorActivities::fetch_review_context` (`orchestrator` Task Queue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReviewContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub head_sha_hint: Option<String>,
+    #[serde(default)]
+    pub base_sha_hint: Option<String>,
+}
+
+/// Output from `OrchestratorActivities::fetch_review_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReviewContextOutput {
+    pub pr_number: u64,
+    pub pr_node_id: String,
+    pub pr_title: String,
+    pub pr_state: String,
+    pub pr_is_draft: bool,
+    #[serde(default)]
+    pub has_tsf_review_label: bool,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub has_tsf_toml_diff: bool,
+    pub prompt_packet_md: String,
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Variant of retryable `PublishReviewEffects` operation executed on `orchestrator`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewEffectKind {
+    Verdict {
+        verdict: ReviewVerdictProposal,
+        #[serde(default)]
+        handoff_to_human_review: bool,
+        operator_login: String,
+    },
+    SkipReviewNeutral {
+        reason: String,
+        #[serde(default)]
+        handoff_to_human_review: bool,
+        operator_login: String,
+    },
+    StallReminder {
+        operator_login: String,
+        waking_hours: u32,
+    },
+    QuotaPaused {
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        #[serde(default)]
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    Fault {
+        fault_code: FaultCode,
+        message: String,
+        #[serde(default)]
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+/// Input to `OrchestratorActivities::publish_review_effects` (`orchestrator` Task Queue).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishReviewEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub epoch_id: u32,
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: ReviewEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_review_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishReviewEffectsOutput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub check_run_id: Option<u64>,
+    #[serde(default)]
+    pub conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub review_id: Option<u64>,
+    #[serde(default)]
+    pub undrafted: bool,
+    #[serde(default)]
+    pub review_requested: bool,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
 }
 
 /// Retryable Orchestrator-side effect publication activities (`orchestrator` Task Queue).
@@ -633,6 +931,48 @@ impl OrchestratorActivities {
     ) -> PublishImplementEffectsOutput {
         unimplemented!()
     }
+
+    /// Fetch cold-barrier PR + ticket context and compute `.tsf.toml` diff highlights (`#32`).
+    #[activity(name = "fetch_review_context")]
+    pub fn fetch_review_context(input: FetchReviewContextInput) -> FetchReviewContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of cold `Automated review` Brake outcomes (`tsf/automated-review`
+    /// Check Run, `event: "COMMENT"` anchored PR review threads, `review-finding@1` ledger
+    /// events, and GraphQL `markPullRequestReadyForReview` -> REST `requested_reviewers` handoff).
+    #[activity(name = "publish_review_effects")]
+    pub fn publish_review_effects(
+        input: PublishReviewEffectsInput,
+    ) -> PublishReviewEffectsOutput {
+        unimplemented!()
+    }
+
+    // --- #33: Epoch-bounded Rework ---
+    /// Fetch strictly the active failure packet (failing check log, blocking review findings,
+    /// coalesced human `changes_requested` review + inline diff hunks, operator `/tsf rework`
+    /// directive, or base merge conflict) plus `<= 3` prior-attempt rollups and `<= 8 KiB`
+    /// `<project>/discoveries` (`<= 32 KiB` total).
+    #[activity(name = "fetch_rework_context")]
+    pub fn fetch_rework_context(input: FetchReworkContextInput) -> FetchReworkContextOutput {
+        unimplemented!()
+    }
+
+    // --- #35: Greenfield Project Inception ---
+    /// Atomically reserve `(owner, slug)` in `projects.toml`, invoke `gh repo create`, push a
+    /// `Verified` `mikeacjones`-signed seed commit, reconcile all 3 immutability protections,
+    /// initialize the host bare mirror, and open Issue `#1` (`wayfinder:map`) idempotently.
+    #[activity(name = "provision_repository")]
+    pub fn provision_repository(input: ProvisionRepositoryInput) -> ProvisionRepositoryOutput {
+        unimplemented!()
+    }
+
+    /// Surface a global operational fault (`tsf:ops` GitHub ticket + macOS `terminal-notifier` +
+    /// `ops-fault@1` ledger event) from issue-less workflows such as `Inception` (ADR-0007).
+    #[activity(name = "report_ops_fault")]
+    pub fn report_ops_fault(input: ReportOpsFaultInput) -> bool {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -659,6 +999,15 @@ impl MaintenanceActivities {
     ) -> ReconcileOrphanResourcesOutput {
         unimplemented!()
     }
+
+    /// Prune Runner package caches (`<= 40 GiB`, under `active_linux_leases == 0` barrier),
+    /// tiered Run archives (`7d`/`30d` + `<= 10 GiB`), and closed-PR `_tsf-artifacts/pr-<m>` branches (`#33`).
+    #[activity(name = "prune_caches_and_archives")]
+    pub fn prune_caches_and_archives(
+        input: PruneCachesAndArchivesInput,
+    ) -> PruneCachesAndArchivesOutput {
+        unimplemented!()
+    }
 }
 
 // Re-export generated private marker structs so `tsf-activities` can enforce
@@ -666,3 +1015,45 @@ impl MaintenanceActivities {
 pub use maintenance_activities::*;
 pub use orchestrator_activities::*;
 pub use runner_activities::*;
+
+// --- #35: Greenfield Project Inception ---
+
+/// Input to `OrchestratorActivities::provision_repository` (Stage 2 of `workitem/inception/<ulid>`, #35).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionRepositoryInput {
+    pub inception_id: String,
+    pub workitem_id: String,
+    pub owner: InceptionOwner,
+    pub slug: String,
+    pub rationale: String,
+    pub visibility: InceptionVisibility,
+    pub idea: String,
+}
+
+/// Output from `OrchestratorActivities::provision_repository`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionRepositoryOutput {
+    pub project_id: String,
+    pub owner: InceptionOwner,
+    pub slug: String,
+    pub repo_url: String,
+    pub seed_commit_sha: String,
+    pub mirror_path: String,
+    pub wayfinder_issue_number: u64,
+    pub wayfinder_issue_url: String,
+    pub repo_created: bool,
+    pub seed_pushed: bool,
+    pub issue_created: bool,
+}
+
+/// Input to retryable `OrchestratorActivities::report_ops_fault` (ADR-0007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportOpsFaultInput {
+    pub fault_code: FaultCode,
+    pub summary: String,
+    pub detail: String,
+    #[serde(default)]
+    pub workitem_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+}

@@ -482,3 +482,220 @@ fn verify_and_kill_refuses_to_kill_own_pid_or_pgid() {
         assert_eq!(decision, PidKillDecision::SkippedInvalidPgid);
     }
 }
+
+#[tokio::test]
+async fn orphan_reaper_fences_and_reaps_abandoned_inception_reservations_and_completed_locks_leave_no_shadow_file()
+ {
+    use tsf_adapters::github_inception::{
+        check_local_registry_collision, inception_reservation_path,
+        list_inception_reservations_in_state_dir, mark_inception_reservation_completed,
+        release_inception_reservation_atomic, reserve_inception_slug_atomic,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path();
+
+    // 1. Completing or explicitly releasing a reservation deletes the local shadow file.
+    reserve_inception_slug_atomic(state_dir, "01jq0000000000000000000001", "mikeacjones", "done-slug")
+        .unwrap();
+    assert!(inception_reservation_path(state_dir, "mikeacjones", "done-slug").exists());
+    mark_inception_reservation_completed(
+        state_dir,
+        "01jq0000000000000000000001",
+        "mikeacjones",
+        "done-slug",
+    )
+    .unwrap();
+    assert!(
+        !inception_reservation_path(state_dir, "mikeacjones", "done-slug").exists(),
+        "completed inception must not leave permanent shadow reservation files on disk"
+    );
+
+    reserve_inception_slug_atomic(state_dir, "01jq0000000000000000000002", "mikeacjones", "aborted-slug")
+        .unwrap();
+    release_inception_reservation_atomic(
+        state_dir,
+        "01jq0000000000000000000002",
+        "mikeacjones",
+        "aborted-slug",
+    )
+    .unwrap();
+    assert!(check_local_registry_collision(state_dir, "mikeacjones", "aborted-slug", None).is_ok());
+
+    // 2. Abandoned reservation left behind by a crashed/cancelled `workitem/inception/<id>`:
+    let crashed_id = "01jq0000000000000000000003";
+    let running_id = "01jq0000000000000000000004";
+    let mut rec_crashed =
+        reserve_inception_slug_atomic(state_dir, crashed_id, "mikeacjones", "wedged-slug").unwrap();
+    rec_crashed.reserved_at_secs = 1_765_300_000;
+    std::fs::write(
+        inception_reservation_path(state_dir, "mikeacjones", "wedged-slug"),
+        serde_json::to_vec(&rec_crashed).unwrap(),
+    )
+    .unwrap();
+
+    let mut rec_running =
+        reserve_inception_slug_atomic(state_dir, running_id, "mikeacjones", "live-slug").unwrap();
+    rec_running.reserved_at_secs = 1_765_300_000;
+    std::fs::write(
+        inception_reservation_path(state_dir, "mikeacjones", "live-slug"),
+        serde_json::to_vec(&rec_running).unwrap(),
+    )
+    .unwrap();
+
+    assert!(check_local_registry_collision(state_dir, "mikeacjones", "wedged-slug", None).is_err());
+    assert_eq!(list_inception_reservations_in_state_dir(state_dir).unwrap().len(), 2);
+
+    struct DirInceptionBackend {
+        state_dir: PathBuf,
+    }
+    impl OrphanResourceBackend for DirInceptionBackend {
+        fn current_boot_session_uuid(&self) -> Result<String, String> {
+            Ok("BOOT-1".into())
+        }
+        fn process_start_time_secs(&self, _pid: i32) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn kill_process_group(&self, _pgid: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_managed_docker_containers<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ManagedContainer>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn remove_docker_container<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_tart_vms<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn remove_tart_vm<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_staging_refs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<StagingRefEntry>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn delete_staging_ref<'a>(
+            &'a self,
+            _: &'a StagingRefEntry,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_active_run_dirs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ActiveRunDirEntry>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn remove_active_run_dir<'a>(
+            &'a self,
+            _: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_coordinator_leases<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<RunId>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn release_coordinator_lease<'a>(
+            &'a self,
+            _: RunId,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_inception_reservations<'a>(
+            &'a self,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Vec<tsf_adapters::reaper::InceptionReservationEntry>,
+                            String,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let sd = self.state_dir.clone();
+            Box::pin(async move { list_inception_reservations_in_state_dir(&sd) })
+        }
+        fn remove_inception_reservation<'a>(
+            &'a self,
+            entry: &'a tsf_adapters::reaper::InceptionReservationEntry,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let sd = self.state_dir.clone();
+            Box::pin(async move {
+                release_inception_reservation_atomic(
+                    &sd,
+                    &entry.inception_id,
+                    &entry.owner,
+                    &entry.slug,
+                )
+            })
+        }
+    }
+
+    let backend: Arc<dyn OrphanResourceBackend> = Arc::new(DirInceptionBackend {
+        state_dir: state_dir.to_path_buf(),
+    });
+
+    // Within 2m grace window -> neither reservation is reaped.
+    let mut statuses = BTreeMap::new();
+    statuses.insert(
+        format!("workitem/inception/{crashed_id}"),
+        RunWorkflowFenceStatus::Terminal,
+    );
+    statuses.insert(
+        format!("workitem/inception/{running_id}"),
+        RunWorkflowFenceStatus::Running,
+    );
+    let reaper = OrphanReaper::new(
+        Arc::new(MockFence {
+            unavailable: false,
+            statuses,
+        }),
+        Arc::clone(&backend),
+    );
+    let within_grace_ms = 1_765_300_000_000 + ORPHAN_GRACE_WINDOW_MS - 1_000;
+    let r_grace = reaper.reconcile_at(within_grace_ms).await.unwrap();
+    assert!(r_grace.reaped_inception_reservations.is_empty());
+    assert!(inception_reservation_path(state_dir, "mikeacjones", "wedged-slug").exists());
+
+    // Fail-closed when Temporal gRPC is unreachable -> reaps nothing!
+    let reaper_down = OrphanReaper::new(
+        Arc::new(MockFence {
+            unavailable: true,
+            statuses: BTreeMap::new(),
+        }),
+        Arc::clone(&backend),
+    );
+    let after_grace_ms = 1_765_300_000_000 + ORPHAN_GRACE_WINDOW_MS + 5_000;
+    assert!(reaper_down.reconcile_at(after_grace_ms).await.is_err());
+    assert!(inception_reservation_path(state_dir, "mikeacjones", "wedged-slug").exists());
+
+    // After 2m grace window with healthy fence -> Terminal `wedged-slug` is reaped, Running `live-slug` stays!
+    let r_after = reaper.reconcile_at(after_grace_ms).await.unwrap();
+    assert_eq!(
+        r_after.reaped_inception_reservations,
+        vec!["mikeacjones/wedged-slug".to_string()]
+    );
+    assert!(
+        check_local_registry_collision(state_dir, "mikeacjones", "wedged-slug", None).is_ok(),
+        "reaped slug must immediately become available again"
+    );
+    assert!(
+        check_local_registry_collision(state_dir, "mikeacjones", "live-slug", None).is_err(),
+        "in-flight Running inception reservation must remain protected"
+    );
+}

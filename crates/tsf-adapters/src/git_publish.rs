@@ -43,6 +43,12 @@ pub enum GitPublishError {
         stderr: String,
     },
 
+    #[error("non-append-only rework on branch '{branch}': expected parent tip '{expected_tip}' is not an ancestor of bundle HEAD (force-with-lease rebase is allowed solely on pre-review base rebase)")]
+    NonAppendOnlyRework {
+        branch: String,
+        expected_tip: String,
+    },
+
     #[error("in-memory SSH commit signing failed: {0}")]
     Signing(#[from] SigningError),
 
@@ -63,6 +69,8 @@ pub struct BundlePublishRequest {
     pub branch_name: String,
     /// Expected remote tip SHA on `refs/heads/<branch_name>` (`None` enforces brand-new branch creation).
     pub expected_remote_tip: Option<String>,
+    /// Allowed strictly on pre-review base-branch conflict rebase (`false` enforces append-only rework).
+    pub allow_force_with_lease_rebase: bool,
     pub remote_url: String,
     pub auth: GitAuth,
     pub committer_name: String,
@@ -127,6 +135,111 @@ impl Drop for StagingRefGuard {
     }
 }
 
+fn validate_staged_diff_and_tree(
+    mirror_path: &Path,
+    commit_walk_base: &str,
+    staging_ref: &str,
+    immutable_globs: &[String],
+) -> Result<Vec<String>, GitPublishError> {
+    let diff_names_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["diff", "--name-only", &format!("{commit_walk_base}..{staging_ref}")]);
+        run_git_checked(cmd, "diff --name-only base..staging")?
+    };
+    let changed_paths: Vec<String> = diff_names_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if changed_paths.is_empty() {
+        return Err(GitPublishError::EmptyDiff {
+            base_sha: commit_walk_base.to_string(),
+        });
+    }
+
+    validate_changed_paths(&changed_paths, immutable_globs)
+        .map_err(GitPublishError::ForbiddenPath)?;
+
+    // Verify zero `.agents/*` files exist anywhere in the final commit tree.
+    let tree_files_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["ls-tree", "-r", "--name-only", staging_ref]);
+        run_git_checked(cmd, "ls-tree -r --name-only staging")?
+    };
+    let leaked_agents: Vec<String> = tree_files_out
+        .lines()
+        .map(str::trim)
+        .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
+        .map(|p| format!("ForbiddenPath: ephemeral harness file '{p}' present in commit tree"))
+        .collect();
+    if !leaked_agents.is_empty() {
+        return Err(GitPublishError::ForbiddenPath(leaked_agents));
+    }
+
+    // Re-validate `.tsf.toml` if it was added/modified (enforces non-empty `[[checks]]`).
+    if changed_paths.iter().any(|p| p == ".tsf.toml") {
+        let raw_bytes = read_blob_from_git_dir(mirror_path, staging_ref, ".tsf.toml")
+            .map_err(|e| GitPublishError::InvalidTsfToml(e.to_string()))?
+            .ok_or_else(|| {
+                GitPublishError::InvalidTsfToml(
+                    ".tsf.toml may not be deleted by an agent Run".into(),
+                )
+            })?;
+        let raw_toml = String::from_utf8(raw_bytes)
+            .map_err(|e| GitPublishError::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {e}")))?;
+        validate_tsf_toml_update(&raw_toml).map_err(GitPublishError::InvalidTsfToml)?;
+    }
+
+    Ok(changed_paths)
+}
+
+/// Preflight-inspect a Run's `workspace-<repo>.bundle` inside the host bare mirror without
+/// pushing any branch to the remote. Enforces `ForbiddenPath`, `.agents/` absence, and `.tsf.toml`
+/// validity, returning the changed file paths so callers can run screenshot/schema policy checks
+/// across all modified repositories strictly before any remote push (ADR-0006, ADR-0007).
+pub fn inspect_bundle_changed_paths(
+    mirror_path: &Path,
+    bundle_path: &Path,
+    run_id: RunId,
+    base_sha: &str,
+    expected_remote_tip: Option<&str>,
+    immutable_globs: &[String],
+) -> Result<Vec<String>, GitPublishError> {
+    if !mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
+    }
+    if !bundle_path.exists() {
+        return Err(GitPublishError::BundleNotFound(bundle_path.to_path_buf()));
+    }
+
+    let staging_ref = format!("refs/tsf-staging/{run_id}-preflight");
+    let _guard = StagingRefGuard {
+        mirror_path: mirror_path.to_path_buf(),
+        ref_name: staging_ref.clone(),
+    };
+
+    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+    fetch_cmd
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["fetch", "--quiet", "--no-tags", "--force"])
+        .arg(bundle_path)
+        .arg(format!("HEAD:{staging_ref}"));
+    run_git_checked(fetch_cmd, "fetch bundle into preflight staging ref")?;
+
+    let commit_walk_base = match expected_remote_tip {
+        Some(tip) if is_ancestor_in_git_dir(mirror_path, tip, &staging_ref) => tip,
+        _ => base_sha,
+    };
+
+    validate_staged_diff_and_tree(mirror_path, commit_walk_base, &staging_ref, immutable_globs)
+}
+
 /// Unbundle `req.bundle_path` into the host bare mirror, enforce host-side `ForbiddenPath`
 /// (`.github/workflows/**`, `.agents/**`, `immutable_globs`) and non-empty `.tsf.toml` `[[checks]]`,
 /// re-author and Ed25519-sign every commit in memory via [`SshCommitSigner`], and push
@@ -158,17 +271,42 @@ pub fn publish_bundle_signed_and_guarded(
         .arg(format!("HEAD:{staging_ref}"));
     run_git_checked(fetch_cmd, "fetch bundle into staging ref")?;
 
-    // 2. Enumerate commits in chronological order.
-    //    When pushing onto an existing branch tip (`expected_remote_tip`) that is an ancestor
-    //    of `staging_ref`, walk strictly `<expected_remote_tip>..staging_ref` so previously
-    //    landed commits are NOT re-authored and duplicated on the branch.
-    let commit_walk_base = if let Some(expected_tip) = req.expected_remote_tip.as_deref()
-        && is_ancestor_in_git_dir(&req.mirror_path, expected_tip, &staging_ref)
-    {
-        expected_tip
-    } else {
-        req.base_sha.as_str()
-    };
+    // 2. Enumerate commits in chronological order and enforce append-only Rework vs pre-review rebase.
+    let target_ref = format!("refs/heads/{}", req.branch_name);
+    let is_local = is_local_git_url(&req.remote_url);
+    let (commit_walk_base, initial_parent) =
+        if let Some(expected_tip) = req.expected_remote_tip.as_deref() {
+            if is_ancestor_in_git_dir(&req.mirror_path, expected_tip, &staging_ref) {
+                (expected_tip, expected_tip.to_string())
+            } else if req.allow_force_with_lease_rebase {
+                (req.base_sha.as_str(), req.base_sha.clone())
+            } else {
+                // Before flagging NonAppendOnlyRework, check if the remote tip moved away from
+                // `expected_tip` (e.g., a direct human commit landed concurrently).
+                if let Ok(Some(remote_sha)) = ls_remote_ref(
+                    &req.mirror_path,
+                    &req.remote_url,
+                    &target_ref,
+                    &req.auth,
+                    is_local,
+                ) && remote_sha != expected_tip
+                {
+                    return Err(GitPublishError::ParentTipMismatch {
+                        branch: req.branch_name.clone(),
+                        expected: req.expected_remote_tip.clone(),
+                        stderr: format!(
+                            "remote '{target_ref}' is at '{remote_sha}', expected '{expected_tip}'"
+                        ),
+                    });
+                }
+                return Err(GitPublishError::NonAppendOnlyRework {
+                    branch: req.branch_name.clone(),
+                    expected_tip: expected_tip.to_string(),
+                });
+            }
+        } else {
+            (req.base_sha.as_str(), req.base_sha.clone())
+        };
 
     let rev_list_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
@@ -190,63 +328,15 @@ pub fn publish_bundle_signed_and_guarded(
     }
 
     // 3. Defense-in-depth host validation across the newly pushed diff AND final tree.
-    let diff_names_out = {
-        let mut cmd = git_cmd(&GitAuth::None, false);
-        cmd.arg("--git-dir")
-            .arg(&req.mirror_path)
-            .args(["diff", "--name-only", &format!("{commit_walk_base}..{staging_ref}")]);
-        run_git_checked(cmd, "diff --name-only base..staging")?
-    };
-    let changed_paths: Vec<String> = diff_names_out
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if changed_paths.is_empty() {
-        return Err(GitPublishError::EmptyDiff {
-            base_sha: commit_walk_base.to_string(),
-        });
-    }
-
-    validate_changed_paths(&changed_paths, &req.immutable_globs)
-        .map_err(GitPublishError::ForbiddenPath)?;
-
-    // Also verify zero `.agents/*` files exist anywhere in the final commit tree.
-    let tree_files_out = {
-        let mut cmd = git_cmd(&GitAuth::None, false);
-        cmd.arg("--git-dir")
-            .arg(&req.mirror_path)
-            .args(["ls-tree", "-r", "--name-only", &staging_ref]);
-        run_git_checked(cmd, "ls-tree -r --name-only staging")?
-    };
-    let leaked_agents: Vec<String> = tree_files_out
-        .lines()
-        .map(str::trim)
-        .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
-        .map(|p| format!("ForbiddenPath: ephemeral harness file '{p}' present in commit tree"))
-        .collect();
-    if !leaked_agents.is_empty() {
-        return Err(GitPublishError::ForbiddenPath(leaked_agents));
-    }
-
-    // Re-validate `.tsf.toml` if it was added/modified (enforces non-empty `[[checks]]`).
-    if changed_paths.iter().any(|p| p == ".tsf.toml") {
-        let raw_bytes = read_blob_from_git_dir(&req.mirror_path, &staging_ref, ".tsf.toml")
-            .map_err(|e| GitPublishError::InvalidTsfToml(e.to_string()))?
-            .ok_or_else(|| {
-                GitPublishError::InvalidTsfToml(".tsf.toml may not be deleted by an agent Run".into())
-            })?;
-        let raw_toml = String::from_utf8(raw_bytes)
-            .map_err(|e| GitPublishError::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {e}")))?;
-        validate_tsf_toml_update(&raw_toml).map_err(GitPublishError::InvalidTsfToml)?;
-    }
+    let changed_paths = validate_staged_diff_and_tree(
+        &req.mirror_path,
+        commit_walk_base,
+        &staging_ref,
+        &req.immutable_globs,
+    )?;
 
     // 4. Re-author & Ed25519-sign every commit in memory via SshCommitSigner (zero disk keys!).
-    let mut current_parent = req
-        .expected_remote_tip
-        .clone()
-        .unwrap_or_else(|| req.base_sha.clone());
+    let mut current_parent = initial_parent;
     let mut signed_head_sha = current_parent.clone();
 
     for (idx, orig_sha) in commits.iter().enumerate() {
@@ -256,6 +346,17 @@ pub fn publish_bundle_signed_and_guarded(
                 .arg(&req.mirror_path)
                 .args(["rev-parse", &format!("{orig_sha}^{{tree}}")]);
             run_git_checked(cmd, "rev-parse commit tree")?.trim().to_string()
+        };
+        let extra_parents: Vec<String> = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["rev-list", "--parents", "-n", "1", orig_sha]);
+            let line = run_git_checked(cmd, "rev-list --parents -n 1")?;
+            line.split_whitespace()
+                .skip(2)
+                .map(str::to_string)
+                .collect()
         };
         let raw_msg = {
             let mut cmd = git_cmd(&GitAuth::None, false);
@@ -272,10 +373,17 @@ pub fn publish_bundle_signed_and_guarded(
             format!("{raw_msg}\n")
         };
 
+        let mut parents = vec![current_parent.clone()];
+        for extra in extra_parents {
+            if !parents.contains(&extra) {
+                parents.push(extra);
+            }
+        }
+
         let commit_ts = req.timestamp_secs.saturating_add(idx as i64);
         let meta = CommitMetadata {
             tree: tree_sha,
-            parents: vec![current_parent.clone()],
+            parents,
             author_name: req.committer_name.clone(),
             author_email: req.committer_email.clone(),
             author_timestamp_secs: commit_ts,
@@ -301,8 +409,6 @@ pub fn publish_bundle_signed_and_guarded(
     }
 
     // 5. Idempotency check: if remote branch ALREADY equals `signed_head_sha`, skip re-pushing!
-    let target_ref = format!("refs/heads/{}", req.branch_name);
-    let is_local = is_local_git_url(&req.remote_url);
     if let Ok(Some(remote_sha)) =
         ls_remote_ref(&req.mirror_path, &req.remote_url, &target_ref, &req.auth, is_local)
         && remote_sha == signed_head_sha
@@ -444,6 +550,18 @@ pub fn publish_staged_artifacts_branch(
     })
 }
 
+/// Query the remote commit SHA of `refs/heads/<branch_name>` using `git ls-remote`.
+pub fn ls_remote_branch_sha(
+    mirror_path: &Path,
+    remote_url: &str,
+    branch_name: &str,
+    auth: &GitAuth,
+) -> Result<Option<String>, GitPublishError> {
+    let full_ref = format!("refs/heads/{}", branch_name.trim_start_matches("refs/heads/"));
+    let is_local = is_local_git_url(remote_url);
+    ls_remote_ref(mirror_path, remote_url, &full_ref, auth, is_local)
+}
+
 fn is_ancestor_in_git_dir(mirror_path: &Path, ancestor: &str, descendant: &str) -> bool {
     Command::new("git")
         .arg("--git-dir")
@@ -580,4 +698,117 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Request to author and push an initial parentless SSH-signed seed commit onto `refs/heads/<branch_name>`
+/// for a newly created empty greenfield repository (`ProvisionRepository`, `#35`).
+#[derive(Debug, Clone)]
+pub struct SeedCommitPublishRequest {
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub branch_name: String,
+    /// Top-level starter files (`README.md`, `AGENTS.md`, `.tsf.toml`) keyed by filename.
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub timestamp_secs: i64,
+    pub commit_message: String,
+}
+
+/// Outcome of publishing (or idempotently detecting) the initial signed seed commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedCommitPublishResult {
+    pub commit_sha: String,
+    pub pushed: bool,
+}
+
+/// Author a parentless root commit in an ephemeral bare git directory, sign it in memory
+/// via [`SshCommitSigner`] (`Verified` as `mikeacjones`, zero disk private keys), and push it
+/// to `refs/heads/<branch_name>` guarded by an unborn `--force-with-lease` check.
+///
+/// Idempotent: if `refs/heads/<branch_name>` already exists on `remote_url`, returns the
+/// existing remote commit SHA with `pushed = false`.
+pub fn publish_signed_seed_commit(
+    req: &SeedCommitPublishRequest,
+    signer: &SshCommitSigner,
+) -> Result<SeedCommitPublishResult, GitPublishError> {
+    let temp = tempfile::TempDir::new()?;
+    let temp_bare = temp.path().join("seed.git");
+    {
+        let mut init_cmd = git_cmd(&GitAuth::None, false);
+        init_cmd.args([
+            "init",
+            "--bare",
+            &format!("--initial-branch={}", req.branch_name),
+            temp_bare.to_str().unwrap_or_default(),
+        ]);
+        run_git_checked(init_cmd, "init --bare seed.git")?;
+    }
+
+    let target_ref = format!("refs/heads/{}", req.branch_name);
+    let is_local = is_local_git_url(&req.remote_url);
+    if let Ok(Some(existing_sha)) =
+        ls_remote_ref(&temp_bare, &req.remote_url, &target_ref, &req.auth, is_local)
+    {
+        return Ok(SeedCommitPublishResult {
+            commit_sha: existing_sha,
+            pushed: false,
+        });
+    }
+
+    let mut mktree_input = String::new();
+    for (filename, content) in &req.files {
+        let blob_sha = write_blob_to_git_dir(&temp_bare, content)?;
+        mktree_input.push_str(&format!("100644 blob {blob_sha}\t{filename}\n"));
+    }
+    let tree_sha = write_tree_to_git_dir(&temp_bare, mktree_input.as_bytes())?;
+
+    let message = if req.commit_message.ends_with('\n') {
+        req.commit_message.clone()
+    } else {
+        format!("{}\n", req.commit_message)
+    };
+    let meta = CommitMetadata {
+        tree: tree_sha,
+        parents: Vec::new(),
+        author_name: req.committer_name.clone(),
+        author_email: req.committer_email.clone(),
+        author_timestamp_secs: req.timestamp_secs,
+        author_tz: "+0000".into(),
+        committer_name: req.committer_name.clone(),
+        committer_email: req.committer_email.clone(),
+        committer_timestamp_secs: req.timestamp_secs,
+        committer_tz: "+0000".into(),
+        message,
+    };
+    let commit_sha = signer.write_signed_commit(&temp_bare, &meta)?;
+
+    let lease_arg = format!("--force-with-lease={target_ref}:");
+    let refspec = format!("{commit_sha}:{target_ref}");
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&temp_bare)
+        .args(["push", "--quiet", &lease_arg, &req.remote_url, &refspec]);
+    let output = push_cmd.output()?;
+    if !output.status.success() {
+        // If a concurrent retry just created `refs/heads/<branch_name>`, return its SHA idempotently.
+        if let Ok(Some(existing_sha)) =
+            ls_remote_ref(&temp_bare, &req.remote_url, &target_ref, &req.auth, is_local)
+        {
+            return Ok(SeedCommitPublishResult {
+                commit_sha: existing_sha,
+                pushed: false,
+            });
+        }
+        return Err(GitPublishError::GitCommandFailed {
+            args: format!("push seed commit {target_ref}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+
+    Ok(SeedCommitPublishResult {
+        commit_sha,
+        pushed: true,
+    })
 }

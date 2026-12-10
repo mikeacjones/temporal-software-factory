@@ -21,17 +21,20 @@ use temporalio_sdk::testing::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
-use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
+use tsf_activities::agent::{RunnerAgentRunConfig, RunnerAgentRunExecutor};
 use tsf_activities::check::{
-    LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
-    OrbStackReapOrphanExecutor,
+    LiveCheckEffectsPublisher, RunnerCheckRunConfig, RunnerCheckRunExecutor,
+    RunnerReapOrphanExecutor,
 };
 use tsf_activities::implement::{
     ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
 };
+use tsf_activities::review::{
+    LiveReviewContextFetcher, LiveReviewEffectsPublisher, ReviewPublisherConfig,
+};
 use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
-use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, ImplementGitHubSurface};
+use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, HumanSurface};
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::{DiscoveryRow, RunsLedger};
 use tsf_adapters::runner::{
@@ -108,10 +111,13 @@ struct MockGitHubServerState {
     open_blockers: Vec<Value>,
     comments: Vec<Value>,
     prs: Vec<Value>,
+    reviews: Vec<Value>,
     check_runs: Vec<Value>,
     added_labels: Vec<String>,
     removed_labels: Vec<String>,
+    undrafted_calls: usize,
     requested_reviewers_calls: usize,
+    mutation_order: Vec<String>,
     fail_next_pr_create_503: usize,
     pr_create_attempts: usize,
     pinned_patch_count: usize,
@@ -252,10 +258,14 @@ async fn start_mock_github(
                     let num = 10 + g.prs.len() as u64;
                     let pr = json!({
                         "number": num,
+                        "node_id": format!("PR_kwDOE2ENode{num}"),
                         "title": body["title"],
                         "body": body["body"],
+                        "state": "open",
                         "draft": body["draft"].as_bool().unwrap_or(false),
                         "html_url": format!("https://github.com/mikeacjones/e2e-demo/pull/{num}"),
+                        "user": {"login": "tsf-factory[bot]", "type": "Bot"},
+                        "labels": [],
                         "head": {
                             "ref": body["head"],
                             "sha": ""
@@ -273,7 +283,18 @@ async fn start_mock_github(
         )
         .route(
             "/repos/{owner}/{repo}/pulls/{pr_num}",
-            patch(
+            get(
+                |State(st): State<Arc<Mutex<MockGitHubServerState>>>,
+                 AxumPath((_o, _r, pr_num)): AxumPath<(String, String, u64)>| async move {
+                    let g = st.lock().unwrap();
+                    if let Some(pr) = g.prs.iter().find(|p| p["number"].as_u64() == Some(pr_num)) {
+                        (StatusCode::OK, Json(pr.clone()))
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})))
+                    }
+                },
+            )
+            .patch(
                 |State(st): State<Arc<Mutex<MockGitHubServerState>>>,
                  AxumPath((_o, _r, pr_num)): AxumPath<(String, String, u64)>,
                  Json(body): Json<Value>| async move {
@@ -294,11 +315,77 @@ async fn start_mock_github(
             ),
         )
         .route(
+            "/repos/{owner}/{repo}/pulls/{pr_num}/reviews",
+            get(|State(st): State<Arc<Mutex<MockGitHubServerState>>>| async move {
+                let g = st.lock().unwrap();
+                (StatusCode::OK, Json(json!(g.reviews)))
+            })
+            .post(
+                |State(st): State<Arc<Mutex<MockGitHubServerState>>>, Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    g.mutation_order.push("submit_review".into());
+                    let id = 800 + g.reviews.len() as u64 + 1;
+                    let mut rev = body.clone();
+                    rev["id"] = json!(id);
+                    rev["state"] = json!("COMMENTED");
+                    g.reviews.push(rev);
+                    (StatusCode::OK, Json(json!({"id": id})))
+                },
+            ),
+        )
+        .route(
+            "/graphql",
+            post(
+                |State(st): State<Arc<Mutex<MockGitHubServerState>>>, Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    if body["query"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("markPullRequestReadyForReview")
+                    {
+                        g.undrafted_calls += 1;
+                        g.mutation_order.push("graphql_undraft".into());
+                        for pr in &mut g.prs {
+                            pr["draft"] = json!(false);
+                        }
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "data": {
+                                "markPullRequestReadyForReview": {
+                                    "pullRequest": {"isDraft": false}
+                                }
+                            }
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
             "/repos/{owner}/{repo}/pulls/{pr_num}/requested_reviewers",
-            post(|State(st): State<Arc<Mutex<MockGitHubServerState>>>| async move {
-                st.lock().unwrap().requested_reviewers_calls += 1;
-                (StatusCode::CREATED, Json(json!({})))
-            }),
+            post(
+                |State(st): State<Arc<Mutex<MockGitHubServerState>>>,
+                 AxumPath((_o, _r, pr_num)): AxumPath<(String, String, u64)>,
+                 Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    g.requested_reviewers_calls += 1;
+                    g.mutation_order.push("request_reviewers".into());
+                    if let Some(arr) = body["reviewers"].as_array() {
+                        let revs: Vec<Value> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .map(|s| json!({"login": s}))
+                            .collect();
+                        for pr in &mut g.prs {
+                            if pr["number"].as_u64() == Some(pr_num) {
+                                pr["requested_reviewers"] = json!(revs);
+                            }
+                        }
+                    }
+                    (StatusCode::CREATED, Json(json!({})))
+                },
+            ),
         )
         .route(
             "/repos/{owner}/{repo}/check-runs",
@@ -488,7 +575,7 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
     let publisher = LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
         state_dir,
         ledger: ledger.clone(),
-        github: gh_client as Arc<dyn ImplementGitHubSurface>,
+        github: gh_client as Arc<dyn HumanSurface>,
         secret_store: secrets,
         signing_key_account: "github-ssh-signing-ed25519".into(),
         committer_name: "Michael Jones".into(),
@@ -508,6 +595,8 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
             repo: "e2e-demo".into(),
             issue_number: 7,
             epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            task_role: None,
             harness: None,
             model: None,
             duration_ms: 50,
@@ -524,6 +613,9 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
                 proposal_path: None,
                 staged_artifact_ids: vec![],
                 immutable_globs: vec![],
+                task_role: None,
+                pr_number_hint: None,
+                allow_force_with_lease_rebase: false,
             },
         },
     )
@@ -709,6 +801,66 @@ cmd = "grep -q 'WIDGET_OK' feature.txt"
     // real git commit inside OrbStack, and atomic bundle extraction!
     let guest_script = r#"
 set -e
+if grep -q "Automated review Brake" /run/system.md; then
+    # Cold AutomatedReview inside real OrbStack container:
+    # 1. Verify discoveries & agent PR prose were physically excluded from /run/context/workitem.md
+    if grep -q "Check step verifies WIDGET_OK" /run/context/workitem.md; then echo "DISCOVERY LEAKED TO COLD REVIEW" >&2; exit 1; fi
+    if grep -q "Minimal isolated change" /run/context/workitem.md; then echo "AGENT PR PROSE LEAKED TO COLD REVIEW" >&2; exit 1; fi
+
+    # 2. Dirty working tree deliberately to prove exit cleanup discards dirty edits & extracts zero bundle
+    echo "DIRTY_SCRATCH_EDIT" >> README.md
+
+    # 3. Verify live MCP PermissionDenied on discoveries & pr_threads, and submit diff-anchored ReviewVerdict!
+    python3 - <<'PY'
+import json, subprocess
+
+def mcp_exchange(messages):
+    proc = subprocess.Popen(
+        ["/usr/local/bin/tsf-mcp-relay", "connect", "/tmp/tsf-mcp.sock"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    out = []
+    for m in messages:
+        proc.stdin.write(json.dumps(m) + "\n")
+        proc.stdin.flush()
+        if "id" in m:
+            line = proc.stdout.readline()
+            out.append(json.loads(line))
+    proc.stdin.close()
+    proc.wait(timeout=10)
+    return out
+
+for denied in ["discoveries", "pr_threads", "pr_prose", "prior_attempts", "ci_health"]:
+    res = mcp_exchange([
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e-rev","version":"1"}}},
+        {"jsonrpc":"2.0","method":"notifications/initialized"},
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"kind":denied}}}
+    ])
+    assert "PermissionDenied" in json.dumps(res[1]), f"expected PermissionDenied for {denied}, got {res[1]}"
+
+verdict_res = mcp_exchange([
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e-rev","version":"1"}}},
+    {"jsonrpc":"2.0","method":"notifications/initialized"},
+    {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_proposal","arguments":{"proposal":{
+        "kind":"review_verdict",
+        "blocking":[],
+        "judgement_calls":[{
+            "repo":"e2e-demo",
+            "path":"feature.txt",
+            "start_line":1,
+            "end_line":1,
+            "message":"WIDGET_OK marker verified in clean-room diff."
+        }]
+    }}}}
+])
+assert not verdict_res[1].get("result", {}).get("isError", False), f"ReviewVerdict rejected: {verdict_res[1]}"
+PY
+
+    printf '{"type":"system","subtype":"init","session_id":"s-rev","model":"claude-opus-4-6","tools":[]}\n'
+    printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":25,"num_turns":1,"result":"clean","session_id":"s-rev","usage":{"input_tokens":80,"output_tokens":30}}\n'
+    exit 0
+fi
+
 # Verify /run/context/workitem.md was streamed cleanly with human clarification & discovery, and bot status stripped!
 grep -q "Human clarification: also attach a screenshot artifact" /run/context/workitem.md
 grep -q "Check step verifies WIDGET_OK" /run/context/workitem.md
@@ -805,7 +957,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     }
 
     let agent_exec_counter = Arc::new(AtomicUsize::new(0));
-    let mut agent_cfg = OrbStackAgentRunConfig::new(
+    let review_exec_counter = Arc::new(AtomicUsize::new(0));
+    let mut agent_cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir.clone(),
         host_home,
@@ -816,12 +969,14 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     agent_cfg.secret_store = Some(secrets.clone());
     agent_cfg.agy_usage_runner = Arc::new(HealthyAgyUsageRunner);
     agent_cfg.override_guest_cli_script = Some(guest_script.to_string());
-    let inner_agent_exec = Arc::new(OrbStackAgentRunExecutor::new(agent_cfg));
+    let inner_agent_exec = Arc::new(RunnerAgentRunExecutor::new(agent_cfg));
 
-    // Counting wrapper so we assert ExecuteAgentRun ran STRICTLY ONCE despite 503 retry!
+    // Counting wrapper so we assert ExecuteAgentRun(Implement) ran STRICTLY ONCE despite 503 retry,
+    // and ExecuteAgentRun(AutomatedReview) ran STRICTLY ONCE!
     struct CountingAgentExec {
-        inner: Arc<OrbStackAgentRunExecutor>,
-        count: Arc<AtomicUsize>,
+        inner: Arc<RunnerAgentRunExecutor>,
+        implement_count: Arc<AtomicUsize>,
+        review_count: Arc<AtomicUsize>,
     }
     impl tsf_activities::agent::AgentRunExecutor for CountingAgentExec {
         fn execute_agent<'a>(
@@ -840,20 +995,25 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                     + 'a,
             >,
         > {
-            self.count.fetch_add(1, Ordering::SeqCst);
+            if input.role == tsf_policy::mcp::AgentTaskRole::AutomatedReview {
+                self.review_count.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.implement_count.fetch_add(1, Ordering::SeqCst);
+            }
             self.inner.execute_agent(ctx, input, drain)
         }
     }
 
-    let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+    let mut check_cfg = RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
     check_cfg.sync_mirror_before_checkout = false;
-    let check_exec = Arc::new(OrbStackCheckRunExecutor::new(check_cfg));
-    let reap_exec = Arc::new(OrbStackReapOrphanExecutor::new(docker, cache_dir));
+    let check_exec = Arc::new(RunnerCheckRunExecutor::new(check_cfg));
+    let reap_exec = Arc::new(RunnerReapOrphanExecutor::new(docker, cache_dir));
 
     let runner_impl = RunnerActivitiesImpl::default()
         .with_agent_executor(Arc::new(CountingAgentExec {
             inner: inner_agent_exec,
-            count: agent_exec_counter.clone(),
+            implement_count: agent_exec_counter.clone(),
+            review_count: review_exec_counter.clone(),
         }))
         .with_check_executor(check_exec)
         .with_reap_executor(reap_exec);
@@ -861,18 +1021,29 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     let ctx_fetcher = Arc::new(LiveWorkItemContextFetcher::new(
         state_dir.clone(),
         ledger.clone(),
-        gh_client.clone() as Arc<dyn ImplementGitHubSurface>,
+        gh_client.clone() as Arc<dyn HumanSurface>,
     ));
     let impl_pub = Arc::new(LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
         state_dir: state_dir.clone(),
         ledger: ledger.clone(),
-        github: gh_client.clone() as Arc<dyn ImplementGitHubSurface>,
+        github: gh_client.clone() as Arc<dyn HumanSurface>,
         secret_store: secrets.clone(),
         signing_key_account: "github-ssh-signing-ed25519".into(),
         committer_name: "Michael Jones".into(),
         committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
         git_remote_base_url: Some(remote_root.display().to_string()),
         raw_artifact_url_base: None,
+        ops_sink: None,
+    }));
+    let review_gh: Arc<dyn HumanSurface> = gh_client.clone();
+    let review_fetcher = Arc::new(
+        LiveReviewContextFetcher::new(state_dir.clone(), Arc::clone(&review_gh))
+            .with_git_remote_base_url(remote_root.display().to_string()),
+    );
+    let review_pub = Arc::new(LiveReviewEffectsPublisher::new(ReviewPublisherConfig {
+        state_dir: state_dir.clone(),
+        ledger: ledger.clone(),
+        github: review_gh,
         ops_sink: None,
     }));
     let check_pub = Arc::new(LiveCheckEffectsPublisher::new(
@@ -884,6 +1055,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     let orch_impl = OrchestratorActivitiesImpl::default()
         .with_context_fetcher(ctx_fetcher)
         .with_implement_publisher(impl_pub)
+        .with_review_context_fetcher(review_fetcher)
+        .with_review_publisher(review_pub)
         .with_check_publisher(check_pub);
 
     let env = WorkflowEnvironment::start_local(
@@ -957,6 +1130,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: true,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -965,6 +1139,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         branch_prefix: "tsf/".into(),
                         continue_as_new_event_threshold: None,
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {
@@ -985,18 +1160,19 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         has_tsf_ready_label: Some(true),
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
                 )
                 .await
                 .unwrap();
 
-            for _ in 0..200 {
+            for _ in 0..240 {
                 let snap: WorkItemWorkflowSnapshot = handle
                     .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                     .await
                     .unwrap();
-                if snap.completed_check_runs >= 1 || snap.halted {
+                if snap.completed_review_runs >= 1 || snap.halted {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1015,15 +1191,22 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
             }
             assert_eq!(snap.completed_implement_runs, 1);
             assert_eq!(snap.completed_check_runs, 1);
+            assert_eq!(snap.completed_review_runs, 1);
+            assert_eq!(snap.phase_label, "awaiting_human_review");
             assert_eq!(snap.pr_number, Some(10));
             assert_eq!(
                 snap.last_check_conclusion,
                 Some(CheckRunConclusion::Success)
             );
+            assert_eq!(
+                snap.last_review_conclusion,
+                Some(CheckRunConclusion::Success)
+            );
             let landed_sha = snap.active_head_sha.expect("landed head_sha");
 
-            // 1. ExecuteAgentRun ran STRICTLY ONCE even though POST /pulls failed 503 on attempt 1!
+            // 1. ExecuteAgentRun(Implement) ran STRICTLY ONCE despite 503 retry, and AutomatedReview ran STRICTLY ONCE!
             assert_eq!(agent_exec_counter.load(Ordering::SeqCst), 1);
+            assert_eq!(review_exec_counter.load(Ordering::SeqCst), 1);
 
             // 2. Verify remote git commit is SSH-signed & passes `git verify-commit` as mikeacjones!
             let branch = snap.branch_name.expect("delivery branch");
@@ -1057,14 +1240,21 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 String::from_utf8_lossy(&verify_out.stderr)
             );
 
-            // 3. Verify silent Draft PR (draft: true, 0 requested_reviewers, marker, Closes #42, rewritten artifact URL!)
+            // 3. Verify Draft->Ready handoff (silent Draft at creation, then GraphQL undraft STRICTLY BEFORE requested_reviewers,
+            //    COMMENT review posted, and both `tsf/check` + `tsf/automated-review` Check Runs green on exact `landed_sha`!)
             {
                 let st = gh_state.lock().unwrap();
                 assert_eq!(st.pr_create_attempts, 2, "POST /pulls retried after 503");
                 assert_eq!(st.prs.len(), 1);
                 let pr = &st.prs[0];
-                assert_eq!(pr["draft"], json!(true));
-                assert_eq!(st.requested_reviewers_calls, 0);
+                assert_eq!(pr["draft"], json!(false), "PR must be undrafted after all Brakes pass");
+                assert_eq!(st.undrafted_calls, 1);
+                assert_eq!(st.requested_reviewers_calls, 1);
+                assert_eq!(
+                    st.mutation_order,
+                    vec!["submit_review", "graphql_undraft", "request_reviewers"],
+                    "GraphQL undraft MUST precede requested_reviewers"
+                );
                 let body = pr["body"].as_str().unwrap();
                 assert!(body.contains("<!-- tsf-workitem: issue/42 -->"));
                 assert!(body.contains("Closes #42"));
@@ -1076,16 +1266,22 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
 
                 // Pinned status comment was edited IN PLACE (no comment spam!)
                 assert_eq!(st.comments.len(), 2);
-                assert!(st.pinned_patch_count >= 2);
+                assert!(st.pinned_patch_count >= 3);
 
-                // Fresh-Runner `tsf/check` Check Run was published for exact landed `head_sha`!
-                assert_eq!(st.check_runs.len(), 1);
+                // Both `tsf/check` AND `tsf/automated-review` Check Runs published green on exact `landed_sha`!
+                assert_eq!(st.check_runs.len(), 2);
                 assert_eq!(st.check_runs[0]["name"], json!("tsf/check"));
                 assert_eq!(st.check_runs[0]["head_sha"], json!(landed_sha));
                 assert_eq!(st.check_runs[0]["conclusion"], json!("success"));
+                assert_eq!(st.check_runs[1]["name"], json!("tsf/automated-review"));
+                assert_eq!(st.check_runs[1]["head_sha"], json!(landed_sha));
+                assert_eq!(st.check_runs[1]["conclusion"], json!("success"));
+
+                assert_eq!(st.reviews.len(), 1);
+                assert_eq!(st.reviews[0]["event"], json!("COMMENT"));
             }
 
-            // 4. Verify RunsLedger recorded both Implement and Check runs!
+            // 4. Verify RunsLedger recorded Implement, Check, AND AutomatedReview runs!
             let all_runs = ledger
                 .lock()
                 .unwrap()
@@ -1097,6 +1293,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 .unwrap();
             assert!(all_runs.iter().any(|r| r.task == "implement" && r.fault_code.is_none() && r.head_sha.as_deref() == Some(landed_sha.as_str())));
             assert!(all_runs.iter().any(|r| r.task == "check" && r.fault_code.is_none() && r.head_sha.as_deref() == Some(landed_sha.as_str())));
+            assert!(all_runs.iter().any(|r| r.task == "automated_review" && r.fault_code.is_none() && r.head_sha.as_deref() == Some(landed_sha.as_str())));
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

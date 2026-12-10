@@ -73,6 +73,19 @@ impl AgentTaskRole {
     pub const fn is_cold_brake(self) -> bool {
         matches!(self, Self::AutomatedReview | Self::AdversarialVerify)
     }
+
+    /// Return `true` for coding Tasks whose committed git output should be extracted as a
+    /// `workspace-<repo>.bundle` (read-only / cold-Brake Tasks discard any dirty edits on exit).
+    pub const fn requires_git_commits(self) -> bool {
+        matches!(
+            self,
+            Self::Implement
+                | Self::Rework
+                | Self::Ratchet
+                | Self::Retro
+                | Self::PublicRelease
+        )
+    }
 }
 
 impl fmt::Display for AgentTaskRole {
@@ -142,13 +155,12 @@ pub enum ContextFilter {
 /// Rust-enforced Role Read-Grant Matrix for `get_context` (Spec §1.5).
 pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamKind) -> bool {
     match stream {
-        ContextStreamKind::IssueComments
-        | ContextStreamKind::PrThreads
-        | ContextStreamKind::Commits => true,
+        ContextStreamKind::IssueComments | ContextStreamKind::Commits => true,
 
-        ContextStreamKind::PrProse | ContextStreamKind::PriorAttempts => !role.is_cold_brake(),
-
-        ContextStreamKind::Discoveries => !role.is_cold_brake(),
+        ContextStreamKind::PrThreads
+        | ContextStreamKind::PrProse
+        | ContextStreamKind::PriorAttempts
+        | ContextStreamKind::Discoveries => !role.is_cold_brake(),
 
         ContextStreamKind::CiHealth => matches!(
             role,
@@ -745,10 +757,26 @@ pub fn validate_proposal_structure(
             }
             let mut seen = BTreeSet::new();
             for (idx, opt) in slugs.candidates.iter().enumerate() {
-                if opt.slug.trim().is_empty() {
-                    errors.push(format!("InceptionSlugs.candidates[{idx}].slug must not be empty"));
+                let slug_trimmed = opt.slug.trim();
+                if slug_trimmed.is_empty() {
+                    errors.push(format!(
+                        "InceptionSlugs.candidates[{idx}].slug must not be empty"
+                    ));
+                } else if opt.slug != slug_trimmed {
+                    errors.push(format!(
+                        "InceptionSlugs.candidates[{idx}].slug must not have leading/trailing whitespace"
+                    ));
+                } else if let Err(reason) = crate::inception::validate_inception_repo_slug(&opt.slug)
+                {
+                    errors.push(format!("InceptionSlugs.candidates[{idx}].slug: {reason}"));
                 } else if !seen.insert(opt.slug.clone()) {
                     errors.push(format!("duplicate InceptionSlugs candidate '{}'", opt.slug));
+                }
+
+                if opt.rationale.trim().is_empty() {
+                    errors.push(format!(
+                        "InceptionSlugs.candidates[{idx}].rationale must not be empty"
+                    ));
                 }
             }
         }
@@ -917,6 +945,70 @@ pub fn validate_changed_paths(
     } else {
         Err(errors)
     }
+}
+
+/// Validate `.tsf.toml` `[evidence].require_pr_screenshots_on_globs` against modified repository
+/// paths, staged screenshot artifacts, and `tsf-artifact://<id>` Markdown embeds in `CodeChangeProposal`
+/// (`#34` AC 2, Spec §1.4, §1.5).
+pub fn validate_required_screenshots(
+    changed_paths: &[String],
+    require_pr_screenshots_on_globs: &[String],
+    proposal: &CodeChangeProposal,
+    staged_artifacts: &BTreeSet<String>,
+) -> Result<(), Vec<String>> {
+    if require_pr_screenshots_on_globs.is_empty() {
+        return Ok(());
+    }
+
+    let mut matched_pairs: Vec<(String, String)> = Vec::new();
+    for raw_path in changed_paths {
+        let path = raw_path.trim().trim_start_matches("./");
+        if path.is_empty() {
+            continue;
+        }
+        for glob in require_pr_screenshots_on_globs {
+            let pat = glob.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            // Match either full `<path>` or repo-stripped `<subpath>` when multi-repo prefixes `<repo>/<path>`.
+            let repo_stripped = path.split_once('/').map(|(_, rest)| rest);
+            if glob_match(pat, path) || repo_stripped.is_some_and(|sub| glob_match(pat, sub)) {
+                matched_pairs.push((path.to_string(), pat.to_string()));
+                break;
+            }
+        }
+    }
+
+    if matched_pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut embedded_staged = BTreeSet::new();
+    for text in [&proposal.evidence_md, &proposal.summary_md] {
+        for artifact_id in extract_tsf_artifact_refs(text) {
+            if staged_artifacts.contains(&artifact_id) {
+                embedded_staged.insert(artifact_id);
+            }
+        }
+    }
+
+    if !embedded_staged.is_empty() {
+        return Ok(());
+    }
+
+    let triggers = matched_pairs
+        .iter()
+        .take(5)
+        .map(|(p, g)| format!("'{p}' (matched '{g}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Err(vec![format!(
+        "changed path(s) {triggers} matched .tsf.toml require_pr_screenshots_on_globs, \
+so you must capture at least one PNG/WebP/SVG screenshot, call `stage_artifact`, \
+and embed the returned `![alt](tsf-artifact://<id>)` Markdown link in `CodeChange.evidence_md`"
+    )])
 }
 
 /// Validate a modified `.tsf.toml` file (rejects invalid schema or emptied `[[checks]]`).

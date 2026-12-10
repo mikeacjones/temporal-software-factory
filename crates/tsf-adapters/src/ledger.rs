@@ -253,6 +253,16 @@ pub struct WebhookDeliveryRow {
     pub dispatched_workflow_id: Option<String>,
 }
 
+/// Lightweight ledger projection for tiered Run archive pruning (`PruneCachesAndArchives`, `#33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunArchivePruneCandidate {
+    pub run_ulid: String,
+    pub landed_at_ms: Option<i64>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub archive_pruned_stage: i64,
+}
+
 /// One row of `project_rollups` (Spec §1.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRollupRow {
@@ -441,6 +451,45 @@ impl RunsLedger {
         }
 
         tx.commit()?;
+        Ok(())
+    }
+
+    /// List Runs whose raw disk archives have not yet reached Stage 2 (`archive_pruned_stage < 2`),
+    /// ordered oldest-first so age-based and size-cap eviction operate deterministically.
+    pub fn list_runs_for_archive_pruning(
+        &self,
+    ) -> Result<Vec<RunArchivePruneCandidate>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run_ulid, landed_at_ms, started_at_ms, finished_at_ms, archive_pruned_stage
+             FROM runs
+             WHERE archive_pruned_stage < 2
+             ORDER BY COALESCE(landed_at_ms, finished_at_ms, started_at_ms) ASC, run_ulid ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RunArchivePruneCandidate {
+                run_ulid: row.get(0)?,
+                landed_at_ms: row.get(1)?,
+                started_at_ms: row.get(2)?,
+                finished_at_ms: row.get(3)?,
+                archive_pruned_stage: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Advance `runs.archive_pruned_stage` monotonically (`0 -> 1 -> 2`) without ever deleting
+    /// the permanent SQLite `runs` or `runs_fts` audit rows (ADR-0007).
+    pub fn set_archive_pruned_stage(&self, run_ulid: &str, stage: i64) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "UPDATE runs
+             SET archive_pruned_stage = ?2
+             WHERE run_ulid = ?1 AND archive_pruned_stage < ?2",
+            params![run_ulid, stage],
+        )?;
         Ok(())
     }
 

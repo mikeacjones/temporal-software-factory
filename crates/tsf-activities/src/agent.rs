@@ -9,38 +9,42 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tokio::sync::mpsc;
 use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
-use tsf_adapters::github::GitHubAppClient;
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
+use tsf_adapters::github_inception::LiveInceptionProposalValidator;
 use tsf_adapters::harness::{
     AgyHarness, ClaudeHarness, Harness, HarnessRunOutput, extract_fallback_proposal,
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::keychain::SecretStore;
-use tsf_adapters::ledger::{QuotaSnapshotRow, RunListFilter, RunsLedger};
+use tsf_adapters::ledger::{
+    EventInsert, QuotaSnapshotRow, RunFtsEntry, RunListFilter, RunRecord, RunsLedger,
+};
 use tsf_adapters::mcp_broker::{
-    BrokerContextData, ContextItem, DockerGuestFileReader, DockerGuestProposalValidator,
-    GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH, HostMcpBroker, HostMcpBrokerConfig,
-    locate_or_build_linux_musl_relay_binary,
+    BrokerContextData, CompanionCheckoutSpec, CompanionRepoBrokerPolicy, ContextItem,
+    GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH, GuestGitValidation, GuestProposalValidator,
+    HostMcpBroker, HostMcpBrokerConfig, RunnerGuestFileReader, RunnerGuestProposalValidator,
+    locate_or_build_linux_musl_relay_binary, locate_or_build_native_relay_binary,
 };
 use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
-    AgentArchiveInput, DockerContainerSpec, EgressGuardStatus, RunArchiveManifest, Runner,
-    RunnerCliExecRequest, decode_zstd_bytes, write_agent_archive_atomic,
+    AgentArchiveInput, EgressGuardStatus, RunArchiveManifest, Runner, RunnerCliExecRequest,
+    RunnerContainerSpec, RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
 };
 use tsf_adapters::stage_home::{
-    AgyUsageRunner, GUEST_AGY_LOG_PATH, GUEST_CLAUDE_MCP_PATH, GUEST_CLAUDE_SETTINGS_PATH,
-    GUEST_HOOKS_NDJSON_PATH, GUEST_RUNNER_HOME, GUEST_SYSTEM_PROMPT_PATH, HostAgyUsageRunner,
-    StageRunnerHomeRequest, StagedRunnerHome, build_agy_workspace_hooks_json,
-    build_agy_workspace_mcp_json, build_claude_mcp_json, build_claude_settings_json,
-    preflight_agy_quota, stage_runner_home,
+    AgyUsageRunner, HostAgyUsageRunner, StageRunnerHomeRequest, StagedRunnerHome,
+    build_agy_workspace_hooks_json_for_hooks_path, build_agy_workspace_mcp_json_for_pool,
+    build_claude_mcp_json_for_pool, build_claude_settings_json_for_hooks_path, preflight_agy_quota,
+    stage_runner_home,
 };
-use tsf_adapters::time::current_unix_secs;
-use tsf_policy::config::RepoConfig;
+use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
+use tsf_adapters::time::{current_unix_ms, current_unix_secs};
+use tsf_policy::config::{RepoConfig, RunnerPool, SimulatorDeviceConfig};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{
     AgyInvocationSpec, ClaudeInvocationSpec, CommandSpec, HarnessAvailability, HarnessCandidate,
@@ -48,14 +52,19 @@ use tsf_policy::harness::{
     build_agy_command, build_claude_command, select_harness,
 };
 use tsf_policy::id::RunId;
+use tsf_policy::inception::InceptionOwner;
+use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
 use tsf_policy::mcp::{
-    DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams, validate_proposal_structure,
+    AgentTaskRole, DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams,
+    validate_proposal_structure, validate_required_screenshots,
 };
 use tsf_policy::triage::RunnerFailureKind;
 use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteAgentRunOutput};
 
 use crate::runner_common::{
-    MirrorRunSyncParams, make_lease_pgid_updater, sync_bare_mirror_for_run,
+    CompanionMirrorState, MirrorRunSyncParams, PersistedCompanionBundleMeta,
+    find_delivery_branch_at_sha, load_companion_working_repos, make_lease_pgid_updater,
+    resolve_companion_mirror_state, sync_bare_mirror_for_run, write_companion_bundles_atomic,
     write_initial_active_run_lease,
 };
 
@@ -93,9 +102,9 @@ pub trait AgentRunExecutor: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ExecuteAgentRunOutput, ActivityError>> + Send + 'a>>;
 }
 
-/// Configuration for [`OrbStackAgentRunExecutor`].
+/// Configuration for [`RunnerAgentRunExecutor`].
 #[derive(Clone)]
-pub struct OrbStackAgentRunConfig {
+pub struct RunnerAgentRunConfig {
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub host_home_dir: PathBuf,
@@ -109,6 +118,7 @@ pub struct OrbStackAgentRunConfig {
     pub quota_reserves: QuotaReserves,
     pub git_remote_base_url: Option<String>,
     pub github_client: Option<Arc<GitHubAppClient>>,
+    pub inception_github_surface: Option<Arc<dyn HumanSurface>>,
     pub secret_store: Option<Arc<dyn SecretStore>>,
     pub agy_usage_runner: Arc<dyn AgyUsageRunner>,
     pub verify_egress_guard: bool,
@@ -116,6 +126,11 @@ pub struct OrbStackAgentRunConfig {
     /// Compile-time embedded `aarch64-unknown-linux-musl` `tsf-mcp-relay` binary bytes
     /// (provided by `tsf-bin` so `launchd` with `CWD=/` never invokes `cargo build`, Spec §1.3).
     pub embedded_linux_musl_relay: Option<Arc<[u8]>>,
+    /// Compile-time embedded `aarch64-apple-darwin` `tsf-mcp-relay` binary bytes
+    /// streamed into disposable `TartRunner` macOS VMs (`#34` AC 1, Spec §1.5).
+    pub embedded_macos_darwin_relay: Option<Arc<[u8]>>,
+    /// Readiness bound (`90s` default) for `xcrun simctl bootstatus <udid> -b` on `macos-xcode`.
+    pub simctl_boot_timeout: Duration,
     /// Optional deterministic in-container shell script replacing the real `agy`/`claude` binary
     /// invocation (for deterministic OrbStack host integration testing without spending LLM tokens).
     pub override_guest_cli_script: Option<String>,
@@ -123,7 +138,7 @@ pub struct OrbStackAgentRunConfig {
     pub deadline_budget_override: Option<Duration>,
 }
 
-impl OrbStackAgentRunConfig {
+impl RunnerAgentRunConfig {
     pub fn new(
         state_dir: PathBuf,
         cache_dir: PathBuf,
@@ -145,15 +160,30 @@ impl OrbStackAgentRunConfig {
             quota_reserves: QuotaReserves::default(),
             git_remote_base_url: None,
             github_client: None,
+            inception_github_surface: None,
             secret_store: None,
             agy_usage_runner: Arc::new(HostAgyUsageRunner::default()),
             verify_egress_guard: true,
             sync_mirror_before_checkout: true,
             embedded_linux_musl_relay: None,
+            embedded_macos_darwin_relay: None,
+            simctl_boot_timeout: Duration::from_secs(SIMCTL_BOOTSTATUS_TIMEOUT_SECS),
             override_guest_cli_script: None,
             deadline_budget_override: None,
         }
     }
+}
+
+struct StagedCompanionCheckout {
+    owner: String,
+    repo: String,
+    checkout_sha: String,
+    base_sha: String,
+    existing_tip: Option<String>,
+    base_branch: String,
+    tar_bytes: Vec<u8>,
+    immutable_globs: Vec<String>,
+    require_pr_screenshots_on_globs: Vec<String>,
 }
 
 struct ContainerRunContext<'a> {
@@ -164,6 +194,9 @@ struct ContainerRunContext<'a> {
     container_name: &'a str,
     workdir: &'a str,
     workspace_tar: &'a [u8],
+    companion_checkouts: &'a [StagedCompanionCheckout],
+    simulator_devices: &'a [SimulatorDeviceConfig],
+    require_pr_screenshots_on_globs: &'a [String],
     home_tar: &'a [u8],
     relay_bin_bytes: &'a [u8],
     max_screenshots: usize,
@@ -177,13 +210,13 @@ enum CliContainerResult {
     SpawnFailed(String),
 }
 
-/// Production OrbStack Linux `ExecuteAgentRun` executor (Spec §1.5, ADR-0005, ADR-0006, ADR-0011).
-pub struct OrbStackAgentRunExecutor {
-    cfg: OrbStackAgentRunConfig,
+/// Production disposable Runner `ExecuteAgentRun` executor across Linux (`DockerRunner`) and macOS (`TartRunner`) (Spec §1.5, ADR-0005, ADR-0006, ADR-0011).
+pub struct RunnerAgentRunExecutor {
+    cfg: RunnerAgentRunConfig,
 }
 
-impl OrbStackAgentRunExecutor {
-    pub fn new(cfg: OrbStackAgentRunConfig) -> Self {
+impl RunnerAgentRunExecutor {
+    pub fn new(cfg: RunnerAgentRunConfig) -> Self {
         Self { cfg }
     }
 
@@ -241,7 +274,31 @@ impl OrbStackAgentRunExecutor {
         }
     }
 
-    async fn resolve_relay_binary_bytes(&self) -> Result<Result<Vec<u8>, String>, ActivityError> {
+    async fn resolve_relay_binary_bytes(
+        &self,
+        pool: RunnerPool,
+    ) -> Result<Result<Vec<u8>, String>, ActivityError> {
+        let use_macos_relay =
+            self.cfg.runner.runner_kind() == "tart" || pool == RunnerPool::MacosXcode;
+        if use_macos_relay {
+            if let Some(embedded) = &self.cfg.embedded_macos_darwin_relay
+                && !embedded.is_empty()
+            {
+                return Ok(Ok(embedded.to_vec()));
+            }
+            let res = tokio::task::spawn_blocking(|| {
+                let path = locate_or_build_native_relay_binary()?;
+                std::fs::read(path).map_err(tsf_adapters::mcp_broker::RelayError::from)
+            })
+            .await
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "macos relay build task panicked: {e}"
+                ))))
+            })?;
+            return Ok(res.map_err(|e| e.to_string()));
+        }
+
         if let Some(embedded) = &self.cfg.embedded_linux_musl_relay
             && !embedded.is_empty()
         {
@@ -268,7 +325,7 @@ impl OrbStackAgentRunExecutor {
         input: ExecuteAgentRunInput,
         ctx_and_drain: Option<(ActivityContext, Arc<AtomicBool>)>,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
-        let started_at_ms = now_unix_ms();
+        let started_at_ms = current_unix_ms();
 
         // 1. Check host free-SSD floor (`80 GiB` default) BEFORE starting any Runner.
         if let Ok(avail_bytes) = free_bytes_at(&self.cfg.state_dir) {
@@ -292,7 +349,7 @@ impl OrbStackAgentRunExecutor {
                         floor_gib: self.cfg.free_ssd_floor_gib,
                     }),
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
         }
@@ -316,7 +373,7 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
             Err(RoutingError::ConcurrencySaturated) => {
@@ -331,15 +388,30 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
         };
 
-        // 3. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` sentinel.
+        // 3. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet` SUID.
         if self.cfg.verify_egress_guard {
             match self.cfg.runner.verify_egress_guard().await {
                 Ok(EgressGuardStatus::Verified) => {}
+                Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+                    return Ok(failed_agent_output(FailedAgentOutputSpec {
+                        run_id: input.run_id,
+                        harness: Some(selected.harness),
+                        model: Some(selected.model),
+                        failure_bucket: FailureBucket::PolicyStop,
+                        fault_code: FaultCode::CiRefused,
+                        detail: format!("softnet SUID permissions invalid: {detail}"),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        started_at_ms,
+                        finished_at_ms: current_unix_ms(),
+                    }));
+                }
                 Ok(EgressGuardStatus::Missing { missing_rules }) => {
                     return Ok(failed_agent_output(FailedAgentOutputSpec {
                         run_id: input.run_id,
@@ -355,7 +427,7 @@ impl OrbStackAgentRunExecutor {
                         runner_failure: None,
                         disk_floor_refused: None,
                         started_at_ms,
-                        finished_at_ms: now_unix_ms(),
+                        finished_at_ms: current_unix_ms(),
                     }));
                 }
                 Err(err) => {
@@ -365,111 +437,274 @@ impl OrbStackAgentRunExecutor {
                         model: Some(selected.model),
                         failure_bucket: FailureBucket::PolicyStop,
                         fault_code: FaultCode::CiRefused,
-                        detail: format!("failed to verify DOCKER-USER tsf-egress-guard: {err}"),
+                        detail: format!("failed to verify Runner egress guard: {err}"),
                         quota_exhausted_reset_ms: None,
                         runner_failure: None,
                         disk_floor_refused: None,
                         started_at_ms,
-                        finished_at_ms: now_unix_ms(),
+                        finished_at_ms: current_unix_ms(),
                     }));
                 }
             }
         }
 
-        // 4. Sync bare mirror (when enabled), parse `.tsf.toml`, and stream checkout tar.
-        let checkout_sha = input
-            .head_sha
-            .clone()
-            .unwrap_or_else(|| input.base_sha.clone());
-        let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-        if self.cfg.sync_mirror_before_checkout {
-            let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                state_dir: &self.cfg.state_dir,
-                github_client: self.cfg.github_client.as_ref(),
-                git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                owner: &input.owner,
-                repo: &input.repo,
-                target_sha: &checkout_sha,
-                extra_refspecs: &input.extra_refspecs,
-            })
-            .await?;
-            if let Err(err) = sync_res {
-                return Ok(start_failed_output(
-                    input.run_id,
-                    &selected,
-                    format!("bare mirror sync failed: {err}"),
-                    started_at_ms,
-                ));
+        // 4. Sync bare mirror(s) (when enabled), parse `.tsf.toml`, and stream checkout tar(s)
+        //    for `primary` + all `companion_working` repos (`public_release` physically excluded!).
+        //    Stage 1 `Inception` runs against zero existing repository, so it initializes an empty `/workspace`.
+        let (
+            caches,
+            max_screenshots,
+            tar_bytes,
+            companion_checkouts,
+            simulator_devices,
+            require_pr_screenshots_on_globs,
+        ) = if input.role == AgentTaskRole::Inception {
+            (
+                Vec::new(),
+                0usize,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let checkout_sha = input
+                .head_sha
+                .clone()
+                .unwrap_or_else(|| input.base_sha.clone());
+            let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+            if self.cfg.sync_mirror_before_checkout {
+                let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                    state_dir: &self.cfg.state_dir,
+                    github_client: self.cfg.github_client.as_ref(),
+                    git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    target_sha: &checkout_sha,
+                    extra_refspecs: &input.extra_refspecs,
+                })
+                .await?;
+                if let Err(err) = sync_res {
+                    return Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        format!("bare mirror sync failed: {err}"),
+                        started_at_ms,
+                    ));
+                }
             }
-        }
 
-        let repo_cfg = mirrors
-            .read_blob(&input.owner, &input.repo, &checkout_sha, ".tsf.toml")
-            .ok()
-            .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| RepoConfig::from_toml_str(&s).ok());
+            let repo_cfg = mirrors
+                .read_blob(&input.owner, &input.repo, &checkout_sha, ".tsf.toml")
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| RepoConfig::from_toml_str(&s).ok());
 
-        let caches = repo_cfg
-            .as_ref()
-            .map(|c| c.runner.caches.clone())
-            .unwrap_or_default();
-        let max_screenshots = input
-            .max_screenshots
-            .map(|v| v as usize)
-            .or_else(|| {
-                repo_cfg
+            let caches = repo_cfg
+                .as_ref()
+                .map(|c| c.runner.caches.clone())
+                .unwrap_or_default();
+            let max_screenshots = input
+                .max_screenshots
+                .map(|v| v as usize)
+                .or_else(|| {
+                    repo_cfg
+                        .as_ref()
+                        .and_then(|c| c.evidence.as_ref())
+                        .map(|e| e.max_screenshots as usize)
+                })
+                .unwrap_or(DEFAULT_MAX_SCREENSHOTS);
+            let simulator_devices = repo_cfg
+                .as_ref()
+                .and_then(|c| c.simulator.as_ref())
+                .map(|s| s.devices.clone())
+                .unwrap_or_default();
+            let require_pr_screenshots_on_globs = repo_cfg
+                .as_ref()
+                .and_then(|c| c.evidence.as_ref())
+                .map(|e| e.require_pr_screenshots_on_globs.clone())
+                .unwrap_or_default();
+            let primary_base_branch = repo_cfg
+                .as_ref()
+                .map(|c| c.git.base_branch.clone())
+                .unwrap_or_else(|| "main".into());
+
+            let checkout_req = CheckoutStreamRequest {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                commit_sha: checkout_sha.clone(),
+                extra_shas: if checkout_sha != input.base_sha {
+                    vec![input.base_sha.clone()]
+                } else {
+                    vec![]
+                },
+                workspace_dir_name: Some(input.repo.clone()),
+                remote_url: None,
+            };
+            let mirrors_clone = mirrors.clone();
+            let tar_bytes = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                mirrors_clone
+                    .stream_checkout_tar(&checkout_req, &mut buf)
+                    .map(|_| buf)
+            })
+            .await
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "checkout tar panicked: {e}"
+                ))))
+            })?;
+            let tar_bytes = match tar_bytes {
+                Ok(b) => b,
+                Err(err) => {
+                    return Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        format!("checkout tar streaming failed: {err}"),
+                        started_at_ms,
+                    ));
+                }
+            };
+
+            let delivery_branch = input.head_sha.as_deref().and_then(|h| {
+                find_delivery_branch_at_sha(
+                    &mirrors,
+                    &input.owner,
+                    &input.repo,
+                    h,
+                    &primary_base_branch,
+                )
+            });
+
+            let comp_entries = load_companion_working_repos(
+                &self.cfg.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            );
+            let mut staged_companions = Vec::with_capacity(comp_entries.len());
+            for comp in comp_entries {
+                if self.cfg.sync_mirror_before_checkout {
+                    let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                        state_dir: &self.cfg.state_dir,
+                        github_client: self.cfg.github_client.as_ref(),
+                        git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                        owner: &comp.owner,
+                        repo: &comp.name,
+                        target_sha: "HEAD",
+                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                    })
+                    .await?;
+                    if let Err(err) = sync_res {
+                        return Ok(start_failed_output(
+                            input.run_id,
+                            &selected,
+                            format!(
+                                "companion bare mirror sync failed ({}/{}): {err}",
+                                comp.owner, comp.name
+                            ),
+                            started_at_ms,
+                        ));
+                    }
+                }
+
+                let CompanionMirrorState {
+                    checkout_sha: comp_checkout_sha,
+                    base_sha: comp_base_sha,
+                    existing_delivery_tip: comp_existing_tip,
+                    base_branch: comp_base_branch,
+                    repo_cfg: comp_cfg,
+                } = match resolve_companion_mirror_state(
+                    &mirrors,
+                    &comp.owner,
+                    &comp.name,
+                    delivery_branch.as_deref(),
+                ) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return Ok(start_failed_output(
+                            input.run_id,
+                            &selected,
+                            err,
+                            started_at_ms,
+                        ));
+                    }
+                };
+                let comp_screen_globs = comp_cfg
                     .as_ref()
                     .and_then(|c| c.evidence.as_ref())
-                    .map(|e| e.max_screenshots as usize)
-            })
-            .unwrap_or(DEFAULT_MAX_SCREENSHOTS);
+                    .map(|e| e.require_pr_screenshots_on_globs.clone())
+                    .unwrap_or_default();
 
-        let checkout_req = CheckoutStreamRequest {
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
-            commit_sha: checkout_sha.clone(),
-            extra_shas: if checkout_sha != input.base_sha {
-                vec![input.base_sha.clone()]
-            } else {
-                vec![]
-            },
-            workspace_dir_name: Some(input.repo.clone()),
-            remote_url: None,
-        };
-        let mirrors_clone = mirrors.clone();
-        let tar_bytes = tokio::task::spawn_blocking(move || {
-            let mut buf = Vec::new();
-            mirrors_clone
-                .stream_checkout_tar(&checkout_req, &mut buf)
-                .map(|_| buf)
-        })
-        .await
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                "checkout tar panicked: {e}"
-            ))))
-        })?;
-        let tar_bytes = match tar_bytes {
-            Ok(b) => b,
-            Err(err) => {
-                return Ok(start_failed_output(
-                    input.run_id,
-                    &selected,
-                    format!("checkout tar streaming failed: {err}"),
-                    started_at_ms,
-                ));
+                let comp_req = CheckoutStreamRequest {
+                    owner: comp.owner.clone(),
+                    repo: comp.name.clone(),
+                    commit_sha: comp_checkout_sha.clone(),
+                    extra_shas: if comp_checkout_sha != comp_base_sha {
+                        vec![comp_base_sha.clone()]
+                    } else {
+                        vec![]
+                    },
+                    workspace_dir_name: Some(comp.name.clone()),
+                    remote_url: None,
+                };
+                let mirrors_c = mirrors.clone();
+                let comp_tar = tokio::task::spawn_blocking(move || {
+                    let mut buf = Vec::new();
+                    mirrors_c.stream_checkout_tar(&comp_req, &mut buf).map(|_| buf)
+                })
+                .await
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("companion checkout tar panicked: {e}"),
+                    )))
+                })?;
+                let comp_tar = match comp_tar {
+                    Ok(b) => b,
+                    Err(err) => {
+                        return Ok(start_failed_output(
+                            input.run_id,
+                            &selected,
+                            format!(
+                                "companion checkout tar streaming failed ({}/{}): {err}",
+                                comp.owner, comp.name
+                            ),
+                            started_at_ms,
+                        ));
+                    }
+                };
+                staged_companions.push(StagedCompanionCheckout {
+                    owner: comp.owner,
+                    repo: comp.name,
+                    checkout_sha: comp_checkout_sha,
+                    base_sha: comp_base_sha,
+                    existing_tip: comp_existing_tip,
+                    base_branch: comp_base_branch,
+                    tar_bytes: comp_tar,
+                    immutable_globs: Vec::new(),
+                    require_pr_screenshots_on_globs: comp_screen_globs,
+                });
             }
+
+            (
+                caches,
+                max_screenshots,
+                tar_bytes,
+                staged_companions,
+                simulator_devices,
+                require_pr_screenshots_on_globs,
+            )
         };
 
-        // 5. Resolve embedded or cross-compiled static `aarch64-unknown-linux-musl` `tsf-mcp-relay`.
-        let relay_bin_bytes = match self.resolve_relay_binary_bytes().await? {
+        // 5. Resolve embedded or built `tsf-mcp-relay` (`aarch64-unknown-linux-musl` or `aarch64-apple-darwin`).
+        let relay_bin_bytes = match self.resolve_relay_binary_bytes(input.pool).await? {
             Ok(b) => b,
             Err(err) => {
                 return Ok(start_failed_output(
                     input.run_id,
                     &selected,
-                    format!("failed to prepare linux-musl tsf-mcp-relay: {err}"),
+                    format!("failed to prepare tsf-mcp-relay: {err}"),
                     started_at_ms,
                 ));
             }
@@ -499,7 +734,7 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
         };
@@ -523,28 +758,46 @@ impl OrbStackAgentRunExecutor {
         let active_lease = write_initial_active_run_lease(
             &self.cfg.cache_dir,
             input.run_id,
-            "docker",
+            self.cfg.runner.runner_kind(),
             &container_name,
             started_at_ms,
         );
 
-        let container_spec = DockerContainerSpec {
+        let mut container_env = Vec::new();
+        if input.pool == RunnerPool::MacosXcode {
+            for (k, v) in simulator_adhoc_signing_env() {
+                container_env.push((k.to_string(), v.to_string()));
+            }
+        }
+
+        let container_spec = RunnerContainerSpec {
             run_id: input.run_id,
             workitem_id: input.workitem_id.clone(),
             pool: input.pool,
             image: self.cfg.runner.image().to_string(),
             caches,
-            env: vec![],
+            env: container_env,
         };
         if let Err(err) = self.cfg.runner.start_container(&container_spec).await {
             drop(staged_home);
             let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
-            return Ok(start_failed_output(
-                input.run_id,
-                &selected,
-                format!("failed to start OrbStack container: {err}"),
+            let runner_failure = match err {
+                RunnerError::ExecReadinessTimeout { .. } => RunnerFailureKind::ExecReadinessTimeout,
+                _ => RunnerFailureKind::StartFailed,
+            };
+            return Ok(failed_agent_output(FailedAgentOutputSpec {
+                run_id: input.run_id,
+                harness: Some(selected.harness),
+                model: Some(selected.model),
+                failure_bucket: FailureBucket::RunnerFault,
+                fault_code: FaultCode::StartFailed,
+                detail: format!("failed to start Runner: {err}"),
+                quota_exhausted_reset_ms: None,
+                runner_failure: Some(runner_failure),
+                disk_floor_refused: None,
                 started_at_ms,
-            ));
+                finished_at_ms: current_unix_ms(),
+            }));
         }
 
         // Channel so `record_discovery` triggers an immediate Temporal heartbeat alongside the 15s ticker.
@@ -571,7 +824,12 @@ impl OrbStackAgentRunExecutor {
             })
         });
 
-        let workdir = format!("/workspace/{}", input.repo);
+        let workspace_root = self.cfg.runner.guest_workspace_root().to_string();
+        let workdir = if input.role == AgentTaskRole::Inception {
+            workspace_root
+        } else {
+            format!("{workspace_root}/{}", input.repo)
+        };
         let run_result = self
             .execute_inside_container(ContainerRunContext {
                 input: &input,
@@ -581,6 +839,9 @@ impl OrbStackAgentRunExecutor {
                 container_name: &container_name,
                 workdir: &workdir,
                 workspace_tar: &tar_bytes,
+                companion_checkouts: &companion_checkouts,
+                simulator_devices: &simulator_devices,
+                require_pr_screenshots_on_globs: &require_pr_screenshots_on_globs,
                 home_tar: &home_tar_bytes,
                 relay_bin_bytes: &relay_bin_bytes,
                 max_screenshots,
@@ -614,6 +875,9 @@ impl OrbStackAgentRunExecutor {
             container_name,
             workdir,
             workspace_tar,
+            companion_checkouts,
+            simulator_devices,
+            require_pr_screenshots_on_globs,
             home_tar,
             relay_bin_bytes,
             max_screenshots,
@@ -631,15 +895,100 @@ impl OrbStackAgentRunExecutor {
             ))
         };
 
-        // 1. Stream workspace checkout tar, static musl `tsf-mcp-relay`, and dereferenced `/home/runner` via `exec -i`.
-        if let Err(err) = self
-            .cfg
-            .runner
-            .stream_tar_to_workspace(container_name, workspace_tar)
-            .await
-        {
-            return start_fail(format!("stream_tar_to_workspace failed: {err}"));
+        let guest_home = self.cfg.runner.guest_home().to_string();
+        let workspace_root = self.cfg.runner.guest_workspace_root().to_string();
+        let guest_run_dir = self.cfg.runner.guest_run_dir().to_string();
+        let guest_user = self.cfg.runner.guest_user();
+        let guest_chown = self.cfg.runner.guest_chown();
+
+        // 1. Stream workspace checkout tar(s) (`primary` + `companion_working`, or empty workspace for Inception),
+        //    `tsf-mcp-relay`, and dereferenced guest `$HOME` via `exec -i`.
+        if workspace_tar.is_empty() && input.role == AgentTaskRole::Inception {
+            let init_ws = format!(
+                "mkdir -p {} && (chown runner:runner {} 2>/dev/null || true)",
+                shell_single_quote(&workspace_root),
+                shell_single_quote(&workspace_root),
+            );
+            if let Err(err) = self
+                .cfg
+                .runner
+                .exec_shell(container_name, None, &init_ws)
+                .await
+            {
+                return start_fail(format!("initialize empty {workspace_root} failed: {err}"));
+            }
+        } else {
+            if let Err(err) = self
+                .cfg
+                .runner
+                .stream_tar_to_workspace(container_name, workspace_tar)
+                .await
+            {
+                return start_fail(format!("stream_tar_to_workspace failed: {err}"));
+            }
+            for comp in companion_checkouts {
+                if let Err(err) = self
+                    .cfg
+                    .runner
+                    .stream_tar_to_workspace(container_name, &comp.tar_bytes)
+                    .await
+                {
+                    return start_fail(format!(
+                        "stream_tar_to_workspace ({}) failed: {err}",
+                        comp.repo
+                    ));
+                }
+            }
         }
+
+        // 1b. Gate-0 macOS Xcode zero-Apple-Developer-certificate check & `[[simulator.devices]]` boot (`90s` bound).
+        if (input.pool == RunnerPool::MacosXcode || self.cfg.runner.runner_kind() == "tart")
+            && input.role != AgentTaskRole::Inception
+        {
+            if let Err(pf_err) =
+                verify_macos_zero_apple_certs(self.cfg.runner.as_ref(), container_name).await
+            {
+                return Ok(failed_agent_output(FailedAgentOutputSpec {
+                    run_id: input.run_id,
+                    harness: Some(selected.harness),
+                    model: Some(selected.model.clone()),
+                    failure_bucket: FailureBucket::PolicyStop,
+                    fault_code: FaultCode::CiRefused,
+                    detail: format!("Gate-0 macOS codesign check failed: {pf_err:?}"),
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    started_at_ms,
+                    finished_at_ms: current_unix_ms(),
+                }));
+            }
+            if input.role != AgentTaskRole::AutomatedReview
+                && input.role != AgentTaskRole::AdversarialVerify
+                && !simulator_devices.is_empty()
+                && let Err(pf_err) = provision_and_boot_simulators(
+                    self.cfg.runner.as_ref(),
+                    container_name,
+                    simulator_devices,
+                    self.cfg.simctl_boot_timeout,
+                )
+                .await
+            {
+                return Ok(failed_agent_output(FailedAgentOutputSpec {
+                    run_id: input.run_id,
+                    harness: Some(selected.harness),
+                    model: Some(selected.model.clone()),
+                    failure_bucket: FailureBucket::PolicyStop,
+                    fault_code: FaultCode::CiRefused,
+                    detail: format!("Gate-0 Simulator boot failed: {pf_err:?}"),
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    started_at_ms,
+                    finished_at_ms: current_unix_ms(),
+                }));
+            }
+        }
+
         if let Err(err) = self
             .cfg
             .runner
@@ -657,19 +1006,22 @@ impl OrbStackAgentRunExecutor {
         if let Err(err) = self
             .cfg
             .runner
-            .stream_tar_to_path(
-                container_name,
-                GUEST_RUNNER_HOME,
-                home_tar,
-                Some("runner:runner"),
-            )
+            .stream_tar_to_path(container_name, &guest_home, home_tar, guest_chown)
             .await
         {
             return start_fail(format!("stream staged home failed: {err}"));
         }
 
-        // 2. Stream synthesized `/run/{settings.json,mcp.json,system.md,hooks.ndjson,proposal-schema.json}`
+        // 2. Stream synthesized `<run_dir>/{settings.json,mcp.json,system.md,hooks.ndjson,proposal-schema.json}`
         //    and `agy` `<workspace>/<repo>/.agents/{mcp_config.json,hooks.json}` (excluded via `.git/info/exclude`).
+        let claude_settings_path = format!("{guest_run_dir}/settings.json");
+        let claude_mcp_path = format!("{guest_run_dir}/mcp.json");
+        let system_prompt_path = format!("{guest_run_dir}/system.md");
+        let workitem_ctx_path = format!("{guest_run_dir}/context/workitem.md");
+        let hooks_ndjson_path = format!("{guest_run_dir}/hooks.ndjson");
+        let agy_log_path = format!("{guest_run_dir}/agy-cli.log");
+        let proposal_schema_path = format!("{guest_run_dir}/proposal-schema.json");
+
         let proposal_schema_json =
             serde_json::to_string(&schemars::schema_for!(SubmitProposalParams))
                 .unwrap_or_else(|_| r#"{"type":"object"}"#.into());
@@ -681,21 +1033,25 @@ impl OrbStackAgentRunExecutor {
 
         for (path, content, mode) in [
             (
-                GUEST_CLAUDE_SETTINGS_PATH,
-                build_claude_settings_json(),
+                claude_settings_path.as_str(),
+                build_claude_settings_json_for_hooks_path(&hooks_ndjson_path),
                 "0644",
             ),
-            (GUEST_CLAUDE_MCP_PATH, build_claude_mcp_json(), "0644"),
             (
-                GUEST_SYSTEM_PROMPT_PATH,
+                claude_mcp_path.as_str(),
+                build_claude_mcp_json_for_pool(input.pool),
+                "0644",
+            ),
+            (
+                system_prompt_path.as_str(),
                 input.system_prompt.clone(),
                 "0644",
             ),
-            ("/run/context/workitem.md", context_md, "0644"),
-            (GUEST_HOOKS_NDJSON_PATH, String::new(), "0666"),
-            (GUEST_AGY_LOG_PATH, String::new(), "0666"),
+            (workitem_ctx_path.as_str(), context_md, "0644"),
+            (hooks_ndjson_path.as_str(), String::new(), "0666"),
+            (agy_log_path.as_str(), String::new(), "0666"),
             (
-                "/run/proposal-schema.json",
+                proposal_schema_path.as_str(),
                 proposal_schema_json.clone(),
                 "0644",
             ),
@@ -703,13 +1059,7 @@ impl OrbStackAgentRunExecutor {
             if let Err(err) = self
                 .cfg
                 .runner
-                .stream_file_to_guest(
-                    container_name,
-                    path,
-                    content.as_bytes(),
-                    mode,
-                    Some("runner:runner"),
-                )
+                .stream_file_to_guest(container_name, path, content.as_bytes(), mode, guest_chown)
                 .await
             {
                 return start_fail(format!("stream {path} failed: {err}"));
@@ -725,9 +1075,9 @@ impl OrbStackAgentRunExecutor {
                 .stream_file_to_guest(
                     container_name,
                     &agents_mcp_path,
-                    build_agy_workspace_mcp_json().as_bytes(),
+                    build_agy_workspace_mcp_json_for_pool(input.pool).as_bytes(),
                     "0644",
-                    Some("runner:runner"),
+                    guest_chown,
                 )
                 .await;
             let _ = self
@@ -736,27 +1086,96 @@ impl OrbStackAgentRunExecutor {
                 .stream_file_to_guest(
                     container_name,
                     &agents_hooks_path,
-                    build_agy_workspace_hooks_json(&input.system_prompt).as_bytes(),
+                    build_agy_workspace_hooks_json_for_hooks_path(
+                        &input.system_prompt,
+                        &hooks_ndjson_path,
+                    )
+                    .as_bytes(),
                     "0644",
-                    Some("runner:runner"),
+                    guest_chown,
                 )
                 .await;
-            // Ensure `.agents/` is excluded from `git status` and never staged.
-            let _ = self
-                .cfg
-                .runner
-                .exec_shell(
-                    container_name,
-                    Some(workdir),
-                    "mkdir -p .git/info && (grep -qxF '.agents/' .git/info/exclude 2>/dev/null || echo '.agents/' >> .git/info/exclude)",
-                )
-                .await;
+            if input.role != AgentTaskRole::Inception {
+                let exclude_cmd = "mkdir -p .git/info && (grep -qxF '.agents/' .git/info/exclude 2>/dev/null || echo '.agents/' >> .git/info/exclude)";
+                let _ = self
+                    .cfg
+                    .runner
+                    .exec_shell(container_name, Some(workdir), exclude_cmd)
+                    .await;
+                for comp in companion_checkouts {
+                    let comp_wd = format!("{workspace_root}/{}", comp.repo);
+                    let _ = self
+                        .cfg
+                        .runner
+                        .exec_shell(container_name, Some(&comp_wd), exclude_cmd)
+                        .await;
+                }
+            }
         }
 
         // 3. Populate `BrokerContextData` from `ExecuteAgentRunInput` + `RunsLedger` + archived check logs
         //    and start zero-port `McpRelaySession` (`TSFMCP01`).
         let context_data =
             build_broker_context_data(input, &self.cfg.ledger, &self.cfg.state_dir);
+
+        let checkout_sha = input.head_sha.as_deref().unwrap_or(&input.base_sha);
+        let companion_specs: Vec<CompanionCheckoutSpec> = companion_checkouts
+            .iter()
+            .map(|c| CompanionCheckoutSpec {
+                owner: c.owner.clone(),
+                repo: c.repo.clone(),
+                workdir: format!("{workspace_root}/{}", c.repo),
+                base_sha: c.base_sha.clone(),
+                head_sha: (c.checkout_sha != c.base_sha).then(|| c.checkout_sha.clone()),
+            })
+            .collect();
+        let mut companion_policies = BTreeMap::new();
+        for c in companion_checkouts {
+            companion_policies.insert(
+                c.repo.clone(),
+                CompanionRepoBrokerPolicy {
+                    immutable_globs: c.immutable_globs.clone(),
+                    require_pr_screenshots_on_globs: c.require_pr_screenshots_on_globs.clone(),
+                },
+            );
+        }
+
+        let proposal_validator: Arc<dyn GuestProposalValidator> =
+            if input.role == AgentTaskRole::Inception {
+                let gh_surface = self.cfg.inception_github_surface.clone().or_else(|| {
+                    self.cfg
+                        .github_client
+                        .as_ref()
+                        .map(|c| Arc::clone(c) as Arc<dyn HumanSurface>)
+                });
+                match (input.owner.parse::<InceptionOwner>(), gh_surface) {
+                    (Ok(owner), Some(surface)) => Arc::new(LiveInceptionProposalValidator::new(
+                        owner,
+                        self.cfg.state_dir.clone(),
+                        surface,
+                    )),
+                    (Err(owner_err), _) => Arc::new(FailClosedInceptionValidator {
+                        reason: owner_err,
+                    }),
+                    (Ok(_), None) => Arc::new(FailClosedInceptionValidator {
+                        reason:
+                            "GitHub App client is not configured for live inception slug availability probes"
+                                .into(),
+                    }),
+                }
+            } else {
+                Arc::new(
+                    RunnerGuestProposalValidator::new(
+                        Arc::clone(&self.cfg.runner),
+                        container_name,
+                        workdir,
+                        &input.base_sha,
+                    )
+                    .with_expected_repo(&input.owner, &input.repo)
+                    .with_head_sha(checkout_sha)
+                    .with_companion_checkouts(companion_specs),
+                )
+            };
 
         let broker = HostMcpBroker::new(HostMcpBrokerConfig {
             run_id: input.run_id,
@@ -767,27 +1186,24 @@ impl OrbStackAgentRunExecutor {
             immutable_globs: input.immutable_globs.clone(),
             ledger: Arc::clone(&self.cfg.ledger),
             context_data,
-            guest_files: Arc::new(DockerGuestFileReader::new(
+            guest_files: Arc::new(RunnerGuestFileReader::new(
                 Arc::clone(&self.cfg.runner),
                 container_name,
             )),
-            proposal_validator: Arc::new(DockerGuestProposalValidator::new(
-                Arc::clone(&self.cfg.runner),
-                container_name,
-                workdir,
-                &input.base_sha,
-            )),
+            proposal_validator: Arc::clone(&proposal_validator),
             on_heartbeat: Some(Arc::new(move |detail| {
                 let _ = hb_tx.send(detail.to_string());
             })),
-        });
+        })
+        .with_require_pr_screenshots_on_globs(require_pr_screenshots_on_globs.to_vec())
+        .with_companion_repo_policies(companion_policies);
 
         let relay_session = match self
             .cfg
             .runner
             .spawn_mcp_relay(
                 container_name,
-                Some("runner"),
+                guest_user,
                 GUEST_RELAY_BIN_PATH,
                 GUEST_RELAY_SOCK_PATH,
                 broker.clone(),
@@ -811,12 +1227,12 @@ impl OrbStackAgentRunExecutor {
                 let mut spec =
                     ClaudeInvocationSpec::new(selected.model.clone(), input.prompt.clone());
                 spec.effort = selected.effort;
-                spec.append_system_prompt_file = Some(GUEST_SYSTEM_PROMPT_PATH.into());
-                spec.mcp_config_path = Some(GUEST_CLAUDE_MCP_PATH.into());
+                spec.append_system_prompt_file = Some(system_prompt_path);
+                spec.mcp_config_path = Some(claude_mcp_path);
                 spec.strict_mcp_config = true;
-                spec.settings_path = Some(GUEST_CLAUDE_SETTINGS_PATH.into());
+                spec.settings_path = Some(claude_settings_path);
                 spec.json_schema = Some(proposal_schema_json);
-                spec.plugin_dirs = staged_home.claude_plugin_dirs().to_vec();
+                spec.plugin_dirs = staged_home.claude_plugin_dirs_for_home(&guest_home);
                 spec.run_deadline_epoch = Some(deadline_epoch);
                 if let Some(tok) = staged_home.claude_oauth_token() {
                     spec.extra_env
@@ -831,14 +1247,14 @@ impl OrbStackAgentRunExecutor {
                     input.prompt.clone(),
                 );
                 spec.effort = selected.effort;
-                spec.log_file = Some(GUEST_AGY_LOG_PATH.into());
-                spec.json_schema_path = Some("/run/proposal-schema.json".into());
+                spec.log_file = Some(agy_log_path);
+                spec.json_schema_path = Some(proposal_schema_path);
                 spec.run_deadline_epoch = Some(deadline_epoch);
                 build_agy_command(&spec)
             }
         };
 
-        // 5. Execute CLI inside container as `runner` in an isolated host process group
+        // 5. Execute CLI inside Runner in an isolated host process group
         //    (`CommandExt::process_group(0)`) with two-stage deadline yield (`SIGINT` + `10s` -> `SIGTERM`).
         let deadline_budget = self
             .cfg
@@ -846,21 +1262,20 @@ impl OrbStackAgentRunExecutor {
             .unwrap_or_else(|| Duration::from_secs(budget_secs));
 
         let cli_exec_res = self
-            .run_cli_in_container(
+            .run_cli_in_container(ContainerCliRunParams {
                 container_name,
                 workdir,
-                &cmd_spec,
+                runner_home: &guest_home,
+                cmd_spec: &cmd_spec,
                 deadline_budget,
                 active_lease,
                 ctx_and_drain,
-            )
+            })
             .await;
 
         let cli_out = match cli_exec_res {
             Ok(CliContainerResult::Completed(o)) => o,
             Ok(CliContainerResult::SpawnFailed(err_msg)) => {
-                // ADR-0010: Return classified `Ok(ExecuteAgentRunOutput)` with RunnerFault:StartFailed
-                // instead of `Err(ActivityError)` so `ReapAndClassifyOrphanRun` does NOT misclassify as `RunnerReaped`!
                 relay_session.shutdown().await;
                 return start_fail(err_msg);
             }
@@ -870,44 +1285,142 @@ impl OrbStackAgentRunExecutor {
             }
         };
 
-        // 6. BEFORE destroying the container:
-        //    - Strip ephemeral `.agents/` so zero `.agents/*` ever leaks!
-        //    - Extract `workspace-<repo>.bundle` if commits exist ahead of `base_sha`.
-        //    - Read `/run/hooks.ndjson`.
+        // 6. BEFORE destroying the Runner:
+        //    - Strip ephemeral `.agents/` across primary + all companion checkouts!
+        //    - For coding roles (`input.role.requires_git_commits()`), extract `workspace-<repo>.bundle`
+        //      across all modified working checkouts (`primary` + `companion_working`).
+        //    - Read `<guest_run_dir>/hooks.ndjson`.
         let _ = self
             .cfg
             .runner
             .exec_shell(container_name, Some(workdir), "rm -rf .agents")
             .await;
+        for comp in companion_checkouts {
+            let comp_wd = format!("{workspace_root}/{}", comp.repo);
+            let _ = self
+                .cfg
+                .runner
+                .exec_shell(container_name, Some(&comp_wd), "rm -rf .agents")
+                .await;
+        }
 
-        let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
-        let bundle_script = format!(
-            "if [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
-            shell_single_quote(&input.base_sha),
-            shell_single_quote(&bundle_guest_path),
-            shell_single_quote(&input.base_sha),
-        );
-        let _ = self
-            .cfg
-            .runner
-            .exec_shell(container_name, Some(workdir), &bundle_script)
-            .await;
+        let mut extracted_companion_bundles: Vec<(PersistedCompanionBundleMeta, Vec<u8>)> =
+            Vec::new();
+        let bundle_bytes = if input.role.requires_git_commits() {
+            let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
+            let bundle_script = format!(
+                "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                shell_single_quote(checkout_sha),
+                shell_single_quote(&input.base_sha),
+                shell_single_quote(&bundle_guest_path),
+                shell_single_quote(&input.base_sha),
+            );
+            let _ = self
+                .cfg
+                .runner
+                .exec_shell(container_name, Some(workdir), &bundle_script)
+                .await;
 
-        let bundle_bytes = self
-            .cfg
-            .runner
-            .read_file_from_guest(container_name, &bundle_guest_path, MAX_BUNDLE_STREAM_BYTES)
-            .await
-            .ok()
-            .filter(|b| !b.is_empty());
+            let primary_bundle = self
+                .cfg
+                .runner
+                .read_file_from_guest(container_name, &bundle_guest_path, MAX_BUNDLE_STREAM_BYTES)
+                .await
+                .ok()
+                .filter(|b| !b.is_empty());
+
+            for comp in companion_checkouts {
+                let comp_wd = format!("{workspace_root}/{}", comp.repo);
+                let comp_bundle_filename = format!("workspace-{}.bundle", comp.repo);
+                let comp_guest_path = format!("/tmp/{comp_bundle_filename}");
+                let comp_script = format!(
+                    "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                    shell_single_quote(&comp.checkout_sha),
+                    shell_single_quote(&comp.base_sha),
+                    shell_single_quote(&comp_guest_path),
+                    shell_single_quote(&comp.base_sha),
+                );
+                let _ = self
+                    .cfg
+                    .runner
+                    .exec_shell(container_name, Some(&comp_wd), &comp_script)
+                    .await;
+                if let Ok(comp_bytes) = self
+                    .cfg
+                    .runner
+                    .read_file_from_guest(container_name, &comp_guest_path, MAX_BUNDLE_STREAM_BYTES)
+                    .await
+                    && !comp_bytes.is_empty()
+                {
+                    extracted_companion_bundles.push((
+                        PersistedCompanionBundleMeta {
+                            owner: comp.owner.clone(),
+                            repo: comp.repo.clone(),
+                            base_branch: comp.base_branch.clone(),
+                            base_sha: comp.base_sha.clone(),
+                            expected_remote_tip: comp.existing_tip.clone(),
+                            bundle_filename: comp_bundle_filename,
+                            immutable_globs: comp.immutable_globs.clone(),
+                            require_pr_screenshots_on_globs: comp
+                                .require_pr_screenshots_on_globs
+                                .clone(),
+                        },
+                        comp_bytes,
+                    ));
+                }
+            }
+
+            primary_bundle
+        } else {
+            if input.role != AgentTaskRole::Inception {
+                let discard_script = format!(
+                    "git reset --hard {} >/dev/null 2>&1 || true; git clean -fdx >/dev/null 2>&1 || true",
+                    shell_single_quote(checkout_sha),
+                );
+                let _ = self
+                    .cfg
+                    .runner
+                    .exec_shell(container_name, Some(workdir), &discard_script)
+                    .await;
+                for comp in companion_checkouts {
+                    let comp_wd = format!("{workspace_root}/{}", comp.repo);
+                    let comp_discard = format!(
+                        "git reset --hard {} >/dev/null 2>&1 || true; git clean -fdx >/dev/null 2>&1 || true",
+                        shell_single_quote(&comp.checkout_sha),
+                    );
+                    let _ = self
+                        .cfg
+                        .runner
+                        .exec_shell(container_name, Some(&comp_wd), &comp_discard)
+                        .await;
+                }
+            }
+            None
+        };
 
         let hooks_bytes = self
             .cfg
             .runner
-            .read_file_from_guest(container_name, GUEST_HOOKS_NDJSON_PATH, MAX_HOOKS_LOG_BYTES)
+            .read_file_from_guest(container_name, &hooks_ndjson_path, MAX_HOOKS_LOG_BYTES)
             .await
             .unwrap_or_default();
         let hooks_str = String::from_utf8_lossy(&hooks_bytes).into_owned();
+
+        // 6b. Inspect guest changed paths before Runner teardown for post-exit `--json-schema`
+        //     fallback validation (`[evidence].require_pr_screenshots_on_globs`).
+        let fallback_git_state = if input.role.requires_git_commits() {
+            proposal_validator.validate_git_state().await.ok()
+        } else {
+            None
+        };
+        let fallback_comp_states = if input.role.requires_git_commits() {
+            proposal_validator
+                .validate_companion_git_states()
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         // Check OOM via docker inspect if non-zero exit.
         let oom_hit = cli_out.exit_code == Some(137)
@@ -923,7 +1436,7 @@ impl OrbStackAgentRunExecutor {
         relay_session.shutdown().await;
 
         // 7. Parse CLI transcript & hooks via `ClaudeHarness` / `AgyHarness` and persist quota snapshots.
-        let finished_at_ms = now_unix_ms();
+        let finished_at_ms = current_unix_ms();
         let duration_ms = finished_at_ms.saturating_sub(started_at_ms) as u64;
 
         let harness_input = HarnessRunOutput {
@@ -983,7 +1496,67 @@ impl OrbStackAgentRunExecutor {
                     .or_else(|_| extract_fallback_proposal::<RunProposal>(&harness_result));
             match parsed_fallback {
                 Ok(prop) => match validate_proposal_structure(input.role, &prop, &staged_ids_set) {
-                    Ok(()) => accepted_proposal = Some(prop),
+                    Ok(()) => {
+                        let mut collision_errs = Vec::new();
+                        if let RunProposal::InceptionSlugs(ref slugs) = prop {
+                            for opt in &slugs.candidates {
+                                if let Err(err) =
+                                    proposal_validator.validate_inception_slug(&opt.slug).await
+                                {
+                                    collision_errs.push(err);
+                                }
+                            }
+                        }
+                        if let RunProposal::ReviewVerdict(ref verdict) = prop {
+                            for f in verdict.blocking.iter().chain(verdict.judgement_calls.iter()) {
+                                if let Err(err) = proposal_validator
+                                    .validate_review_anchor(
+                                        &f.repo,
+                                        &f.path,
+                                        f.start_line,
+                                        f.end_line,
+                                    )
+                                    .await
+                                {
+                                    collision_errs.push(err);
+                                }
+                            }
+                        }
+                        if let RunProposal::CodeChange(ref cc) = prop {
+                            if let Some(ref gs) = fallback_git_state
+                                && let Err(errs) = validate_required_screenshots(
+                                    &gs.changed_paths,
+                                    require_pr_screenshots_on_globs,
+                                    cc,
+                                    &staged_ids_set,
+                                )
+                            {
+                                collision_errs.extend(errs);
+                            }
+                            for comp_st in &fallback_comp_states {
+                                if let Some(comp_cfg) = companion_checkouts
+                                    .iter()
+                                    .find(|c| c.repo == comp_st.repo)
+                                    && let Err(errs) = validate_required_screenshots(
+                                        &comp_st.git.changed_paths,
+                                        &comp_cfg.require_pr_screenshots_on_globs,
+                                        cc,
+                                        &staged_ids_set,
+                                    )
+                                {
+                                    collision_errs.extend(errs);
+                                }
+                            }
+                        }
+                        if collision_errs.is_empty() {
+                            accepted_proposal = Some(prop);
+                        } else {
+                            fallback_error = Some(format!(
+                                "fallback proposal failed live validation: {}",
+                                collision_errs.join("; ")
+                            ));
+                        }
+                    }
                     Err(errs) => {
                         fallback_error = Some(format!(
                             "fallback proposal failed validation: {}",
@@ -1067,14 +1640,38 @@ impl OrbStackAgentRunExecutor {
             },
         )
         .ok();
+        let _ = write_companion_bundles_atomic(
+            &self.cfg.state_dir,
+            input.run_id,
+            &extracted_companion_bundles,
+        );
+
+        let resolved_model = harness_result
+            .model
+            .or_else(|| Some(selected.model.clone()));
+
+        if input.role == AgentTaskRole::Inception {
+            record_inception_stage1_ledger(InceptionStage1LedgerParams {
+                ledger: &self.cfg.ledger,
+                input,
+                selected,
+                resolved_model: resolved_model.as_deref(),
+                proposal: accepted_proposal.as_ref(),
+                failure_bucket,
+                fault_code,
+                usage: &harness_result.usage,
+                num_turns: harness_result.num_turns,
+                duration_ms,
+                started_at_ms,
+                finished_at_ms,
+            });
+        }
 
         Ok(ExecuteAgentRunOutput {
             run_id: input.run_id,
             succeeded,
             harness: Some(selected.harness),
-            model: harness_result
-                .model
-                .or_else(|| Some(selected.model.clone())),
+            model: resolved_model,
             proposal: accepted_proposal,
             failure_bucket,
             fault_code,
@@ -1111,21 +1708,17 @@ impl OrbStackAgentRunExecutor {
 
     async fn run_cli_in_container(
         &self,
-        container_name: &str,
-        workdir: &str,
-        cmd_spec: &CommandSpec,
-        deadline_budget: Duration,
-        active_lease: &ActiveRunLease,
-        ctx_and_drain: Option<&(ActivityContext, Arc<AtomicBool>)>,
+        params: ContainerCliRunParams<'_>,
     ) -> Result<CliContainerResult, ActivityError> {
-        let on_spawn = make_lease_pgid_updater(self.cfg.cache_dir.clone(), active_lease.clone());
+        let on_spawn =
+            make_lease_pgid_updater(self.cfg.cache_dir.clone(), params.active_lease.clone());
         let exec_req = RunnerCliExecRequest {
-            container_name,
-            workdir,
-            runner_home: GUEST_RUNNER_HOME,
-            cmd_spec,
+            container_name: params.container_name,
+            workdir: params.workdir,
+            runner_home: params.runner_home,
+            cmd_spec: params.cmd_spec,
             override_guest_cli_script: self.cfg.override_guest_cli_script.as_deref(),
-            deadline_budget,
+            deadline_budget: params.deadline_budget,
             sigint_grace: self.cfg.sigint_grace,
         };
 
@@ -1143,7 +1736,7 @@ impl OrbStackAgentRunExecutor {
             }
         };
 
-        if let Some((ctx, drain_flag)) = ctx_and_drain {
+        if let Some((ctx, drain_flag)) = params.ctx_and_drain {
             tokio::select! {
                 res = run_future => res,
                 _ = ctx.cancelled() => {
@@ -1167,7 +1760,7 @@ impl OrbStackAgentRunExecutor {
     }
 }
 
-impl AgentRunExecutor for OrbStackAgentRunExecutor {
+impl AgentRunExecutor for RunnerAgentRunExecutor {
     fn execute_agent<'a>(
         &'a self,
         ctx: ActivityContext,
@@ -1201,6 +1794,17 @@ pub fn build_broker_context_data(
             .collect()
     };
 
+    if input.role.is_cold_brake() {
+        return BrokerContextData {
+            issue_comments: map_items(&input.broker_context.issue_comments),
+            pr_threads: Vec::new(),
+            commits: map_items(&input.broker_context.commits),
+            pr_prose: Vec::new(),
+            prior_attempts: Vec::new(),
+            check_logs: BTreeMap::new(),
+        };
+    }
+
     let mut data = BrokerContextData {
         issue_comments: map_items(&input.broker_context.issue_comments),
         pr_threads: map_items(&input.broker_context.pr_threads),
@@ -1222,15 +1826,23 @@ pub fn build_broker_context_data(
             .unwrap_or_default()
     };
 
+    let max_prior_attempts = if input.role == AgentTaskRole::Rework {
+        tsf_policy::rework::MAX_PRIOR_ATTEMPT_ROLLUPS
+    } else {
+        20
+    };
+
     for r in &recent_runs {
-        data.prior_attempts.push(ContextItem {
-            id: r.run_ulid.clone(),
-            summary: format!(
-                "[task={} epoch={} harness={:?} fault={:?}] head={:?}",
-                r.task, r.epoch_id, r.harness, r.fault_code, r.head_sha
-            ),
-            unresolved: r.fault_code.is_some(),
-        });
+        if data.prior_attempts.len() < max_prior_attempts {
+            data.prior_attempts.push(ContextItem {
+                id: r.run_ulid.clone(),
+                summary: format!(
+                    "[task={} epoch={} harness={:?} fault={:?}] head={:?}",
+                    r.task, r.epoch_id, r.harness, r.fault_code, r.head_sha
+                ),
+                unresolved: r.fault_code.is_some(),
+            });
+        }
 
         // If no check logs were passed explicitly, hydrate from the latest failing `check` archive.
         if data.check_logs.is_empty() && r.task == "check" && r.fault_code.is_some() {
@@ -1246,9 +1858,11 @@ pub fn build_broker_context_data(
                 } else {
                     &raw[..]
                 };
-                let key = format!("check-{}", &r.run_ulid[..r.run_ulid.len().min(12)]);
+                let text = String::from_utf8_lossy(slice).into_owned();
                 data.check_logs
-                    .insert(key, String::from_utf8_lossy(slice).into_owned());
+                    .insert(format!("check-{}", r.run_ulid), text.clone());
+                let short_key = format!("check-{}", &r.run_ulid[..r.run_ulid.len().min(12)]);
+                data.check_logs.insert(short_key, text);
             }
         }
     }
@@ -1298,7 +1912,7 @@ fn start_failed_output(
         runner_failure: Some(RunnerFailureKind::StartFailed),
         disk_floor_refused: None,
         started_at_ms,
-        finished_at_ms: now_unix_ms(),
+        finished_at_ms: current_unix_ms(),
     })
 }
 
@@ -1334,9 +1948,154 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+struct ContainerCliRunParams<'a> {
+    container_name: &'a str,
+    workdir: &'a str,
+    runner_home: &'a str,
+    cmd_spec: &'a CommandSpec,
+    deadline_budget: Duration,
+    active_lease: &'a ActiveRunLease,
+    ctx_and_drain: Option<&'a (ActivityContext, Arc<AtomicBool>)>,
+}
+
+struct FailClosedInceptionValidator {
+    reason: String,
+}
+
+impl GuestProposalValidator for FailClosedInceptionValidator {
+    fn validate_git_state<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>> {
+        Box::pin(async {
+            Ok(GuestGitValidation {
+                working_tree_clean: true,
+                dirty_files: Vec::new(),
+                has_commits_ahead_of_base: false,
+                changed_paths: Vec::new(),
+                modified_tsf_toml: None,
+            })
+        })
+    }
+
+    fn validate_review_anchor<'a>(
+        &'a self,
+        _repo: &'a str,
+        _path: &'a str,
+        _start_line: i64,
+        _end_line: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn validate_inception_slug<'a>(
+        &'a self,
+        _slug: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let msg = self.reason.clone();
+        Box::pin(async move { Err(msg) })
+    }
+}
+
+struct InceptionStage1LedgerParams<'a> {
+    ledger: &'a Arc<Mutex<RunsLedger>>,
+    input: &'a ExecuteAgentRunInput,
+    selected: &'a HarnessCandidate,
+    resolved_model: Option<&'a str>,
+    proposal: Option<&'a RunProposal>,
+    failure_bucket: Option<FailureBucket>,
+    fault_code: Option<FaultCode>,
+    usage: &'a UsageStats,
+    num_turns: u32,
+    duration_ms: u64,
+    started_at_ms: i64,
+    finished_at_ms: i64,
+}
+
+fn record_inception_stage1_ledger(params: InceptionStage1LedgerParams<'_>) {
+    let InceptionStage1LedgerParams {
+        ledger,
+        input,
+        selected,
+        resolved_model,
+        proposal,
+        failure_bucket,
+        fault_code,
+        usage,
+        num_turns,
+        duration_ms,
+        started_at_ms,
+        finished_at_ms,
+    } = params;
+    let workitem_id = input
+        .workitem_id
+        .clone()
+        .unwrap_or_else(|| format!("workitem/inception/{}", input.run_id));
+    let pool_str = input.pool.as_str();
+    let record = RunRecord {
+        run_ulid: input.run_id.to_string(),
+        workitem_id: workitem_id.clone(),
+        project_id: input.project_id.clone(),
+        repo: format!("{}/{}", input.owner, input.repo),
+        task: "inception".into(),
+        tier: "standard".into(),
+        runner_pool: pool_str.into(),
+        harness: Some(selected.harness.as_str().to_string()),
+        model: resolved_model.map(str::to_string),
+        effort: Some("high".into()),
+        epoch_id: 1,
+        base_sha: None,
+        head_sha: None,
+        failure_bucket: failure_bucket.map(|b| b.as_str().to_string()),
+        fault_code: fault_code.map(|c| c.as_str().to_string()),
+        failure_sig_hash: None,
+        duration_ms: Some(duration_ms as i64),
+        turns: Some(i64::from(num_turns)),
+        input_tokens: Some(usage.input_tokens as i64),
+        output_tokens: Some(usage.output_tokens as i64),
+        cache_read_tokens: Some(usage.cache_read_tokens as i64),
+        thinking_tokens: Some(usage.thinking_tokens as i64),
+        landed_at_ms: None,
+        archive_pruned_stage: 0,
+        started_at_ms,
+        finished_at_ms: Some(finished_at_ms),
+    };
+
+    let fts = match proposal {
+        Some(RunProposal::InceptionSlugs(slugs)) => {
+            let candidates_text = slugs
+                .candidates
+                .iter()
+                .map(|c| format!("{}: {}", c.slug, c.rationale))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(RunFtsEntry {
+                summary_text: slugs.summary_md.clone(),
+                findings_text: candidates_text,
+                check_excerpt: String::new(),
+                tool_signatures: "submit_proposal(inception_slugs)".into(),
+            })
+        }
+        _ => None,
+    };
+
+    if let Ok(guard) = ledger.lock() {
+        let _ = guard.upsert_run(&record, fts.as_ref());
+        if let Some(RunProposal::InceptionSlugs(slugs)) = proposal
+            && let Ok(payload_json) = serde_json::to_string(slugs)
+        {
+            let _ = guard.append_event(&EventInsert {
+                project_id: input.project_id.clone(),
+                channel_path: "inception/".into(),
+                thread_id: workitem_id.clone(),
+                workitem_id: Some(workitem_id),
+                run_ulid: Some(input.run_id.to_string()),
+                block_schema: "inception-options@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json,
+                created_at_ms: finished_at_ms,
+            });
+        }
+    }
 }

@@ -92,6 +92,59 @@ exec zig cc -target aarch64-linux-musl "${filtered[@]}"
     }
 }
 
+/// Compile the pure-`std` single-file `crates/tsf-mcp-relay/src/main.rs` directly with `rustc`
+/// for `aarch64-apple-darwin` into `OUT_DIR/tsf-mcp-relay-macos-darwin` so `tsf` embeds a
+/// self-contained native macOS relay binary for `TartRunner` `vsock` (`tart exec -i`, Spec §1.3, §1.5).
+fn build_embedded_macos_darwin_relay(repo_root: &Path, out_dir: &Path) {
+    let relay_src = repo_root
+        .join("crates")
+        .join("tsf-mcp-relay")
+        .join("src")
+        .join("main.rs");
+    println!("cargo:rerun-if-changed={}", relay_src.display());
+    println!("cargo:rerun-if-env-changed=TSF_MCP_RELAY_MACOS_BIN");
+
+    let dest = out_dir.join("tsf-mcp-relay-macos-darwin");
+
+    if let Ok(override_path) = std::env::var("TSF_MCP_RELAY_MACOS_BIN") {
+        let p = PathBuf::from(override_path.trim());
+        if p.is_file() {
+            std::fs::copy(&p, &dest).expect("failed to copy TSF_MCP_RELAY_MACOS_BIN into OUT_DIR");
+            return;
+        }
+    }
+
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let output = Command::new(&rustc)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "tsf_mcp_relay",
+            "--crate-type",
+            "bin",
+            "--target",
+            "aarch64-apple-darwin",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "strip=symbols",
+        ])
+        .arg("-o")
+        .arg(&dest)
+        .arg(&relay_src)
+        .output()
+        .expect("failed to invoke rustc for embedded tsf-mcp-relay-macos-darwin");
+
+    if !output.status.success() {
+        panic!(
+            "failed to compile embedded aarch64-apple-darwin tsf-mcp-relay via rustc:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
@@ -101,6 +154,7 @@ fn main() {
         .unwrap_or(&manifest_dir);
 
     build_embedded_linux_musl_relay(repo_root, &out_dir);
+    build_embedded_macos_darwin_relay(repo_root, &out_dir);
 
     if let Some(git_dir) = resolve_git_dir(repo_root) {
         let head = git_dir.join("HEAD");

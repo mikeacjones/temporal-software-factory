@@ -28,6 +28,8 @@ pub const HOT_BACKUPS_SCHEDULE_ID: &str = "sched/_factory/hot-backups";
 pub const WEBHOOK_REPLAY_SCHEDULE_ID: &str = "sched/_factory/webhook-replay";
 /// Canonical Temporal Schedule ID for 15-minute fail-closed orphan resource reaping (ADR-0008, ticket #29).
 pub const RECONCILE_ORPHANS_SCHEDULE_ID: &str = "sched/_factory/reconcile-orphans";
+/// Canonical Temporal Schedule ID for daily P4 Runner cache, Run archive, and `_tsf-artifacts/pr-<m>` pruning (`#33`).
+pub const PRUNE_CACHES_SCHEDULE_ID: &str = "sched/_factory/prune-caches";
 
 /// Canonical custom `Keyword` Search Attributes registered in the `factory` namespace (Spec §1.6).
 pub const TSF_SEARCH_ATTRIBUTES: &[&str] = &[

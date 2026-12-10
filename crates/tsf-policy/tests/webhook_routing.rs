@@ -321,6 +321,7 @@ fn routes_pull_request_review_submitted_by_review_id_and_ignores_standalone_revi
                     pr_number: 12,
                     review_id: 9001,
                     state: Some("changes_requested".into()),
+                    body: None,
                     linked_issue: Some(4),
                 }
             );
@@ -664,5 +665,56 @@ fn drops_app_level_webhooks_without_repository_field_quietly() {
             },
             "app-level {event_type} webhook without repository field should drop quietly"
         );
+    }
+}
+
+#[test]
+fn companion_repo_webhooks_preserve_source_owner_and_repo_distinct_from_primary_workitem() {
+    let projects = sample_projects();
+    let companion_pr = json!({
+        "action": "opened",
+        "repository": { "name": "demo-companion", "owner": { "login": "mikeacjones" } },
+        "pull_request": {
+            "number": 88,
+            "body": "<!-- tsf-workitem: issue/27 -->",
+            "head": { "ref": "tsf/issue-27-companion", "sha": "comp_sha_88" },
+            "base": { "sha": "comp_base_00" }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook("pull_request", &companion_pr, &projects, DEFAULT_OPERATOR_LOGIN)
+        .unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(d.workflow_id, "workitem/mikeacjones/demo-primary/issue/27");
+            assert_eq!(d.owner, "mikeacjones");
+            assert_eq!(d.repo, "demo-primary");
+            assert_eq!(d.source_owner, "mikeacjones");
+            assert_eq!(d.source_repo_name, "demo-companion");
+            assert!(d.is_companion_source());
+        }
+        other => panic!("expected companion PR dispatch, got {other:?}"),
+    }
+
+    let primary_pr = json!({
+        "action": "opened",
+        "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+        "pull_request": {
+            "number": 12,
+            "body": "<!-- tsf-workitem: issue/27 -->",
+            "head": { "ref": "tsf/issue-27-primary", "sha": "prim_sha_12" },
+            "base": { "sha": "prim_base_00" }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook("pull_request", &primary_pr, &projects, DEFAULT_OPERATOR_LOGIN)
+        .unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(d.source_owner, "mikeacjones");
+            assert_eq!(d.source_repo_name, "demo-primary");
+            assert!(!d.is_companion_source());
+        }
+        other => panic!("expected primary PR dispatch, got {other:?}"),
     }
 }

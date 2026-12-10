@@ -1,0 +1,722 @@
+//! Cross-family cold `Automated review` Brake (`tsf/automated-review`), Draft-to-Ready
+//! human review handoff, and `/tsf skip-review` neutral override for [`WorkItemWorkflow`]
+//! (`#32`, Spec §2.1 #3, §2.3).
+
+use std::time::Duration;
+
+use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
+use tsf_policy::capacity::LeasePriority;
+use tsf_policy::config::AutonomyMode;
+use tsf_policy::fault::{
+    CheckRunConclusion, FailureBucket, FaultCode, FaultContext, RetryAction, SurfacingMode,
+    classify_fault,
+};
+use tsf_policy::harness::{ModelFamily, RoutingTier, UsageStats, preferred_cli_slot};
+use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
+use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::workitem::{
+    QuietHoursConfig, WorkItemKind, compute_waking_deadline_for_budget_ms,
+};
+
+use crate::ORCHESTRATOR_TASK_QUEUE;
+use crate::activities::{
+    FetchReviewContextInput, FetchReviewContextOutput, OrchestratorActivities,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, ReviewEffectKind, ReworkTriggerSpec,
+};
+use crate::run::RunAgentTaskInput;
+
+use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
+use super::{
+    CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingLifecycleEffect, PendingReview,
+    PendingSkipReview, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
+    deterministic_workflow_time_ms, scoped_review_idempotency_key,
+};
+
+/// Compute the quiet-hours-aware review stall deadline (`8` waking hours skipping
+/// `22:00..08:00 America/New_York` in production; sub-hour wall-clock scaling in `fast_test`).
+pub(crate) fn compute_review_stall_deadline_ms(
+    now_ms: u64,
+    stall_deadline_secs: u64,
+) -> Option<u64> {
+    if stall_deadline_secs == 0 {
+        return None;
+    }
+    let stall_ms = stall_deadline_secs.saturating_mul(1_000);
+    if stall_deadline_secs >= 3_600 {
+        let quiet = QuietHoursConfig::america_new_york_default();
+        Some(compute_waking_deadline_for_budget_ms(
+            now_ms, stall_ms, &quiet,
+        ))
+    } else {
+        Some(now_ms.saturating_add(stall_ms))
+    }
+}
+
+async fn fetch_review_context(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: FetchReviewContextInput,
+) -> WorkflowResult<FetchReviewContextOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(OrchestratorActivities::fetch_review_context, req, opts)
+        .await?;
+    Ok(res)
+}
+
+pub(crate) async fn publish_review_effects(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: PublishReviewEffectsInput,
+) -> WorkflowResult<PublishReviewEffectsOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(OrchestratorActivities::publish_review_effects, req, opts)
+        .await?;
+    Ok(res)
+}
+
+pub(crate) async fn run_automated_review_task(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingReview,
+) -> WorkflowResult<()> {
+    let eff_owner = pending
+        .target_owner
+        .clone()
+        .unwrap_or_else(|| input.owner.clone());
+    let eff_repo = pending
+        .target_repo
+        .clone()
+        .unwrap_or_else(|| input.repo.clone());
+    let is_companion = pending.is_companion(&input.owner, &input.repo);
+
+    let idem_key = scoped_review_idempotency_key(
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        pending.pr_number,
+        &pending.head_sha,
+    );
+    if !pending.force && ctx.state(|s| s.reviewed_keys.contains(&idem_key)) {
+        return Ok(());
+    }
+
+    let operator_login = ctx.state(|s| s.operator_login.clone());
+    let epoch_id = ctx.state(|s| s.epoch_id);
+
+    let context = fetch_review_context(
+        ctx,
+        FetchReviewContextInput {
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: eff_owner.clone(),
+            repo: eff_repo.clone(),
+            kind: input.kind,
+            pr_number: pending.pr_number,
+            issue_number: pending.issue_number,
+            head_sha_hint: Some(pending.head_sha.clone()),
+            base_sha_hint: pending.base_sha.clone(),
+        },
+    )
+    .await?;
+
+    let live_idem_key = scoped_review_idempotency_key(
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        context.pr_number,
+        &context.head_sha,
+    );
+    let skip_draft_standalone = {
+        let mut skip = false;
+        ctx.state_mut(|s| {
+            if is_companion {
+                let comp_key = format!("{eff_owner}/{eff_repo}");
+                let entry = s.companion_repos.entry(comp_key).or_insert_with(|| {
+                    CompanionWorkItemState {
+                        owner: eff_owner.clone(),
+                        repo: eff_repo.clone(),
+                        ..Default::default()
+                    }
+                });
+                entry.pr_number = Some(context.pr_number);
+                entry.active_head_sha = Some(context.head_sha.clone());
+                entry.base_sha = Some(context.base_sha.clone());
+                entry.pr_is_draft = context.pr_is_draft;
+            } else {
+                s.last_pr_number = Some(context.pr_number);
+                s.active_head_sha = Some(context.head_sha.clone());
+                s.last_base_sha = Some(context.base_sha.clone());
+                s.pr_is_draft = context.pr_is_draft;
+                if !context.head_branch.is_empty() {
+                    s.branch_name = Some(context.head_branch.clone());
+                }
+            }
+            if context.has_tsf_review_label {
+                s.has_tsf_review_label = true;
+            }
+            if !pending.force && s.reviewed_keys.contains(&live_idem_key) {
+                skip = true;
+            } else if input.kind == WorkItemKind::PrReview
+                && !pending.force
+                && s.pr_is_draft
+                && !s.has_tsf_review_label
+            {
+                s.phase_label = "report_only_idle".into();
+                s.stall_deadline_ms = None;
+                skip = true;
+            }
+        });
+        skip
+    };
+    if skip_draft_standalone {
+        return Ok(());
+    }
+
+    ctx.state_mut(|s| {
+        s.phase_label = "running_automated_review".into();
+        s.stall_deadline_ms = None;
+    });
+
+    let coded_by = ctx
+        .state(|s| s.last_coding_family)
+        .unwrap_or(ModelFamily::Gemini);
+    let tier = RoutingTier::CrossFamilyBrake {
+        coded_by,
+        heavy_origin: false,
+    };
+    let system_prompt = format!(
+        "You are executing the stateless cold Automated review Brake (`tsf/automated-review`) \
+for {eff_owner}/{eff_repo} PR #{} (`{}`...`{}`). Evaluate the clean-room checkout and `git diff --merge-base {} {}` \
+against the specification, human clarifications, and repository standards (`AGENTS.md`, `GLOSSARY.md`, `docs/adr/`, `.tsf.toml`). \
+Scrutinize any `.tsf.toml` changes for weakened gates. Do not commit or rely on dirty working-tree edits. \
+Finish by calling `submit_proposal(ReviewVerdict)` separating `blocking` defects from non-blocking `judgement_calls`, \
+anchoring every finding `(repo, path, start_line, end_line)` to changed lines in `git diff --merge-base`.",
+        context.pr_number,
+        context.base_sha,
+        context.head_sha,
+        context.base_sha,
+        context.head_sha
+    );
+    let user_prompt = format!(
+        "Cold Automated Review for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
+        context.pr_number, context.pr_title, context.prompt_packet_md
+    );
+    let extra_refspecs = vec![format!(
+        "+refs/pull/{}/head:refs/pull/{}/head",
+        context.pr_number, context.pr_number
+    )];
+    let agent_task = RunAgentTaskInput {
+        owner: eff_owner.clone(),
+        repo: eff_repo.clone(),
+        role: AgentTaskRole::AutomatedReview,
+        tier,
+        base_sha: context.base_sha.clone(),
+        head_sha: Some(context.head_sha.clone()),
+        system_prompt,
+        prompt: user_prompt,
+        context_markdown: Some(context.prompt_packet_md.clone()),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs,
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot(tier)),
+        broker_context: Box::new(context.broker_context.clone()),
+        priority: LeasePriority::P2,
+        max_project_workitems: input.max_project_workitems,
+    };
+
+    let mut agent_out = match execute_child_agent_run(
+        ctx,
+        input,
+        agent_task,
+        ActiveChildRun::Review {
+            owner: &eff_owner,
+            repo: &eff_repo,
+            head_sha: &context.head_sha,
+        },
+        "AutomatedReview superseded by newer head_sha, /tsf pause, or workitem closed",
+    )
+    .await?
+    {
+        ChildAgentResult::Completed(out) => *out,
+        ChildAgentResult::Cancelled => return Ok(()),
+    };
+
+    if agent_out.succeeded
+        && let Some(proposal) = agent_out.proposal.clone()
+    {
+        match proposal {
+            RunProposal::ReviewVerdict(verdict) => {
+                let is_clean = verdict.blocking.is_empty();
+                let is_paused = ctx.state(|s| s.paused);
+                let handoff_to_human_review = input.kind == WorkItemKind::Delivery
+                    && input.autonomy_mode == AutonomyMode::HumanMerge
+                    && is_clean
+                    && !is_paused;
+
+                let pub_out = publish_review_effects(
+                    ctx,
+                    PublishReviewEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: eff_owner.clone(),
+                        repo: eff_repo.clone(),
+                        kind: input.kind,
+                        pr_number: context.pr_number,
+                        issue_number: pending.issue_number,
+                        head_sha: context.head_sha.clone(),
+                        base_sha: context.base_sha.clone(),
+                        epoch_id,
+                        pool: input.default_pool,
+                        harness: agent_out.harness,
+                        model: agent_out.model.clone(),
+                        duration_ms: agent_out.duration_ms,
+                        started_at_ms: agent_out.started_at_ms,
+                        finished_at_ms: agent_out.finished_at_ms,
+                        usage: agent_out.usage.clone(),
+                        effect: ReviewEffectKind::Verdict {
+                            verdict: verdict.clone(),
+                            handoff_to_human_review,
+                            operator_login,
+                        },
+                    },
+                )
+                .await?;
+
+                let conclusion = pub_out.conclusion.unwrap_or(if is_clean {
+                    CheckRunConclusion::Success
+                } else {
+                    CheckRunConclusion::Failure
+                });
+                let now_ms = deterministic_workflow_time_ms(ctx);
+
+                ctx.state_mut(|s| {
+                    s.consecutive_runner_faults = 0;
+                    s.reviewed_keys.insert(live_idem_key);
+                    s.completed_review_runs = s.completed_review_runs.saturating_add(1);
+                    s.last_review_conclusion = Some(conclusion);
+                    s.last_review_blocking_count = verdict.blocking.len() as u32;
+                    let blocking_findings = verdict.blocking.clone();
+                    s.last_review_findings = verdict.blocking;
+
+                    if s.paused {
+                        s.phase_label = "paused_by_operator".into();
+                        s.stall_deadline_ms = None;
+                        return;
+                    }
+
+                    match input.kind {
+                        WorkItemKind::PrReview => {
+                            // Standalone ticketless human PRs are strictly report-only after cold review!
+                            s.phase_label = "report_only_idle".into();
+                            s.stall_deadline_ms = None;
+                        }
+                        WorkItemKind::Delivery => {
+                            if is_clean {
+                                s.halted = false;
+                                s.last_fault_code = None;
+                                s.last_halted_rework = None;
+                                if handoff_to_human_review {
+                                    if is_companion {
+                                        if let Some(c) = s
+                                            .companion_repos
+                                            .get_mut(&format!("{eff_owner}/{eff_repo}"))
+                                        {
+                                            c.pr_is_draft = false;
+                                        }
+                                    } else {
+                                        s.pr_is_draft = false;
+                                    }
+                                    s.phase_label = "awaiting_human_review".into();
+                                    s.stall_deadline_ms = compute_review_stall_deadline_ms(
+                                        now_ms,
+                                        input.timing.stall_deadline_secs,
+                                    );
+                                    s.stall_reminded = false;
+                                } else {
+                                    if !is_companion {
+                                        s.pr_is_draft = false;
+                                    }
+                                    s.phase_label = "ready_to_autonomous_merge".into();
+                                    s.stall_deadline_ms = None;
+                                }
+                            } else {
+                                s.phase_label = "review_changes_requested".into();
+                                s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
+                                s.stall_deadline_ms = None;
+                                if input.enable_rework_execution && !s.paused {
+                                    s.try_wake_automated_rework(
+                                        FaultCode::ReviewChangesRequested,
+                                        ReworkTriggerSpec::AutomatedReviewBlocking {
+                                            findings: blocking_findings,
+                                        },
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        WorkItemKind::Inception => {}
+                    }
+                });
+                return Ok(());
+            }
+
+            other => {
+                // Route disallowed proposal variant through unified SchemaProposalInvalid classification!
+                agent_out.succeeded = false;
+                agent_out.fault_code = Some(FaultCode::SchemaProposalInvalid);
+                agent_out.error_detail = Some(format!(
+                    "AutomatedReview received disallowed proposal variant '{}'",
+                    other.variant_name()
+                ));
+            }
+        }
+    }
+
+    // Handle QuotaExhausted on cold AutomatedReview (`<= 24h` zero-slot timer).
+    let fault_code = agent_out
+        .fault_code
+        .unwrap_or(FaultCode::SchemaProposalInvalid);
+    if fault_code == FaultCode::QuotaExhausted {
+        let now_ms = deterministic_workflow_time_ms(ctx);
+        let max_wait_ms = input.timing.max_quota_pause_secs.saturating_mul(1_000);
+        match evaluate_quota_pause(now_ms, agent_out.quota_exhausted_reset_ms, max_wait_ms) {
+            QuotaPauseDecision::SleepUntil { resume_at_ms, .. } => {
+                publish_review_effects(
+                    ctx,
+                    PublishReviewEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
+                        kind: input.kind,
+                        pr_number: context.pr_number,
+                        issue_number: pending.issue_number,
+                        head_sha: context.head_sha,
+                        base_sha: context.base_sha,
+                        epoch_id,
+                        pool: input.default_pool,
+                        harness: agent_out.harness,
+                        model: agent_out.model,
+                        duration_ms: agent_out.duration_ms,
+                        started_at_ms: agent_out.started_at_ms,
+                        finished_at_ms: agent_out.finished_at_ms,
+                        usage: agent_out.usage,
+                        effect: ReviewEffectKind::QuotaPaused {
+                            resets_at_ms: Some(resume_at_ms),
+                            escalate_needs_human: false,
+                            operator_login,
+                            reason:
+                                "cold review harness quota exhausted; sleeping until quota reset"
+                                    .into(),
+                        },
+                    },
+                )
+                .await?;
+                ctx.state_mut(|s| {
+                    s.phase_label = "paused_quota".into();
+                    s.quota_resume_at_ms = Some(resume_at_ms);
+                    s.quota_resume_review = Some(pending);
+                    s.last_fault_code = Some(FaultCode::QuotaExhausted);
+                });
+            }
+            QuotaPauseDecision::EscalateNeedsHuman { reason } => {
+                publish_review_effects(
+                    ctx,
+                    PublishReviewEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
+                        kind: input.kind,
+                        pr_number: context.pr_number,
+                        issue_number: pending.issue_number,
+                        head_sha: context.head_sha,
+                        base_sha: context.base_sha,
+                        epoch_id,
+                        pool: input.default_pool,
+                        harness: agent_out.harness,
+                        model: agent_out.model,
+                        duration_ms: agent_out.duration_ms,
+                        started_at_ms: agent_out.started_at_ms,
+                        finished_at_ms: agent_out.finished_at_ms,
+                        usage: agent_out.usage,
+                        effect: ReviewEffectKind::QuotaPaused {
+                            resets_at_ms: agent_out.quota_exhausted_reset_ms,
+                            escalate_needs_human: true,
+                            operator_login,
+                            reason,
+                        },
+                    },
+                )
+                .await?;
+                ctx.state_mut(|s| {
+                    s.halted = true;
+                    s.phase_label = "halted".into();
+                    s.quota_resume_at_ms = None;
+                    s.last_fault_code = Some(FaultCode::QuotaExhausted);
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    // Classify remaining faults:
+    // - `RunnerFault`: quiet 1x fresh-Runner retry (`0` strikes)
+    // - `TaskFailure` (`WakeRework`: `TimeoutExceeded` / `SchemaProposalInvalid`, Spec §2.3 L566):
+    //   post `CheckRunConclusion::Failure`, retry within epoch (`+1` strike up to `3`), and halt
+    //   loudly with `PolicyStop:ReworkCapReached` when `rework_attempts_in_epoch >= 3`!
+    let consec = ctx.state(|s| s.consecutive_runner_faults);
+    let policy = classify_fault(
+        fault_code,
+        &FaultContext {
+            consecutive_runner_faults: consec,
+            persistent_transient_duration_ms: 0,
+            quota_wait_duration_ms: None,
+            autonomy_mode: input.autonomy_mode,
+        },
+    );
+    if policy.bucket == FailureBucket::RunnerFault
+        && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
+    {
+        ctx.state_mut(|s| {
+            s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
+            if !s.paused {
+                s.pending_review = Some(pending);
+            }
+        });
+        return Ok(());
+    }
+
+    let message = agent_out
+        .error_detail
+        .unwrap_or_else(|| format!("AutomatedReview failed with {}", fault_code.as_str()));
+
+    if matches!(policy.retry_action, RetryAction::WakeRework) {
+        let is_standalone_pr = input.kind == WorkItemKind::PrReview;
+        publish_review_effects(
+            ctx,
+            PublishReviewEffectsInput {
+                run_id: agent_out.run_id,
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                owner: eff_owner,
+                repo: eff_repo,
+                kind: input.kind,
+                pr_number: context.pr_number,
+                issue_number: pending.issue_number,
+                head_sha: context.head_sha,
+                base_sha: context.base_sha,
+                epoch_id,
+                pool: input.default_pool,
+                harness: agent_out.harness,
+                model: agent_out.model,
+                duration_ms: agent_out.duration_ms,
+                started_at_ms: agent_out.started_at_ms,
+                finished_at_ms: agent_out.finished_at_ms,
+                usage: agent_out.usage,
+                effect: ReviewEffectKind::Fault {
+                    fault_code,
+                    message,
+                    loud_escalation: is_standalone_pr,
+                    operator_login,
+                    add_labels: if is_standalone_pr {
+                        vec!["needs-human".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    trigger_global_ops: false,
+                },
+            },
+        )
+        .await?;
+
+        ctx.state_mut(|s| {
+            s.last_review_conclusion = Some(CheckRunConclusion::Failure);
+            s.last_fault_code = Some(fault_code);
+            if s.paused {
+                s.phase_label = "paused_by_operator".into();
+                s.stall_deadline_ms = None;
+                return;
+            }
+            match input.kind {
+                WorkItemKind::PrReview => {
+                    s.phase_label = "report_only_idle".into();
+                    s.stall_deadline_ms = None;
+                }
+                WorkItemKind::Delivery => {
+                    if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
+                        s.halted = true;
+                        s.phase_label = "halted".into();
+                        s.last_fault_code = Some(FaultCode::ReworkCapReached);
+                        let target_issue = pending
+                            .issue_number
+                            .or_else(|| s.resolve_issue_number(None))
+                            .unwrap_or(context.pr_number);
+                        s.pending_lifecycle_effects
+                            .push(PendingLifecycleEffect::ReworkCapReached {
+                                issue_number: target_issue,
+                                pr_number: Some(context.pr_number),
+                                triggering_fault: fault_code,
+                                attempts: s.rework_attempts_in_epoch,
+                                max_attempts: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                            });
+                    } else {
+                        s.rework_attempts_in_epoch = s.rework_attempts_in_epoch.saturating_add(1);
+                        s.phase_label = "retrying_automated_review".into();
+                        s.pending_review = Some(PendingReview {
+                            force: true,
+                            ..pending
+                        });
+                    }
+                }
+                WorkItemKind::Inception => {}
+            }
+        });
+        return Ok(());
+    }
+
+    let add_labels: Vec<String> = policy
+        .surfacing
+        .add_labels
+        .iter()
+        .map(|l| l.as_str().to_string())
+        .collect();
+    let loud = policy.surfacing.mode == SurfacingMode::LoudEscalation;
+
+    publish_review_effects(
+        ctx,
+        PublishReviewEffectsInput {
+            run_id: agent_out.run_id,
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: eff_owner,
+            repo: eff_repo,
+            kind: input.kind,
+            pr_number: context.pr_number,
+            issue_number: pending.issue_number,
+            head_sha: context.head_sha,
+            base_sha: context.base_sha,
+            epoch_id,
+            pool: input.default_pool,
+            harness: agent_out.harness,
+            model: agent_out.model,
+            duration_ms: agent_out.duration_ms,
+            started_at_ms: agent_out.started_at_ms,
+            finished_at_ms: agent_out.finished_at_ms,
+            usage: agent_out.usage,
+            effect: ReviewEffectKind::Fault {
+                fault_code,
+                message,
+                loud_escalation: loud,
+                operator_login,
+                add_labels,
+                trigger_global_ops: policy.global_ops.file_tsf_ops_ticket,
+            },
+        },
+    )
+    .await?;
+
+    ctx.state_mut(|s| {
+        s.halted = true;
+        s.phase_label = "halted".into();
+        s.last_fault_code = Some(fault_code);
+    });
+    Ok(())
+}
+
+pub(crate) async fn run_skip_review_task(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    skip: PendingSkipReview,
+) -> WorkflowResult<()> {
+    if input.autonomy_mode != AutonomyMode::HumanMerge {
+        return Ok(());
+    }
+    let eff_owner = skip
+        .target_owner
+        .clone()
+        .unwrap_or_else(|| input.owner.clone());
+    let eff_repo = skip
+        .target_repo
+        .clone()
+        .unwrap_or_else(|| input.repo.clone());
+    let run_id = allocate_deterministic_run_id(ctx);
+    let (operator_login, epoch_id, check_passed, is_paused) = ctx.state(|s| {
+        (
+            s.operator_login.clone(),
+            s.epoch_id,
+            s.last_check_conclusion == Some(CheckRunConclusion::Success),
+            s.paused,
+        )
+    });
+    let handoff = input.kind == WorkItemKind::Delivery && check_passed && !is_paused;
+
+    publish_review_effects(
+        ctx,
+        PublishReviewEffectsInput {
+            run_id,
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: eff_owner,
+            repo: eff_repo,
+            kind: input.kind,
+            pr_number: skip.pr_number,
+            issue_number: skip.issue_number,
+            head_sha: skip.head_sha.clone(),
+            base_sha: skip.base_sha.unwrap_or_default(),
+            epoch_id,
+            pool: input.default_pool,
+            harness: None,
+            model: None,
+            duration_ms: 0,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+            usage: UsageStats::default(),
+            effect: ReviewEffectKind::SkipReviewNeutral {
+                reason: skip.reason,
+                handoff_to_human_review: handoff,
+                operator_login,
+            },
+        },
+    )
+    .await?;
+
+    let now_ms = deterministic_workflow_time_ms(ctx);
+    let idem_key = scoped_review_idempotency_key(
+        skip.target_owner.as_deref(),
+        skip.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        skip.pr_number,
+        &skip.head_sha,
+    );
+    ctx.state_mut(|s| {
+        s.reviewed_keys.insert(idem_key);
+        s.last_review_conclusion = Some(CheckRunConclusion::Neutral);
+        s.last_review_blocking_count = 0;
+        s.last_review_findings.clear();
+        if handoff {
+            s.pr_is_draft = false;
+            s.phase_label = "awaiting_human_review".into();
+            s.stall_deadline_ms =
+                compute_review_stall_deadline_ms(now_ms, input.timing.stall_deadline_secs);
+            s.stall_reminded = false;
+        } else if input.kind == WorkItemKind::PrReview && !s.paused {
+            s.phase_label = "report_only_idle".into();
+        }
+    });
+    Ok(())
+}

@@ -8,10 +8,11 @@ use temporalio_workflow::{ChildWorkflowOptions, WorkflowContext, WorkflowResult}
 use tsf_policy::id::RunId;
 
 use crate::activities::{
-    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
+    PruneCachesAndArchivesInput, ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput,
+    RunHotBackupsInput,
 };
 use crate::run::{RunTaskKind, RunWorkflow, RunWorkflowInput};
-use crate::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
+use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
 /// Maintenance or project task triggered by a Temporal Schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,7 @@ pub enum ScheduledTaskKind {
     HotBackups(RunHotBackupsInput),
     WebhookReplay(ReplayMissedWebhooksInput),
     ReconcileOrphans(ReconcileOrphanResourcesInput),
+    PruneCachesAndArchives(PruneCachesAndArchivesInput),
 }
 
 /// Input payload configured on Temporal Schedule actions targeting `ScheduledTriggerWorkflow`.
@@ -68,10 +70,14 @@ impl ScheduledTriggerWorkflow {
         let run_id = RunId::from_parts(now_ms, random_80);
         let child_workflow_id = run_id.workflow_id();
 
-        let task_kind = match input.task_kind {
-            ScheduledTaskKind::HotBackups(req) => RunTaskKind::HotBackups(req),
-            ScheduledTaskKind::WebhookReplay(req) => RunTaskKind::WebhookReplay(req),
-            ScheduledTaskKind::ReconcileOrphans(req) => RunTaskKind::ReconcileOrphans(req),
+        let (task_kind, coordinator_workflow_id) = match input.task_kind {
+            ScheduledTaskKind::HotBackups(req) => (RunTaskKind::HotBackups(req), None),
+            ScheduledTaskKind::WebhookReplay(req) => (RunTaskKind::WebhookReplay(req), None),
+            ScheduledTaskKind::ReconcileOrphans(req) => (RunTaskKind::ReconcileOrphans(req), None),
+            ScheduledTaskKind::PruneCachesAndArchives(req) => (
+                RunTaskKind::PruneCachesAndArchives(req),
+                Some(COORDINATOR_WORKFLOW_ID.to_string()),
+            ),
         };
 
         let child_input = RunWorkflowInput {
@@ -79,7 +85,7 @@ impl ScheduledTriggerWorkflow {
             workitem_id: None,
             project_id: input.project_id,
             task_kind,
-            coordinator_workflow_id: None,
+            coordinator_workflow_id,
             timing: input.timing,
         };
 

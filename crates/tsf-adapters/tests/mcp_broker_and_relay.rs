@@ -489,7 +489,13 @@ async fn host_mcp_broker_enforces_five_tools_cold_grants_discovery_artifacts_and
     let mut r2 = BufReader::new(r2);
     let _ = initialize_mcp(&mut w2, &mut r2, "2025-11-25").await;
 
-    for denied_stream in ["discoveries", "ci_health", "pr_prose", "prior_attempts"] {
+    for denied_stream in [
+        "discoveries",
+        "ci_health",
+        "pr_prose",
+        "prior_attempts",
+        "pr_threads",
+    ] {
         let resp = send_jsonrpc(
             &mut w2,
             &mut r2,
@@ -644,4 +650,796 @@ async fn multiplexed_relay_session_serves_four_concurrent_streams_zero_ports() {
     }
 
     session.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn docker_guest_proposal_validator_verifies_repo_name_and_pins_diff_to_head_sha() {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use tsf_adapters::mcp_broker::{
+        RunnerGuestProposalValidator, RelayError, locate_or_build_native_relay_binary,
+    };
+    use tsf_adapters::process::{DeadlineYieldOutcome, OnSpawnCallback};
+    use tsf_adapters::runner::{
+        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        RunnerCliExecRequest, RunnerError,
+    };
+
+    struct LocalDirRunner {
+        root: PathBuf,
+    }
+
+    impl Runner for LocalDirRunner {
+        fn image(&self) -> &str {
+            "local-dir"
+        }
+        fn reconcile_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn verify_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(EgressGuardStatus::Verified) })
+        }
+        fn start_container<'a>(
+            &'a self,
+            spec: &'a RunnerContainerSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+            let name = spec.run_id.runner_name();
+            Box::pin(async move { Ok(name) })
+        }
+        fn stream_tar_to_workspace<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _tar_bytes: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_file_to_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_path: &'a str,
+            _bytes: &'a [u8],
+            _mode: &'a str,
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_tar_to_path<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _target_dir: &'a str,
+            _tar_bytes: &'a [u8],
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn read_file_from_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_path: &'a str,
+            _max_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn exec_shell<'a>(
+            &'a self,
+            _container_name: &'a str,
+            workdir: Option<&'a str>,
+            script: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            let cwd = workdir
+                .and_then(|w| w.strip_prefix("/workspace/"))
+                .map(|rel| self.root.join(rel))
+                .unwrap_or_else(|| self.root.clone());
+            let script_owned = script.to_string();
+            Box::pin(async move {
+                let out = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&script_owned)
+                    .current_dir(&cwd)
+                    .output()
+                    .map_err(RunnerError::Io)?;
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                Ok(ContainerExecOutput {
+                    exit_code: out.status.code(),
+                    combined_output: combined,
+                })
+            })
+        }
+        fn exec_shell_isolated<'a>(
+            &'a self,
+            container_name: &'a str,
+            workdir: Option<&'a str>,
+            script: &'a str,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            self.exec_shell(container_name, workdir, script)
+        }
+        fn exec_cli_with_deadline<'a>(
+            &'a self,
+            _req: RunnerCliExecRequest<'a>,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn spawn_mcp_relay<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _user: Option<&'a str>,
+            _relay_guest_path: &'a str,
+            _sock_path: &'a str,
+            broker: HostMcpBroker,
+        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+            let sock = self.root.join("relay.sock");
+            Box::pin(async move {
+                let bin = locate_or_build_native_relay_binary()?;
+                let mut cmd = tokio::process::Command::new(bin);
+                cmd.arg("serve").arg(&sock);
+                McpRelaySession::spawn_command(cmd, broker).await
+            })
+        }
+        fn inspect_oom<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(DockerOomInspect {
+                    oom_killed: false,
+                    exit_code: Some(0),
+                })
+            })
+        }
+        fn remove_container<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("demo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "--initial-branch=main"]);
+    std::fs::write(
+        repo_dir.join("lib.rs"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join("pure_delete.rs"),
+        "keep1\nkeep2\nkeep3\ndel4\ndel5\nkeep6\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "base"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // Modify line 9 in lib.rs and delete del4..del5 in pure_delete.rs (`@@ -4,2 +3,0 @@` under --unified=0)
+    std::fs::write(
+        repo_dir.join("lib.rs"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9_changed\nline10\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join("pure_delete.rs"),
+        "keep1\nkeep2\nkeep3\nkeep6\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "pr-change"]);
+    let head_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // Simulate a rogue guest stray commit adding stray.rs and editing line 2!
+    std::fs::write(repo_dir.join("stray.rs"), "rogue\n").unwrap();
+    std::fs::write(
+        repo_dir.join("lib.rs"),
+        "line1\nline2_rogue\nline3\nline4\nline5\nline6\nline7\nline8\nline9_changed\nline10\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "stray-guest-commit"]);
+
+    let runner: Arc<dyn Runner> = Arc::new(LocalDirRunner {
+        root: tmp.path().to_path_buf(),
+    });
+    let validator = RunnerGuestProposalValidator::new(runner, "c1", "/workspace/demo", &base_sha)
+        .with_expected_repo("mikeacjones", "demo")
+        .with_head_sha(&head_sha);
+
+    // 1. Both short repo name and owner/repo slug succeed on line 9
+    validator
+        .validate_review_anchor("demo", "lib.rs", 9, 9)
+        .await
+        .expect("demo:lib.rs:9 should pass");
+    validator
+        .validate_review_anchor("mikeacjones/demo", "lib.rs", 9, 9)
+        .await
+        .expect("mikeacjones/demo:lib.rs:9 should pass");
+
+    // 2. Wrong repo name is rejected
+    let wrong_repo = validator
+        .validate_review_anchor("other-repo", "lib.rs", 9, 9)
+        .await
+        .expect_err("wrong repo must fail");
+    assert!(wrong_repo.contains("other-repo"), "got: {wrong_repo}");
+
+    // 3. Unchanged line 1 and rogue guest commit line 2 / stray.rs are rejected because diff is pinned to head_sha!
+    assert!(
+        validator
+            .validate_review_anchor("demo", "lib.rs", 2, 2)
+            .await
+            .is_err(),
+        "rogue guest commit line 2 must NOT validate against pinned head_sha"
+    );
+    assert!(
+        validator
+            .validate_review_anchor("demo", "stray.rs", 1, 1)
+            .await
+            .is_err(),
+        "rogue guest commit file stray.rs must NOT validate against pinned head_sha"
+    );
+
+    // 4. Partial-overlap ranges on `--unified=0` hunks (e.g. 8..=10 when only line 9 changed)
+    //    and pure-deletion `+c,0` hunks MUST be rejected (preventing GitHub 422 on RIGHT-side reviews)!
+    assert!(
+        validator
+            .validate_review_anchor("demo", "lib.rs", 8, 10)
+            .await
+            .is_err(),
+        "partial overlap 8..=10 around single-line hunk 9..=9 must be rejected"
+    );
+    assert!(
+        validator
+            .validate_review_anchor("demo", "lib.rs", 9, 10)
+            .await
+            .is_err(),
+        "partial overlap 9..=10 extending past hunk 9..=9 must be rejected"
+    );
+    assert!(
+        validator
+            .validate_review_anchor("demo", "pure_delete.rs", 3, 3)
+            .await
+            .is_err(),
+        "pure deletion `+3,0` hunk has zero RIGHT-side added lines and must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn macos_stage_artifact_paths_caps_and_live_require_pr_screenshots_on_globs_self_correction() {
+    use tsf_adapters::mcp_broker::{
+        CompanionCheckoutSpec, CompanionRepoBrokerPolicy, RunnerGuestFileReader,
+        RunnerGuestProposalValidator, RelayError,
+    };
+    use tsf_adapters::process::{DeadlineYieldOutcome, OnSpawnCallback};
+    use tsf_adapters::runner::{
+        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        RunnerCliExecRequest, RunnerError,
+    };
+
+    struct MapFileRunner {
+        files: BTreeMap<String, Vec<u8>>,
+        root: std::path::PathBuf,
+    }
+
+    impl Runner for MapFileRunner {
+        fn image(&self) -> &str {
+            "tsf-macos-xcode-27.2"
+        }
+        fn runner_kind(&self) -> &'static str {
+            "tart"
+        }
+        fn reconcile_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn verify_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(EgressGuardStatus::Verified) })
+        }
+        fn start_container<'a>(
+            &'a self,
+            spec: &'a RunnerContainerSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+            let name = spec.run_id.runner_name();
+            Box::pin(async move { Ok(name) })
+        }
+        fn stream_tar_to_workspace<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_file_to_guest<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a [u8],
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_tar_to_path<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a [u8],
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn read_file_from_guest<'a>(
+            &'a self,
+            _: &'a str,
+            guest_path: &'a str,
+            max_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+            let found = self.files.get(guest_path).cloned();
+            let p = guest_path.to_string();
+            Box::pin(async move {
+                let bytes = found.ok_or_else(|| {
+                    RunnerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("missing {p}"),
+                    ))
+                })?;
+                if bytes.len() > max_bytes {
+                    return Err(RunnerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("exceeds {max_bytes}"),
+                    )));
+                }
+                Ok(bytes)
+            })
+        }
+        fn exec_shell<'a>(
+            &'a self,
+            _: &'a str,
+            workdir: Option<&'a str>,
+            script: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
+            let cwd = workdir
+                .and_then(|w| w.strip_prefix("/Users/admin/workspace/"))
+                .map(|rel| self.root.join(rel))
+                .unwrap_or_else(|| self.root.clone());
+            let s = script.to_string();
+            Box::pin(async move {
+                let out = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&s)
+                    .current_dir(&cwd)
+                    .output()
+                    .map_err(RunnerError::Io)?;
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                Ok(ContainerExecOutput {
+                    exit_code: out.status.code(),
+                    combined_output: combined,
+                })
+            })
+        }
+        fn exec_shell_isolated<'a>(
+            &'a self,
+            c: &'a str,
+            wd: Option<&'a str>,
+            s: &'a str,
+            _: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
+            self.exec_shell(c, wd, s)
+        }
+        fn exec_cli_with_deadline<'a>(
+            &'a self,
+            _: RunnerCliExecRequest<'a>,
+            _: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>>
+        {
+            unreachable!()
+        }
+        fn spawn_mcp_relay<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: &'a str,
+            _: &'a str,
+            _: HostMcpBroker,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<tsf_adapters::mcp_broker::McpRelaySession, RelayError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!()
+        }
+        fn inspect_oom<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(DockerOomInspect {
+                    oom_killed: false,
+                    exit_code: Some(0),
+                })
+            })
+        }
+        fn remove_container<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let primary_dir = tmp.path().join("audiobookshelf-ios");
+    let companion_dir = tmp.path().join("abs-companion-kit");
+    std::fs::create_dir_all(&primary_dir).unwrap();
+    std::fs::create_dir_all(&companion_dir).unwrap();
+
+    let init_repo = |dir: &std::path::Path, file: &str, content: &str| -> String {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@e.com")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@e.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "--initial-branch=main"]);
+        let full = dir.join(file);
+        if let Some(p) = full.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "base"]);
+        run(&["rev-parse", "HEAD"])
+    };
+
+    let primary_base = init_repo(
+        &primary_dir,
+        "App/Views/NowPlayingView.swift",
+        "struct NowPlayingView {}\n",
+    );
+    let companion_base = init_repo(
+        &companion_dir,
+        "Sources/CompanionKit/SyncClient.swift",
+        "public struct SyncClient {}\n",
+    );
+
+    // Commit UI change in primary + companion change in companion_working
+    std::fs::write(
+        primary_dir.join("App/Views/NowPlayingView.swift"),
+        "struct NowPlayingView { let sleepTimer = true }\n",
+    )
+    .unwrap();
+    for (dir, msg) in [
+        (&primary_dir, "feat: sleep timer view"),
+        (&companion_dir, "feat: sync client timer"),
+    ] {
+        if dir == &companion_dir {
+            std::fs::write(
+                companion_dir.join("Sources/CompanionKit/SyncClient.swift"),
+                "public struct SyncClient { public let timer = true }\n",
+            )
+            .unwrap();
+        }
+        let out = std::process::Command::new("git")
+            .args(["commit", "-am", msg])
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-ios-sim-screen".to_vec();
+    let webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 watch-sim-screen".to_vec();
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"></svg>".to_vec();
+    let oversized_png = {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.resize(4 * 1024 * 1024 + 16, 0xAB);
+        b
+    };
+
+    let mut guest_map = BTreeMap::new();
+    guest_map.insert(
+        "/Users/admin/workspace/audiobookshelf-ios/sim.png".into(),
+        png_bytes,
+    );
+    guest_map.insert("/private/tmp/watch.webp".into(), webp_bytes);
+    guest_map.insert("/var/folders/ab/cd/T/diagram.svg".into(), svg_bytes);
+    guest_map.insert("/private/var/folders/ab/cd/T/huge.png".into(), oversized_png);
+    guest_map.insert("/etc/passwd".into(), b"root:*:0:0".to_vec());
+
+    let runner: Arc<dyn Runner> = Arc::new(MapFileRunner {
+        files: guest_map,
+        root: tmp.path().to_path_buf(),
+    });
+
+    let reader = RunnerGuestFileReader::new(Arc::clone(&runner), "tsf-run-macos");
+    // macOS paths allowed, /etc/passwd and .. denied
+    assert!(
+        reader
+            .read_guest_file("/Users/admin/workspace/audiobookshelf-ios/sim.png", 1024)
+            .await
+            .is_ok()
+    );
+    assert!(
+        reader
+            .read_guest_file("/private/tmp/watch.webp", 1024)
+            .await
+            .is_ok()
+    );
+    assert!(
+        reader
+            .read_guest_file("/var/folders/ab/cd/T/diagram.svg", 1024)
+            .await
+            .is_ok()
+    );
+    assert!(
+        reader
+            .read_guest_file("/etc/passwd", 1024)
+            .await
+            .unwrap_err()
+            .contains("PermissionDenied")
+    );
+    assert!(
+        reader
+            .read_guest_file("/Users/admin/../etc/passwd", 1024)
+            .await
+            .unwrap_err()
+            .contains("..")
+    );
+
+    let validator = Arc::new(
+        RunnerGuestProposalValidator::new(
+            Arc::clone(&runner),
+            "tsf-run-macos",
+            "/Users/admin/workspace/audiobookshelf-ios",
+            &primary_base,
+        )
+        .with_expected_repo("mikeacjones", "audiobookshelf-ios")
+        .with_companion_checkouts(vec![CompanionCheckoutSpec {
+            owner: "mikeacjones".into(),
+            repo: "abs-companion-kit".into(),
+            workdir: "/Users/admin/workspace/abs-companion-kit".into(),
+            base_sha: companion_base,
+            head_sha: None,
+        }]),
+    );
+
+    // Multi-repo review anchor validation allows primary & companion_working, rejects passive SpokenShelf
+    validator
+        .validate_review_anchor("audiobookshelf-ios", "App/Views/NowPlayingView.swift", 1, 1)
+        .await
+        .expect("primary anchor valid");
+    validator
+        .validate_review_anchor(
+            "mikeacjones/abs-companion-kit",
+            "Sources/CompanionKit/SyncClient.swift",
+            1,
+            1,
+        )
+        .await
+        .expect("companion_working anchor valid");
+    assert!(
+        validator
+            .validate_review_anchor("mikeacjones/SpokenShelf", "README.md", 1, 1)
+            .await
+            .is_err(),
+        "public_release SpokenShelf must never be accepted as a working repo anchor"
+    );
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let broker = HostMcpBroker::new(HostMcpBrokerConfig {
+        run_id: RunId::from_parts(1_765_300_000_000, 99),
+        project_id: "audiobookshelf-ios".into(),
+        role: AgentTaskRole::Implement,
+        state_dir: tmp.path().to_path_buf(),
+        max_screenshots: 2,
+        immutable_globs: vec![],
+        ledger,
+        context_data: BrokerContextData::default(),
+        guest_files: Arc::new(reader),
+        proposal_validator: validator,
+        on_heartbeat: None,
+    })
+    .with_require_pr_screenshots_on_globs(vec!["**/*View.swift".into()])
+    .with_companion_repo_policies(BTreeMap::from([(
+        "abs-companion-kit".into(),
+        CompanionRepoBrokerPolicy {
+            immutable_globs: vec!["Locked/**".into()],
+            require_pr_screenshots_on_globs: vec![],
+        },
+    )]));
+
+    let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+    let broker_srv = broker.clone();
+    let srv_task = tokio::spawn(async move {
+        let running = broker_srv.serve(srv_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let (cli_r, mut cli_w) = tokio::io::split(cli_io);
+    let mut cli_r = BufReader::new(cli_r);
+    let _ = initialize_mcp(&mut cli_w, &mut cli_r, "2026-07-28").await;
+
+    // 1. Oversized > 4 MiB PNG is rejected by stage_artifact.
+    let huge_res = send_jsonrpc(
+        &mut cli_w,
+        &mut cli_r,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "stage_artifact",
+                "arguments": {
+                    "guest_path": "/private/var/folders/ab/cd/T/huge.png",
+                    "alt": "Oversized"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(huge_res["result"]["isError"], json!(true), "{huge_res}");
+
+    // 2. submit_proposal(CodeChange) WITHOUT screenshot fails live in-turn because NowPlayingView.swift matches **/*View.swift!
+    let no_screen_proposal = RunProposal::CodeChange(CodeChangeProposal {
+        pr_title: "feat: sleep timer".into(),
+        summary_md: "Adds sleep timer across app and companion kit.".into(),
+        evidence_md: "`xcodebuild test` passed.".into(),
+        merge_danger_md: "Low risk.".into(),
+        change_kind: ChangeKind::NewFeature,
+        review_replies: vec![],
+    });
+    let rejected = send_jsonrpc(
+        &mut cli_w,
+        &mut cli_r,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_proposal",
+                "arguments": { "proposal": no_screen_proposal }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(rejected["result"]["isError"], json!(true), "{rejected}");
+    let rejected_text = rejected["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        rejected_text.contains("require_pr_screenshots_on_globs")
+            && rejected_text.contains("stage_artifact"),
+        "expected actionable screenshot error, got: {rejected_text}"
+    );
+    assert!(broker.accepted_proposal().is_none());
+
+    // 3. Agent self-corrects: calls stage_artifact for iOS PNG + watchOS WebP; 3rd SVG hits max_screenshots = 2 cap.
+    let art1 = send_jsonrpc(
+        &mut cli_w,
+        &mut cli_r,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "stage_artifact",
+                "arguments": {
+                    "guest_path": "/Users/admin/workspace/audiobookshelf-ios/sim.png",
+                    "alt": "iOS Now Playing Sleep Timer"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(art1["result"]["isError"], json!(true), "{art1}");
+    let art1_md = art1["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(art1_md.contains("tsf-artifact://") && art1_md.ends_with(".png)"));
+
+    let art2 = send_jsonrpc(
+        &mut cli_w,
+        &mut cli_r,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "stage_artifact",
+                "arguments": {
+                    "guest_path": "/private/tmp/watch.webp",
+                    "alt": "watchOS Companion Timer"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(art2["result"]["isError"], json!(true), "{art2}");
+    let art2_md = art2["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(art2_md.ends_with(".webp)"));
+
+    let art3_capped = send_jsonrpc(
+        &mut cli_w,
+        &mut cli_r,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "stage_artifact",
+                "arguments": {
+                    "guest_path": "/var/folders/ab/cd/T/diagram.svg",
+                    "alt": "Exceeds max_screenshots"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(art3_capped["result"]["isError"], json!(true), "{art3_capped}");
+
+    // 4. Agent resubmits CodeChange embedding staged tsf-artifact:// links -> ACCEPTED!
+    let with_screen_proposal = RunProposal::CodeChange(CodeChangeProposal {
+        pr_title: "feat: sleep timer".into(),
+        summary_md: "Adds sleep timer across app and companion kit.".into(),
+        evidence_md: format!("`xcodebuild test` passed.\n\n{art1_md}\n{art2_md}"),
+        merge_danger_md: "Low risk.".into(),
+        change_kind: ChangeKind::NewFeature,
+        review_replies: vec![],
+    });
+    let accepted = send_jsonrpc(
+        &mut cli_w,
+        &mut cli_r,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_proposal",
+                "arguments": { "proposal": with_screen_proposal }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(accepted["result"]["isError"], json!(true), "expected accepted, got {accepted}");
+    assert_eq!(broker.accepted_proposal(), Some(with_screen_proposal));
+    assert_eq!(broker.staged_artifacts().len(), 2);
+
+    drop(cli_w);
+    drop(cli_r);
+    let _ = srv_task.await;
 }
