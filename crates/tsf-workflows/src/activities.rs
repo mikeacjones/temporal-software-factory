@@ -16,6 +16,7 @@ use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{
     AgentTaskRole, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal, RunProposal,
 };
+use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 use tsf_policy::workitem::{BlockerCloseReason, WorkItemKind};
 
@@ -973,6 +974,54 @@ impl OrchestratorActivities {
     pub fn report_ops_fault(input: ReportOpsFaultInput) -> bool {
         unimplemented!()
     }
+
+    // --- #45: Fenced Public Companion Intake & Public Release ---
+    /// Mirror or append a `<= 1 per 7d` fenced `<untrusted_public_issue>` update from a
+    /// `public_release` repository into `primary` (`tsf:intake`) guarded by `ticket_dedupe`.
+    #[activity(name = "ingest_public_issue")]
+    pub fn ingest_public_issue(input: IngestPublicIssueInput) -> IngestPublicIssueOutput {
+        unimplemented!()
+    }
+
+    /// Step 1A: Extract `include_paths` from `git archive <vX.Y.Z>` of `primary` while preserving
+    /// `public_owned_paths` from `public_release`, staging a local pre-agent commit in the
+    /// `public_release` bare mirror with zero bot footprint (`#45` AC 2).
+    #[activity(name = "prepare_public_release_tree")]
+    pub fn prepare_public_release_tree(
+        input: PreparePublicReleaseTreeInput,
+    ) -> PreparePublicReleaseTreeOutput {
+        unimplemented!()
+    }
+
+    /// Step 1B: Unbundle `PublicRelease` doc-update commits, enforce `public_owned_paths`-only
+    /// write scope, run fail-closed `forbidden_patterns` leak scanning across staged files,
+    /// commit messages, and PR prose (`PolicyStop:LeakScanRefused`), and stage the candidate
+    /// tree for clean-room public `Check` (`#45` AC 2).
+    #[activity(name = "stage_and_scan_public_release")]
+    pub fn stage_and_scan_public_release(
+        input: StageAndScanPublicReleaseInput,
+    ) -> StageAndScanPublicReleaseOutput {
+        unimplemented!()
+    }
+
+    /// Step 1C: Author one disconnected `mikeacjones`-SSH-signed commit (zero shared git ancestry
+    /// with `primary`), push `release/<vX.Y.Z>` via operator auth, open the `Release X.Y.Z` PR via
+    /// host `gh` CLI, and append an actionable `release-gate@1` event (`#45` AC 2 & AC 4).
+    #[activity(name = "publish_public_release_pr")]
+    pub fn publish_public_release_pr(
+        input: PublishPublicReleasePrInput,
+    ) -> PublishPublicReleasePrOutput {
+        unimplemented!()
+    }
+
+    /// Step 2: Push immutable tag `<vX.Y.Z>`, invoke `gh release create <vX.Y.Z>`, and verify
+    /// HTTP `200` across every configured `public_pages_urls` endpoint (`#45` AC 3 & AC 4).
+    #[activity(name = "finalize_public_release")]
+    pub fn finalize_public_release(
+        input: FinalizePublicReleaseInput,
+    ) -> FinalizePublicReleaseOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -1056,4 +1105,156 @@ pub struct ReportOpsFaultInput {
     pub workitem_id: Option<String>,
     #[serde(default)]
     pub run_id: Option<RunId>,
+}
+
+// --- #45: Fenced Public Companion Intake & Public Release ---
+
+/// Input to retryable `OrchestratorActivities::ingest_public_issue` (`#45` AC 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestPublicIssueInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub primary_owner: String,
+    pub primary_repo: String,
+    pub public_owner: String,
+    pub public_repo: String,
+    pub public_issue_number: u64,
+    pub author_login: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub latest_comment: Option<String>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::ingest_public_issue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestPublicIssueOutput {
+    pub dedupe_key: String,
+    pub decision: PublicIssueDedupeDecision,
+    #[serde(default)]
+    pub primary_issue_number: Option<u64>,
+    #[serde(default)]
+    pub created_issue: bool,
+    #[serde(default)]
+    pub appended_supplement: bool,
+}
+
+/// Input to `OrchestratorActivities::prepare_public_release_tree` (`#45` AC 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparePublicReleaseTreeInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub primary_owner: String,
+    pub primary_repo: String,
+    pub tag: String,
+}
+
+/// Output from `OrchestratorActivities::prepare_public_release_tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparePublicReleaseTreeOutput {
+    pub public_owner: String,
+    pub public_repo: String,
+    pub public_base_branch: String,
+    #[serde(default)]
+    pub public_base_sha: Option<String>,
+    pub primary_tag_sha: String,
+    pub pre_agent_sha: String,
+    pub primary_pool: RunnerPool,
+    pub timeout_minutes: u32,
+    #[serde(default)]
+    pub public_owned_paths: Vec<String>,
+    pub system_prompt: String,
+    pub prompt_packet_md: String,
+}
+
+/// Input to `OrchestratorActivities::stage_and_scan_public_release` (`#45` AC 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageAndScanPublicReleaseInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub public_owner: String,
+    pub public_repo: String,
+    #[serde(default)]
+    pub public_base_sha: Option<String>,
+    pub tag: String,
+    pub pre_agent_sha: String,
+    #[serde(default)]
+    pub agent_run_id: Option<RunId>,
+    #[serde(default)]
+    pub agent_bundle_path: Option<String>,
+    #[serde(default)]
+    pub proposal: Option<CodeChangeProposal>,
+}
+
+/// Output from `OrchestratorActivities::stage_and_scan_public_release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageAndScanPublicReleaseOutput {
+    pub passed: bool,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub fault_detail: Option<String>,
+    #[serde(default)]
+    pub candidate_check_sha: String,
+    #[serde(default)]
+    pub final_tree_sha: String,
+    #[serde(default)]
+    pub pr_title: String,
+    #[serde(default)]
+    pub pr_body: String,
+}
+
+/// Input to `OrchestratorActivities::publish_public_release_pr` (`#45` AC 2 & AC 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishPublicReleasePrInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub primary_owner: String,
+    pub primary_repo: String,
+    pub primary_tag_sha: String,
+    pub public_owner: String,
+    pub public_repo: String,
+    pub public_base_branch: String,
+    #[serde(default)]
+    pub public_base_sha: Option<String>,
+    pub tag: String,
+    pub final_tree_sha: String,
+    pub pr_title: String,
+    pub pr_body: String,
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+}
+
+/// Output from `OrchestratorActivities::publish_public_release_pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishPublicReleasePrOutput {
+    pub branch_name: String,
+    pub signed_head_sha: String,
+    pub pr_number: u64,
+    pub pr_url: String,
+    pub release_gate_event_id: i64,
+}
+
+/// Input to `OrchestratorActivities::finalize_public_release` (`#45` AC 3 & AC 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizePublicReleaseInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub public_owner: String,
+    pub public_repo: String,
+    pub public_base_branch: String,
+    pub tag: String,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
+    pub release_notes_md: String,
+}
+
+/// Output from `OrchestratorActivities::finalize_public_release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizePublicReleaseOutput {
+    pub tagged_sha: String,
+    pub release_url: String,
+    pub verified_pages_urls: Vec<String>,
 }
