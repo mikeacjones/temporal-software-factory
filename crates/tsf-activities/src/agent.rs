@@ -1022,9 +1022,7 @@ impl RunnerAgentRunExecutor {
         let agy_log_path = format!("{guest_run_dir}/agy-cli.log");
         let proposal_schema_path = format!("{guest_run_dir}/proposal-schema.json");
 
-        let proposal_schema_json =
-            serde_json::to_string(&schemars::schema_for!(SubmitProposalParams))
-                .unwrap_or_else(|_| r#"{"type":"object"}"#.into());
+        let proposal_schema_json = tsf_policy::mcp::submit_proposal_json_schema();
 
         let context_md = input
             .context_markdown
