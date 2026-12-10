@@ -12,6 +12,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract::{
+    VerificationContract, render_contract_prompt_section, resolve_workitem_verification_contract,
+};
 use crate::fault::CheckRunConclusion;
 use crate::harness::{HarnessKind, ModelFamily};
 use crate::implement::{
@@ -20,6 +23,7 @@ use crate::implement::{
 };
 use crate::mcp::{ReviewFinding, ReviewVerdictProposal};
 use crate::truncate_utf8_bytes;
+use crate::workitem::DEFAULT_OPERATOR_LOGIN;
 
 /// Canonical GitHub Check Run name for the cold `Automated review` Brake (Spec §2.1 #3).
 pub const AUTOMATED_REVIEW_CHECK_NAME: &str = "tsf/automated-review";
@@ -124,6 +128,10 @@ pub struct ColdReviewPromptInput {
 pub struct ColdReviewPromptPacket {
     pub markdown: String,
     pub has_tsf_toml_diff: bool,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
     pub included_human_comments: usize,
     pub stripped_bot_comments: usize,
 }
@@ -198,6 +206,8 @@ pub fn build_cold_review_prompt_packet(input: &ColdReviewPromptInput) -> ColdRev
     let mut included_human_comments = 0usize;
     let mut stripped_bot_comments = 0usize;
     let mut spec_section = String::new();
+    let mut contract_sha256 = None;
+    let mut verification_contract = None;
 
     match &input.origin {
         ColdReviewOrigin::Delivery {
@@ -206,6 +216,18 @@ pub fn build_cold_review_prompt_packet(input: &ColdReviewPromptInput) -> ColdRev
             issue_body,
             comments,
         } => {
+            if let Ok(Some(parsed)) = resolve_workitem_verification_contract(
+                issue_body,
+                comments,
+                DEFAULT_OPERATOR_LOGIN,
+            ) {
+                spec_section.push_str(&render_contract_prompt_section(
+                    &parsed.contract,
+                    &parsed.contract_sha256,
+                ));
+                contract_sha256 = Some(parsed.contract_sha256);
+                verification_contract = Some(parsed.contract);
+            }
             let _ = writeln!(
                 &mut spec_section,
                 "## Originating Ticket #{}: {}\n\n{}\n",
@@ -289,6 +311,8 @@ pub fn build_cold_review_prompt_packet(input: &ColdReviewPromptInput) -> ColdRev
     ColdReviewPromptPacket {
         markdown,
         has_tsf_toml_diff: touches_tsf_toml,
+        contract_sha256,
+        verification_contract,
         included_human_comments,
         stripped_bot_comments,
     }

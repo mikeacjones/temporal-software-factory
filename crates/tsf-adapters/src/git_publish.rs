@@ -258,6 +258,79 @@ pub fn inspect_bundle_changed_paths(
     validate_staged_diff_and_tree(mirror_path, commit_walk_base, &staging_ref, immutable_globs)
 }
 
+/// Cumulative `base_sha..HEAD` changed paths and `.tsf.toml` blob inspected from a Run bundle
+/// prior to remote push (`#46` AC 1 & AC 2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleBaseInspection {
+    pub cumulative_changed_paths: Vec<String>,
+    pub head_tsf_toml: Option<String>,
+}
+
+/// Inspect cumulative `base_sha..HEAD` modified paths and `HEAD:.tsf.toml` from `bundle_path`
+/// inside `mirror_path` without pushing any remote branch.
+pub fn inspect_bundle_against_base(
+    mirror_path: &Path,
+    bundle_path: &Path,
+    run_id: RunId,
+    base_sha: &str,
+) -> Result<BundleBaseInspection, GitPublishError> {
+    if !mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
+    }
+    if !bundle_path.exists() {
+        return Err(GitPublishError::BundleNotFound(bundle_path.to_path_buf()));
+    }
+
+    let staging_ref = format!("refs/tsf-staging/{run_id}-contract-preflight");
+    let _guard = StagingRefGuard {
+        mirror_path: mirror_path.to_path_buf(),
+        ref_name: staging_ref.clone(),
+    };
+
+    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+    fetch_cmd
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["fetch", "--quiet", "--no-tags", "--force"])
+        .arg(bundle_path)
+        .arg(format!("HEAD:{staging_ref}"));
+    run_git_checked(fetch_cmd, "fetch bundle into contract preflight staging ref")?;
+
+    let diff_names_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["diff", "--name-only", &format!("{base_sha}..{staging_ref}")]);
+        run_git_checked(cmd, "diff --name-only base_sha..staging")?
+    };
+    let cumulative_changed_paths: Vec<String> = diff_names_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let head_tsf_toml = if cumulative_changed_paths.iter().any(|p| p == ".tsf.toml") {
+        match read_blob_from_git_dir(mirror_path, &staging_ref, ".tsf.toml")
+            .map_err(|e| GitPublishError::InvalidTsfToml(e.to_string()))?
+        {
+            Some(bytes) => Some(
+                String::from_utf8(bytes).map_err(|e| {
+                    GitPublishError::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {e}"))
+                })?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(BundleBaseInspection {
+        cumulative_changed_paths,
+        head_tsf_toml,
+    })
+}
+
 /// Unbundle `req.bundle_path` into the host bare mirror, enforce host-side `ForbiddenPath`
 /// (`.github/workflows/**`, `.agents/**`, `immutable_globs`) and non-empty `.tsf.toml` `[[checks]]`,
 /// re-author and Ed25519-sign every commit in memory via [`SshCommitSigner`], and push

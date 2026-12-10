@@ -368,13 +368,23 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     let docker = DockerRunner::new(DockerRunnerConfig::default());
     let mut check_cfg =
         RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+    let mut adv_cfg = tsf_activities::adversarial::RunnerAdversarialStage1Config::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        docker.clone(),
+    );
     if let Some(hc) = &host_cfg {
         check_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+        adv_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
     }
     check_cfg.github_client = gh_client.clone();
+    adv_cfg.github_client = gh_client.clone();
 
     let mut runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
         .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)))
+        .with_adversarial_executor(Arc::new(
+            tsf_activities::adversarial::RunnerAdversarialStage1Executor::new(adv_cfg),
+        ))
         .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
             docker.clone(),
             cache_dir.clone(),
@@ -392,13 +402,23 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     let tart = tsf_adapters::tart_runner::TartRunner::new(tart_cfg);
     let mut macos_check_cfg =
         RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), tart.clone());
+    let mut macos_adv_cfg = tsf_activities::adversarial::RunnerAdversarialStage1Config::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        tart.clone(),
+    );
     if let Some(hc) = &host_cfg {
         macos_check_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+        macos_adv_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
     }
     macos_check_cfg.github_client = gh_client.clone();
+    macos_adv_cfg.github_client = gh_client.clone();
     let mut macos_runner_impl =
         RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
             .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(macos_check_cfg)))
+            .with_adversarial_executor(Arc::new(
+                tsf_activities::adversarial::RunnerAdversarialStage1Executor::new(macos_adv_cfg),
+            ))
             .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
                 tart.clone(),
                 cache_dir.clone(),
@@ -480,10 +500,24 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
-        orch_impl = orch_impl.with_check_publisher(Arc::new(
-            LiveCheckEffectsPublisher::new(Arc::clone(&ledger), gh_surface, ops_sink.clone())
+        orch_impl = orch_impl
+            .with_check_publisher(Arc::new(
+                LiveCheckEffectsPublisher::new(
+                    Arc::clone(&ledger),
+                    gh_surface.clone(),
+                    ops_sink.clone(),
+                )
                 .with_state_dir(state_dir.clone()),
-        ));
+            ))
+            .with_adversarial_publisher(Arc::new(
+                tsf_activities::adversarial::LiveAdversarialEffectsPublisher::new(
+                    tsf_activities::adversarial::AdversarialPublisherConfig {
+                        ledger: Arc::clone(&ledger),
+                        github: gh_surface,
+                        ops_sink: ops_sink.clone(),
+                    },
+                ),
+            ));
 
         if let Some(gh) = gh_client {
             let human_surface: Arc<dyn HumanSurface> = Arc::clone(&gh) as Arc<dyn HumanSurface>;

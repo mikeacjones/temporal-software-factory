@@ -295,6 +295,8 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                     pr_prose: Vec::new(),
                     check_logs: BTreeMap::new(),
                 },
+                contract_sha256: packet.contract_sha256,
+                verification_contract: packet.verification_contract,
             })
         })
     }
