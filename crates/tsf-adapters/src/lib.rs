@@ -16,6 +16,7 @@ pub mod host_checks;
 pub mod keychain;
 pub mod launchd;
 pub mod ledger;
+pub mod ledger_evidence;
 pub mod mcp_broker;
 pub mod process;
 pub mod prune;

@@ -159,8 +159,19 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
 
         ContextStreamKind::PrThreads
         | ContextStreamKind::PrProse
-        | ContextStreamKind::PriorAttempts
-        | ContextStreamKind::Discoveries => !role.is_cold_brake(),
+        | ContextStreamKind::PriorAttempts => !role.is_cold_brake(),
+
+        ContextStreamKind::Discoveries => matches!(
+            role,
+            AgentTaskRole::Implement
+                | AgentTaskRole::Rework
+                | AgentTaskRole::Explore
+                | AgentTaskRole::Decompose
+                | AgentTaskRole::Wayfinder
+                | AgentTaskRole::Scout
+                | AgentTaskRole::Ratchet
+                | AgentTaskRole::Retro
+        ),
 
         ContextStreamKind::CiHealth => matches!(
             role,
