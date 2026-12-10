@@ -10,11 +10,12 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
 use crate::implement::{
-    MAX_DISCOVERIES_BYTES, MAX_DISCOVERIES_COUNT, MAX_PROMPT_PACKET_BYTES, PromptCommentInput,
-    PromptDiscoveryInput, compute_issue_body_sha256, is_bot_status_comment,
+    MAX_PROMPT_PACKET_BYTES, PromptCommentInput, PromptDiscoveryInput, compute_issue_body_sha256,
+    is_bot_status_comment,
 };
-use crate::mcp::ReviewFinding;
+use crate::mcp::{AgentTaskRole, ReviewFinding};
 use crate::truncate_utf8_bytes;
 
 /// Maximum number of prior-attempt rollups injected into a `Rework` Run (Spec §1.5, §2.1 #4).
@@ -142,34 +143,17 @@ pub struct ReworkPromptPacket {
 /// containing strictly the active failure packet, `<= 3` prior-attempt rollups, ticket spec +
 /// human clarifications (bot status stripped), and `<= 8 KiB` `<project>/discoveries`.
 pub fn build_rework_prompt_packet(input: &ReworkPromptInput) -> ReworkPromptPacket {
-    // 1. Format active discoveries (`<= 20` entries, `<= 8 KiB`).
-    let mut discoveries_section = String::new();
-    let mut included_discoveries = 0usize;
-    if !input.discoveries.is_empty() {
-        discoveries_section.push_str("## Project Discoveries\n\n");
-        for d in input.discoveries.iter().take(MAX_DISCOVERIES_COUNT) {
-            let mut line = String::new();
-            let _ = write!(&mut line, "- **[{}]** `{}`", d.kind, d.repo);
-            if !d.paths.is_empty() {
-                let _ = write!(&mut line, " ({})", d.paths.join(", "));
-            }
-            if let Some(sym) = &d.symbol
-                && !sym.trim().is_empty()
-            {
-                let _ = write!(&mut line, " `{}`", sym.trim());
-            }
-            let _ = writeln!(&mut line, ": {}", d.summary.trim());
-            if discoveries_section.len() + line.len() > MAX_DISCOVERIES_BYTES {
-                break;
-            }
-            discoveries_section.push_str(&line);
-            included_discoveries += 1;
-        }
-        if included_discoveries == 0 {
-            discoveries_section.clear();
-        }
-    }
-    let discoveries_bytes = discoveries_section.len();
+    // 1. Format active discoveries (`<= 20` entries, `<= 8 KiB`) via the role-gated blackboard renderer.
+    let rendered_blackboard = render_evidence_blackboard_for_role(
+        AgentTaskRole::Rework,
+        &EvidenceBlackboardInput {
+            discoveries: input.discoveries.clone(),
+            ci_health: Vec::new(),
+        },
+    );
+    let discoveries_section = rendered_blackboard.markdown;
+    let included_discoveries = rendered_blackboard.included_discoveries;
+    let discoveries_bytes = rendered_blackboard.discoveries_bytes;
 
     // 2. Format `<= 3` prior-attempt rollups.
     let mut prior_section = String::new();
