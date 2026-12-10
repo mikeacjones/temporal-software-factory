@@ -1,10 +1,11 @@
 //! Thin `ScheduledTriggerWorkflow` (`sched/_factory/*`, `sched/<project>/*`)
 //! allocating a deterministic chronological ULID and launching child `run/<ulid>`
-//! so Temporal-fenced ULID orphan invariants hold uniformly (ADR-0003, Spec §1.2).
+//! so Temporal-fenced ULID orphan invariants hold uniformly (ADR-0003, ADR-0012, Spec §1.2).
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::{ChildWorkflowOptions, WorkflowContext, WorkflowResult};
+use tsf_policy::config::{RunnerPool, ScheduledTicketPolicy};
 use tsf_policy::id::RunId;
 
 use crate::activities::{
@@ -12,9 +13,44 @@ use crate::activities::{
     RunHotBackupsInput,
 };
 use crate::run::{RunTaskKind, RunWorkflow, RunWorkflowInput};
+use crate::workitem::{retro::execute_scheduled_retro, scout::execute_scheduled_scout};
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
-/// Maintenance or project task triggered by a Temporal Schedule.
+const fn default_linux_standard() -> RunnerPool {
+    RunnerPool::LinuxStandard
+}
+
+/// Payload for a scheduled or manually-triggered `Scout` Run (`tsf-sched/<project>/<repo>/<name>`, `#50` AC 2 & AC 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledScoutInput {
+    pub owner: String,
+    pub repo: String,
+    pub prompt_file: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub ticket_policy: Option<ScheduledTicketPolicy>,
+    #[serde(default)]
+    pub manual_trigger: bool,
+}
+
+/// Payload for a `1-in-10` watermark or scheduled `Retro` Run (`#50` AC 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledRetroInput {
+    pub owner: String,
+    pub repo: String,
+    pub trigger_label: String,
+    #[serde(default)]
+    pub prompt_file: Option<String>,
+    #[serde(default)]
+    pub pool: Option<RunnerPool>,
+    #[serde(default)]
+    pub is_scheduled_tick: bool,
+    #[serde(default)]
+    pub manual_trigger: bool,
+}
+
+/// Maintenance or project task triggered by a Temporal Schedule (or `1-in-10` `Retro` watermark).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScheduledTaskKind {
@@ -22,6 +58,8 @@ pub enum ScheduledTaskKind {
     WebhookReplay(ReplayMissedWebhooksInput),
     ReconcileOrphans(ReconcileOrphanResourcesInput),
     PruneCachesAndArchives(PruneCachesAndArchivesInput),
+    Scout(ScheduledScoutInput),
+    Retro(ScheduledRetroInput),
 }
 
 /// Input payload configured on Temporal Schedule actions targeting `ScheduledTriggerWorkflow`.
@@ -41,6 +79,14 @@ pub struct ScheduledTriggerOutput {
     pub child_workflow_id: String,
     pub succeeded: bool,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub opened_pr_number: Option<u64>,
+    #[serde(default)]
+    pub created_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub force_human_merge: bool,
 }
 
 /// Thin scheduled-trigger workflow that allocates a deterministic ULID and invokes `RunWorkflow`.
@@ -70,7 +116,7 @@ impl ScheduledTriggerWorkflow {
         let run_id = RunId::from_parts(now_ms, random_80);
         let child_workflow_id = run_id.workflow_id();
 
-        let (task_kind, coordinator_workflow_id) = match input.task_kind {
+        let (task_kind, coordinator_workflow_id) = match input.task_kind.clone() {
             ScheduledTaskKind::HotBackups(req) => (RunTaskKind::HotBackups(req), None),
             ScheduledTaskKind::WebhookReplay(req) => (RunTaskKind::WebhookReplay(req), None),
             ScheduledTaskKind::ReconcileOrphans(req) => (RunTaskKind::ReconcileOrphans(req), None),
@@ -78,6 +124,12 @@ impl ScheduledTriggerWorkflow {
                 RunTaskKind::PruneCachesAndArchives(req),
                 Some(COORDINATOR_WORKFLOW_ID.to_string()),
             ),
+            ScheduledTaskKind::Scout(scout) => {
+                return execute_scheduled_scout(ctx, run_id, now_ms, &input, scout).await;
+            }
+            ScheduledTaskKind::Retro(retro) => {
+                return execute_scheduled_retro(ctx, run_id, now_ms, &input, retro).await;
+            }
         };
 
         let child_input = RunWorkflowInput {
@@ -107,6 +159,10 @@ impl ScheduledTriggerWorkflow {
             child_workflow_id,
             succeeded: outcome.succeeded,
             detail: outcome.runner_output.or(outcome.error_summary),
+            skipped: false,
+            opened_pr_number: None,
+            created_issue_numbers: Vec::new(),
+            force_human_merge: false,
         })
     }
 }

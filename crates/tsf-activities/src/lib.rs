@@ -12,6 +12,7 @@ pub mod reaper;
 pub mod review;
 pub mod rework;
 pub mod runner_common;
+pub mod scout_retro;
 pub mod telemetry;
 pub mod webhook;
 
@@ -36,20 +37,23 @@ use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
-    ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchReviewContextInput,
-    FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizePublicReleaseInput,
-    FinalizePublicReleaseOutput, IngestPublicIssueInput, IngestPublicIssueOutput,
-    LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
-    ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
-    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput, PublishPublicReleasePrInput, PublishPublicReleasePrOutput,
+    ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchRetroContextInput,
+    FetchRetroContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
+    FetchReworkContextInput, FetchReworkContextOutput, FetchScoutContextInput,
+    FetchScoutContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
+    FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
+    IngestPublicIssueOutput, LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput,
+    PreparePublicReleaseTreeOutput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
+    PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput,
+    PublishAdversarialEffectsOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
+    PublishPublicReleasePrOutput, PublishRetroEffectsInput, PublishRetroEffectsOutput,
     PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
-    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
+    PublishRunEffectsOutput, PublishScoutEffectsInput, PublishScoutEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
+    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
+    ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
+    StageAndScanPublicReleaseOutput,
 };
 
 use crate::adversarial::{AdversarialEffectsPublisher, AdversarialStage1Executor};
@@ -62,6 +66,7 @@ use crate::public_release::PublicReleaseExecutor;
 use crate::reaper::OrphanReconcileExecutor;
 use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 use crate::rework::ReworkContextFetcher;
+use crate::scout_retro::ScoutRetroExecutor;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
 /// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
@@ -449,6 +454,7 @@ pub struct OrchestratorActivitiesImpl {
     rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
     public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
+    scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -525,6 +531,11 @@ impl OrchestratorActivitiesImpl {
         executor: Arc<dyn PublicReleaseExecutor>,
     ) -> Self {
         self.public_release_executor = Some(executor);
+        self
+    }
+
+    pub fn with_scout_retro_executor(mut self, executor: Arc<dyn ScoutRetroExecutor>) -> Self {
+        self.scout_retro_executor = Some(executor);
         self
     }
 }
@@ -828,6 +839,71 @@ impl OrchestratorActivitiesImpl {
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
                 "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    // --- #50: Scheduled Scout & 1-in-10 Retro ---
+    #[activity(definition = tsf_workflows::activities::FetchScoutContext)]
+    pub async fn fetch_scout_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchScoutContextInput,
+    ) -> Result<FetchScoutContextOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.fetch_scout_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ScoutRetroExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishScoutEffects)]
+    pub async fn publish_scout_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishScoutEffectsInput,
+    ) -> Result<PublishScoutEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.publish_scout_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ScoutRetroExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchRetroContext)]
+    pub async fn fetch_retro_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchRetroContextInput,
+    ) -> Result<FetchRetroContextOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.fetch_retro_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ScoutRetroExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishRetroEffects)]
+    pub async fn publish_retro_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishRetroEffectsInput,
+    ) -> Result<PublishRetroEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.publish_retro_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ScoutRetroExecutor not configured on this worker",
             ),
         )))
     }

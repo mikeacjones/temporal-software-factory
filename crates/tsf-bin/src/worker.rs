@@ -855,6 +855,29 @@ pub async fn run_worker_supervisor_with_telemetry(
                 ensure_prune_caches_schedule(&client, &cfg.state_dir).await?;
             }
 
+            // 6b. Atomically reconcile enrolled Project `.tsf.toml` `[[schedules]]` (`#50` AC 2).
+            match crate::schedule::reconcile_project_schedules(&client, &cfg.state_dir, None).await {
+                Ok(report) => {
+                    if !report.created.is_empty()
+                        || !report.updated.is_empty()
+                        || !report.deleted.is_empty()
+                    {
+                        tracing::info!(
+                            created = report.created.len(),
+                            updated = report.updated.len(),
+                            deleted = report.deleted.len(),
+                            "reconciled Project Temporal Schedules on worker startup"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "startup Project Temporal Schedule reconciliation failed"
+                    );
+                }
+            }
+
             if let Some(tx) = ready_tx {
                 let _ = tx.send(());
             }

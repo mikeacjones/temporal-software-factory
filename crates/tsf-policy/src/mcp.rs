@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::RepoConfig;
+use crate::contract::VerificationContract;
 
 /// Maximum UTF-8 byte length of a `record_discovery` summary (`1 KiB`, Spec §1.5).
 pub const MAX_DISCOVERY_SUMMARY_BYTES: usize = 1024;
@@ -446,7 +447,7 @@ pub enum ScoutStatus {
     ProposeTickets,
 }
 
-/// Ticket proposed by a scheduled `Scout` Run (mandatory `dedupe_key`).
+/// Ticket proposed by a scheduled `Scout` Run (mandatory `dedupe_key` and `contract`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposedTicket {
     pub dedupe_key: String,
@@ -454,6 +455,7 @@ pub struct ProposedTicket {
     pub body_md: String,
     #[serde(default)]
     pub labels: Vec<String>,
+    pub contract: VerificationContract,
 }
 
 /// Structured report emitted by scheduled `Scout` / `Retro`.
@@ -760,16 +762,32 @@ pub fn validate_proposal_structure(
                                 .into(),
                         );
                     }
+                    let mut seen_keys = BTreeSet::new();
                     for (idx, t) in report.tickets.iter().enumerate() {
-                        if t.dedupe_key.trim().is_empty() {
+                        let trimmed_key = t.dedupe_key.trim();
+                        if trimmed_key.is_empty() {
                             errors.push(format!(
                                 "ScoutReport.tickets[{idx}].dedupe_key must not be empty"
+                            ));
+                        } else if !seen_keys.insert(trimmed_key.to_string()) {
+                            errors.push(format!(
+                                "ScoutReport.tickets[{idx}] has duplicate dedupe_key '{trimmed_key}'"
                             ));
                         }
                         if t.title.trim().is_empty() {
                             errors.push(format!(
                                 "ScoutReport.tickets[{idx}].title must not be empty"
                             ));
+                        }
+                        if t.body_md.trim().is_empty() {
+                            errors.push(format!(
+                                "ScoutReport.tickets[{idx}].body_md must not be empty"
+                            ));
+                        }
+                        if let Err(contract_errs) = t.contract.validate() {
+                            for ce in contract_errs {
+                                errors.push(format!("ScoutReport.tickets[{idx}].contract: {ce}"));
+                            }
                         }
                     }
                 }

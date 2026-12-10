@@ -270,6 +270,13 @@ fn decompose_dag_cycle_and_scout_report_validation() {
                 title: format!("T {i}"),
                 body_md: "body".into(),
                 labels: vec![],
+                contract: tsf_policy::contract::VerificationContract {
+                    expected_change_kind: ChangeKind::Bugfix,
+                    verifications: vec![],
+                    must_touch_globs: vec![],
+                    must_not_modify_globs: vec![],
+                    behavioral_criteria: vec![],
+                },
             })
             .collect(),
         next_cursor_json: None,

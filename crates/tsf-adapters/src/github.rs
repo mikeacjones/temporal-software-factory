@@ -1184,6 +1184,15 @@ pub trait HumanSurface: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
         self.mint_contents_write_token(owner, repo)
     }
+
+    fn list_open_prs_matching_branch_prefix<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _branch_prefix: &'a str,
+    ) -> BoxGitHubFuture<'a, Vec<PullRequestInfo>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 impl HumanSurface for GitHubAppClient {
@@ -1802,6 +1811,36 @@ impl HumanSurface for GitHubAppClient {
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
         Box::pin(self.mint_git_write_token_wide_fallback(owner, repo))
+    }
+
+    fn list_open_prs_matching_branch_prefix<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        branch_prefix: &'a str,
+    ) -> BoxGitHubFuture<'a, Vec<PullRequestInfo>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+            let resp = self
+                .http
+                .get(format!("{}/repos/{owner}/{repo}/pulls", self.api_base_url))
+                .query(&[("state", "open"), ("per_page", "100")])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let items: Vec<PullRequestResponseApi> = resp.json().await?;
+            let prefix = branch_prefix.trim().strip_prefix("refs/heads/").unwrap_or(branch_prefix.trim());
+            Ok(items
+                .into_iter()
+                .map(pr_api_to_info)
+                .filter(|pr| pr.head_ref.starts_with(prefix))
+                .collect())
+        })
     }
 }
 

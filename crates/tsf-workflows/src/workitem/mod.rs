@@ -11,8 +11,10 @@ mod implement;
 pub mod inception;
 mod mailbox;
 pub mod public_release;
+pub mod retro;
 mod review;
 mod rework;
+pub mod scout;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
