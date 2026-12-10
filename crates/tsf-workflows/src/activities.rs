@@ -13,13 +13,14 @@ use tsf_policy::adversarial::{
 use tsf_policy::capacity::CliSlotKind;
 use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy};
 use tsf_policy::contract::VerificationContract;
+use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal,
-    RunProposal,
+    AgentTaskRole, ChangeKind, CodeChangeProposal, DecomposePlanProposal, ReviewFinding,
+    ReviewVerdictProposal, RunProposal,
 };
 use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::readiness::RecurringRetroClass;
@@ -1102,6 +1103,32 @@ impl OrchestratorActivities {
         unimplemented!()
     }
 
+    // --- #49: Decompose spec-to-sub-issue DAG planner & `/tsf approve-plan` ---
+    /// Fetch parent spec ticket, existing sub-issues (`<!-- tsf-decompose -->` slugs),
+    /// `GLOSSARY.md` / `docs/adr/` excerpts, and `<project>/discoveries` (`<= 32 KiB`).
+    #[activity(name = "fetch_decompose_context")]
+    pub fn fetch_decompose_context(
+        input: FetchDecomposeContextInput,
+    ) -> FetchDecomposeContextOutput {
+        unimplemented!()
+    }
+
+    /// Idempotently reconcile `1..=25` contract-stamped GitHub Sub-issues (`issue.id`) and
+    /// native `blocked_by` edges (`issue.id`) with secondary rate-limit pacing (`#49` AC 2 & AC 3).
+    #[activity(name = "publish_decompose_effects")]
+    pub fn publish_decompose_effects(
+        input: PublishDecomposeEffectsInput,
+    ) -> PublishDecomposeEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Batch-promote `<parent>`'s open `tsf:intake` sub-issues to `tsf:ready` and kick off
+    /// unblocked frontier Work items on `/tsf approve-plan` (`#49` AC 3 & AC 4).
+    #[activity(name = "approve_decompose_plan")]
+    pub fn approve_decompose_plan(input: ApproveDecomposePlanInput) -> ApproveDecomposePlanOutput {
+        unimplemented!()
+    }
+
     // --- #50: Scheduled Scout & 1-in-10 Retro ---
     /// Preflight `projects.toml` (`schedules_enabled`, `max_scheduled_runs_per_day`), load
     /// `scout_cursors`, `<project>/discoveries`, `<project>/ci-health`, `.tsf/scouts/<prompt>.md`,
@@ -1518,6 +1545,161 @@ pub struct FinalizePublicReleaseOutput {
     pub tagged_sha: String,
     pub release_url: String,
     pub verified_pages_urls: Vec<String>,
+}
+
+// --- #49: Decompose spec-to-sub-issue DAG planner (`<= 25` contract-stamped children) & `/tsf approve-plan` ---
+
+/// Input to `OrchestratorActivities::fetch_decompose_context` (`#49`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchDecomposeContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub parent_issue_number: u64,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+}
+
+/// Output from `OrchestratorActivities::fetch_decompose_context` (`#49`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchDecomposeContextOutput {
+    pub parent_issue_number: u64,
+    pub parent_issue_title: String,
+    pub issue_body_sha256: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub existing_sub_issues_count: usize,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_decompose_effects` (`#49`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecomposeEffectKind {
+    Plan {
+        plan: DecomposePlanProposal,
+        #[serde(default = "default_autonomy_mode")]
+        autonomy_mode: AutonomyMode,
+        #[serde(default = "default_decompose_max_workitems")]
+        max_project_workitems: u32,
+        #[serde(default = "default_linux_standard")]
+        default_pool: RunnerPool,
+        #[serde(default = "default_main_branch")]
+        base_branch: String,
+        #[serde(default = "default_tsf_branch_prefix")]
+        branch_prefix: String,
+        operator_login: String,
+        #[serde(default)]
+        prompt_rev: u32,
+        #[serde(default)]
+        issue_body_sha256: String,
+    },
+    QuotaPaused {
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    Fault {
+        fault_code: FaultCode,
+        message: String,
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+const fn default_decompose_max_workitems() -> u32 {
+    2
+}
+
+/// Input to retryable `OrchestratorActivities::publish_decompose_effects` (`#49`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishDecomposeEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub parent_issue_number: u64,
+    pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: DecomposeEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_decompose_effects` (`#49`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishDecomposeEffectsOutput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub reconciled_nodes: Vec<ReconciledDecomposeNodeSummary>,
+    #[serde(default)]
+    pub frontier_started: Vec<u64>,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub fault_detail: Option<String>,
+}
+
+/// Input to retryable `OrchestratorActivities::approve_decompose_plan` (`/tsf approve-plan`, `#49`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveDecomposePlanInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub parent_issue_number: u64,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
+    #[serde(default = "default_decompose_max_workitems")]
+    pub max_project_workitems: u32,
+    #[serde(default = "default_linux_standard")]
+    pub default_pool: RunnerPool,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+    pub operator_login: String,
+}
+
+/// Output from `OrchestratorActivities::approve_decompose_plan` (`#49`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveDecomposePlanOutput {
+    pub parent_issue_number: u64,
+    #[serde(default)]
+    pub promoted_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub started_frontier_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub blocked_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
 }
 
 // --- #50: Scheduled Scout & 1-in-10 Retro ---

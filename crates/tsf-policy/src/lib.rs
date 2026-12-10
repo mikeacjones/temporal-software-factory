@@ -7,6 +7,7 @@ pub mod adversarial;
 pub mod capacity;
 pub mod config;
 pub mod contract;
+pub mod decompose;
 pub mod evidence;
 pub mod fault;
 pub mod harness;
@@ -21,6 +22,7 @@ pub mod review;
 pub mod rework;
 pub mod rulesets;
 pub mod triage;
+pub mod ui;
 pub mod webhook;
 pub mod workitem;
 

@@ -433,19 +433,38 @@ impl WorkItemWorkflow {
                             && sig.label.as_deref() == Some("tsf:ready"))
                             || (matches!(action, "opened" | "reopened")
                                 && sig.has_tsf_ready_label == Some(true));
+                        let is_decompose_trigger = !self.paused
+                            && ((action == "labeled"
+                                && sig.label.as_deref() == Some("tsf:decompose"))
+                                || (matches!(action, "opened" | "reopened")
+                                    && sig.has_tsf_decompose_label == Some(true)));
 
-                        if is_ready_trigger {
+                        if is_decompose_trigger {
+                            if let Some(sha) = &sig.issue_body_sha256 {
+                                self.issue_body_sha256 = Some(sha.clone());
+                            }
+                            if !running_coding
+                                && let Some(issue_num) =
+                                    self.resolve_issue_number(sig.issue_number)
+                            {
+                                self.halted = false;
+                                self.last_halted_decompose = false;
+                                self.consecutive_runner_faults = 0;
+                                self.pending_decompose = Some(issue_num);
+                            }
+                        } else if is_ready_trigger {
                             if let Some(sha) = &sig.issue_body_sha256 {
                                 self.issue_body_sha256 = Some(sha.clone());
                             }
                             let is_reapplied_ready = action == "labeled"
                                 && (self.halted
                                     || self.paused
-                                    || self.completed_implement_runs > 0
-                                    || self.completed_rework_runs > 0
-                                    || self.completed_check_runs > 0
-                                    || !self.seen_signatures_in_epoch.is_empty()
-                                    || self.rework_attempts_in_epoch > 0);
+                                    || (sig.by_human != Some(false)
+                                        && (self.completed_implement_runs > 0
+                                            || self.completed_rework_runs > 0
+                                            || self.completed_check_runs > 0
+                                            || !self.seen_signatures_in_epoch.is_empty()
+                                            || self.rework_attempts_in_epoch > 0)));
                             let halted_rework = self.last_halted_rework.take();
                             if is_reapplied_ready {
                                 self.reset_epoch_with_effects(rework_enabled);
@@ -540,6 +559,8 @@ impl WorkItemWorkflow {
                                     self.pending_rework = None;
                                     self.pending_pr_rework = None;
                                     self.pending_implement = None;
+                                    self.pending_decompose = None;
+                                    self.pending_approve_plan = None;
                                     if cancel_non_coding(active_run) {
                                         cancel_active = true;
                                     }
@@ -557,10 +578,18 @@ impl WorkItemWorkflow {
                                 }
                                 Ok(SlashCommand::Retry) if is_operator => {
                                     let halted_rework = self.last_halted_rework.take();
+                                    let halted_decompose = self.last_halted_decompose;
+                                    self.last_halted_decompose = false;
                                     self.reset_epoch_with_effects(rework_enabled);
                                     if rework_enabled && let Some(mut rw) = halted_rework {
                                         rw.attempt_in_epoch = 0;
                                         self.pending_rework = Some(rw);
+                                    } else if halted_decompose {
+                                        if let Some(issue_num) =
+                                            self.resolve_issue_number(sig.issue_number)
+                                        {
+                                            self.pending_decompose = Some(issue_num);
+                                        }
                                     } else if self.last_pr_number.is_none() {
                                         if let Some(issue_num) =
                                             self.resolve_issue_number(sig.issue_number)
@@ -755,6 +784,24 @@ impl WorkItemWorkflow {
                                             target_owner: None,
                                             target_repo: None,
                                         });
+                                    }
+                                }
+                                Ok(SlashCommand::Decompose) if is_operator && !self.paused => {
+                                    if !running_coding
+                                        && let Some(issue_num) =
+                                            self.resolve_issue_number(sig.issue_number)
+                                    {
+                                        self.halted = false;
+                                        self.last_halted_decompose = false;
+                                        self.consecutive_runner_faults = 0;
+                                        self.pending_decompose = Some(issue_num);
+                                    }
+                                }
+                                Ok(SlashCommand::ApprovePlan) if is_operator && !self.paused => {
+                                    if let Some(issue_num) =
+                                        self.resolve_issue_number(sig.issue_number)
+                                    {
+                                        self.pending_approve_plan = Some(issue_num);
                                     }
                                 }
                                 _ if !self.paused && self.awaiting_clarification && is_operator => {

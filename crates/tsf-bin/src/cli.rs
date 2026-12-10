@@ -51,6 +51,7 @@ use crate::replay::{
 use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
 use crate::schedule::{ScheduleArgs, ScheduleCliError, run_ctl_schedule};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::ui::cli::{UiArgs, UiCliError, run_ui_command};
 use crate::worker::{
     WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor_with_telemetry,
     spawn_unix_shutdown_listener,
@@ -98,6 +99,9 @@ pub enum CliError {
     Schedule(#[from] ScheduleCliError),
 
     #[error("{0}")]
+    Ui(#[from] UiCliError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -131,6 +135,9 @@ pub enum Commands {
     /// Verify host readiness (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI),
     /// dual-CLI wire contracts, and CLI binary upgrades.
     Doctor(DoctorArgs),
+
+    /// Open the pure-Rust :7334 `tsf ui` Board console locally or print a WireGuard QR pairing link.
+    Ui(UiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -278,6 +285,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
         },
         Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
+        Commands::Ui(args) => Ok(run_ui_command(args)?),
     }
 }
 
@@ -544,11 +552,26 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     },
                 )));
 
-            orch_impl = orch_impl.with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
-                state_dir.clone(),
-                Arc::clone(&ledger),
-                Arc::clone(&human_surface),
-            )));
+            orch_impl = orch_impl
+                .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
+                    state_dir.clone(),
+                    Arc::clone(&ledger),
+                    Arc::clone(&human_surface),
+                )))
+                .with_decompose_executor(Arc::new(
+                    tsf_activities::decompose::LiveDecomposeExecutor::new(
+                        tsf_activities::decompose::LiveDecomposeConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            trigger_client: Some(Arc::new(
+                                tsf_activities::webhook::TemporalTriggerClient::new(client.clone())
+                                    .with_coordinator(tsf_workflows::COORDINATOR_WORKFLOW_ID),
+                            )),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
+                ));
             if let Some(hc) = &host_cfg {
                 let app_ids_by_owner = hc.github.app_ids_by_owner();
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(

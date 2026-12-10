@@ -17,4 +17,5 @@ pub mod runs;
 pub mod schedule;
 pub mod telemetry;
 pub mod temporal;
+pub mod ui;
 pub mod worker;
