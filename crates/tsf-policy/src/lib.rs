@@ -20,6 +20,7 @@ pub mod review;
 pub mod rework;
 pub mod rulesets;
 pub mod triage;
+pub mod ui;
 pub mod webhook;
 pub mod workitem;
 

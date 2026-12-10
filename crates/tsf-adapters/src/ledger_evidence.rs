@@ -92,6 +92,7 @@ impl RunsLedger {
         )?;
         let cursor_id = tx.last_insert_rowid();
         tx.commit()?;
+        self.bump_ui_change();
         Ok(cursor_id)
     }
 
@@ -187,6 +188,7 @@ impl RunsLedger {
                 )?;
             }
             tx.commit()?;
+            self.bump_ui_change();
         }
 
         Ok(staled_ids)

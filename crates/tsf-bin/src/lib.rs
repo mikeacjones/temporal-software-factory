@@ -15,4 +15,5 @@ pub mod replay;
 pub mod runs;
 pub mod telemetry;
 pub mod temporal;
+pub mod ui;
 pub mod worker;
