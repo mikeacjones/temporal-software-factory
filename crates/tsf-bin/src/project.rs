@@ -1,5 +1,5 @@
-//! `tsf ctl project {new,onboard,list,pause,resume}` implementation
-//! (Spec §1.4, §2.1 #5, §3.1, ADR-0004, ADR-0011).
+//! `tsf ctl project {new,onboard,list,pause,resume,publish-public}` implementation
+//! (Spec §1.4, §2.1 #5, §2.1 #12, §3.1, ADR-0004, ADR-0011, `#45`).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use serde::Serialize;
+use temporalio_client::WorkflowStartOptions;
 use thiserror::Error;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, GhRulesetsError, ReconcileRepoProtectionsRequest, RepoProtectionReport,
@@ -20,11 +21,19 @@ use tsf_adapters::git_mirror::{
 };
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
-use tsf_adapters::time::current_unix_secs;
+use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::config::{
     AutonomyMode, ConfigError, HostConfig, ProjectEntry, ProjectRepoEntry, ProjectUpsertOutcome,
-    ProjectsConfig, PublicSanitizationConfig, RepoConfig, RepoRole, ScheduledTicketPolicy,
+    ProjectsConfig, PublicSanitizationConfig, RepoConfig, RepoRole, RunnerPool,
+    ScheduledTicketPolicy,
 };
+use tsf_policy::public_release::{SemverReleaseTag, workitem_release_workflow_id};
+use tsf_policy::webhook::RoutedWebhookDetail;
+use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
+use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
+
+use crate::temporal::connect_temporal_client;
 
 pub use crate::project_new::{NewProjectReport, ProjectNewArgs, run_project_new_with_io};
 
@@ -100,6 +109,10 @@ pub enum ProjectCommands {
 
     /// Resume a paused Project (`enabled = true` in `projects.toml`).
     Resume(ProjectToggleArgs),
+
+    /// Trigger the two-step zero-bot `Public Release` pipeline (`workitem/<owner>/<primary>/release/<vX.Y.Z>`)
+    /// for an enrolled paired `primary` ↔ `public_release` Project (`#45`).
+    PublishPublic(ProjectPublishPublicArgs),
 }
 
 #[derive(Debug, Args)]
@@ -188,6 +201,44 @@ pub struct ProjectToggleArgs {
     /// Emit structured JSON instead of human-readable status.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ProjectPublishPublicArgs {
+    /// Enrolled Project ID in `projects.toml` with a paired `public_release` repository.
+    pub project_id: String,
+
+    /// Optional positional SemVer release tag (`vMAJOR.MINOR.PATCH`, e.g. `v1.2.0`).
+    pub tag_pos: Option<String>,
+
+    /// SemVer release tag (`vMAJOR.MINOR.PATCH`, e.g. `--tag v1.2.0`).
+    #[arg(long = "tag")]
+    pub tag_flag: Option<String>,
+
+    /// Temporal envconfig profile name (default: `factory`).
+    #[arg(long, default_value = "factory")]
+    pub profile: String,
+
+    /// Explicit Temporal gRPC server address (overrides `--profile`).
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Explicit Temporal namespace (defaults to profile namespace or `factory`).
+    #[arg(long)]
+    pub namespace: Option<String>,
+
+    /// Emit structured JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct PublishPublicReport {
+    pub project_id: String,
+    pub primary_repo: String,
+    pub public_release_repo: String,
+    pub tag: String,
+    pub workflow_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -299,7 +350,163 @@ pub async fn run_ctl_project(args: ProjectArgs) -> Result<(), ProjectCliError> {
             let report = toggle_project(&state_dir, &toggle_args.project_id, true)?;
             emit_toggle_report(&report, toggle_args.json)
         }
+        ProjectCommands::PublishPublic(pub_args) => {
+            let emit_json = pub_args.json;
+            let report = publish_public_project(&state_dir, pub_args).await?;
+            if emit_json {
+                let rendered = serde_json::to_string_pretty(&report)
+                    .map_err(|e| ProjectCliError::Serialize(e.to_string()))?;
+                println!("{rendered}");
+            } else {
+                println!(
+                    "dispatched public release '{}' for project '{}' ({} -> {}): {}",
+                    report.tag,
+                    report.project_id,
+                    report.primary_repo,
+                    report.public_release_repo,
+                    report.workflow_id
+                );
+            }
+            Ok(())
+        }
     }
+}
+
+/// Validate enrolled paired `primary` ↔ `public_release` configuration + SemVer `<vX.Y.Z>` tag and
+/// dispatch `workitem/<owner>/<primary>/release/<vX.Y.Z>` on `ORCHESTRATOR_TASK_QUEUE` (`#45` AC 5).
+pub async fn publish_public_project(
+    state_dir: &Path,
+    args: ProjectPublishPublicArgs,
+) -> Result<PublishPublicReport, ProjectCliError> {
+    let raw_tag = match (&args.tag_pos, &args.tag_flag) {
+        (Some(pos), Some(flag)) if pos != flag => {
+            return Err(ConfigError::Validation(format!(
+                "conflicting SemVer release tags: positional '{pos}' != --tag '{flag}'"
+            ))
+            .into());
+        }
+        (Some(pos), _) => pos.trim().to_string(),
+        (None, Some(flag)) => flag.trim().to_string(),
+        (None, None) => {
+            return Err(ConfigError::Validation(
+                "missing SemVer release tag: provide `<vMAJOR.MINOR.PATCH>` or `--tag <vMAJOR.MINOR.PATCH>`".into(),
+            )
+            .into());
+        }
+    };
+
+    let semver = SemverReleaseTag::parse(&raw_tag).ok_or_else(|| {
+        ConfigError::Validation(format!(
+            "invalid SemVer release tag '{raw_tag}': expected strict `vMAJOR.MINOR.PATCH` (e.g. `v1.2.0`)"
+        ))
+    })?;
+
+    let cfg = load_projects_config_or_empty(state_dir)?;
+    let project = cfg
+        .projects
+        .iter()
+        .find(|p| p.project_id == args.project_id)
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "project '{}' is not enrolled in projects.toml",
+                args.project_id
+            ))
+        })?;
+
+    if !project.enabled {
+        return Err(ConfigError::Validation(format!(
+            "project '{}' is paused (`enabled = false`); resume it before publishing a public release",
+            project.project_id
+        ))
+        .into());
+    }
+
+    let primary = project.primary_repo().ok_or_else(|| {
+        ConfigError::Validation(format!(
+            "project '{}' has no primary repository configured",
+            project.project_id
+        ))
+    })?;
+    let public_release = project.public_release_repo().ok_or_else(|| {
+        ConfigError::Validation(format!(
+            "project '{}' has no `public_release` repository configured in projects.toml",
+            project.project_id
+        ))
+    })?;
+    if project.public_sanitization.is_none() {
+        return Err(ConfigError::Validation(format!(
+            "project '{}' is missing `[projects.public_sanitization]` configuration",
+            project.project_id
+        ))
+        .into());
+    }
+
+    let client = connect_temporal_client(
+        args.address.as_deref(),
+        args.namespace.as_deref(),
+        &args.profile,
+    )
+    .await
+    .map_err(|e| ProjectCliError::Temporal(e.to_string()))?;
+
+    let workflow_id = workitem_release_workflow_id(&primary.owner, &primary.name, &semver);
+    let payload_summary = serde_json::to_string(&RoutedWebhookDetail::PublicReleaseTag {
+        tag: semver.tag().to_string(),
+        target_sha: None,
+    })
+    .map_err(|e| ProjectCliError::Serialize(e.to_string()))?;
+
+    let wf_input = WorkItemWorkflowInput {
+        workitem_id: workflow_id.clone(),
+        project_id: project.project_id.clone(),
+        owner: primary.owner.clone(),
+        repo: primary.name.clone(),
+        kind: WorkItemKind::PublicRelease,
+        timing: WorkflowTimingConfig::default(),
+        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
+        enable_check_execution: true,
+        enable_implement_execution: true,
+        enable_rework_execution: true,
+        autonomy_mode: project.autonomy_mode,
+        default_pool: RunnerPool::LinuxStandard,
+        max_project_workitems: project.max_concurrent_workitems.max(1),
+        operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
+        base_branch: "main".to_string(),
+        branch_prefix: "tsf/".to_string(),
+        continue_as_new_event_threshold: None,
+        carried_state: None,
+        inception: None,
+    };
+
+    let signal = WorkItemSignal {
+        delivery_id: format!("cli-publish-public-{}-{}", project.project_id, semver.tag()),
+        event_type: "cli.publish_public".to_string(),
+        action: Some("trigger".to_string()),
+        payload_summary,
+        source_owner: Some(primary.owner.clone()),
+        source_repo: Some(primary.name.clone()),
+        received_at_ms: Some(current_unix_ms()),
+        ..WorkItemSignal::default()
+    };
+
+    client
+        .signal_with_start_workflow(
+            WorkItemWorkflow::run,
+            wf_input,
+            WorkItemWorkflow::on_trigger,
+            signal,
+            WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, workflow_id.clone()).build(),
+        )
+        .await
+        .map_err(|e| ProjectCliError::Temporal(e.to_string()))?;
+
+    Ok(PublishPublicReport {
+        project_id: project.project_id.clone(),
+        primary_repo: primary.full_name(),
+        public_release_repo: public_release.full_name(),
+        tag: semver.tag().to_string(),
+        workflow_id,
+    })
 }
 
 /// Execute `tsf ctl project onboard` (live or `--dry-run`) against `state_dir`.

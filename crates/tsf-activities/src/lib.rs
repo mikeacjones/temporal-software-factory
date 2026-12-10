@@ -6,6 +6,7 @@ pub mod check;
 pub mod implement;
 pub mod inception;
 pub mod prune;
+pub mod public_release;
 pub mod reaper;
 pub mod review;
 pub mod rework;
@@ -35,13 +36,17 @@ use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
     FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
     FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    LookupBaseCheckCacheInput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
+    FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
+    IngestPublicIssueOutput, LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput,
+    PreparePublicReleaseTreeOutput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
     PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishCheckEffectsInput,
     PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
+    PublishPublicReleasePrInput, PublishPublicReleasePrOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
+    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
+    ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
+    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
 };
 
 use crate::agent::AgentRunExecutor;
@@ -49,6 +54,7 @@ use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecuto
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
 use crate::prune::CacheArchivePruneExecutor;
+use crate::public_release::PublicReleaseExecutor;
 use crate::reaper::OrphanReconcileExecutor;
 use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 use crate::rework::ReworkContextFetcher;
@@ -378,6 +384,7 @@ pub struct OrchestratorActivitiesImpl {
     review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
     rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
+    public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -438,6 +445,14 @@ impl OrchestratorActivitiesImpl {
         executor: Arc<dyn ProvisionRepositoryExecutor>,
     ) -> Self {
         self.provision_repository = Some(executor);
+        self
+    }
+
+    pub fn with_public_release_executor(
+        mut self,
+        executor: Arc<dyn PublicReleaseExecutor>,
+    ) -> Self {
+        self.public_release_executor = Some(executor);
         self
     }
 }
@@ -643,6 +658,87 @@ impl OrchestratorActivitiesImpl {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    // --- #45: Fenced Public Companion Intake & Public Release ---
+    #[activity(definition = tsf_workflows::activities::IngestPublicIssue)]
+    pub async fn ingest_public_issue(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: IngestPublicIssueInput,
+    ) -> Result<IngestPublicIssueOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.ingest_public_issue(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PreparePublicReleaseTree)]
+    pub async fn prepare_public_release_tree(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PreparePublicReleaseTreeInput,
+    ) -> Result<PreparePublicReleaseTreeOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.prepare_public_release_tree(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::StageAndScanPublicRelease)]
+    pub async fn stage_and_scan_public_release(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: StageAndScanPublicReleaseInput,
+    ) -> Result<StageAndScanPublicReleaseOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.stage_and_scan_public_release(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishPublicReleasePr)]
+    pub async fn publish_public_release_pr(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishPublicReleasePrInput,
+    ) -> Result<PublishPublicReleasePrOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.publish_public_release_pr(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FinalizePublicRelease)]
+    pub async fn finalize_public_release(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FinalizePublicReleaseInput,
+    ) -> Result<FinalizePublicReleaseOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.finalize_public_release(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
     }
 }
 

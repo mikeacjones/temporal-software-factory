@@ -587,3 +587,39 @@ pub async fn check_temporal_endpoint(addr: &str, timeout: Duration) -> HostCheck
         },
     }
 }
+
+/// Verify that every configured `public_pages_urls` endpoint responds with HTTP `200 OK`
+/// after Step 2 of `Public Release` completes (`#45` AC 3).
+pub async fn probe_http_get_200_urls(
+    urls: &[String],
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("tsf-public-release-pages-verifier/0.1")
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| format!("failed to construct HTTP client for public_pages_urls probe: {e}"))?;
+
+    let mut verified = Vec::with_capacity(urls.len());
+    for raw_url in urls {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("GET {url} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(format!("GET {url} returned HTTP {status}; expected 200"));
+        }
+        verified.push(url.to_string());
+    }
+    Ok(verified)
+}

@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::config::{ProjectEntry, ProjectsConfig, RepoRole};
+use crate::config::{ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole};
 use crate::evidence::normalize_discovery_paths;
 use crate::implement::compute_issue_body_sha256;
+use crate::public_release::{
+    SemverReleaseTag, workitem_public_intake_workflow_id, workitem_release_workflow_id,
+};
 use crate::workitem::{
     BlockerCloseReason, SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command,
 };
@@ -341,6 +344,26 @@ pub enum RoutedWebhookDetail {
         pr_number: Option<u64>,
         linked_issue: Option<u64>,
     },
+    PublicIssueIntake {
+        public_issue_number: u64,
+        title: String,
+        body: String,
+        author_login: String,
+        #[serde(default)]
+        latest_comment: Option<String>,
+    },
+    PublicReleaseTag {
+        tag: String,
+        #[serde(default)]
+        target_sha: Option<String>,
+    },
+    PublicReleasePrClosed {
+        tag: String,
+        pr_number: u64,
+        merged: bool,
+        #[serde(default)]
+        merge_commit_sha: Option<String>,
+    },
 }
 
 /// Routed workflow dispatch directive produced by [`route_github_webhook`].
@@ -450,6 +473,7 @@ pub fn route_github_webhook_with_base_branch_override(
             | "check_run"
             | "check_suite"
             | "push"
+            | "create"
     ) {
         return Ok(WebhookRouteDecision::Drop {
             reason: WebhookDropReason::UnsupportedEvent {
@@ -471,18 +495,23 @@ pub fn route_github_webhook_with_base_branch_override(
         });
     };
 
-    if enrolled_repo.role == RepoRole::PublicRelease {
-        return Ok(WebhookRouteDecision::Drop {
-            reason: WebhookDropReason::PassivePublicReleaseRepo,
-        });
-    }
-
     let primary_repo = find_primary_repo(project);
     let source_owner = enrolled_repo.owner.clone();
     let source_repo_name = enrolled_repo.name.clone();
     let source_repo = format!("{source_owner}/{source_repo_name}");
     let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
     let action = str_at(payload, &["action"]).map(str::to_string);
+
+    if enrolled_repo.role == RepoRole::PublicRelease {
+        return route_public_release_repo_webhook(
+            event_type,
+            payload,
+            project,
+            enrolled_repo,
+            &primary_repo,
+            operator_login,
+        );
+    }
 
     match event_type {
         "issues" => {
@@ -1008,6 +1037,19 @@ pub fn route_github_webhook_with_base_branch_override(
             })))
         }
 
+        "create" => route_primary_tag_webhook(
+            event_type,
+            payload,
+            project,
+            enrolled_repo,
+            &primary_repo,
+            source_owner,
+            source_repo_name,
+            source_repo,
+            sender,
+            action,
+        ),
+
         "push" => {
             let git_ref = str_at(payload, &["ref"]).ok_or(WebhookRouteError::MissingField {
                 event_type: event_type.into(),
@@ -1018,6 +1060,45 @@ pub fn route_github_webhook_with_base_branch_override(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if deleted {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            }
+            if git_ref.starts_with("refs/tags/") {
+                if enrolled_repo.role == RepoRole::Primary
+                    && project.public_release_repo().is_some()
+                    && let Some(release_tag) = SemverReleaseTag::parse(git_ref)
+                {
+                    let target_sha = str_at(payload, &["after"])
+                        .filter(|s| *s != "0000000000000000000000000000000000000000")
+                        .map(str::to_string);
+                    let workflow_id =
+                        workitem_release_workflow_id(&primary_repo.0, &primary_repo.1, &release_tag);
+                    let detail = RoutedWebhookDetail::PublicReleaseTag {
+                        tag: release_tag.tag().to_string(),
+                        target_sha,
+                    };
+                    let payload_summary = render_summary(&detail);
+                    return Ok(WebhookRouteDecision::Dispatch(Box::new(
+                        RoutedWebhookDispatch {
+                            workflow_id,
+                            project_id: project.project_id.clone(),
+                            owner: primary_repo.0,
+                            repo: primary_repo.1,
+                            source_owner,
+                            source_repo_name,
+                            source_repo,
+                            workitem_kind: WorkItemKind::PublicRelease,
+                            event_type: event_type.into(),
+                            action,
+                            sender,
+                            detail,
+                            payload_summary,
+                        },
+                    )));
+                }
                 return Ok(WebhookRouteDecision::Drop {
                     reason: WebhookDropReason::IgnoredPushRef {
                         git_ref: git_ref.to_string(),
@@ -1074,6 +1155,312 @@ pub fn route_github_webhook_with_base_branch_override(
     }
 }
 
+fn route_public_release_repo_webhook(
+    event_type: &str,
+    payload: &Value,
+    project: &ProjectEntry,
+    enrolled_repo: &ProjectRepoEntry,
+    primary_repo: &(String, String),
+    operator_login: &str,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    let source_owner = enrolled_repo.owner.clone();
+    let source_repo_name = enrolled_repo.name.clone();
+    let source_repo = format!("{source_owner}/{source_repo_name}");
+    let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
+    let action = str_at(payload, &["action"]).map(str::to_string);
+
+    // 1. Step 2 wakeup on `Release X.Y.Z` PR merge/close on `public_release` (same-repo PR only,
+    //    never fork PRs opened by external users).
+    if event_type == "pull_request" && action.as_deref() == Some("closed") {
+        let head_branch = str_at(payload, &["pull_request", "head", "ref"]);
+        let pr_title = str_at(payload, &["pull_request", "title"]);
+        if let Some(release_tag) =
+            SemverReleaseTag::from_release_branch_or_title(head_branch, pr_title)
+        {
+            let head_repo_matches = match str_at(
+                payload,
+                &["pull_request", "head", "repo", "full_name"],
+            ) {
+                Some(full) => full.eq_ignore_ascii_case(&source_repo),
+                None => match (
+                    str_at(payload, &["pull_request", "head", "repo", "owner", "login"]),
+                    str_at(payload, &["pull_request", "head", "repo", "name"]),
+                ) {
+                    (Some(ho), Some(hn)) => {
+                        ho.eq_ignore_ascii_case(&source_owner)
+                            && hn.eq_ignore_ascii_case(&source_repo_name)
+                    }
+                    _ => true,
+                },
+            };
+            let merged = payload
+                .get("pull_request")
+                .and_then(|p| p.get("merged"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pr_author = str_at(payload, &["pull_request", "user", "login"]);
+            let authorized_close = merged
+                || sender
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(operator_login))
+                || pr_author.is_some_and(|a| a.eq_ignore_ascii_case(operator_login));
+
+            if head_repo_matches && authorized_close {
+                let pr_number = u64_at(payload, &["pull_request", "number"]).ok_or(
+                    WebhookRouteError::MissingField {
+                        event_type: event_type.into(),
+                        field: "pull_request.number",
+                    },
+                )?;
+                let merge_commit_sha = str_at(payload, &["pull_request", "merge_commit_sha"])
+                    .or_else(|| str_at(payload, &["pull_request", "head", "sha"]))
+                    .map(str::to_string);
+                let workflow_id =
+                    workitem_release_workflow_id(&primary_repo.0, &primary_repo.1, &release_tag);
+                let detail = RoutedWebhookDetail::PublicReleasePrClosed {
+                    tag: release_tag.tag().to_string(),
+                    pr_number,
+                    merged,
+                    merge_commit_sha,
+                };
+                let payload_summary = render_summary(&detail);
+                return Ok(WebhookRouteDecision::Dispatch(Box::new(
+                    RoutedWebhookDispatch {
+                        workflow_id,
+                        project_id: project.project_id.clone(),
+                        owner: primary_repo.0.clone(),
+                        repo: primary_repo.1.clone(),
+                        source_owner,
+                        source_repo_name,
+                        source_repo,
+                        workitem_kind: WorkItemKind::PublicRelease,
+                        event_type: event_type.into(),
+                        action,
+                        sender,
+                        detail,
+                        payload_summary,
+                    },
+                )));
+            }
+        }
+    }
+
+    // 2. Inbound fenced `<untrusted_public_issue>` mirroring into `primary` `tsf:intake`
+    //    ONLY when `ingest_public_issues = true` (zero slash commands, zero PR triggers).
+    let ingest_enabled = project
+        .public_sanitization
+        .as_ref()
+        .is_some_and(|s| s.ingest_public_issues);
+    if !ingest_enabled {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        });
+    }
+
+    match event_type {
+        "issues" if matches!(action.as_deref(), Some("opened" | "edited" | "reopened")) => {
+            let public_issue_number =
+                u64_at(payload, &["issue", "number"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "issue.number",
+                })?;
+            let title = str_at(payload, &["issue", "title"])
+                .unwrap_or("")
+                .to_string();
+            let body = str_at(payload, &["issue", "body"])
+                .unwrap_or("")
+                .to_string();
+            let author_login = str_at(payload, &["issue", "user", "login"])
+                .or(sender.as_deref())
+                .unwrap_or("unknown")
+                .to_string();
+            let workflow_id = workitem_public_intake_workflow_id(
+                &primary_repo.0,
+                &primary_repo.1,
+                &source_owner,
+                &source_repo_name,
+                public_issue_number,
+            );
+            let detail = RoutedWebhookDetail::PublicIssueIntake {
+                public_issue_number,
+                title,
+                body,
+                author_login,
+                latest_comment: None,
+            };
+            let payload_summary = render_summary(&detail);
+            Ok(WebhookRouteDecision::Dispatch(Box::new(
+                RoutedWebhookDispatch {
+                    workflow_id,
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0.clone(),
+                    repo: primary_repo.1.clone(),
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    workitem_kind: WorkItemKind::PublicRelease,
+                    event_type: event_type.into(),
+                    action,
+                    sender,
+                    detail,
+                    payload_summary,
+                },
+            )))
+        }
+        "issue_comment" if action.as_deref() == Some("created") => {
+            let is_pr_comment = payload
+                .get("issue")
+                .and_then(|i| i.get("pull_request"))
+                .is_some_and(|v| !v.is_null());
+            if is_pr_comment {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::PassivePublicReleaseRepo,
+                });
+            }
+            let comment_body =
+                str_at(payload, &["comment", "body"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "comment.body",
+                })?;
+            // Never execute or acknowledge `/tsf` slash commands on a `public_release` repo.
+            if !matches!(
+                parse_slash_command(comment_body),
+                Err(SlashCommandParseError::NotACommand)
+            ) {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::PassivePublicReleaseRepo,
+                });
+            }
+            let public_issue_number =
+                u64_at(payload, &["issue", "number"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "issue.number",
+                })?;
+            let title = str_at(payload, &["issue", "title"])
+                .unwrap_or("")
+                .to_string();
+            let body = str_at(payload, &["issue", "body"])
+                .unwrap_or("")
+                .to_string();
+            let author_login = str_at(payload, &["issue", "user", "login"])
+                .or_else(|| str_at(payload, &["comment", "user", "login"]))
+                .or(sender.as_deref())
+                .unwrap_or("unknown")
+                .to_string();
+            let workflow_id = workitem_public_intake_workflow_id(
+                &primary_repo.0,
+                &primary_repo.1,
+                &source_owner,
+                &source_repo_name,
+                public_issue_number,
+            );
+            let detail = RoutedWebhookDetail::PublicIssueIntake {
+                public_issue_number,
+                title,
+                body,
+                author_login,
+                latest_comment: Some(comment_body.to_string()),
+            };
+            let payload_summary = render_summary(&detail);
+            Ok(WebhookRouteDecision::Dispatch(Box::new(
+                RoutedWebhookDispatch {
+                    workflow_id,
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0.clone(),
+                    repo: primary_repo.1.clone(),
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    workitem_kind: WorkItemKind::PublicRelease,
+                    event_type: event_type.into(),
+                    action,
+                    sender,
+                    detail,
+                    payload_summary,
+                },
+            )))
+        }
+        _ => Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_primary_tag_webhook(
+    event_type: &str,
+    payload: &Value,
+    project: &ProjectEntry,
+    enrolled_repo: &ProjectRepoEntry,
+    primary_repo: &(String, String),
+    source_owner: String,
+    source_repo_name: String,
+    source_repo: String,
+    sender: Option<String>,
+    action: Option<String>,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    if enrolled_repo.role == RepoRole::Primary && project.public_release_repo().is_some() {
+        let maybe_tag_and_sha = if event_type == "push" {
+            let deleted = payload
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let raw_ref = str_at(payload, &["ref"]).unwrap_or("");
+            let after_sha = str_at(payload, &["after"])
+                .filter(|s| *s != "0000000000000000000000000000000000000000")
+                .map(str::to_string);
+            if !deleted && raw_ref.starts_with("refs/tags/") {
+                SemverReleaseTag::parse(raw_ref).map(|t| (t, after_sha))
+            } else {
+                None
+            }
+        } else {
+            let ref_type = str_at(payload, &["ref_type"]).unwrap_or("");
+            let raw_ref = str_at(payload, &["ref"]).unwrap_or("");
+            if ref_type == "tag" {
+                SemverReleaseTag::parse(raw_ref).map(|t| (t, None))
+            } else {
+                None
+            }
+        };
+
+        if let Some((release_tag, target_sha)) = maybe_tag_and_sha {
+            let workflow_id =
+                workitem_release_workflow_id(&primary_repo.0, &primary_repo.1, &release_tag);
+            let detail = RoutedWebhookDetail::PublicReleaseTag {
+                tag: release_tag.tag().to_string(),
+                target_sha,
+            };
+            let payload_summary = render_summary(&detail);
+            return Ok(WebhookRouteDecision::Dispatch(Box::new(
+                RoutedWebhookDispatch {
+                    workflow_id,
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0.clone(),
+                    repo: primary_repo.1.clone(),
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    workitem_kind: WorkItemKind::PublicRelease,
+                    event_type: event_type.into(),
+                    action,
+                    sender,
+                    detail,
+                    payload_summary,
+                },
+            )));
+        }
+    }
+
+    let raw_ref = str_at(payload, &["ref"]).unwrap_or("");
+    Ok(WebhookRouteDecision::Drop {
+        reason: WebhookDropReason::IgnoredAction {
+            event_type: event_type.into(),
+            action: raw_ref.into(),
+        },
+    })
+}
+
 fn find_primary_repo(project: &ProjectEntry) -> (String, String) {
     project
         .repos
@@ -1110,6 +1497,11 @@ fn u64_at(value: &Value, path: &[&str]) -> Option<u64> {
 
 fn render_summary(detail: &RoutedWebhookDetail) -> String {
     serde_json::to_string(detail).unwrap_or_default()
+}
+
+/// Parse a serialized [`RoutedWebhookDetail`] summary produced by [`route_github_webhook`].
+pub fn parse_routed_webhook_detail(summary: &str) -> Option<RoutedWebhookDetail> {
+    serde_json::from_str(summary).ok()
 }
 
 fn extract_push_modified_paths(payload: &Value) -> Vec<String> {

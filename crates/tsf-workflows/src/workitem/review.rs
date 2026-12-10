@@ -365,7 +365,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 }
                             }
                         }
-                        WorkItemKind::Inception => {}
+                        WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
                     }
                 });
                 return Ok(());
@@ -582,7 +582,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         });
                     }
                 }
-                WorkItemKind::Inception => {}
+                WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
             }
         });
         return Ok(());
