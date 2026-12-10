@@ -757,10 +757,26 @@ pub fn validate_proposal_structure(
             }
             let mut seen = BTreeSet::new();
             for (idx, opt) in slugs.candidates.iter().enumerate() {
-                if opt.slug.trim().is_empty() {
-                    errors.push(format!("InceptionSlugs.candidates[{idx}].slug must not be empty"));
+                let slug_trimmed = opt.slug.trim();
+                if slug_trimmed.is_empty() {
+                    errors.push(format!(
+                        "InceptionSlugs.candidates[{idx}].slug must not be empty"
+                    ));
+                } else if opt.slug != slug_trimmed {
+                    errors.push(format!(
+                        "InceptionSlugs.candidates[{idx}].slug must not have leading/trailing whitespace"
+                    ));
+                } else if let Err(reason) = crate::inception::validate_inception_repo_slug(&opt.slug)
+                {
+                    errors.push(format!("InceptionSlugs.candidates[{idx}].slug: {reason}"));
                 } else if !seen.insert(opt.slug.clone()) {
                     errors.push(format!("duplicate InceptionSlugs candidate '{}'", opt.slug));
+                }
+
+                if opt.rationale.trim().is_empty() {
+                    errors.push(format!(
+                        "InceptionSlugs.candidates[{idx}].rationale must not be empty"
+                    ));
                 }
             }
         }

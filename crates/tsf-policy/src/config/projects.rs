@@ -144,6 +144,13 @@ impl ProjectsConfig {
         Ok(cfg)
     }
 
+    /// Validate and serialize `projects.toml` into canonical pretty TOML text.
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| ConfigError::validation(format!("failed to serialize projects.toml: {e}")))
+    }
+
     /// Validate all semantic invariants across enrolled Projects.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.version != 1 {

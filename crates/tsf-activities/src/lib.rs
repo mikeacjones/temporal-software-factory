@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod check;
 pub mod implement;
+pub mod inception;
 pub mod reaper;
 pub mod review;
 pub mod runner_common;
@@ -28,10 +29,11 @@ use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
     FetchReviewContextInput, FetchReviewContextOutput, FetchWorkItemContextInput,
-    FetchWorkItemContextOutput, LookupBaseCheckCacheInput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    FetchWorkItemContextOutput, LookupBaseCheckCacheInput, ProvisionRepositoryInput,
+    ProvisionRepositoryOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
@@ -39,6 +41,7 @@ use tsf_workflows::activities::{
 use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
+use crate::inception::ProvisionRepositoryExecutor;
 use crate::reaper::OrphanReconcileExecutor;
 use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 
@@ -309,6 +312,7 @@ pub struct OrchestratorActivitiesImpl {
     implement_publisher: Option<Arc<dyn ImplementEffectsPublisher>>,
     review_context_fetcher: Option<Arc<dyn ReviewContextFetcher>>,
     review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
+    provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
 }
 
 impl OrchestratorActivitiesImpl {
@@ -320,6 +324,7 @@ impl OrchestratorActivitiesImpl {
             implement_publisher: None,
             review_context_fetcher: None,
             review_publisher: None,
+            provision_repository: None,
         }
     }
 
@@ -348,6 +353,14 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_review_publisher(mut self, publisher: Arc<dyn ReviewEffectsPublisher>) -> Self {
         self.review_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_provision_repository(
+        mut self,
+        executor: Arc<dyn ProvisionRepositoryExecutor>,
+    ) -> Self {
+        self.provision_repository = Some(executor);
         self
     }
 }
@@ -467,6 +480,23 @@ impl OrchestratorActivitiesImpl {
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
                 "PublishReviewEffects publisher not configured on this worker",
+            ),
+        )))
+    }
+
+    // --- #35: Greenfield Project Inception ---
+    #[activity(definition = tsf_workflows::activities::ProvisionRepository)]
+    pub async fn provision_repository(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ProvisionRepositoryInput,
+    ) -> Result<ProvisionRepositoryOutput, ActivityError> {
+        if let Some(exec) = &self.provision_repository {
+            return exec.provision_repository(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ProvisionRepository executor not configured on this worker",
             ),
         )))
     }
