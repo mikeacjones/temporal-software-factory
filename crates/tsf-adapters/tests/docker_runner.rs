@@ -38,7 +38,7 @@ fn docker_run_args_enforce_ulid_labels_cgroup_caps_tmpfs_and_safe_named_caches()
     assert!(args.contains(&"--memory-swap=8g".to_string()));
     assert!(args.contains(&"--cpus=4".to_string()));
     assert!(args.contains(&"--pids-limit=1024".to_string()));
-    assert!(args.windows(2).any(|w| w == ["--tmpfs", "/tmp:rw,size=2g"]));
+    assert!(args.windows(2).any(|w| w == ["--tmpfs", "/tmp:rw,exec,size=2g"]));
 
     // Concurrency-safe named package caches mounted, never mutable target/ or DerivedData
     assert!(

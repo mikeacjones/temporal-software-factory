@@ -3,28 +3,78 @@
 #   docker build -t tsf-linux-runner:spike -f docker/tsf-linux-runner.Dockerfile .
 FROM ubuntu:24.04
 
+ARG ARCH=aarch64
+ARG ZIG_VERSION=0.17.1
+ARG RUST_CHANNEL=1.95
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \
+        build-essential \
         ca-certificates \
+        clang \
+        cmake \
         curl \
+        file \
         git \
+        iproute2 \
+        iputils-ping \
         jq \
+        musl-tools \
+        netcat-openbsd \
         openssh-client \
+        perl \
+        pkg-config \
+        python3 \
         sudo \
         tar \
+        unzip \
         util-linux \
         xz-utils \
+        zstd \
     && rm -rf /var/lib/apt/lists/*
 
-# Rename Ubuntu 24.04's default UID 1000 `ubuntu` user to `runner` with NOPASSWD sudo (ADR-0005).
+# Install pinned Zig toolchain globally in /opt + /usr/local/bin/zig.
+RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ARCH}-linux-${ZIG_VERSION}.tar.xz" \
+        | tar -xJ -C /opt \
+    && ln -s "/opt/zig-${ARCH}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig \
+    && zig version
+
+# Rename Ubuntu 24.04's default UID 1000 `ubuntu` user to `runner` with NOPASSWD sudo (ADR-0005),
+# and pre-create workspace, context, and named cache volume mountpoints owned by `runner:runner`
+# so Docker initializes fresh `tsf-cache-*` volumes with UID 1000 write permissions.
 RUN usermod -l runner -d /home/runner -m ubuntu \
     && groupmod -n runner ubuntu \
     && echo "runner ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/runner \
     && chmod 0440 /etc/sudoers.d/runner \
-    && mkdir -p /workspace /run/context \
-    && chown -R runner:runner /workspace /run/context
+    && mkdir -p \
+        /workspace \
+        /run/context \
+        /home/runner/.cargo/registry \
+        /home/runner/.cargo/git \
+        /home/runner/.cache/sccache \
+        /home/runner/.cache/zig \
+        /home/runner/.cache/uv \
+        /home/runner/go/pkg/mod \
+        /home/runner/.local/share/pnpm/store \
+        /home/runner/.npm \
+        /home/runner/.bundle/cache \
+    && chown -R runner:runner /workspace /run/context /home/runner
 
 USER runner
 WORKDIR /home/runner
+
+ENV PATH=/home/runner/.local/bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Install Rust toolchain (with musl target for sdk-core cross-checks) and subscription CLIs (`claude` + `agy`).
+RUN curl -fsSL https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain "${RUST_CHANNEL}" -t "${ARCH}-unknown-linux-musl" \
+    && mkdir -p /home/runner/.cargo/registry /home/runner/.cargo/git \
+    && curl -fsSL https://claude.ai/install.sh | bash \
+    && curl -fsSL https://antigravity.google/cli/install.sh | bash \
+    && zig version \
+    && rustc --version \
+    && cargo --version \
+    && claude --version \
+    && agy --version

@@ -180,7 +180,7 @@ pub fn linux_cache_volume_mounts(cache: RunnerCache) -> &'static [(&'static str,
 
 /// Build the exact `docker run -d ...` argv for a disposable OrbStack Linux Runner container.
 ///
-/// Enforces ULID naming/labels, hard cgroup v2 memory/swap/CPU/PIDs caps, `--tmpfs /tmp:rw,size=2g`,
+/// Enforces ULID naming/labels, hard cgroup v2 memory/swap/CPU/PIDs caps, `--tmpfs /tmp:rw,exec,size=2g`,
 /// and strictly concurrency-safe named package caches (ADR-0005, ADR-0008).
 pub fn build_docker_run_args(spec: &RunnerContainerSpec) -> Result<Vec<String>, RunnerError> {
     let (memory_flag, cpus_flag) = match spec.pool {
@@ -212,7 +212,7 @@ pub fn build_docker_run_args(spec: &RunnerContainerSpec) -> Result<Vec<String>, 
         format!("--cpus={cpus_flag}"),
         "--pids-limit=1024".to_string(),
         "--tmpfs".to_string(),
-        "/tmp:rw,size=2g".to_string(),
+        "/tmp:rw,exec,size=2g".to_string(),
     ]);
 
     let mut mounted = BTreeSet::new();

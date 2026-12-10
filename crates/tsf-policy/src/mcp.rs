@@ -266,6 +266,16 @@ pub struct SubmitProposalParams {
     pub proposal: RunProposal,
 }
 
+/// Generate a JSON Schema Draft-07 string for [`SubmitProposalParams`] compatible with both
+/// `claude --json-schema` (Ajv Draft-07, which rejects Draft 2020-12 `$schema`) and
+/// `agy --json-schema`.
+pub fn submit_proposal_json_schema() -> String {
+    let schema = schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<SubmitProposalParams>();
+    serde_json::to_string(&schema).unwrap_or_else(|_| r#"{"type":"object"}"#.into())
+}
+
 /// Categorization of a `CodeChange` PR (Spec §1.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

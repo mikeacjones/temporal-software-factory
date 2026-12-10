@@ -1236,7 +1236,9 @@ impl HumanSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<GitHubIssueDetail, GitHubError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("issues", "read");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("issues", "read")
+                .with_permission("pull_requests", "read");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let resp = self
@@ -1271,7 +1273,9 @@ impl HumanSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<GitHubIssueComment>, GitHubError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("issues", "read");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("issues", "read")
+                .with_permission("pull_requests", "read");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let resp = self
@@ -1618,7 +1622,9 @@ impl HumanSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("issues", "write")
+                .with_permission("pull_requests", "write");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let resp = self
@@ -1658,7 +1664,9 @@ impl HumanSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("issues", "write")
+                .with_permission("pull_requests", "write");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let encoded_label = percent_encode_path_segment(label);
@@ -1820,7 +1828,9 @@ impl CheckPublishSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("issues", "write")
+                .with_permission("pull_requests", "write");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let marker = pinned_status_comment_marker(workitem_id);
@@ -1905,7 +1915,9 @@ impl CheckPublishSurface for GitHubAppClient {
                 return Ok(());
             }
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("issues", "write")
+                .with_permission("pull_requests", "write");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let resp = self

@@ -354,4 +354,14 @@ fn generated_mcp_tool_schemas_contain_zero_uint64_formats() {
         suggestion: None,
     };
     let _ = ClimbStatus::Candidate;
+
+    let draft07_raw = tsf_policy::mcp::submit_proposal_json_schema();
+    let draft07_val: serde_json::Value =
+        serde_json::from_str(&draft07_raw).expect("valid draft-07 JSON schema");
+    assert_eq!(
+        draft07_val.get("$schema").and_then(|v| v.as_str()),
+        Some("http://json-schema.org/draft-07/schema#"),
+        "claude --json-schema requires Draft-07 $schema, never Draft 2020-12"
+    );
+    assert!(!has_uint64_format(&draft07_val));
 }
