@@ -100,6 +100,10 @@ impl GatedAgentActivities {
             archive_path: None,
             started_at_ms: 1,
             finished_at_ms: 6,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
         })
     }
 
@@ -256,6 +260,8 @@ impl GatedAgentActivities {
             included_discoveries: 0,
             stripped_bot_comments: 0,
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -278,6 +284,7 @@ impl GatedAgentActivities {
             fault_detail: None,
             observed_remote_head_sha: None,
             published_repos: Vec::new(),
+            force_human_merge: false,
         })
     }
 
@@ -340,6 +347,9 @@ fn make_agent_run_input(
             broker_context: Default::default(),
             priority: LeasePriority::P3,
             max_project_workitems: 5,
+            verification_contract: None,
+            contract_sha256: None,
+            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
         }),
         coordinator_workflow_id: Some(coord_id.into()),
         timing: WorkflowTimingConfig::fast_test(),
@@ -618,6 +628,10 @@ impl LifecycleActivities {
             archive_path: None,
             started_at_ms: 1,
             finished_at_ms: 6,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
         })
     }
 
@@ -763,6 +777,8 @@ impl LifecycleActivities {
             included_discoveries: 0,
             stripped_bot_comments: 0,
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -790,6 +806,7 @@ impl LifecycleActivities {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             }),
             ImplementEffectKind::StallReminder { .. } => {
                 self.state.lock().unwrap().stall_reminders += 1;
@@ -806,6 +823,7 @@ impl LifecycleActivities {
                     fault_detail: None,
                     observed_remote_head_sha: None,
                     published_repos: Vec::new(),
+                    force_human_merge: false,
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -821,6 +839,7 @@ impl LifecycleActivities {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             }),
         }
     }
@@ -850,6 +869,8 @@ impl LifecycleActivities {
             has_tsf_toml_diff: false,
             prompt_packet_md: "# Cold Automated Review".into(),
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 

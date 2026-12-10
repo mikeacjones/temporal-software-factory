@@ -63,6 +63,12 @@ async fn execute_child_check_run(
         extra_refspecs.push(format!("+refs/pull/{pr}/head:refs/pull/{pr}/head"));
     }
 
+    let verification_contract = if req.is_base_check {
+        None
+    } else {
+        ctx.state(|s| s.verification_contract.clone())
+    };
+
     let child_input = RunWorkflowInput {
         run_id,
         workitem_id: Some(input.workitem_id.clone()),
@@ -79,6 +85,8 @@ async fn execute_child_check_run(
             extra_refspecs,
             priority: LeasePriority::P1,
             max_project_workitems: input.max_project_workitems,
+            verification_contract,
+            autonomy_mode: input.autonomy_mode,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,
@@ -234,6 +242,66 @@ pub(crate) async fn run_check_with_six_gate_triage(
         };
 
         let epoch_id = ctx.state(|s| s.epoch_id);
+        ctx.state_mut(|s| {
+            s.force_human_merge |= check_out.force_human_merge;
+            s.adversarial_enabled = check_out.adversarial_enabled;
+        });
+
+        // Base-anchored `.tsf.toml` policy floor relaxation under `autonomous_squash` ->
+        // `PolicyStop:ForbiddenPath` (`0` strikes, loud escalation, `ActionRequired`, `#46` AC 2).
+        if let Some(ref forbidden_msg) = check_out.forbidden_path_failure {
+            let reason = forbidden_msg.clone();
+            publish_check_effects(
+                ctx,
+                PublishCheckEffectsInput {
+                    run_id: check_out.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: eff_owner.clone(),
+                    repo: eff_repo.clone(),
+                    pr_number: pending.pr_number,
+                    issue_number: pending.issue_number,
+                    head_sha: pending.head_sha.clone(),
+                    base_sha: pending.base_sha.clone(),
+                    epoch_id,
+                    pool: input.default_pool,
+                    check_config_sha: check_out.check_config_sha.clone(),
+                    is_base_check: false,
+                    publish_github_check: true,
+                    conclusion: CheckRunConclusion::ActionRequired,
+                    ci_health_kind: CiHealthKind::Refused,
+                    fault_code: Some(FaultCode::ForbiddenPath),
+                    failing_step: check_out.failing_step.clone(),
+                    failure_sig_hash: None,
+                    title: "tsf/check halted (ForbiddenPath)".into(),
+                    summary: reason.clone(),
+                    excerpt: check_out.raw_excerpt.clone(),
+                    duration_ms: check_out.duration_ms,
+                    started_at_ms: check_out.started_at_ms,
+                    finished_at_ms: check_out.finished_at_ms,
+                    pinned_status_message: Some(format!(
+                        "`tsf/check` halted on `{}` (`ForbiddenPath`): {reason}",
+                        short_sha(&pending.head_sha)
+                    )),
+                    loud_escalation_message: Some(format!(
+                        "@{DEFAULT_OPERATOR_LOGIN} `tsf/check` halted (`ForbiddenPath`): {reason}\n\n`0` rework strikes consumed."
+                    )),
+                    add_labels: vec!["needs-human".into(), "tsf:fault".into()],
+                    trigger_global_ops: false,
+                    step_results: check_out.step_results.clone(),
+                },
+            )
+            .await?;
+
+            ctx.state_mut(|s| {
+                s.halted = true;
+                s.phase_label = "halted".into();
+                s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
+                s.last_fault_code = Some(FaultCode::ForbiddenPath);
+                s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+            });
+            return Ok(());
+        }
 
         // Happy path: all deterministic checks passed!
         if check_out.passed {

@@ -238,6 +238,9 @@ mod main_v1_workitem_fixture {
                             broker_context: Box::new(context.broker_context.clone()),
                             priority: LeasePriority::P3,
                             max_project_workitems: input.max_project_workitems,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,
@@ -289,6 +292,9 @@ mod main_v1_workitem_fixture {
                             task_role: Some(AgentTaskRole::Implement),
                             pr_number_hint: None,
                             allow_force_with_lease_rebase: false,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                         },
                     },
                     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(90))
@@ -322,6 +328,8 @@ mod main_v1_workitem_fixture {
                             )],
                             priority: LeasePriority::P1,
                             max_project_workitems: input.max_project_workitems,
+                            verification_contract: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,
@@ -455,6 +463,11 @@ mod main_v1_workitem_fixture {
                 completed_rework_runs: 0,
                 cancelled_rework_runs: 0,
                 inception: None,
+                contract_sha256: None,
+                force_human_merge: false,
+                last_adversarial_conclusion: None,
+                completed_adversarial_runs: 0,
+                cancelled_adversarial_runs: 0,
             })
         }
 
@@ -494,6 +507,8 @@ mod main_v1_workitem_fixture {
                 included_discoveries: 0,
                 stripped_bot_comments: 0,
                 broker_context: Default::default(),
+                contract_sha256: None,
+                verification_contract: None,
             })
         }
 
@@ -569,6 +584,7 @@ mod main_v1_workitem_fixture {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             })
         }
 
@@ -603,6 +619,10 @@ mod main_v1_workitem_fixture {
                 archive_path: None,
                 started_at_ms: 1,
                 finished_at_ms: 6,
+                adversarial_enabled: false,
+                force_human_merge: false,
+                policy_floor_relaxations: Vec::new(),
+                forbidden_path_failure: None,
             })
         }
 

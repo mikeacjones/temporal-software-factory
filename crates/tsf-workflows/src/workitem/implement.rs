@@ -80,6 +80,8 @@ pub(crate) async fn run_implement_task(
     ctx.state_mut(|s| {
         s.last_issue_number = Some(issue_number);
         s.issue_body_sha256 = Some(context.issue_body_sha256.clone());
+        s.contract_sha256 = context.contract_sha256.clone();
+        s.verification_contract = context.verification_contract.clone();
         s.last_base_sha = Some(context.base_sha.clone());
         s.branch_name = Some(context.branch_name.clone());
         s.open_blockers = context.open_blockers;
@@ -158,6 +160,9 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
         broker_context: Box::new(context.broker_context.clone()),
         priority: LeasePriority::P3,
         max_project_workitems: input.max_project_workitems,
+        verification_contract: context.verification_contract.clone(),
+        contract_sha256: context.contract_sha256.clone(),
+        autonomy_mode: input.autonomy_mode,
     };
 
     let agent_out = match execute_child_agent_run(
@@ -183,6 +188,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
     {
         match proposal {
             RunProposal::CodeChange(cc) => {
+                let proposed_change_kind = cc.change_kind;
                 let pub_out = publish_implement_effects(
                     ctx,
                     PublishImplementEffectsInput {
@@ -214,6 +220,9 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                             task_role: Some(AgentTaskRole::Implement),
                             pr_number_hint: context.existing_pr_number,
                             allow_force_with_lease_rebase: false,
+                            verification_contract: context.verification_contract.clone().map(Box::new),
+                            contract_sha256: context.contract_sha256.clone(),
+                            autonomy_mode: input.autonomy_mode,
                         },
                     },
                 )
@@ -265,6 +274,8 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                         s.halted = false;
                         s.last_fault_code = None;
                         s.last_coding_family = Some(coding_family);
+                        s.last_proposed_change_kind = Some(proposed_change_kind);
+                        s.force_human_merge |= pub_out.force_human_merge;
                         if let Some(br) = pub_out.branch_name.clone() {
                             s.branch_name = Some(br);
                         }

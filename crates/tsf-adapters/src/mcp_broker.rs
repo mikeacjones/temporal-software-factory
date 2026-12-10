@@ -23,10 +23,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
+use tsf_policy::config::{AutonomyMode, RepoConfig};
+use tsf_policy::contract::{
+    VerificationContract, evaluate_base_anchored_repo_config, validate_code_change_against_contract,
+};
 use tsf_policy::evidence::{
     DISCOVERY_TTL_MS, compute_discovery_anchor_hash, discovery_id_from_anchor_hash,
     normalize_discovery_paths,
 };
+use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{
     AgentTaskRole, ContextFilter, ContextStreamKind, GetCheckLogParams, GetContextParams,
@@ -589,6 +594,8 @@ struct BrokerInner {
     allowed_write_globs: Mutex<Vec<String>>,
     require_pr_screenshots_on_globs: Mutex<Vec<String>>,
     companion_policies: Mutex<BTreeMap<String, CompanionRepoBrokerPolicy>>,
+    verification_contract: Mutex<Option<VerificationContract>>,
+    base_repo_policy: Mutex<(Option<RepoConfig>, AutonomyMode)>,
     ledger: Arc<Mutex<RunsLedger>>,
     context_data: BrokerContextData,
     guest_files: Arc<dyn GuestFileReader>,
@@ -619,6 +626,8 @@ impl HostMcpBroker {
                 allowed_write_globs: Mutex::new(Vec::new()),
                 require_pr_screenshots_on_globs: Mutex::new(Vec::new()),
                 companion_policies: Mutex::new(BTreeMap::new()),
+                verification_contract: Mutex::new(None),
+                base_repo_policy: Mutex::new((None, AutonomyMode::HumanMerge)),
                 ledger: cfg.ledger,
                 context_data: cfg.context_data,
                 guest_files: cfg.guest_files,
@@ -673,6 +682,33 @@ impl HostMcpBroker {
             .companion_policies
             .lock()
             .expect("poisoned companion policies lock") = policies;
+        self
+    }
+
+    /// Bind an immutable per-Work-item [`VerificationContract`] so `submit_proposal(CodeChange)`
+    /// synchronously enforces `expected_change_kind`, `must_touch_globs`, and `must_not_modify_globs`
+    /// in-turn (`#46` AC 1).
+    pub fn with_verification_contract(self, contract: Option<VerificationContract>) -> Self {
+        *self
+            .inner
+            .verification_contract
+            .lock()
+            .expect("poisoned verification contract lock") = contract;
+        self
+    }
+
+    /// Bind `base_sha`'s `.tsf.toml` policy floor and Project [`AutonomyMode`] so gate relaxations
+    /// under `autonomous_squash` are rejected synchronously with `ForbiddenPath` (`#46` AC 2).
+    pub fn with_base_repo_policy(
+        self,
+        base_repo_cfg: Option<RepoConfig>,
+        autonomy_mode: AutonomyMode,
+    ) -> Self {
+        *self
+            .inner
+            .base_repo_policy
+            .lock()
+            .expect("poisoned base repo policy lock") = (base_repo_cfg, autonomy_mode);
         self
     }
 
@@ -1205,10 +1241,28 @@ impl HostMcpBroker {
                 {
                     git_errors.extend(write_errs);
                 }
-                if let Some(raw_toml) = &git_state.modified_tsf_toml
-                    && let Err(toml_err) = validate_tsf_toml_update(raw_toml)
-                {
-                    git_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+                if let Some(raw_toml) = &git_state.modified_tsf_toml {
+                    if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
+                        git_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+                    } else if let Ok(head_cfg) = RepoConfig::from_toml_str(raw_toml) {
+                        let (base_cfg_opt, autonomy_mode) = self
+                            .inner
+                            .base_repo_policy
+                            .lock()
+                            .expect("poisoned base repo policy lock")
+                            .clone();
+                        let floor = evaluate_base_anchored_repo_config(
+                            base_cfg_opt.as_ref(),
+                            &head_cfg,
+                            autonomy_mode,
+                        );
+                        if floor.rejected_fault == Some(FaultCode::ForbiddenPath) {
+                            git_errors.push(format!(
+                                "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                floor.relaxations.join("; ")
+                            ));
+                        }
+                    }
                 }
                 if let RunProposal::CodeChange(cc) = &proposal {
                     let primary_screen_globs = self
@@ -1274,6 +1328,29 @@ impl HostMcpBroker {
                             .into_iter()
                             .map(|e| format!("[{}] {e}", comp.repo)),
                     );
+                }
+            }
+
+            if let RunProposal::CodeChange(cc) = &proposal {
+                let contract_opt = self
+                    .inner
+                    .verification_contract
+                    .lock()
+                    .expect("poisoned verification contract lock")
+                    .clone();
+                if let Some(contract) = &contract_opt {
+                    let mut all_changed_paths = git_state.changed_paths.clone();
+                    for comp in &companion_states {
+                        for p in &comp.git.changed_paths {
+                            all_changed_paths.push(p.clone());
+                            all_changed_paths.push(format!("{}/{p}", comp.repo));
+                        }
+                    }
+                    if let Err(failure) =
+                        validate_code_change_against_contract(cc, &all_changed_paths, contract)
+                    {
+                        git_errors.extend(failure.errors);
+                    }
                 }
             }
 

@@ -164,6 +164,9 @@ async fn execute_agent_run_exports_tracer_data_parented_gen_ai_span_strictly_fro
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: BrokerContextSnapshot::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
         )
         .await
