@@ -335,6 +335,59 @@ checks = []
     // Verify ZERO branches were pushed to remote!
     let refs = run_git(&remote_bare, &["for-each-ref", "--format=%(refname)"]);
     assert_eq!(refs, "refs/heads/main");
+
+    // Case 4: Pre-existing repo-tracked `.agents/skills/...` on `base_sha` is allowed when untouched!
+    run_git(&work, &["reset", "--hard", &base_sha]);
+    fs::create_dir_all(work.join(".agents/skills/beads")).unwrap();
+    fs::write(work.join(".agents/skills/beads/SKILL.md"), "# Beads\n").unwrap();
+    run_git(&work, &["add", "-f", ".agents/skills/beads/SKILL.md"]);
+    run_git(&work, &["commit", "-m", "track repo skill"]);
+    run_git(&work, &["push", "origin", "HEAD:main"]);
+    let new_sync = mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            remote_url: format!("file://{}", remote_bare.display()),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: None,
+        })
+        .unwrap();
+
+    fs::create_dir_all(work.join("src")).unwrap();
+    fs::write(work.join("src/feature.rs"), "pub fn ok() {}\n").unwrap();
+    run_git(&work, &["add", "src/feature.rs"]);
+    run_git(&work, &["commit", "-m", "feat: preserve tracked .agents/skills"]);
+    let ok_bundle = tmp.path().join("ok-with-tracked-agents.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            ok_bundle.to_str().unwrap(),
+            &format!("{}..HEAD", new_sync.head_sha),
+        ],
+    );
+    let ok_res = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            mirror_path: mirrors.repo_mirror_path("mikeacjones", "demo").unwrap(),
+            bundle_path: ok_bundle,
+            run_id: RunId::from_parts(1_765_400_100_000, 24),
+            base_sha: new_sync.head_sha,
+            branch_name: "tsf/issue-24-preserve-tracked-agents".into(),
+            expected_remote_tip: None,
+            allow_force_with_lease_rebase: false,
+            remote_url: format!("file://{}", remote_bare.display()),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_400_200,
+            immutable_globs: vec![],
+        },
+        &signer,
+    )
+    .expect("pre-existing untouched .agents/skills/* on base_sha must be permitted");
+    assert_eq!(ok_res.signed_commit_count, 1);
 }
 
 #[test]
