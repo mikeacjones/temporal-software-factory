@@ -409,3 +409,45 @@ pub fn make_lease_pgid_updater(
         let _ = write_active_run_lease(&cache_dir, &updated);
     })
 }
+
+/// When `(owner, repo)` is enrolled as `RepoRole::PublicRelease` in `<state_dir>/projects.toml`,
+/// return its paired `(primary_repo, public_owned_paths)` so Runner activities never mount
+/// working companions into a `public_release` container and can enforce `public_owned_paths`
+/// and `primary`'s `.tsf.toml` clean-room `[[checks]]` (`#45` AC 2 & AC 4).
+pub fn resolve_public_release_project_context(
+    state_dir: &Path,
+    project_id: &str,
+    owner: &str,
+    repo: &str,
+) -> Option<(ProjectRepoEntry, Vec<String>)> {
+    let raw = fs::read_to_string(state_dir.join("projects.toml")).ok()?;
+    let cfg = ProjectsConfig::from_toml_str(&raw).ok()?;
+    let proj = cfg
+        .projects
+        .iter()
+        .find(|p| p.project_id == project_id)
+        .or_else(|| {
+            cfg.projects.iter().find(|p| {
+                p.repos.iter().any(|r| {
+                    r.role == RepoRole::PublicRelease
+                        && r.owner.eq_ignore_ascii_case(owner)
+                        && r.name.eq_ignore_ascii_case(repo)
+                })
+            })
+        })?;
+    let is_public = proj.repos.iter().any(|r| {
+        r.role == RepoRole::PublicRelease
+            && r.owner.eq_ignore_ascii_case(owner)
+            && r.name.eq_ignore_ascii_case(repo)
+    });
+    if !is_public {
+        return None;
+    }
+    let primary = proj.primary_repo()?.clone();
+    let owned = proj
+        .public_sanitization
+        .as_ref()
+        .map(|s| s.public_owned_paths.clone())
+        .unwrap_or_default();
+    Some((primary, owned))
+}

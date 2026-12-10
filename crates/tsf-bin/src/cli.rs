@@ -51,7 +51,7 @@ use crate::replay::{
 use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
 use crate::worker::{
-    WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor,
+    WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor_with_telemetry,
     spawn_unix_shutdown_listener,
 };
 
@@ -543,17 +543,11 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                 Arc::clone(&human_surface),
             )));
             if let Some(hc) = &host_cfg {
-                let app_ids_by_owner = hc
-                    .github
-                    .apps
-                    .iter()
-                    .filter(|(_, a)| a.app_id > 0)
-                    .map(|(owner, a)| (owner.clone(), a.app_id))
-                    .collect();
+                let app_ids_by_owner = hc.github.app_ids_by_owner();
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(
                     LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
                         state_dir: state_dir.clone(),
-                        ledger,
+                        ledger: Arc::clone(&ledger),
                         github: Arc::clone(&human_surface),
                         secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                         signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
@@ -568,7 +562,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     tsf_activities::inception::LiveProvisionRepositoryExecutor::new(
                         tsf_activities::inception::LiveProvisionRepositoryConfig {
                             state_dir: state_dir.clone(),
-                            github: human_surface,
+                            github: Arc::clone(&human_surface),
                             secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                             signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
                             committer_name: hc.signing.committer_name.clone(),
@@ -579,6 +573,22 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         },
                     )
                     .with_app_ids_by_owner(app_ids_by_owner),
+                ));
+                orch_impl = orch_impl.with_public_release_executor(Arc::new(
+                    tsf_activities::public_release::LivePublicReleaseExecutor::new(
+                        tsf_activities::public_release::LivePublicReleaseConfig {
+                            state_dir: state_dir.clone(),
+                            ledger,
+                            github: human_surface,
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            gh_bin: None,
+                            git_remote_base_url: None,
+                            forge_override: None,
+                        },
+                    ),
                 ));
             }
         }
@@ -602,13 +612,16 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         maint_impl = maint_impl.with_cache_pruner(pruner);
     }
 
+    let otlp_exporter =
+        crate::telemetry::init_host_otlp_exporter(host_cfg.as_ref(), &cfg.build_id);
     let shutdown_rx = spawn_unix_shutdown_listener();
-    let report = run_worker_supervisor(
+    let report = run_worker_supervisor_with_telemetry(
         client,
         cfg,
         orch_impl,
         maint_impl,
         runner_impl,
+        otlp_exporter,
         None,
         shutdown_rx,
     )

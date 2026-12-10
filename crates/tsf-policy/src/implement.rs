@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{
     VerificationContract, render_contract_prompt_section, resolve_workitem_verification_contract,
 };
-use crate::mcp::{CodeChangeProposal, NeedsClarificationProposal};
+use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
+use crate::mcp::{AgentTaskRole, CodeChangeProposal, NeedsClarificationProposal};
 use crate::truncate_utf8_bytes;
 use crate::triage::sha256_hex;
 use crate::workitem::DEFAULT_OPERATOR_LOGIN;
@@ -116,36 +117,17 @@ pub fn build_implement_prompt_packet(input: &PromptPacketInput) -> PromptPacket 
     let contract_sha256 = parsed_contract.as_ref().map(|p| p.contract_sha256.clone());
     let verification_contract = parsed_contract.map(|p| p.contract);
 
-    // 1. Format active discoveries bounded strictly to <= 20 entries and <= 8 KiB.
-    let mut discoveries_section = String::new();
-    let mut included_discoveries = 0usize;
-    if !input.discoveries.is_empty() {
-        let header = "## Project Discoveries\n\n";
-        discoveries_section.push_str(header);
-        for d in input.discoveries.iter().take(MAX_DISCOVERIES_COUNT) {
-            let mut line = String::new();
-            let _ = write!(&mut line, "- **[{}]** `{}`", d.kind, d.repo);
-            if !d.paths.is_empty() {
-                let _ = write!(&mut line, " ({})", d.paths.join(", "));
-            }
-            if let Some(sym) = &d.symbol
-                && !sym.trim().is_empty()
-            {
-                let _ = write!(&mut line, " `{}`", sym.trim());
-            }
-            let _ = writeln!(&mut line, ": {}", d.summary.trim());
-
-            if discoveries_section.len() + line.len() > MAX_DISCOVERIES_BYTES {
-                break;
-            }
-            discoveries_section.push_str(&line);
-            included_discoveries += 1;
-        }
-        if included_discoveries == 0 {
-            discoveries_section.clear();
-        }
-    }
-    let discoveries_bytes = discoveries_section.len();
+    // 1. Format active discoveries bounded strictly to <= 20 entries and <= 8 KiB via the role-gated blackboard renderer.
+    let rendered_blackboard = render_evidence_blackboard_for_role(
+        AgentTaskRole::Implement,
+        &EvidenceBlackboardInput {
+            discoveries: input.discoveries.clone(),
+            ci_health: Vec::new(),
+        },
+    );
+    let discoveries_section = rendered_blackboard.markdown;
+    let included_discoveries = rendered_blackboard.included_discoveries;
+    let discoveries_bytes = rendered_blackboard.discoveries_bytes;
 
     // 2. Partition human comments vs bot pinned status comments.
     let mut stripped_bot_comments = 0usize;

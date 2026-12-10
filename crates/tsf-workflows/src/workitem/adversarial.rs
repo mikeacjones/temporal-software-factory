@@ -628,7 +628,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                             s.phase_label = "report_only_idle".into();
                         }
                     }
-                    WorkItemKind::Inception => {}
+                    WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
                 }
             });
             return Ok(());
@@ -702,7 +702,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                     s.phase_label = "report_only_idle".into();
                     s.stall_deadline_ms = None;
                 }
-                WorkItemKind::Inception => {}
+                WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
             }
         });
         return Ok(());

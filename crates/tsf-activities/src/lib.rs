@@ -7,10 +7,12 @@ pub mod check;
 pub mod implement;
 pub mod inception;
 pub mod prune;
+pub mod public_release;
 pub mod reaper;
 pub mod review;
 pub mod rework;
 pub mod runner_common;
+pub mod telemetry;
 pub mod webhook;
 
 use std::future::Future;
@@ -26,6 +28,7 @@ use tsf_adapters::github::{
     GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
 };
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
+use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
@@ -35,14 +38,18 @@ use tsf_workflows::activities::{
     ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
     ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchReviewContextInput,
     FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, LookupBaseCheckCacheInput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizePublicReleaseInput,
+    FinalizePublicReleaseOutput, IngestPublicIssueInput, IngestPublicIssueOutput,
+    LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
     ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
     PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
     PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
-    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    PublishImplementEffectsOutput, PublishPublicReleasePrInput, PublishPublicReleasePrOutput,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
+    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
 };
 
 use crate::adversarial::{AdversarialEffectsPublisher, AdversarialStage1Executor};
@@ -51,6 +58,7 @@ use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecuto
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
 use crate::prune::CacheArchivePruneExecutor;
+use crate::public_release::PublicReleaseExecutor;
 use crate::reaper::OrphanReconcileExecutor;
 use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 use crate::rework::ReworkContextFetcher;
@@ -135,6 +143,7 @@ pub struct RunnerActivitiesImpl {
     adversarial_executor: Option<Arc<dyn AdversarialStage1Executor>>,
     agent_executor: Option<Arc<dyn AgentRunExecutor>>,
     reap_executor: Option<Arc<dyn ReapOrphanRunExecutor>>,
+    telemetry: Option<Arc<OtlpExporter>>,
 }
 
 impl Default for RunnerActivitiesImpl {
@@ -146,6 +155,7 @@ impl Default for RunnerActivitiesImpl {
             adversarial_executor: None,
             agent_executor: None,
             reap_executor: None,
+            telemetry: None,
         }
     }
 }
@@ -160,6 +170,7 @@ impl RunnerActivitiesImpl {
             adversarial_executor: None,
             agent_executor: None,
             reap_executor: None,
+            telemetry: None,
         }
     }
 
@@ -193,6 +204,18 @@ impl RunnerActivitiesImpl {
     /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`RunnerReapOrphanExecutor` in production).
     pub fn with_reap_executor(mut self, reap_executor: Arc<dyn ReapOrphanRunExecutor>) -> Self {
         self.reap_executor = Some(reap_executor);
+        self
+    }
+
+    /// Attach an opt-in host-side OTLP span exporter (`TSF_OTLP_ENDPOINT`, `#53`).
+    pub fn with_telemetry(mut self, exporter: Arc<OtlpExporter>) -> Self {
+        self.telemetry = Some(exporter);
+        self
+    }
+
+    /// Conditionally attach an opt-in host-side OTLP span exporter (`None` = zero-overhead no-op).
+    pub fn with_optional_telemetry(mut self, exporter: Option<Arc<OtlpExporter>>) -> Self {
+        self.telemetry = exporter;
         self
     }
 
@@ -239,33 +262,48 @@ impl RunnerActivitiesImpl {
         ctx: ActivityContext,
         input: ExecuteCheckRunInput,
     ) -> Result<ExecuteCheckRunOutput, ActivityError> {
-        if let Some(exec) = &self.check_executor {
-            return exec
-                .execute_check(ctx, input, self.drain_deadline_expired.clone())
-                .await;
-        }
+        let inbound_headers = self.telemetry.as_ref().map(|_| ctx.headers().clone());
+        let started_ms = current_unix_ms();
 
-        Ok(ExecuteCheckRunOutput {
-            run_id: input.run_id,
-            passed: false,
-            check_config_sha: String::new(),
-            flaky_reruns_allowed: 0,
-            failing_step: None,
-            exit_code: None,
-            raw_excerpt: "ExecuteCheckRun executor not configured on this worker".into(),
-            preflight_failure: None,
-            runner_failure: Some(RunnerFailureKind::StartFailed),
-            disk_floor_refused: None,
-            duration_ms: 0,
-            step_results: Vec::new(),
-            archive_path: None,
-            started_at_ms: 0,
-            finished_at_ms: 0,
-            adversarial_enabled: false,
-            force_human_merge: false,
-            policy_floor_relaxations: Vec::new(),
-            forbidden_path_failure: None,
-        })
+        let result = if let Some(exec) = &self.check_executor {
+            exec.execute_check(ctx, input.clone(), self.drain_deadline_expired.clone())
+                .await
+        } else {
+            Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: false,
+                check_config_sha: String::new(),
+                flaky_reruns_allowed: 0,
+                failing_step: None,
+                exit_code: None,
+                raw_excerpt: "ExecuteCheckRun executor not configured on this worker".into(),
+                preflight_failure: None,
+                runner_failure: Some(RunnerFailureKind::StartFailed),
+                disk_floor_refused: None,
+                duration_ms: 0,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 0,
+                finished_at_ms: 0,
+                adversarial_enabled: false,
+                force_human_merge: false,
+                policy_floor_relaxations: Vec::new(),
+                forbidden_path_failure: None,
+            })
+        };
+
+        if let (Some(exporter), Some(headers)) = (&self.telemetry, &inbound_headers) {
+            let finished_ms = current_unix_ms();
+            crate::telemetry::export_check_run_span(
+                exporter,
+                headers,
+                &input,
+                &result,
+                started_ms,
+                finished_ms,
+            );
+        }
+        result
     }
 
     #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
@@ -274,37 +312,63 @@ impl RunnerActivitiesImpl {
         ctx: ActivityContext,
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
-        if let Some(exec) = &self.agent_executor {
-            return exec
-                .execute_agent(ctx, input, self.drain_deadline_expired.clone())
-                .await;
-        }
+        let inbound_headers = self.telemetry.as_ref().map(|_| ctx.headers().clone());
+        let started_ms = current_unix_ms();
 
-        Ok(ExecuteAgentRunOutput {
-            run_id: input.run_id,
-            succeeded: false,
-            harness: None,
-            model: None,
-            proposal: None,
-            failure_bucket: Some(FailureBucket::RunnerFault),
-            fault_code: Some(FaultCode::StartFailed),
-            error_detail: Some("ExecuteAgentRun executor not configured on this worker".into()),
-            quota_exhausted_reset_ms: None,
-            runner_failure: Some(RunnerFailureKind::StartFailed),
-            disk_floor_refused: None,
-            bundle_path: None,
-            proposal_path: None,
-            transcript_path: None,
-            hooks_path: None,
-            manifest_path: None,
-            staged_artifact_ids: Vec::new(),
-            discoveries_recorded: 0,
-            num_turns: 0,
-            usage: UsageStats::default(),
-            duration_ms: 0,
-            started_at_ms: 0,
-            finished_at_ms: 0,
-        })
+        let (result, recorded_tool_calls) = if let Some(exec) = &self.agent_executor {
+            let exec_cl = Arc::clone(exec);
+            let drain = self.drain_deadline_expired.clone();
+            let inp_cl = input.clone();
+            crate::telemetry::with_run_tool_call_tracker(async move {
+                exec_cl.execute_agent(ctx, inp_cl, drain).await
+            })
+            .await
+        } else {
+            (
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: false,
+                    harness: None,
+                    model: None,
+                    proposal: None,
+                    failure_bucket: Some(FailureBucket::RunnerFault),
+                    fault_code: Some(FaultCode::StartFailed),
+                    error_detail: Some(
+                        "ExecuteAgentRun executor not configured on this worker".into(),
+                    ),
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: Some(RunnerFailureKind::StartFailed),
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: Vec::new(),
+                    discoveries_recorded: 0,
+                    num_turns: 0,
+                    usage: UsageStats::default(),
+                    duration_ms: 0,
+                    started_at_ms: 0,
+                    finished_at_ms: 0,
+                }),
+                Some(0),
+            )
+        };
+
+        if let (Some(exporter), Some(headers)) = (&self.telemetry, &inbound_headers) {
+            let finished_ms = current_unix_ms();
+            crate::telemetry::export_agent_run_span(
+                exporter,
+                headers,
+                &input,
+                &result,
+                recorded_tool_calls,
+                started_ms,
+                finished_ms,
+            );
+        }
+        result
     }
 
     #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
@@ -384,6 +448,7 @@ pub struct OrchestratorActivitiesImpl {
     review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
     rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
+    public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -452,6 +517,14 @@ impl OrchestratorActivitiesImpl {
         executor: Arc<dyn ProvisionRepositoryExecutor>,
     ) -> Self {
         self.provision_repository = Some(executor);
+        self
+    }
+
+    pub fn with_public_release_executor(
+        mut self,
+        executor: Arc<dyn PublicReleaseExecutor>,
+    ) -> Self {
+        self.public_release_executor = Some(executor);
         self
     }
 }
@@ -676,6 +749,87 @@ impl OrchestratorActivitiesImpl {
             event_recorded: false,
             pinned_comment_id: None,
         })
+    }
+
+    // --- #45: Fenced Public Companion Intake & Public Release ---
+    #[activity(definition = tsf_workflows::activities::IngestPublicIssue)]
+    pub async fn ingest_public_issue(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: IngestPublicIssueInput,
+    ) -> Result<IngestPublicIssueOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.ingest_public_issue(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PreparePublicReleaseTree)]
+    pub async fn prepare_public_release_tree(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PreparePublicReleaseTreeInput,
+    ) -> Result<PreparePublicReleaseTreeOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.prepare_public_release_tree(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::StageAndScanPublicRelease)]
+    pub async fn stage_and_scan_public_release(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: StageAndScanPublicReleaseInput,
+    ) -> Result<StageAndScanPublicReleaseOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.stage_and_scan_public_release(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishPublicReleasePr)]
+    pub async fn publish_public_release_pr(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishPublicReleasePrInput,
+    ) -> Result<PublishPublicReleasePrOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.publish_public_release_pr(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FinalizePublicRelease)]
+    pub async fn finalize_public_release(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FinalizePublicReleaseInput,
+    ) -> Result<FinalizePublicReleaseOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.finalize_public_release(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
     }
 }
 
