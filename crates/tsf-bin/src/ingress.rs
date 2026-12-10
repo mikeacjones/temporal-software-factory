@@ -36,6 +36,7 @@ use tsf_activities::webhook::{
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
 use tsf_adapters::crypto::matching_webhook_secret_owners;
+use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
@@ -46,7 +47,9 @@ use tsf_workflows::activities::ReplayMissedWebhooksInput;
 use zeroize::Zeroizing;
 
 use crate::temporal::connect_temporal_client;
-use crate::ui::{UiConsoleConfig, UiConsoleState, build_console_router};
+use crate::ui::{
+    TemporalUiOrchestratorClient, UiConsoleConfig, UiConsoleState, build_console_router,
+};
 use crate::worker::spawn_unix_shutdown_listener;
 
 /// Default lookback window (`2h = 120m`) for startup missed-delivery reconciliation (ADR-0004).
@@ -344,9 +347,15 @@ pub async fn run_ingress_daemon(
     let ledger = Arc::new(Mutex::new(RunsLedger::open(
         state_dir.join("runs-ledger.db"),
     )?));
-    let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
+    let projects: Arc<dyn tsf_activities::webhook::ProjectsProvider> =
+        Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
     let trigger_client = Arc::new(
-        TemporalTriggerClient::new(temporal_client).with_coordinator(COORDINATOR_WORKFLOW_ID),
+        TemporalTriggerClient::new(temporal_client.clone())
+            .with_coordinator(COORDINATOR_WORKFLOW_ID),
+    );
+    let ui_orchestrator = Arc::new(
+        TemporalUiOrchestratorClient::new(temporal_client)
+            .with_coordinator(COORDINATOR_WORKFLOW_ID),
     );
     let secret_store: Arc<dyn SecretStore> = Arc::clone(&kc) as Arc<dyn SecretStore>;
     let gh_client = if !host_cfg.github.apps.is_empty() {
@@ -358,20 +367,12 @@ pub async fn run_ingress_daemon(
         None
     };
 
-    let ui_allowed_cidrs_parsed =
-        CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
-    let ui_console = Arc::new(UiConsoleState::new(UiConsoleConfig {
-        ledger: Arc::clone(&ledger),
-        projects: Arc::clone(&projects) as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
-        secret_store,
-        ui_allowed_cidrs: ui_allowed_cidrs_parsed,
-        quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
-        poll_interval_ms: 200,
-        default_long_poll_timeout_ms: 25_000,
-    }));
-
-    let mut processor_builder =
-        WebhookProcessor::new(ledger, projects, trigger_client).with_state_dir(state_dir.clone());
+    let mut processor_builder = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::clone(&projects),
+        trigger_client,
+    )
+    .with_state_dir(state_dir.clone());
     if let Some(gh) = &gh_client {
         let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
             Arc::clone(gh) as Arc<dyn tsf_adapters::github::HumanSurface>,
@@ -379,6 +380,23 @@ pub async fn run_ingress_daemon(
         processor_builder = processor_builder.with_dependency_resolver(resolver);
     }
     let processor = Arc::new(processor_builder);
+
+    let ui_allowed_cidrs_parsed =
+        CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
+    let ui_console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger,
+            projects: projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store,
+            ui_allowed_cidrs: ui_allowed_cidrs_parsed,
+            quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
+            poll_interval_ms: 200,
+            default_long_poll_timeout_ms: 25_000,
+        })
+        .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
+        .with_webhook_processor(Arc::clone(&processor))
+        .with_orchestrator(ui_orchestrator),
+    );
 
     let startup_replayer = match (!args.skip_startup_replay, gh_client) {
         (true, Some(gh_client)) => {
