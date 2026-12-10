@@ -23,12 +23,11 @@ use temporalio_sdk::testing::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
-use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
+use tsf_activities::agent::{RunnerAgentRunConfig, RunnerAgentRunExecutor};
 use tsf_activities::inception::{LiveProvisionRepositoryConfig, LiveProvisionRepositoryExecutor};
 use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_mirror::BareMirrorStore;
-use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_inception::InceptionGitHubSurface;
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig};
@@ -497,7 +496,7 @@ printf '{"event":"result","conversation_id":"c-p3","result":{"conversation_id":"
 printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n' >> /run/hooks.ndjson
 "#;
 
-    let mut agent_cfg = OrbStackAgentRunConfig::new(
+    let mut agent_cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir,
         host_home,
@@ -512,12 +511,12 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     agent_cfg.deadline_budget_override = Some(Duration::from_secs(30));
 
     let runner_impl = RunnerActivitiesImpl::default()
-        .with_agent_executor(Arc::new(OrbStackAgentRunExecutor::new(agent_cfg)));
+        .with_agent_executor(Arc::new(RunnerAgentRunExecutor::new(agent_cfg)));
 
     let orch_impl = OrchestratorActivitiesImpl::default().with_provision_repository(Arc::new(
         LiveProvisionRepositoryExecutor::new(LiveProvisionRepositoryConfig {
             state_dir: state_dir.clone(),
-            github: gh_client as Arc<dyn InceptionGitHubSurface>,
+            github: gh_client as Arc<dyn HumanSurface>,
             secret_store: secrets,
             signing_key_account: "github-ssh-signing-ed25519".into(),
             committer_name: "Mike Jones".into(),

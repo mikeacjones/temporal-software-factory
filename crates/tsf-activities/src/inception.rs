@@ -13,9 +13,10 @@ use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::gh_rulesets::{GhCliRulesetClient, ReconcileRepoProtectionsRequest};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::git_publish::{SeedCommitPublishRequest, publish_signed_seed_commit};
+use tsf_adapters::github::HumanSurface;
 use tsf_adapters::github_inception::{
-    InceptionGitHubSurface, mark_inception_reservation_completed, reserve_inception_slug_atomic,
-    upsert_inception_project_atomic,
+    mark_inception_reservation_completed, release_inception_reservation_atomic,
+    reserve_inception_slug_atomic, upsert_inception_project_atomic,
 };
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::signing::SshCommitSigner;
@@ -43,7 +44,7 @@ pub trait ProvisionRepositoryExecutor: Send + Sync {
 #[derive(Clone)]
 pub struct LiveProvisionRepositoryConfig {
     pub state_dir: PathBuf,
-    pub github: Arc<dyn InceptionGitHubSurface>,
+    pub github: Arc<dyn HumanSurface>,
     pub secret_store: Arc<dyn SecretStore>,
     /// Keychain account holding the OpenSSH Ed25519 signing private key (`github-ssh-signing-ed25519`).
     pub signing_key_account: String,
@@ -157,13 +158,15 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
 
             // Step 0: Acquire atomic `(owner, slug)` reservation lock in the host Project registry
             // BEFORE invoking `gh repo create` (idempotent when retried by the same `inception_id`,
-            // non-retryable failure when colliding with another enrolled project or competing inception).
+            // including post-completion retries where the transient lock was already deleted and
+            // GitHub Issue #1 carries `<!-- tsf-inception: <inception_id> -->`; non-retryable
+            // failure when colliding with another enrolled project or competing inception).
             {
                 let state_dir = self.cfg.state_dir.clone();
                 let inception_id = input.inception_id.clone();
                 let owner_owned = owner_str.to_string();
                 let slug_owned = input.slug.clone();
-                tokio::task::spawn_blocking(move || {
+                let reserve_res = tokio::task::spawn_blocking(move || {
                     reserve_inception_slug_atomic(
                         &state_dir,
                         &inception_id,
@@ -176,10 +179,28 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("reservation task panicked: {e}"),
                     )))
-                })?
-                .map_err(|reason| {
-                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(reason)))
                 })?;
+
+                if let Err(reason) = reserve_res {
+                    let marker = inception_issue_dedupe_marker(&input.inception_id);
+                    let owned_by_completed_self = self
+                        .cfg
+                        .github
+                        .repo_exists(owner_str, &input.slug)
+                        .await
+                        .unwrap_or(false)
+                        && self
+                            .cfg
+                            .github
+                            .list_repo_issues(owner_str, &input.slug, 50)
+                            .await
+                            .is_ok_and(|issues| issues.iter().any(|iss| iss.body.contains(&marker)));
+                    if !owned_by_completed_self {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(reason),
+                        )));
+                    }
+                }
             }
 
             // Step 1: Create empty GitHub repository (`--private` by default) ONLY if absent.
@@ -196,27 +217,44 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                 let gh_bin = self.ruleset_client().gh_bin().to_path_buf();
                 let full_repo_arg = full_repo.clone();
                 let vis_flag = input.visibility.gh_create_flag().to_string();
-                let create_res = tokio::task::spawn_blocking(move || {
+                let create_res = match tokio::task::spawn_blocking(move || {
                     Command::new(&gh_bin)
                         .args(["repo", "create", &full_repo_arg, &vis_flag])
                         .env("GH_PROMPT_DISABLED", "1")
                         .output()
                 })
                 .await
-                .map_err(|e| {
-                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
-                        format!("gh repo create task panicked: {e}"),
-                    )))
-                })?
-                .map_err(|e| {
-                    ActivityError::Application(Box::new(
-                        ApplicationFailure::builder(format!(
-                            "failed to spawn gh repo create for '{full_repo}': {e}"
-                        ))
-                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                        .build(),
-                    ))
-                })?;
+                {
+                    Ok(Ok(out)) => out,
+                    Ok(Err(e)) => {
+                        let _ = release_inception_reservation_atomic(
+                            &self.cfg.state_dir,
+                            &input.inception_id,
+                            owner_str,
+                            &input.slug,
+                        );
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(format!(
+                                "failed to spawn gh repo create for '{full_repo}': {e}"
+                            ))
+                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                            .build(),
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = release_inception_reservation_atomic(
+                            &self.cfg.state_dir,
+                            &input.inception_id,
+                            owner_str,
+                            &input.slug,
+                        );
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "gh repo create task panicked: {e}"
+                            )),
+                        )));
+                    }
+                };
 
                 if !create_res.status.success() {
                     // Check whether `gh repo create` actually succeeded right before a transient drop.
@@ -227,6 +265,15 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                         .await
                         .unwrap_or(false);
                     if !exists_now {
+                        // Release the local reservation lock when no GitHub repo was created so
+                        // permanent errors or cancelled retries never leave the slug wedged; any
+                        // Temporal retry re-acquires the lock atomically in Step 0.
+                        let _ = release_inception_reservation_atomic(
+                            &self.cfg.state_dir,
+                            &input.inception_id,
+                            owner_str,
+                            &input.slug,
+                        );
                         let stderr = String::from_utf8_lossy(&create_res.stderr)
                             .trim()
                             .to_string();

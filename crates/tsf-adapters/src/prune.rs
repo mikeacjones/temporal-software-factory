@@ -24,7 +24,8 @@ use thiserror::Error;
 use tsf_policy::config::{ProjectsConfig, RepoRole};
 
 use crate::git_mirror::BareMirrorStore;
-use crate::github_rework::{ReworkGitHubSurface, parse_artifact_branch_pr_number};
+use crate::github::HumanSurface;
+use crate::github_rework::parse_artifact_branch_pr_number;
 use crate::ledger::{LedgerError, RunArchivePruneCandidate, RunsLedger};
 use crate::runner::RunArchiveManifest;
 
@@ -235,7 +236,7 @@ pub async fn prune_caches_and_archives(
     cfg: &PruneCachesConfig,
     ledger: &Arc<Mutex<RunsLedger>>,
     cache_backend: &dyn RunnerCacheBackend,
-    github: Option<&dyn ReworkGitHubSurface>,
+    github: Option<&dyn HumanSurface>,
 ) -> Result<PruneCachesReport, PruneError> {
     let mut report = PruneCachesReport::default();
 

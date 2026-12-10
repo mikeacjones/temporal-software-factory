@@ -15,9 +15,8 @@ use temporalio_sdk::error::ApplicationFailure;
 use thiserror::Error;
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{
-    GitHubError, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
+    GitHubError, HumanSurface, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
 };
-use tsf_adapters::github_rework::ReworkGitHubSurface;
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
@@ -224,11 +223,11 @@ pub trait BlockerDependencyResolver: Send + Sync {
 /// Live GitHub-backed reverse-dependency resolver querying `/dependencies/blocking` and
 /// `/dependencies/blocked_by` (`#33` AC 3).
 pub struct LiveBlockerDependencyResolver {
-    github: Arc<dyn ReworkGitHubSurface>,
+    github: Arc<dyn HumanSurface>,
 }
 
 impl LiveBlockerDependencyResolver {
-    pub fn new(github: Arc<dyn ReworkGitHubSurface>) -> Self {
+    pub fn new(github: Arc<dyn HumanSurface>) -> Self {
         Self { github }
     }
 }
@@ -608,6 +607,8 @@ impl WebhookProcessor {
                     review_id: review_id_opt,
                     review_state: review_state_opt,
                     review_body: review_body_opt,
+                    source_owner: Some(routed.source_owner),
+                    source_repo: Some(routed.source_repo_name),
                 };
 
                 if let Err(message) = self

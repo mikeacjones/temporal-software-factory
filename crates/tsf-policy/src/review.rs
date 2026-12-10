@@ -19,6 +19,7 @@ use crate::implement::{
     is_bot_status_comment,
 };
 use crate::mcp::{ReviewFinding, ReviewVerdictProposal};
+use crate::truncate_utf8_bytes;
 
 /// Canonical GitHub Check Run name for the cold `Automated review` Brake (Spec §2.1 #3).
 pub const AUTOMATED_REVIEW_CHECK_NAME: &str = "tsf/automated-review";
@@ -379,15 +380,4 @@ pub fn render_pull_request_review_body(
         verdict.blocking.len(),
         verdict.judgement_calls.len(),
     )
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }

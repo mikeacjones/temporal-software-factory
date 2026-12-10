@@ -219,13 +219,13 @@ impl GuestProposalValidator for NoopGuestProposalValidator {
 }
 
 /// Live Runner `GuestFileReader` reading artifacts over the [`Runner`] trait seam.
-pub struct DockerGuestFileReader {
+pub struct RunnerGuestFileReader {
     runner: Arc<dyn Runner>,
     container_name: String,
     allowed_prefixes: Vec<String>,
 }
 
-impl DockerGuestFileReader {
+impl RunnerGuestFileReader {
     pub fn new(runner: impl Into<Arc<dyn Runner>>, container_name: impl Into<String>) -> Self {
         Self {
             runner: runner.into(),
@@ -244,7 +244,7 @@ impl DockerGuestFileReader {
     }
 }
 
-impl GuestFileReader for DockerGuestFileReader {
+impl GuestFileReader for RunnerGuestFileReader {
     fn read_guest_file<'a>(
         &'a self,
         guest_path: &'a str,
@@ -262,7 +262,7 @@ impl GuestFileReader for DockerGuestFileReader {
 
 /// Live Runner `GuestProposalValidator` inspecting `/workspace/<repo>` (plus any staged
 /// `companion_working` sibling checkouts) via the [`Runner`] trait seam.
-pub struct DockerGuestProposalValidator {
+pub struct RunnerGuestProposalValidator {
     runner: Arc<dyn Runner>,
     container_name: String,
     repo_workdir: String,
@@ -273,7 +273,7 @@ pub struct DockerGuestProposalValidator {
     companions: Vec<CompanionCheckoutSpec>,
 }
 
-impl DockerGuestProposalValidator {
+impl RunnerGuestProposalValidator {
     pub fn new(
         runner: impl Into<Arc<dyn Runner>>,
         container_name: impl Into<String>,
@@ -423,7 +423,7 @@ fn repo_matches_slug(trimmed_repo: &str, owner: Option<&str>, repo: &str) -> boo
     false
 }
 
-impl GuestProposalValidator for DockerGuestProposalValidator {
+impl GuestProposalValidator for RunnerGuestProposalValidator {
     fn validate_git_state<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>> {
@@ -514,7 +514,7 @@ impl GuestProposalValidator for DockerGuestProposalValidator {
                 };
 
             let script = format!(
-                "git diff --unified=0 {}...{} -- {}",
+                "git diff --merge-base --unified=0 {} {} -- {}",
                 shell_single_quote(target_base),
                 shell_single_quote(target_ref),
                 shell_single_quote(path),
@@ -1758,7 +1758,12 @@ fn discover_project_repos(ledger: &RunsLedger, project_id: &str) -> Vec<String> 
 }
 
 fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) -> bool {
-    // Parse unified diff hunk headers: `@@ -a,b +c,d @@`
+    if start_line < 1 || end_line < start_line {
+        return false;
+    }
+    // Parse unified diff hunk headers (`@@ -a,b +c,d @@`):
+    // - Pure deletion hunks (`+c,0`, `hunk_count <= 0`) have zero RIGHT-side lines and trigger GitHub 422.
+    // - Both `start_line` and `end_line` must lie completely inside a single RIGHT-side diff hunk.
     for line in unified_diff.lines() {
         if let Some(rest) = line.strip_prefix("@@ ")
             && let Some(plus_idx) = rest.find('+')
@@ -1771,17 +1776,13 @@ fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) 
             let (hunk_start, hunk_count) = match range_str.split_once(',') {
                 Some((s, c)) => (
                     s.parse::<i64>().unwrap_or(0),
-                    c.parse::<i64>().unwrap_or(1),
+                    c.parse::<i64>().unwrap_or(-1),
                 ),
                 None => (range_str.parse::<i64>().unwrap_or(0), 1),
             };
-            if hunk_start > 0 {
-                let hunk_end = if hunk_count <= 0 {
-                    hunk_start
-                } else {
-                    hunk_start + hunk_count - 1
-                };
-                if start_line <= hunk_end && end_line >= hunk_start {
+            if hunk_start > 0 && hunk_count > 0 {
+                let hunk_end = hunk_start + hunk_count - 1;
+                if start_line >= hunk_start && end_line <= hunk_end {
                     return true;
                 }
             }

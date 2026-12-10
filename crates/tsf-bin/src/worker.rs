@@ -492,6 +492,17 @@ pub async fn ensure_prune_caches_schedule(
     client: &Client,
     state_dir: &Path,
 ) -> Result<(), WorkerSupervisorError> {
+    const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+    let host_cfg = std::fs::read_to_string(state_dir.join("host.toml"))
+        .ok()
+        .and_then(|raw| tsf_policy::config::HostConfig::from_toml_str(&raw).ok());
+    let runner_cache_ceiling_bytes = host_cfg
+        .as_ref()
+        .map(|hc| u64::from(hc.capacity.runner_cache_ceiling_gib).saturating_mul(GIB_BYTES));
+    let run_archive_ceiling_bytes = host_cfg
+        .as_ref()
+        .map(|hc| u64::from(hc.capacity.run_archive_ceiling_gib).saturating_mul(GIB_BYTES));
+
     ensure_factory_schedule(
         client,
         PRUNE_CACHES_SCHEDULE_ID,
@@ -501,8 +512,8 @@ pub async fn ensure_prune_caches_schedule(
             task_kind: ScheduledTaskKind::PruneCachesAndArchives(PruneCachesAndArchivesInput {
                 state_dir: Some(state_dir.display().to_string()),
                 now_ms: None,
-                runner_cache_ceiling_bytes: None,
-                run_archive_ceiling_bytes: None,
+                runner_cache_ceiling_bytes,
+                run_archive_ceiling_bytes,
             }),
             timing: WorkflowTimingConfig::production(),
         },

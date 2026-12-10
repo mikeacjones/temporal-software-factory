@@ -225,11 +225,6 @@ impl ProjectsConfig {
         Ok(outcome)
     }
 
-    /// Serialize `ProjectsConfig` to pretty TOML.
-    pub fn to_toml_pretty(&self) -> Result<String, ConfigError> {
-        toml::to_string_pretty(self).map_err(|e| ConfigError::validation(e.to_string()))
-    }
-
     /// Toggle `enabled` for an enrolled Project, returning its previous `enabled` state.
     pub fn set_project_enabled(
         &mut self,

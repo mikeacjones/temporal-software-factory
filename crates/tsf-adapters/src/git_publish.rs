@@ -135,6 +135,111 @@ impl Drop for StagingRefGuard {
     }
 }
 
+fn validate_staged_diff_and_tree(
+    mirror_path: &Path,
+    commit_walk_base: &str,
+    staging_ref: &str,
+    immutable_globs: &[String],
+) -> Result<Vec<String>, GitPublishError> {
+    let diff_names_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["diff", "--name-only", &format!("{commit_walk_base}..{staging_ref}")]);
+        run_git_checked(cmd, "diff --name-only base..staging")?
+    };
+    let changed_paths: Vec<String> = diff_names_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if changed_paths.is_empty() {
+        return Err(GitPublishError::EmptyDiff {
+            base_sha: commit_walk_base.to_string(),
+        });
+    }
+
+    validate_changed_paths(&changed_paths, immutable_globs)
+        .map_err(GitPublishError::ForbiddenPath)?;
+
+    // Verify zero `.agents/*` files exist anywhere in the final commit tree.
+    let tree_files_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["ls-tree", "-r", "--name-only", staging_ref]);
+        run_git_checked(cmd, "ls-tree -r --name-only staging")?
+    };
+    let leaked_agents: Vec<String> = tree_files_out
+        .lines()
+        .map(str::trim)
+        .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
+        .map(|p| format!("ForbiddenPath: ephemeral harness file '{p}' present in commit tree"))
+        .collect();
+    if !leaked_agents.is_empty() {
+        return Err(GitPublishError::ForbiddenPath(leaked_agents));
+    }
+
+    // Re-validate `.tsf.toml` if it was added/modified (enforces non-empty `[[checks]]`).
+    if changed_paths.iter().any(|p| p == ".tsf.toml") {
+        let raw_bytes = read_blob_from_git_dir(mirror_path, staging_ref, ".tsf.toml")
+            .map_err(|e| GitPublishError::InvalidTsfToml(e.to_string()))?
+            .ok_or_else(|| {
+                GitPublishError::InvalidTsfToml(
+                    ".tsf.toml may not be deleted by an agent Run".into(),
+                )
+            })?;
+        let raw_toml = String::from_utf8(raw_bytes)
+            .map_err(|e| GitPublishError::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {e}")))?;
+        validate_tsf_toml_update(&raw_toml).map_err(GitPublishError::InvalidTsfToml)?;
+    }
+
+    Ok(changed_paths)
+}
+
+/// Preflight-inspect a Run's `workspace-<repo>.bundle` inside the host bare mirror without
+/// pushing any branch to the remote. Enforces `ForbiddenPath`, `.agents/` absence, and `.tsf.toml`
+/// validity, returning the changed file paths so callers can run screenshot/schema policy checks
+/// across all modified repositories strictly before any remote push (ADR-0006, ADR-0007).
+pub fn inspect_bundle_changed_paths(
+    mirror_path: &Path,
+    bundle_path: &Path,
+    run_id: RunId,
+    base_sha: &str,
+    expected_remote_tip: Option<&str>,
+    immutable_globs: &[String],
+) -> Result<Vec<String>, GitPublishError> {
+    if !mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
+    }
+    if !bundle_path.exists() {
+        return Err(GitPublishError::BundleNotFound(bundle_path.to_path_buf()));
+    }
+
+    let staging_ref = format!("refs/tsf-staging/{run_id}-preflight");
+    let _guard = StagingRefGuard {
+        mirror_path: mirror_path.to_path_buf(),
+        ref_name: staging_ref.clone(),
+    };
+
+    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+    fetch_cmd
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["fetch", "--quiet", "--no-tags", "--force"])
+        .arg(bundle_path)
+        .arg(format!("HEAD:{staging_ref}"));
+    run_git_checked(fetch_cmd, "fetch bundle into preflight staging ref")?;
+
+    let commit_walk_base = match expected_remote_tip {
+        Some(tip) if is_ancestor_in_git_dir(mirror_path, tip, &staging_ref) => tip,
+        _ => base_sha,
+    };
+
+    validate_staged_diff_and_tree(mirror_path, commit_walk_base, &staging_ref, immutable_globs)
+}
+
 /// Unbundle `req.bundle_path` into the host bare mirror, enforce host-side `ForbiddenPath`
 /// (`.github/workflows/**`, `.agents/**`, `immutable_globs`) and non-empty `.tsf.toml` `[[checks]]`,
 /// re-author and Ed25519-sign every commit in memory via [`SshCommitSigner`], and push
@@ -223,57 +328,12 @@ pub fn publish_bundle_signed_and_guarded(
     }
 
     // 3. Defense-in-depth host validation across the newly pushed diff AND final tree.
-    let diff_names_out = {
-        let mut cmd = git_cmd(&GitAuth::None, false);
-        cmd.arg("--git-dir")
-            .arg(&req.mirror_path)
-            .args(["diff", "--name-only", &format!("{commit_walk_base}..{staging_ref}")]);
-        run_git_checked(cmd, "diff --name-only base..staging")?
-    };
-    let changed_paths: Vec<String> = diff_names_out
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if changed_paths.is_empty() {
-        return Err(GitPublishError::EmptyDiff {
-            base_sha: commit_walk_base.to_string(),
-        });
-    }
-
-    validate_changed_paths(&changed_paths, &req.immutable_globs)
-        .map_err(GitPublishError::ForbiddenPath)?;
-
-    // Also verify zero `.agents/*` files exist anywhere in the final commit tree.
-    let tree_files_out = {
-        let mut cmd = git_cmd(&GitAuth::None, false);
-        cmd.arg("--git-dir")
-            .arg(&req.mirror_path)
-            .args(["ls-tree", "-r", "--name-only", &staging_ref]);
-        run_git_checked(cmd, "ls-tree -r --name-only staging")?
-    };
-    let leaked_agents: Vec<String> = tree_files_out
-        .lines()
-        .map(str::trim)
-        .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
-        .map(|p| format!("ForbiddenPath: ephemeral harness file '{p}' present in commit tree"))
-        .collect();
-    if !leaked_agents.is_empty() {
-        return Err(GitPublishError::ForbiddenPath(leaked_agents));
-    }
-
-    // Re-validate `.tsf.toml` if it was added/modified (enforces non-empty `[[checks]]`).
-    if changed_paths.iter().any(|p| p == ".tsf.toml") {
-        let raw_bytes = read_blob_from_git_dir(&req.mirror_path, &staging_ref, ".tsf.toml")
-            .map_err(|e| GitPublishError::InvalidTsfToml(e.to_string()))?
-            .ok_or_else(|| {
-                GitPublishError::InvalidTsfToml(".tsf.toml may not be deleted by an agent Run".into())
-            })?;
-        let raw_toml = String::from_utf8(raw_bytes)
-            .map_err(|e| GitPublishError::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {e}")))?;
-        validate_tsf_toml_update(&raw_toml).map_err(GitPublishError::InvalidTsfToml)?;
-    }
+    let changed_paths = validate_staged_diff_and_tree(
+        &req.mirror_path,
+        commit_walk_base,
+        &staging_ref,
+        &req.immutable_globs,
+    )?;
 
     // 4. Re-author & Ed25519-sign every commit in memory via SshCommitSigner (zero disk keys!).
     let mut current_parent = initial_parent;

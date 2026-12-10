@@ -9,9 +9,9 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tsf_adapters::github::GitHubAppClient;
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
 use tsf_adapters::github_review::{
-    InlinePullRequestReviewComment, ReviewGitHubSurface, SubmitPullRequestReviewRequest,
+    InlinePullRequestReviewComment, SubmitPullRequestReviewRequest,
 };
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_policy::config::GitHubAppConfig;
@@ -187,9 +187,11 @@ async fn github_review_surface_posts_comment_reviews_undrafts_via_graphql_before
             webhook_secret_keychain_account: "gh-hook".into(),
         },
     );
-    let client = GitHubAppClient::new(apps, secrets)
-        .unwrap()
-        .with_api_base_url(format!("http://{addr}"));
+    let client: Arc<dyn HumanSurface> = Arc::new(
+        GitHubAppClient::new(apps, secrets)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
 
     // 1. Fetch PR metadata including GraphQL node_id, draft flag, author_is_bot, and labels
     let pr = client

@@ -15,6 +15,7 @@ use crate::implement::{
     PromptDiscoveryInput, compute_issue_body_sha256, is_bot_status_comment,
 };
 use crate::mcp::ReviewFinding;
+use crate::truncate_utf8_bytes;
 
 /// Maximum number of prior-attempt rollups injected into a `Rework` Run (Spec §1.5, §2.1 #4).
 pub const MAX_PRIOR_ATTEMPT_ROLLUPS: usize = 3;
@@ -481,15 +482,4 @@ fn render_active_failure_section(active: &ActiveFailurePacket) -> String {
         }
     }
     out
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }

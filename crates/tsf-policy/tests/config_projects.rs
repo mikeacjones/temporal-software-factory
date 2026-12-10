@@ -230,3 +230,25 @@ role = "primary"
         .expect_err("duplicate owner/repo across projects must fail");
     assert!(matches!(err, ConfigError::Validation(_)));
 }
+
+#[test]
+fn projects_config_to_toml_string_validates_and_exposes_canonical_pool_and_cache_names() {
+    use tsf_policy::config::{RunnerCache, RunnerPool};
+
+    let mut cfg = ProjectsConfig::from_toml_str(VALID_PROJECTS_TOML).expect("valid projects.toml");
+    let rendered = cfg.to_toml_string().expect("valid config serializes");
+    assert!(rendered.contains("project_id = \"audiobookshelf-ios\""));
+
+    // Mutating to an invalid version or timeout must fail `to_toml_string()` (single validated serializer).
+    cfg.projects[0].max_timeout_minutes = 99;
+    let err = cfg
+        .to_toml_string()
+        .expect_err("invalid config must not serialize");
+    assert!(matches!(err, ConfigError::Validation(_)));
+
+    assert_eq!(RunnerPool::LinuxStandard.as_str(), "linux-standard");
+    assert_eq!(RunnerPool::LinuxHeavy.as_str(), "linux-heavy");
+    assert_eq!(RunnerPool::MacosXcode.as_str(), "macos-xcode");
+    assert_eq!(RunnerCache::Swiftpm.as_str(), "swiftpm");
+    assert_eq!(RunnerCache::Cargo.as_str(), "cargo");
+}

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_inception::{InceptionGitHubSurface, LiveInceptionProposalValidator};
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
+use tsf_adapters::github_inception::LiveInceptionProposalValidator;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::mcp_broker::{
@@ -209,7 +209,7 @@ async fn live_inception_validator_rejects_github_and_registry_collisions_in_turn
     let validator = Arc::new(LiveInceptionProposalValidator::new(
         InceptionOwner::Mikeacjones,
         state_dir.path().to_path_buf(),
-        gh_client as Arc<dyn InceptionGitHubSurface>,
+        gh_client as Arc<dyn HumanSurface>,
     ));
 
     let run_id = RunId::from_parts(1_765_000_000_000, 42);

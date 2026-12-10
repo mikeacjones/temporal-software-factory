@@ -11,13 +11,13 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists};
 use tsf_adapters::git_publish::{
-    BundlePublishRequest, GitPublishError, ls_remote_branch_sha, publish_bundle_signed_and_guarded,
+    BundlePublishRequest, GitPublishError, inspect_bundle_changed_paths, ls_remote_branch_sha,
+    publish_bundle_signed_and_guarded,
 };
-use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_review::ReviewGitHubSurface;
-use tsf_adapters::github_rework::ReworkGitHubSurface;
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
+use tsf_adapters::time::current_unix_ms;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::signing::{SshCommitSigner, generate_ed25519_signing_key};
 use tsf_policy::config::GitHubAppConfig;
@@ -501,11 +501,16 @@ async fn rework_github_surface_queries_blocking_dependents_coalesces_review_comm
             webhook_secret_keychain_account: "github-webhook-secret-mikeacjones".into(),
         },
     );
-    let client = GitHubAppClient::new(apps, secrets)
-        .unwrap()
-        .with_api_base_url(format!("http://{addr}"));
+    assert!(current_unix_ms() > 1_700_000_000_000);
+    assert!(!git_commit_exists(Path::new("/nonexistent-mirror"), "deadbeef"));
+    let client: Arc<dyn HumanSurface> = Arc::new(
+        GitHubAppClient::new(apps, secrets)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
 
-    let pr = ReviewGitHubSurface::get_pull_request(&client, "mikeacjones", "temporal-sdk-zig", 12)
+    let pr = client
+        .get_pull_request("mikeacjones", "temporal-sdk-zig", 12)
         .await
         .unwrap();
     assert_eq!(pr.mergeable, Some(false));
@@ -572,4 +577,82 @@ async fn rework_github_surface_queries_blocking_dependents_coalesces_review_comm
     }
 
     srv.abort();
+}
+
+#[test]
+fn inspect_bundle_changed_paths_reports_diff_and_cleans_preflight_staging_ref() {
+    let tmp = TempDir::new().unwrap();
+    let remote_bare = tmp.path().join("remote.git");
+    fs::create_dir_all(&remote_bare).unwrap();
+    run_git(&remote_bare, &["init", "--bare", "--initial-branch=main"]);
+
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    run_git(&seed, &["init", "--initial-branch=main"]);
+    fs::write(seed.join("README.md"), "# SDK\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "seed main"]);
+    let base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+    );
+    run_git(&seed, &["push", "origin", "main"]);
+
+    let state_dir = tmp.path().join("state");
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    let sync = mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "ui-app".into(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            extra_refspecs: Vec::new(),
+            target_rev: Some(base_sha.clone()),
+        })
+        .unwrap();
+
+    fs::create_dir_all(seed.join("src/ui")).unwrap();
+    fs::write(seed.join("src/ui/View.swift"), "struct View {}\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "feat: add swift view"]);
+    let bundle_path = tmp.path().join("workspace-ui-app.bundle");
+    run_git(
+        &seed,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    let run_id = RunId::from_parts(1_765_500_000_000, 91);
+    let paths = inspect_bundle_changed_paths(
+        &sync.mirror_path,
+        &bundle_path,
+        run_id,
+        &base_sha,
+        None,
+        &[],
+    )
+    .expect("inspect_bundle_changed_paths must succeed without touching remote");
+    assert_eq!(paths, vec!["src/ui/View.swift".to_string()]);
+
+    // Remote must still have zero delivery branches pushed, and mirror must have zero leftover staging refs.
+    assert_eq!(
+        ls_remote_branch_sha(
+            &sync.mirror_path,
+            remote_bare.to_str().unwrap(),
+            "tsf/issue-1-ui",
+            &GitAuth::None,
+        )
+        .unwrap(),
+        None
+    );
+    let staging_refs = run_git(&sync.mirror_path, &["for-each-ref", "refs/tsf-staging"]);
+    assert!(
+        staging_refs.is_empty(),
+        "preflight staging ref must be deleted on return, got: {staging_refs}"
+    );
 }
