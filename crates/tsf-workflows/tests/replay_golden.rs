@@ -468,6 +468,8 @@ mod main_v1_workitem_fixture {
                 last_adversarial_conclusion: None,
                 completed_adversarial_runs: 0,
                 cancelled_adversarial_runs: 0,
+                completed_decompose_runs: 0,
+                decomposed_child_issues: Vec::new(),
             })
         }
 

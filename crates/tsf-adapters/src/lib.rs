@@ -11,6 +11,7 @@ pub mod github;
 pub mod github_inception;
 pub mod github_review;
 pub mod github_rework;
+pub mod github_subissues;
 pub mod harness;
 pub mod host_checks;
 pub mod keychain;

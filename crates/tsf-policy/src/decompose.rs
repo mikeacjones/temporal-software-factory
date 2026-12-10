@@ -1,0 +1,662 @@
+//! Pure, deterministic policy helpers for the `Decompose` Task (`<= 25` acyclic,
+//! `VerificationContract`-stamped GitHub Sub-issues) and `/tsf approve-plan` frontier
+//! batch-promotion (`#49`, Spec §1.5, §2.1 #9, §2.2 #4, §2.3, ADR-0012, ADR-0013).
+//!
+//! Strictly pure (`BTreeMap`/`BTreeSet`/`VecDeque` only, zero I/O, zero wall-clock).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::AutonomyMode;
+use crate::contract::{
+    VERIFICATION_CONTRACT_MARKER_PREFIX, VerificationContract, render_verification_contract_marker,
+    strip_untrusted_public_issue_spans,
+};
+use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
+use crate::implement::{
+    MAX_PROMPT_PACKET_BYTES, PromptCommentInput, PromptDiscoveryInput, compute_issue_body_sha256,
+    is_bot_status_comment,
+};
+use crate::mcp::{AgentTaskRole, ChildSpec, DecomposePlanProposal, MAX_DECOMPOSE_CHILDREN};
+use crate::truncate_utf8_bytes;
+
+/// HTML comment marker prefix stamping each decomposed child sub-issue (`Spec §2.1 #9, §2.2 #4`).
+pub const DECOMPOSE_MARKER_PREFIX: &str = "<!-- tsf-decompose:";
+
+/// Maximum ASCII length of a `ChildSpec` node slug (`id`).
+pub const MAX_DECOMPOSE_NODE_SLUG_LEN: usize = 64;
+
+/// Parsed `<!-- tsf-decompose: parent=<n> node=<slug> -->` idempotency marker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecomposeMarker {
+    pub parent_issue_number: u64,
+    pub node_slug: String,
+}
+
+/// Validate that `slug` is a safe, deterministic `ChildSpec` node identifier
+/// (`1..=64` lowercase ASCII `[a-z0-9][a-z0-9_-]*`, starting and ending with `[a-z0-9]`).
+pub fn validate_decompose_node_slug(slug: &str) -> Result<(), String> {
+    if slug.is_empty() {
+        return Err("node slug must not be empty".into());
+    }
+    if slug.len() > MAX_DECOMPOSE_NODE_SLUG_LEN {
+        return Err(format!(
+            "node slug '{slug}' exceeds {MAX_DECOMPOSE_NODE_SLUG_LEN} characters"
+        ));
+    }
+    let bytes = slug.as_bytes();
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    let is_lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_lower_alnum(first) || !is_lower_alnum(last) {
+        return Err(format!(
+            "node slug '{slug}' must start and end with a lowercase ASCII letter or digit"
+        ));
+    }
+    for &b in bytes {
+        if !(is_lower_alnum(b) || b == b'-' || b == b'_') {
+            return Err(format!(
+                "node slug '{slug}' may only contain lowercase ASCII letters, digits, '-', or '_'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Render a canonical `<!-- tsf-decompose: parent=<n> node=<slug> -->` HTML marker.
+pub fn render_decompose_marker(parent_issue_number: u64, node_slug: &str) -> String {
+    format!("{DECOMPOSE_MARKER_PREFIX} parent={parent_issue_number} node={node_slug} -->")
+}
+
+/// Extract a trusted `<!-- tsf-decompose: parent=<n> node=<slug> -->` marker after stripping
+/// `<untrusted_public_issue>` spans so untrusted public intake bodies can never spoof markers.
+pub fn parse_decompose_marker(raw_text: &str) -> Option<DecomposeMarker> {
+    let sanitized = strip_untrusted_public_issue_spans(raw_text);
+    let mut rest = sanitized.as_str();
+    let mut latest = None;
+
+    while let Some(start) = rest.find(DECOMPOSE_MARKER_PREFIX) {
+        let after_prefix = &rest[start + DECOMPOSE_MARKER_PREFIX.len()..];
+        let Some(end) = after_prefix.find("-->") else {
+            break;
+        };
+        let inner = after_prefix[..end].trim();
+        let mut parent_num: Option<u64> = None;
+        let mut node_slug: Option<String> = None;
+
+        for token in inner.split_whitespace() {
+            if let Some(val) = token.strip_prefix("parent=") {
+                parent_num = val.parse::<u64>().ok().filter(|&n| n > 0);
+            } else if let Some(val) = token.strip_prefix("node=")
+                && validate_decompose_node_slug(val).is_ok()
+            {
+                node_slug = Some(val.to_string());
+            }
+        }
+
+        if let (Some(parent_issue_number), Some(node_slug)) = (parent_num, node_slug) {
+            latest = Some(DecomposeMarker {
+                parent_issue_number,
+                node_slug,
+            });
+        }
+        rest = &after_prefix[end + 3..];
+    }
+
+    latest
+}
+
+/// Validate a [`DecomposePlanProposal`] (`1..=25` unique contract-complete nodes, zero cycles)
+/// and return a deterministic topological ordering of child indices (`0..plan.children.len()`)
+/// so upstream dependencies are always created/reconciled before downstream dependents.
+pub fn topological_order_children(plan: &DecomposePlanProposal) -> Result<Vec<usize>, Vec<String>> {
+    let mut errors = Vec::new();
+    if plan.children.is_empty() || plan.children.len() > MAX_DECOMPOSE_CHILDREN {
+        errors.push(format!(
+            "DecomposePlan requires 1..={MAX_DECOMPOSE_CHILDREN} children (got {})",
+            plan.children.len()
+        ));
+        return Err(errors);
+    }
+
+    let mut slug_to_index: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, child) in plan.children.iter().enumerate() {
+        let raw_id = child.id.as_str();
+        if raw_id.trim().is_empty() {
+            errors.push(format!("children[{idx}].id must not be empty"));
+        } else if let Err(slug_err) = validate_decompose_node_slug(raw_id) {
+            errors.push(format!("children[{idx}].id: {slug_err}"));
+        } else if slug_to_index.insert(raw_id, idx).is_some() {
+            errors.push(format!("duplicate child id '{raw_id}'"));
+        }
+
+        if child.title.trim().is_empty() {
+            errors.push(format!("children[{idx}].title must not be empty"));
+        }
+        if child.body_md.trim().is_empty() {
+            errors.push(format!("children[{idx}].body_md must not be empty"));
+        }
+
+        match &child.contract {
+            None => {
+                errors.push(format!(
+                    "children[{idx}] ('{raw_id}'): missing VerificationContract definition"
+                ));
+            }
+            Some(contract) => {
+                if contract.verifications.is_empty() {
+                    errors.push(format!(
+                        "children[{idx}] ('{raw_id}'): VerificationContract.verifications must contain at least 1 executable check"
+                    ));
+                }
+                if let Err(contract_errs) = contract.validate() {
+                    for cerr in contract_errs {
+                        errors.push(format!("children[{idx}] ('{raw_id}'): {cerr}"));
+                    }
+                }
+                for (b_idx, crit) in contract.behavioral_criteria.iter().enumerate() {
+                    if crit.trim().is_empty() {
+                        errors.push(format!(
+                            "children[{idx}] ('{raw_id}'): VerificationContract.behavioral_criteria[{b_idx}] must not be empty"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let n = plan.children.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (child_idx, child) in plan.children.iter().enumerate() {
+        let mut seen_deps = BTreeSet::new();
+        for dep in &child.depends_on {
+            if dep == &child.id {
+                errors.push(format!("child '{}' cannot depend on itself", child.id));
+                continue;
+            }
+            let Some(&dep_idx) = slug_to_index.get(dep.as_str()) else {
+                errors.push(format!(
+                    "child '{}' depends on unknown child '{}'",
+                    child.id, dep
+                ));
+                continue;
+            };
+            if !seen_deps.insert(dep.as_str()) {
+                errors.push(format!(
+                    "child '{}' lists duplicate dependency '{}'",
+                    child.id, dep
+                ));
+                continue;
+            }
+            dependents[dep_idx].push(child_idx);
+            indegree[child_idx] += 1;
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let mut queue: VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    let mut order = Vec::with_capacity(n);
+
+    while let Some(idx) = queue.pop_front() {
+        order.push(idx);
+        for &next_idx in &dependents[idx] {
+            indegree[next_idx] -= 1;
+            if indegree[next_idx] == 0 {
+                queue.push_back(next_idx);
+            }
+        }
+    }
+
+    if order.len() != n {
+        errors.push("DecomposePlan dependency graph contains a cycle".into());
+        return Err(errors);
+    }
+
+    Ok(order)
+}
+
+/// Initial ticket readiness label applied to newly decomposed sub-issues (`#49` AC 3, Spec §2.1 #9).
+pub const fn initial_decompose_child_label(autonomy_mode: AutonomyMode) -> &'static str {
+    match autonomy_mode {
+        AutonomyMode::HumanMerge => "tsf:intake",
+        AutonomyMode::AutonomousSquash => "tsf:ready",
+    }
+}
+
+fn strip_comment_blocks_with_prefix(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(prefix) {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + prefix.len()..];
+        if let Some(end) = after_prefix.find("-->") {
+            rest = &after_prefix[end + 3..];
+        } else {
+            // Unclosed marker: drop remainder rather than leaving broken HTML comment.
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Render the canonical GitHub issue body for a decomposed child sub-issue, stamping both
+/// `<!-- tsf-decompose: parent=<n> node=<slug> -->` and `<!-- tsf-verification-contract ... -->`
+/// idempotently (stripping any pre-existing markers or auto-generated header lines so retries
+/// produce the exact same bytes).
+pub fn render_decomposed_child_issue_body(
+    parent_issue_number: u64,
+    child: &ChildSpec,
+    contract: &VerificationContract,
+    blocker_issue_numbers: &[u64],
+) -> String {
+    let without_decompose =
+        strip_comment_blocks_with_prefix(&child.body_md, DECOMPOSE_MARKER_PREFIX);
+    let cleaned_markers =
+        strip_comment_blocks_with_prefix(&without_decompose, VERIFICATION_CONTRACT_MARKER_PREFIX);
+
+    let parent_line_prefix = format!("Part of #{parent_issue_number}");
+    let filtered_lines: Vec<&str> = cleaned_markers
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !(trimmed.starts_with(&parent_line_prefix)
+                && (trimmed == parent_line_prefix || trimmed.contains("Depends on")))
+        })
+        .collect();
+    let core_body = filtered_lines.join("\n").trim().to_string();
+
+    let decompose_marker = render_decompose_marker(parent_issue_number, &child.id);
+    let contract_marker = render_verification_contract_marker(contract);
+
+    let mut lineage_line = format!("Part of #{parent_issue_number}");
+    if !blocker_issue_numbers.is_empty() {
+        let mut sorted = blocker_issue_numbers.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let refs: Vec<String> = sorted.into_iter().map(|n| format!("#{n}")).collect();
+        let _ = write!(&mut lineage_line, " · Depends on {}", refs.join(", "));
+    }
+
+    format!("{decompose_marker}\n\n{lineage_line}\n\n{core_body}\n\n{contract_marker}\n")
+}
+
+/// Candidate sub-issue inspected during `/tsf approve-plan` frontier batch-promotion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecomposeSubIssuePromotionCandidate {
+    pub issue_number: u64,
+    #[serde(default)]
+    pub node_slug: Option<String>,
+    pub is_open: bool,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub open_blockers: u32,
+    pub issue_body_sha256: String,
+}
+
+/// Promoted frontier child ready for immediate `WorkItemWorkflow` kickoff (`open_blockers == 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedFrontierChild {
+    pub issue_number: u64,
+    #[serde(default)]
+    pub node_slug: Option<String>,
+    pub issue_body_sha256: String,
+}
+
+/// Pure batch-promotion plan computed for `/tsf approve-plan` (and `autonomous_squash` frontier kickoff).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontierPromotionPlan {
+    /// Open non-paused sub-issues promoted from `tsf:intake` to `tsf:ready`.
+    pub promoted_issue_numbers: Vec<u64>,
+    /// Subset of promoted open sub-issues that need `tsf:intake` removed on GitHub.
+    pub remove_intake_issue_numbers: Vec<u64>,
+    /// Subset of promoted open sub-issues that need `tsf:ready` added on GitHub.
+    pub add_ready_issue_numbers: Vec<u64>,
+    /// Open `tsf:ready` sub-issues with `open_blockers == 0` ready to start `Implement` immediately.
+    pub unblocked_frontier: Vec<PromotedFrontierChild>,
+    /// Open `tsf:ready` sub-issues with `open_blockers > 0` waiting for `issues.closed` wakeups.
+    pub blocked_issue_numbers: Vec<u64>,
+}
+
+/// Partition sub-issues of `<parent>` into label mutations, unblocked frontier items (`open_blockers == 0`),
+/// and blocked downstream items (`open_blockers > 0`).
+pub fn plan_frontier_promotion(
+    candidates: &[DecomposeSubIssuePromotionCandidate],
+) -> FrontierPromotionPlan {
+    let mut plan = FrontierPromotionPlan::default();
+    let mut sorted: Vec<&DecomposeSubIssuePromotionCandidate> = candidates.iter().collect();
+    sorted.sort_by_key(|c| c.issue_number);
+
+    for cand in sorted {
+        if !cand.is_open {
+            continue;
+        }
+        if cand.labels.iter().any(|l| l == "tsf:paused") {
+            continue;
+        }
+
+        plan.promoted_issue_numbers.push(cand.issue_number);
+        if cand.labels.iter().any(|l| l == "tsf:intake") {
+            plan.remove_intake_issue_numbers.push(cand.issue_number);
+        }
+        if !cand.labels.iter().any(|l| l == "tsf:ready") {
+            plan.add_ready_issue_numbers.push(cand.issue_number);
+        }
+
+        if cand.open_blockers == 0 {
+            plan.unblocked_frontier.push(PromotedFrontierChild {
+                issue_number: cand.issue_number,
+                node_slug: cand.node_slug.clone(),
+                issue_body_sha256: cand.issue_body_sha256.clone(),
+            });
+        } else {
+            plan.blocked_issue_numbers.push(cand.issue_number);
+        }
+    }
+
+    plan
+}
+
+/// Summary of an existing sub-issue injected into the `Decompose` prompt packet so retries or
+/// re-runs preserve existing `node=<slug>` identifiers cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecomposeExistingSubIssue {
+    pub issue_number: u64,
+    #[serde(default)]
+    pub node_slug: Option<String>,
+    pub title: String,
+    pub state: String,
+}
+
+/// Input to [`build_decompose_prompt_packet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecomposePromptPacketInput {
+    pub owner: String,
+    pub repo: String,
+    pub parent_issue_number: u64,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub comments: Vec<PromptCommentInput>,
+    #[serde(default)]
+    pub discoveries: Vec<PromptDiscoveryInput>,
+    #[serde(default)]
+    pub existing_sub_issues: Vec<DecomposeExistingSubIssue>,
+    #[serde(default)]
+    pub glossary_excerpt: Option<String>,
+    #[serde(default)]
+    pub adr_summary: Option<String>,
+}
+
+/// Bounded `<= 32 KiB` `/run/context/workitem.md` prompt packet built for `Decompose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecomposePromptPacket {
+    pub markdown: String,
+    pub issue_body_sha256: String,
+    pub included_comments: usize,
+    pub stripped_bot_comments: usize,
+    pub included_discoveries: usize,
+    pub discoveries_bytes: usize,
+}
+
+/// System prompt for the `Decompose` Task (`heavy` `--effort high`, Spec §2.1 #9, ADR-0013).
+pub fn build_decompose_system_prompt(
+    owner: &str,
+    repo: &str,
+    parent_issue_number: u64,
+    base_sha: &str,
+) -> String {
+    format!(
+        "You are executing the read-only Decompose Task (heavy --effort high) for {owner}/{repo} \
+parent spec issue #{parent_issue_number} at base {base_sha}. \
+Inspect /workspace/{repo} (including GLOSSARY.md, docs/adr/, and .tsf.toml), /run/context/workitem.md, \
+and slice the specification into 1..=25 acyclic, vertical-slice ChildSpec nodes. \
+Every ChildSpec MUST use a unique lowercase slug id ([a-z0-9][a-z0-9_-]*), preserve any existing \
+reconciled sub-issue node=<slug> ids when updating a plan, declare minimal depends_on slugs, and \
+include a complete VerificationContract (expected_change_kind, >= 1 non-empty executable verifications, \
+must_touch_globs / must_not_modify_globs invariance boundaries, explicit target filepaths and public \
+interfaces whenever downstream children depend on it, and balanced positive/negative behavioral_criteria). \
+Do NOT create git commits; finish by calling submit_proposal(DecomposePlan)."
+    )
+}
+
+/// Build a deterministic `<= 32 KiB` prompt packet for `Decompose` containing:
+/// - Parent specification ticket title & body (`issue_body_sha256`),
+/// - Existing sub-issues (with any `<!-- tsf-decompose -->` node slugs),
+/// - Optional `GLOSSARY.md` & `docs/adr/` excerpts,
+/// - Human comments (bot status comments stripped), and
+/// - Active `<project>/discoveries` (`<= 20` entries, `<= 8 KiB`; `<project>/ci-health` hidden per Spec §1.5).
+pub fn build_decompose_prompt_packet(input: &DecomposePromptPacketInput) -> DecomposePromptPacket {
+    let issue_body_sha256 = compute_issue_body_sha256(&input.body);
+
+    let rendered_blackboard = render_evidence_blackboard_for_role(
+        AgentTaskRole::Decompose,
+        &EvidenceBlackboardInput {
+            discoveries: input.discoveries.clone(),
+            ci_health: Vec::new(),
+        },
+    );
+    let discoveries_section = rendered_blackboard.markdown;
+    let included_discoveries = rendered_blackboard.included_discoveries;
+    let discoveries_bytes = rendered_blackboard.discoveries_bytes;
+
+    let mut stripped_bot_comments = 0usize;
+    let mut human_comments: Vec<&PromptCommentInput> = Vec::new();
+    for comment in &input.comments {
+        if is_bot_status_comment(&comment.body) {
+            stripped_bot_comments += 1;
+        } else if !comment.body.trim().is_empty() {
+            human_comments.push(comment);
+        }
+    }
+
+    let mut header = String::new();
+    let _ = writeln!(
+        &mut header,
+        "# Decompose Spec Ticket #{}: {}\n",
+        input.parent_issue_number,
+        input.title.trim()
+    );
+    let _ = writeln!(&mut header, "- **Repository**: `{}/{}`", input.owner, input.repo);
+    let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{issue_body_sha256}`\n");
+
+    if !input.existing_sub_issues.is_empty() {
+        header.push_str("## Existing Reconciled Sub-Issues\n\n");
+        for sub in &input.existing_sub_issues {
+            let slug_note = sub
+                .node_slug
+                .as_deref()
+                .map(|s| format!(" (`node={s}`)"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                &mut header,
+                "- #{} [{}]{}: {}",
+                sub.issue_number,
+                sub.state,
+                slug_note,
+                sub.title.trim()
+            );
+        }
+        header.push('\n');
+    }
+
+    if let Some(glossary) = input
+        .glossary_excerpt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        header.push_str("## Domain Glossary Excerpt (`GLOSSARY.md`)\n\n");
+        header.push_str(truncate_utf8_bytes(glossary, 2048));
+        header.push_str("\n\n");
+    }
+
+    if let Some(adrs) = input
+        .adr_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        header.push_str("## Architecture Decision Records (`docs/adr/`)\n\n");
+        header.push_str(truncate_utf8_bytes(adrs, 2048));
+        header.push_str("\n\n");
+    }
+
+    header.push_str("## Parent Ticket Specification\n\n");
+
+    let mut comments_section = String::new();
+    let mut included_comments = 0usize;
+    if !human_comments.is_empty() {
+        comments_section.push_str("\n## Clarifications & Operator Notes\n\n");
+        for c in &human_comments {
+            let _ = writeln!(
+                &mut comments_section,
+                "### @{} (comment #{})\n\n{}\n",
+                c.author,
+                c.id,
+                c.body.trim()
+            );
+            included_comments += 1;
+        }
+    }
+
+    let trailer = if discoveries_section.is_empty() {
+        String::new()
+    } else {
+        format!("\n{discoveries_section}")
+    };
+
+    let mut markdown = String::new();
+    let fixed_reserve = header.len() + trailer.len();
+    let remaining = MAX_PROMPT_PACKET_BYTES.saturating_sub(fixed_reserve);
+    let body_trimmed = input.body.trim();
+
+    if body_trimmed.len() + comments_section.len() <= remaining {
+        markdown.push_str(&header);
+        markdown.push_str(body_trimmed);
+        markdown.push('\n');
+        markdown.push_str(&comments_section);
+        markdown.push_str(&trailer);
+    } else {
+        markdown.push_str(&header);
+        let comments_budget = comments_section.len().min(remaining / 3);
+        let body_budget = remaining
+            .saturating_sub(comments_budget)
+            .saturating_sub(32);
+        if body_trimmed.len() > body_budget {
+            markdown.push_str(truncate_utf8_bytes(body_trimmed, body_budget));
+            markdown.push_str("\n...[truncated]\n");
+        } else {
+            markdown.push_str(body_trimmed);
+            markdown.push('\n');
+        }
+        if comments_section.len() > comments_budget {
+            markdown.push_str(truncate_utf8_bytes(
+                &comments_section,
+                comments_budget.saturating_sub(16),
+            ));
+            markdown.push_str("\n...[truncated]\n");
+        } else {
+            markdown.push_str(&comments_section);
+        }
+        markdown.push_str(&trailer);
+    }
+
+    if markdown.len() > MAX_PROMPT_PACKET_BYTES {
+        markdown = truncate_utf8_bytes(&markdown, MAX_PROMPT_PACKET_BYTES).to_string();
+    }
+
+    DecomposePromptPacket {
+        markdown,
+        issue_body_sha256,
+        included_comments,
+        stripped_bot_comments,
+        included_discoveries,
+        discoveries_bytes,
+    }
+}
+
+/// Summary row for rendering `<parent>`'s quiet pinned status comment after `Decompose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciledDecomposeNodeSummary {
+    pub node_slug: String,
+    pub issue_number: u64,
+    pub issue_database_id: u64,
+    pub title: String,
+    pub created: bool,
+    #[serde(default)]
+    pub blocked_by_issue_numbers: Vec<u64>,
+    pub initial_label: String,
+    pub contract_sha256: String,
+}
+
+/// Render a quiet Markdown status summary for `<parent>`'s single pinned status comment.
+pub fn render_decompose_pinned_summary(
+    parent_issue_number: u64,
+    autonomy_mode: AutonomyMode,
+    nodes: &[ReconciledDecomposeNodeSummary],
+    frontier_started: &[u64],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "**Decompose Plan Reconciled** (`{}` sub-issue(s) for #{parent_issue_number})\n",
+        nodes.len()
+    );
+    for node in nodes {
+        let action = if node.created { "created" } else { "reconciled" };
+        let deps = if node.blocked_by_issue_numbers.is_empty() {
+            "frontier (unblocked)".to_string()
+        } else {
+            let list: Vec<String> = node
+                .blocked_by_issue_numbers
+                .iter()
+                .map(|n| format!("#{n}"))
+                .collect();
+            format!("blocked by {}", list.join(", "))
+        };
+        let _ = writeln!(
+            &mut out,
+            "- `{}` → #{} ({action}, `{}`, {deps}): {}",
+            node.node_slug, node.issue_number, node.initial_label, node.title
+        );
+    }
+    out.push('\n');
+    match autonomy_mode {
+        AutonomyMode::HumanMerge => {
+            out.push_str(
+                "All sub-issues landed as `tsf:intake`. Comment `/tsf approve-plan` to batch-promote them to `tsf:ready` and launch unblocked frontier Work items.",
+            );
+        }
+        AutonomyMode::AutonomousSquash => {
+            let started_refs: Vec<String> =
+                frontier_started.iter().map(|n| format!("#{n}")).collect();
+            let _ = write!(
+                &mut out,
+                "Autonomous mode active: sub-issues promoted to `tsf:ready` (started frontier: {}).",
+                if started_refs.is_empty() {
+                    "none".into()
+                } else {
+                    started_refs.join(", ")
+                }
+            );
+        }
+    }
+    out
+}

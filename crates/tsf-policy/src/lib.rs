@@ -7,6 +7,7 @@ pub mod adversarial;
 pub mod capacity;
 pub mod config;
 pub mod contract;
+pub mod decompose;
 pub mod evidence;
 pub mod fault;
 pub mod harness;
