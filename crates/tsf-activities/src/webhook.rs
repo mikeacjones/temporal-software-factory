@@ -506,6 +506,7 @@ impl WebhookProcessor {
                     .unwrap_or(2);
 
                 let mut close_reason_opt: Option<BlockerCloseReason> = None;
+                let mut has_tsf_decompose_opt: Option<bool> = None;
                 let mut mergeable_opt: Option<bool> = None;
                 let mut review_id_opt: Option<u64> = None;
                 let mut review_state_opt: Option<String> = None;
@@ -528,10 +529,12 @@ impl WebhookProcessor {
                         issue_number,
                         label,
                         has_tsf_ready_label,
+                        has_tsf_decompose_label,
                         issue_body_sha256,
                         close_reason,
                     } => {
                         close_reason_opt = *close_reason;
+                        has_tsf_decompose_opt = Some(*has_tsf_decompose_label);
                         (
                             None,
                             Some(*issue_number),
@@ -751,6 +754,7 @@ impl WebhookProcessor {
                     source_owner: Some(routed.source_owner),
                     source_repo: Some(routed.source_repo_name),
                     received_at_ms: Some(delivery.received_at_ms),
+                    has_tsf_decompose_label: has_tsf_decompose_opt,
                 };
 
                 if is_issue_closed

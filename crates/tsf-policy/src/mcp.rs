@@ -6,7 +6,7 @@
 //! Every integer field exposed via `schemars::JsonSchema` uses signed `i64` so `claude`
 //! emits zero `unknown format "uint64"` stderr warnings.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -412,11 +412,16 @@ pub struct ChildSpec {
     pub body_md: String,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Mandatory immutable `VerificationContract` stamped onto the child sub-issue (`#49`, ADR-0013).
+    #[serde(default)]
+    pub contract: Option<VerificationContract>,
 }
 
 /// Structured sub-issue DAG emitted by `Decompose`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecomposePlanProposal {
+    #[serde(default)]
+    pub rationale_md: Option<String>,
     pub children: Vec<ChildSpec>,
 }
 
@@ -871,89 +876,10 @@ fn validate_code_change_fields(
     }
 }
 
-/// Pure-Rust DAG validator for `DecomposePlan` (`1..=25` unique nodes, valid deps, zero cycles).
+/// Pure-Rust DAG & contract validator for `DecomposePlan` (`1..=25` unique contract-stamped nodes,
+/// valid deps, zero cycles, non-empty executable verifications, `#49` AC 1).
 pub fn validate_decompose_dag(plan: &DecomposePlanProposal) -> Result<(), Vec<String>> {
-    let mut errors = Vec::new();
-    if plan.children.is_empty() || plan.children.len() > MAX_DECOMPOSE_CHILDREN {
-        errors.push(format!(
-            "DecomposePlan requires 1..={MAX_DECOMPOSE_CHILDREN} children (got {})",
-            plan.children.len()
-        ));
-        return Err(errors);
-    }
-
-    let mut id_set = BTreeSet::new();
-    for (idx, child) in plan.children.iter().enumerate() {
-        if child.id.trim().is_empty() {
-            errors.push(format!("children[{idx}].id must not be empty"));
-        } else if !id_set.insert(child.id.as_str()) {
-            errors.push(format!("duplicate child id '{}'", child.id));
-        }
-        if child.title.trim().is_empty() {
-            errors.push(format!("children[{idx}].title must not be empty"));
-        }
-    }
-
-    let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for child in &plan.children {
-        indegree.insert(child.id.as_str(), 0);
-        edges.insert(child.id.as_str(), Vec::new());
-    }
-
-    for child in &plan.children {
-        for dep in &child.depends_on {
-            if dep == &child.id {
-                errors.push(format!("child '{}' cannot depend on itself", child.id));
-                continue;
-            }
-            if !id_set.contains(dep.as_str()) {
-                errors.push(format!(
-                    "child '{}' depends on unknown child '{}'",
-                    child.id, dep
-                ));
-                continue;
-            }
-            if let Some(list) = edges.get_mut(dep.as_str()) {
-                list.push(child.id.as_str());
-            }
-            if let Some(deg) = indegree.get_mut(child.id.as_str()) {
-                *deg += 1;
-            }
-        }
-    }
-
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-
-    // Kahn's topological sort for deterministic cycle detection.
-    let mut queue: VecDeque<&str> = indegree
-        .iter()
-        .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
-        .collect();
-    let mut visited = 0usize;
-
-    while let Some(node) = queue.pop_front() {
-        visited += 1;
-        if let Some(nexts) = edges.get(node) {
-            for &next in nexts {
-                if let Some(deg) = indegree.get_mut(next) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push_back(next);
-                    }
-                }
-            }
-        }
-    }
-
-    if visited != plan.children.len() {
-        errors.push("DecomposePlan dependency graph contains a cycle".into());
-        return Err(errors);
-    }
-
-    Ok(())
+    crate::decompose::topological_order_children(plan).map(|_| ())
 }
 
 /// Validate repository paths modified by an agent commit against ForbiddenPath rules

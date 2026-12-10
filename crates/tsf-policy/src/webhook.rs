@@ -295,6 +295,8 @@ pub enum RoutedWebhookDetail {
         #[serde(default)]
         has_tsf_ready_label: bool,
         #[serde(default)]
+        has_tsf_decompose_label: bool,
+        #[serde(default)]
         issue_body_sha256: Option<String>,
         #[serde(default)]
         close_reason: Option<BlockerCloseReason>,
@@ -549,6 +551,19 @@ pub fn route_github_webhook_with_base_branch_override(
                 });
             let has_tsf_ready_label = labels_has_ready
                 || (act == "labeled" && label.as_deref() == Some("tsf:ready"));
+            let labels_has_decompose = payload
+                .get("issue")
+                .and_then(|i| i.get("labels"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|l| {
+                        l.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name == "tsf:decompose")
+                    })
+                });
+            let has_tsf_decompose_label = labels_has_decompose
+                || (act == "labeled" && label.as_deref() == Some("tsf:decompose"));
             let issue_body_sha256 = payload
                 .get("issue")
                 .and_then(|i| i.get("body"))
@@ -571,6 +586,7 @@ pub fn route_github_webhook_with_base_branch_override(
                 issue_number,
                 label,
                 has_tsf_ready_label,
+                has_tsf_decompose_label,
                 issue_body_sha256,
                 close_reason,
             };

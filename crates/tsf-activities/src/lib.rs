@@ -4,6 +4,7 @@
 pub mod adversarial;
 pub mod agent;
 pub mod check;
+pub mod decompose;
 pub mod implement;
 pub mod inception;
 pub mod prune;
@@ -36,29 +37,32 @@ use tsf_policy::harness::UsageStats;
 use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
-    ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchRetroContextInput,
-    FetchRetroContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
-    FetchReworkContextInput, FetchReworkContextOutput, FetchScoutContextInput,
-    FetchScoutContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
-    IngestPublicIssueOutput, LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput,
-    PreparePublicReleaseTreeOutput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
-    PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput,
-    PublishAdversarialEffectsOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
-    PublishPublicReleasePrOutput, PublishRetroEffectsInput, PublishRetroEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, PublishScoutEffectsInput, PublishScoutEffectsOutput,
-    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
-    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
-    ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
-    StageAndScanPublicReleaseOutput,
+    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ExecuteAdversarialStage1Input,
+    ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchDecomposeContextInput,
+    FetchDecomposeContextOutput, FetchRetroContextInput, FetchRetroContextOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
+    FetchReworkContextOutput, FetchScoutContextInput, FetchScoutContextOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizePublicReleaseInput,
+    FinalizePublicReleaseOutput, IngestPublicIssueInput, IngestPublicIssueOutput,
+    LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
+    ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
+    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishDecomposeEffectsInput,
+    PublishDecomposeEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    PublishPublicReleasePrInput, PublishPublicReleasePrOutput, PublishRetroEffectsInput,
+    PublishRetroEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, PublishScoutEffectsInput,
+    PublishScoutEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
+    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
+    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
 };
 
 use crate::adversarial::{AdversarialEffectsPublisher, AdversarialStage1Executor};
 use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
+use crate::decompose::DecomposeExecutor;
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
 use crate::prune::CacheArchivePruneExecutor;
@@ -454,6 +458,7 @@ pub struct OrchestratorActivitiesImpl {
     rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
     public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
+    decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
     scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
@@ -531,6 +536,11 @@ impl OrchestratorActivitiesImpl {
         executor: Arc<dyn PublicReleaseExecutor>,
     ) -> Self {
         self.public_release_executor = Some(executor);
+        self
+    }
+
+    pub fn with_decompose_executor(mut self, executor: Arc<dyn DecomposeExecutor>) -> Self {
+        self.decompose_executor = Some(executor);
         self
     }
 
@@ -840,6 +850,49 @@ impl OrchestratorActivitiesImpl {
             ApplicationFailure::non_retryable(
                 "PublicReleaseExecutor not configured on this worker",
             ),
+        )))
+    }
+
+    // --- #49: Decompose spec-to-sub-issue DAG planner & `/tsf approve-plan` ---
+    #[activity(definition = tsf_workflows::activities::FetchDecomposeContext)]
+    pub async fn fetch_decompose_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchDecomposeContextInput,
+    ) -> Result<FetchDecomposeContextOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.fetch_decompose_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishDecomposeEffects)]
+    pub async fn publish_decompose_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishDecomposeEffectsInput,
+    ) -> Result<PublishDecomposeEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.publish_decompose_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ApproveDecomposePlan)]
+    pub async fn approve_decompose_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ApproveDecomposePlanInput,
+    ) -> Result<ApproveDecomposePlanOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.approve_decompose_plan(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
         )))
     }
 
