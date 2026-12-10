@@ -447,3 +447,23 @@ fn build_agy_command_binds_prompt_directly_to_p_and_enforces_400k_and_dbus_unset
         assert!(cmd.env_unset.contains(*forbidden));
     }
 }
+
+#[test]
+fn runner_commands_strip_host_tsf_otlp_endpoint_inside_disposable_runners() {
+    let mut agy_spec = AgyInvocationSpec::new("gemini-4-neon-high", 1200, "test");
+    agy_spec
+        .extra_env
+        .insert("TSF_OTLP_ENDPOINT".into(), "http://127.0.0.1:4318".into());
+    let agy_cmd = build_agy_command(&agy_spec);
+    assert!(!agy_cmd.env_set.contains_key("TSF_OTLP_ENDPOINT"));
+    assert!(agy_cmd.env_unset.contains("TSF_OTLP_ENDPOINT"));
+
+    let mut claude_spec = ClaudeInvocationSpec::new("claude-opus-4-6", "test");
+    claude_spec
+        .extra_env
+        .insert("TSF_OTLP_ENDPOINT".into(), "http://127.0.0.1:4318".into());
+    let claude_cmd = build_claude_command(&claude_spec);
+    assert!(!claude_cmd.env_set.contains_key("TSF_OTLP_ENDPOINT"));
+    assert!(claude_cmd.env_unset.contains("TSF_OTLP_ENDPOINT"));
+}
+
