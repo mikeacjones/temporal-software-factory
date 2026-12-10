@@ -7,14 +7,19 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
+use tsf_policy::adversarial::{
+    AddedSkipFinding, DeletedAssertionFinding, ExpectFailOnBaseResult, RedOnBaseFailureKind,
+};
 use tsf_policy::capacity::CliSlotKind;
-use tsf_policy::config::RunnerPool;
+use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{
-    AgentTaskRole, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal, RunProposal,
+    AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal,
+    RunProposal,
 };
 use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
@@ -60,10 +65,18 @@ pub struct ExecuteCheckRunInput {
     pub timeout_minutes: Option<u32>,
     #[serde(default)]
     pub extra_refspecs: Vec<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
 }
 
 const fn default_linux_standard() -> RunnerPool {
     RunnerPool::LinuxStandard
+}
+
+const fn default_autonomy_mode() -> AutonomyMode {
+    AutonomyMode::HumanMerge
 }
 
 /// Outcome of one `[[checks]]` step inside `ExecuteCheckRun`.
@@ -114,6 +127,14 @@ pub struct ExecuteCheckRunOutput {
     pub started_at_ms: i64,
     #[serde(default)]
     pub finished_at_ms: i64,
+    #[serde(default)]
+    pub adversarial_enabled: bool,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    #[serde(default)]
+    pub policy_floor_relaxations: Vec<String>,
+    #[serde(default)]
+    pub forbidden_path_failure: Option<String>,
 }
 
 /// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.
@@ -201,6 +222,12 @@ pub struct ExecuteAgentRunInput {
     /// Pre-loaded Work item context slices served by `HostMcpBroker::{get_context, get_check_log}`.
     #[serde(default)]
     pub broker_context: BrokerContextSnapshot,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
 }
 
 /// Structured outcome returned by `RunnerActivities::execute_agent_run` after atomically
@@ -381,6 +408,10 @@ pub struct FetchWorkItemContextOutput {
     pub stripped_bot_comments: usize,
     #[serde(default)]
     pub broker_context: BrokerContextSnapshot,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
 }
 
 /// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_implement_effects`.
@@ -411,6 +442,12 @@ pub enum ImplementEffectKind {
         pr_number_hint: Option<u64>,
         #[serde(default)]
         allow_force_with_lease_rebase: bool,
+        #[serde(default)]
+        verification_contract: Option<Box<VerificationContract>>,
+        #[serde(default)]
+        contract_sha256: Option<String>,
+        #[serde(default = "default_autonomy_mode")]
+        autonomy_mode: AutonomyMode,
     },
     ReworkCapReached {
         #[serde(default)]
@@ -550,6 +587,8 @@ pub struct PublishImplementEffectsOutput {
     /// Per-repository `(owner, repo, pr_number, head_sha, base_sha)` across all modified working repos.
     #[serde(default)]
     pub published_repos: Vec<PublishedRepoEffect>,
+    #[serde(default)]
+    pub force_human_merge: bool,
 }
 
 /// Input to `MaintenanceActivities::run_hot_backups` (`sched/_factory/hot-backups`).
@@ -662,6 +701,14 @@ pub enum ReworkTriggerSpec {
     AutomatedReviewBlocking {
         findings: Vec<ReviewFinding>,
     },
+    AdversarialFailed {
+        stage: String,
+        summary: String,
+        #[serde(default)]
+        failure_reasons: Vec<String>,
+        #[serde(default)]
+        excerpt: String,
+    },
     HumanChangesRequested {
         review_id: u64,
         reviewer: String,
@@ -724,6 +771,10 @@ pub struct FetchReworkContextOutput {
     pub included_discoveries: usize,
     #[serde(default)]
     pub broker_context: BrokerContextSnapshot,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
 }
 
 /// Activity contract executed on disposable Runner workers (`runner-linux`, `runner-macos`).
@@ -757,6 +808,15 @@ impl RunnerActivities {
     /// or drain-deadline expiration (`RunnerOom` vs `RunnerReaped`, ADR-0008).
     #[activity(name = "reap_and_classify_orphan_run")]
     pub fn reap_and_classify_orphan_run(input: ReapOrphanRunInput) -> ReapOrphanRunOutput {
+        unimplemented!()
+    }
+
+    /// Execute Stage-1 `0`-token deterministic `Adversarial verification` (`tsf/adversarial-verify`)
+    /// on a disposable Runner (`maximum_attempts = 1`, `#46`, Spec §2.1 #6, ADR-0013).
+    #[activity(name = "execute_adversarial_stage1_run")]
+    pub fn execute_adversarial_stage1_run(
+        input: ExecuteAdversarialStage1Input,
+    ) -> ExecuteAdversarialStage1Output {
         unimplemented!()
     }
 }
@@ -800,6 +860,10 @@ pub struct FetchReviewContextOutput {
     pub has_tsf_toml_diff: bool,
     pub prompt_packet_md: String,
     pub broker_context: BrokerContextSnapshot,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
 }
 
 /// Variant of retryable `PublishReviewEffects` operation executed on `orchestrator`.
@@ -978,6 +1042,17 @@ impl OrchestratorActivities {
         unimplemented!()
     }
 
+    // --- #46: Stage-1 0-token Adversarial verification ---
+    /// Retryable publication of `Adversarial verification` outcomes (`tsf/adversarial-verify`
+    /// GitHub Check Run, `runs` + `runs_fts` + `adversarial-proof@1` ledger events, quiet pinned
+    /// status updates, and loud escalations on `ForbiddenPath` / `RunnerOom`, `#46` AC 4).
+    #[activity(name = "publish_adversarial_effects")]
+    pub fn publish_adversarial_effects(
+        input: PublishAdversarialEffectsInput,
+    ) -> PublishAdversarialEffectsOutput {
+        unimplemented!()
+    }
+
     // --- #45: Fenced Public Companion Intake & Public Release ---
     /// Mirror or append a `<= 1 per 7d` fenced `<untrusted_public_issue>` update from a
     /// `public_release` repository into `primary` (`tsf:intake`) guarded by `ticket_dedupe`.
@@ -1108,6 +1183,154 @@ pub struct ReportOpsFaultInput {
     pub workitem_id: Option<String>,
     #[serde(default)]
     pub run_id: Option<RunId>,
+}
+
+// --- #46: Per-Work-item VerificationContract & Stage-1 0-token Adversarial verification ---
+
+/// Input to `RunnerActivities::execute_adversarial_stage1_run` (`maximum_attempts = 1` on
+/// `runner-linux` / `runner-macos`, `#46` AC 2 & AC 4, Spec §2.1 #6, ADR-0013).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteAdversarialStage1Input {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub extra_refspecs: Vec<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub change_kind_hint: Option<ChangeKind>,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
+}
+
+/// Structured output returned by `RunnerActivities::execute_adversarial_stage1_run` (`#46` AC 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteAdversarialStage1Output {
+    pub run_id: RunId,
+    pub passed: bool,
+    #[serde(default = "default_bugfix_change_kind")]
+    pub evaluated_change_kind: ChangeKind,
+    #[serde(default)]
+    pub untested_exempt: bool,
+    #[serde(default)]
+    pub base_executed_tests: Option<u64>,
+    #[serde(default)]
+    pub head_executed_tests: Option<u64>,
+    #[serde(default)]
+    pub red_on_base_exit_code: Option<i32>,
+    #[serde(default)]
+    pub red_on_base_classification: Option<RedOnBaseFailureKind>,
+    #[serde(default)]
+    pub deleted_assertions: Vec<DeletedAssertionFinding>,
+    #[serde(default)]
+    pub newly_added_skips: Vec<AddedSkipFinding>,
+    #[serde(default)]
+    pub transplanted_test_paths: Vec<String>,
+    #[serde(default)]
+    pub expect_fail_on_base_results: Vec<ExpectFailOnBaseResult>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
+    #[serde(default)]
+    pub raw_excerpt: String,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    #[serde(default)]
+    pub policy_floor_relaxations: Vec<String>,
+    #[serde(default)]
+    pub forbidden_path_failure: Option<String>,
+    #[serde(default)]
+    pub preflight_failure: Option<PreflightFailure>,
+    #[serde(default)]
+    pub runner_failure: Option<RunnerFailureKind>,
+    #[serde(default)]
+    pub disk_floor_refused: Option<DiskFloorRefusal>,
+    #[serde(default)]
+    pub archive_path: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+}
+
+const fn default_bugfix_change_kind() -> ChangeKind {
+    ChangeKind::Bugfix
+}
+
+/// Variant of retryable `PublishAdversarialEffects` operation executed on `orchestrator`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdversarialEffectKind {
+    Stage1Outcome {
+        outcome: Box<ExecuteAdversarialStage1Output>,
+        conclusion: CheckRunConclusion,
+        #[serde(default)]
+        fault_code: Option<FaultCode>,
+        title: String,
+        summary: String,
+        #[serde(default)]
+        pinned_status_message: Option<String>,
+        #[serde(default)]
+        loud_escalation_message: Option<String>,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+    SkipVerifyNeutral {
+        reason: String,
+        actor: String,
+        operator_login: String,
+    },
+}
+
+/// Input to retryable `OrchestratorActivities::publish_adversarial_effects` (`orchestrator` Task Queue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishAdversarialEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub issue_body_sha256: Option<String>,
+    pub effect: AdversarialEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_adversarial_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishAdversarialEffectsOutput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub check_run_id: Option<u64>,
+    pub ledger_recorded: bool,
+    pub event_recorded: bool,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
 }
 
 // --- #45: Fenced Public Companion Intake & Public Release ---

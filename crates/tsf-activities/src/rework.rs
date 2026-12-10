@@ -254,6 +254,18 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     ActiveFailurePacket::AutomatedReviewBlocking { findings }
                 }
 
+                ReworkTriggerSpec::AdversarialFailed {
+                    stage,
+                    summary,
+                    failure_reasons,
+                    excerpt,
+                } => ActiveFailurePacket::AdversarialFailed {
+                    stage,
+                    summary,
+                    failure_reasons,
+                    excerpt,
+                },
+
                 ReworkTriggerSpec::HumanChangesRequested {
                     review_id,
                     reviewer,
@@ -478,6 +490,8 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     pr_prose: Vec::new(),
                     check_logs,
                 },
+                contract_sha256: packet.contract_sha256,
+                verification_contract: packet.verification_contract,
             })
         })
     }

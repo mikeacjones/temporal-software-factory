@@ -2,6 +2,7 @@
 //! base-conflict caps, multi-repo companion scoping, and rework-epoch resets
 //! for [`WorkItemWorkflow`] (`#33`, `#34`, Spec §2.1, §2.3).
 
+use tsf_policy::adversarial::ADVERSARIAL_VERIFY_CHECK_NAME;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{is_bot_status_comment, parse_clarification_marker};
 use tsf_policy::review::AUTOMATED_REVIEW_CHECK_NAME;
@@ -14,14 +15,17 @@ use crate::activities::ReworkTriggerSpec;
 use super::agent_lifecycle::ActiveChildRun;
 use super::{
     CompanionWorkItemState, MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
-    PendingCheck, PendingLifecycleEffect, PendingReview, PendingRework, PendingSkipReview,
-    RejectedClarificationNotice, WorkItemSignal, WorkItemWorkflow, scoped_review_idempotency_key,
+    PendingAdversarial, PendingCheck, PendingLifecycleEffect, PendingReview, PendingRework,
+    PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice, WorkItemSignal,
+    WorkItemWorkflow, scoped_review_idempotency_key,
 };
 
 fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
     matches!(
         active_run,
-        ActiveChildRun::Check { .. } | ActiveChildRun::Review { .. }
+        ActiveChildRun::Check { .. }
+            | ActiveChildRun::Adversarial { .. }
+            | ActiveChildRun::Review { .. }
     )
 }
 
@@ -33,6 +37,11 @@ fn cancel_if_superseded(
 ) -> bool {
     match active_run {
         ActiveChildRun::Check {
+            owner,
+            repo,
+            head_sha,
+        }
+        | ActiveChildRun::Adversarial {
             owner,
             repo,
             head_sha,
@@ -380,6 +389,7 @@ impl WorkItemWorkflow {
                                 cancel_active = true;
                             }
                             self.pending_check = None;
+                            self.pending_adversarial = None;
                             self.pending_review = None;
                             self.pending_rework = Some(PendingRework {
                                 pr_number: pr_num,
@@ -522,6 +532,7 @@ impl WorkItemWorkflow {
                                     self.stall_deadline_ms = None;
                                     self.pending_check = None;
                                     self.pending_companion_checks.clear();
+                                    self.pending_adversarial = None;
                                     self.pending_review = None;
                                     self.pending_rework = None;
                                     self.pending_pr_rework = None;
@@ -584,6 +595,7 @@ impl WorkItemWorkflow {
                                             cancel_active = true;
                                         }
                                         self.pending_check = None;
+                                        self.pending_adversarial = None;
                                         self.pending_review = None;
                                         self.pending_rework = Some(rw);
                                     } else if let Some(issue_num) =
@@ -663,6 +675,80 @@ impl WorkItemWorkflow {
                                             issue_number: self
                                                 .resolve_issue_number(sig.issue_number),
                                             reason,
+                                            target_owner: None,
+                                            target_repo: None,
+                                        });
+                                    }
+                                }
+                                Ok(SlashCommand::Verify) if is_operator => {
+                                    if let Some((comp_owner, comp_repo)) = &companion {
+                                        let comp_key = format!("{comp_owner}/{comp_repo}");
+                                        if let Some(comp) = self.companion_repos.get(&comp_key)
+                                            && let (Some(pr_num), Some(sha)) = (
+                                                sig.pr_number.or(comp.pr_number),
+                                                comp.active_head_sha.clone(),
+                                            )
+                                        {
+                                            self.pending_adversarial = Some(PendingAdversarial {
+                                                pr_number: pr_num,
+                                                head_sha: sha,
+                                                base_sha: comp.base_sha.clone(),
+                                                issue_number: self
+                                                    .resolve_issue_number(sig.issue_number),
+                                                force: true,
+                                                target_owner: Some(comp_owner.clone()),
+                                                target_repo: Some(comp_repo.clone()),
+                                            });
+                                        }
+                                    } else if let (Some(pr_num), Some(sha)) = (
+                                        self.resolve_pr_number(sig.pr_number),
+                                        self.active_head_sha.clone(),
+                                    ) {
+                                        self.pending_adversarial = Some(PendingAdversarial {
+                                            pr_number: pr_num,
+                                            head_sha: sha,
+                                            base_sha: self.last_base_sha.clone(),
+                                            issue_number: self
+                                                .resolve_issue_number(sig.issue_number),
+                                            force: true,
+                                            target_owner: None,
+                                            target_repo: None,
+                                        });
+                                    }
+                                }
+                                Ok(SlashCommand::SkipVerify { reason }) if is_operator => {
+                                    if let Some((comp_owner, comp_repo)) = &companion {
+                                        let comp_key = format!("{comp_owner}/{comp_repo}");
+                                        if let Some(comp) = self.companion_repos.get(&comp_key)
+                                            && let (Some(pr_num), Some(sha)) = (
+                                                sig.pr_number.or(comp.pr_number),
+                                                comp.active_head_sha.clone(),
+                                            )
+                                        {
+                                            self.pending_skip_verify = Some(PendingSkipVerify {
+                                                pr_number: pr_num,
+                                                head_sha: sha,
+                                                base_sha: comp.base_sha.clone(),
+                                                issue_number: self
+                                                    .resolve_issue_number(sig.issue_number),
+                                                reason,
+                                                actor: sender.to_string(),
+                                                target_owner: Some(comp_owner.clone()),
+                                                target_repo: Some(comp_repo.clone()),
+                                            });
+                                        }
+                                    } else if let (Some(pr_num), Some(sha)) = (
+                                        self.resolve_pr_number(sig.pr_number),
+                                        self.active_head_sha.clone(),
+                                    ) {
+                                        self.pending_skip_verify = Some(PendingSkipVerify {
+                                            pr_number: pr_num,
+                                            head_sha: sha,
+                                            base_sha: self.last_base_sha.clone(),
+                                            issue_number: self
+                                                .resolve_issue_number(sig.issue_number),
+                                            reason,
+                                            actor: sender.to_string(),
                                             target_owner: None,
                                             target_repo: None,
                                         });
@@ -762,6 +848,7 @@ impl WorkItemWorkflow {
                             self.stall_deadline_ms = None;
                             self.pending_check = None;
                             self.pending_companion_checks.clear();
+                            self.pending_adversarial = None;
                             self.pending_review = None;
                             self.pending_rework = None;
                             self.pending_pr_rework = None;
@@ -805,6 +892,7 @@ impl WorkItemWorkflow {
                                     cancel_active = true;
                                 }
                                 self.pending_check = None;
+                                self.pending_adversarial = None;
                                 self.pending_review = None;
                                 self.pending_rework = Some(rw);
                             } else if let Some(sha) = self.active_head_sha.clone() {
@@ -847,6 +935,41 @@ impl WorkItemWorkflow {
                                     base_sha: self.last_base_sha.clone(),
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     reason,
+                                    target_owner: None,
+                                    target_repo: None,
+                                });
+                            }
+                        }
+                        Ok(SlashCommand::Verify) if implement_enabled || rework_enabled => {
+                            if let (Some(pr_num), Some(sha)) = (
+                                self.resolve_pr_number(sig.pr_number),
+                                self.active_head_sha.clone(),
+                            ) {
+                                self.pending_adversarial = Some(PendingAdversarial {
+                                    pr_number: pr_num,
+                                    head_sha: sha,
+                                    base_sha: self.last_base_sha.clone(),
+                                    issue_number: self.resolve_issue_number(sig.issue_number),
+                                    force: true,
+                                    target_owner: None,
+                                    target_repo: None,
+                                });
+                            }
+                        }
+                        Ok(SlashCommand::SkipVerify { reason })
+                            if implement_enabled || rework_enabled =>
+                        {
+                            if let (Some(pr_num), Some(sha)) = (
+                                self.resolve_pr_number(sig.pr_number),
+                                self.active_head_sha.clone(),
+                            ) {
+                                self.pending_skip_verify = Some(PendingSkipVerify {
+                                    pr_number: pr_num,
+                                    head_sha: sha,
+                                    base_sha: self.last_base_sha.clone(),
+                                    issue_number: self.resolve_issue_number(sig.issue_number),
+                                    reason,
+                                    actor: sender.to_string(),
                                     target_owner: None,
                                     target_repo: None,
                                 });
@@ -950,6 +1073,19 @@ impl WorkItemWorkflow {
                                     target_owner: Some(comp_owner),
                                     target_repo: Some(comp_repo),
                                 });
+                            } else if implement_enabled
+                                && sig.check_name.as_deref() == Some(ADVERSARIAL_VERIFY_CHECK_NAME)
+                                && let Some(pr) = pr_num
+                            {
+                                self.pending_adversarial = Some(PendingAdversarial {
+                                    pr_number: pr,
+                                    head_sha: sha,
+                                    base_sha,
+                                    issue_number: self.resolve_issue_number(sig.issue_number),
+                                    force: true,
+                                    target_owner: Some(comp_owner),
+                                    target_repo: Some(comp_repo),
+                                });
                             } else {
                                 self.enqueue_companion_check(PendingCheck {
                                     head_sha: sha,
@@ -996,6 +1132,7 @@ impl WorkItemWorkflow {
                                 cancel_active = true;
                             }
                             self.pending_check = None;
+                            self.pending_adversarial = None;
                             self.pending_review = None;
 
                             if let Some(pr_num) = self.resolve_pr_number(sig.pr_number) {
@@ -1052,6 +1189,7 @@ impl WorkItemWorkflow {
                         }
                         self.active_head_sha = Some(new_sha.clone());
                         if sha_changed {
+                            self.pending_adversarial = None;
                             self.pending_review = None;
                             self.pending_rework = None;
                         }
@@ -1193,6 +1331,19 @@ impl WorkItemWorkflow {
                             && let Some(pr_num) = self.resolve_pr_number(sig.pr_number)
                         {
                             self.pending_review = Some(PendingReview {
+                                pr_number: pr_num,
+                                head_sha: sha,
+                                base_sha: sig.base_sha.or_else(|| self.last_base_sha.clone()),
+                                issue_number: self.resolve_issue_number(sig.issue_number),
+                                force: true,
+                                target_owner: None,
+                                target_repo: None,
+                            });
+                        } else if implement_enabled
+                            && sig.check_name.as_deref() == Some(ADVERSARIAL_VERIFY_CHECK_NAME)
+                            && let Some(pr_num) = self.resolve_pr_number(sig.pr_number)
+                        {
+                            self.pending_adversarial = Some(PendingAdversarial {
                                 pr_number: pr_num,
                                 head_sha: sha,
                                 base_sha: sig.base_sha.or_else(|| self.last_base_sha.clone()),

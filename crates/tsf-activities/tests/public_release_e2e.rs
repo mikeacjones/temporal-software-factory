@@ -798,6 +798,10 @@ async fn public_release_two_step_pipeline_extracts_whitelist_enforces_public_own
                     archive_path: None,
                     started_at_ms: 2_000,
                     finished_at_ms: 2_040,
+                    adversarial_enabled: false,
+                    force_human_merge: false,
+                    policy_floor_relaxations: Vec::new(),
+                    forbidden_path_failure: None,
                 })
             })
         }

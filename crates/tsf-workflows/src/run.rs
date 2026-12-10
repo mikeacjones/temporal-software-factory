@@ -16,19 +16,20 @@ use tsf_policy::capacity::{
     CliSlotKind, DEFAULT_MAX_PROJECT_WORKITEMS, LeasePriority, LeaseRequest,
     parse_runner_pool_name, pool_ram_gib,
 };
-use tsf_policy::config::RunnerPool;
+use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{RoutingTier, UsageStats, preferred_cli_slot};
 use tsf_policy::id::RunId;
-use tsf_policy::mcp::AgentTaskRole;
+use tsf_policy::mcp::{AgentTaskRole, ChangeKind};
 use tsf_policy::triage::RunnerFailureKind;
 
 use crate::activities::{
-    BrokerContextSnapshot, ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput,
-    ExecuteCheckRunOutput, MaintenanceActivities, OrchestratorActivities,
-    PruneCachesAndArchivesInput, PublishRunEffectsInput, ReapOrphanRunInput,
-    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
-    RunnerActivities,
+    BrokerContextSnapshot, ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output,
+    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    MaintenanceActivities, OrchestratorActivities, PruneCachesAndArchivesInput,
+    PublishRunEffectsInput, ReapOrphanRunInput, ReconcileOrphanResourcesInput,
+    ReplayMissedWebhooksInput, RunHotBackupsInput, RunnerActivities,
 };
 use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
 use crate::{
@@ -58,10 +59,18 @@ pub struct RunCheckTaskInput {
     pub priority: LeasePriority,
     #[serde(default = "default_max_project_workitems")]
     pub max_project_workitems: u32,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
 }
 
 const fn default_linux_standard() -> RunnerPool {
     RunnerPool::LinuxStandard
+}
+
+const fn default_autonomy_mode() -> AutonomyMode {
+    AutonomyMode::HumanMerge
 }
 
 const fn default_p1() -> LeasePriority {
@@ -114,6 +123,39 @@ pub struct RunAgentTaskInput {
     pub priority: LeasePriority,
     #[serde(default = "default_max_project_workitems")]
     pub max_project_workitems: u32,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
+}
+
+/// Input payload for executing Stage-1 `0`-token `Adversarial verification` inside `RunWorkflow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAdversarialStage1TaskInput {
+    pub owner: String,
+    pub repo: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub extra_refspecs: Vec<String>,
+    #[serde(default = "default_p1")]
+    pub priority: LeasePriority,
+    #[serde(default = "default_max_project_workitems")]
+    pub max_project_workitems: u32,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub change_kind_hint: Option<ChangeKind>,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
 }
 
 /// Concrete activity work performed by one `RunWorkflow` execution (`run/<ulid>`).
@@ -125,6 +167,7 @@ pub enum RunTaskKind {
         payload: String,
     },
     Check(RunCheckTaskInput),
+    AdversarialStage1(RunAdversarialStage1TaskInput),
     Agent(RunAgentTaskInput),
     HotBackups(RunHotBackupsInput),
     WebhookReplay(ReplayMissedWebhooksInput),
@@ -160,6 +203,8 @@ pub struct RunWorkflowOutput {
     pub check_outcome: Option<ExecuteCheckRunOutput>,
     #[serde(default)]
     pub agent_outcome: Option<ExecuteAgentRunOutput>,
+    #[serde(default)]
+    pub adversarial_stage1_outcome: Option<ExecuteAdversarialStage1Output>,
     #[serde(default)]
     pub cancelled: bool,
 }
@@ -308,6 +353,10 @@ fn synthetic_check_failure(
         archive_path: None,
         started_at_ms: 0,
         finished_at_ms: 0,
+        adversarial_enabled: false,
+        force_human_merge: false,
+        policy_floor_relaxations: Vec::new(),
+        forbidden_path_failure: None,
     }
 }
 
@@ -343,6 +392,40 @@ fn synthetic_agent_failure(
     }
 }
 
+fn synthetic_adversarial_failure(
+    run_id: RunId,
+    failure_kind: RunnerFailureKind,
+    detail: String,
+) -> ExecuteAdversarialStage1Output {
+    ExecuteAdversarialStage1Output {
+        run_id,
+        passed: false,
+        evaluated_change_kind: ChangeKind::Bugfix,
+        untested_exempt: false,
+        base_executed_tests: None,
+        head_executed_tests: None,
+        red_on_base_exit_code: None,
+        red_on_base_classification: None,
+        deleted_assertions: Vec::new(),
+        newly_added_skips: Vec::new(),
+        transplanted_test_paths: Vec::new(),
+        expect_fail_on_base_results: Vec::new(),
+        summary: detail.clone(),
+        failure_reasons: vec![detail.clone()],
+        raw_excerpt: detail,
+        force_human_merge: false,
+        policy_floor_relaxations: Vec::new(),
+        forbidden_path_failure: None,
+        preflight_failure: None,
+        runner_failure: Some(failure_kind),
+        disk_floor_refused: None,
+        archive_path: None,
+        duration_ms: 0,
+        started_at_ms: 0,
+        finished_at_ms: 0,
+    }
+}
+
 fn cancelled_before_lease_output(run_id: RunId) -> RunWorkflowOutput {
     RunWorkflowOutput {
         run_id,
@@ -354,6 +437,7 @@ fn cancelled_before_lease_output(run_id: RunId) -> RunWorkflowOutput {
         error_summary: Some("cancelled while queued for capacity lease".into()),
         check_outcome: None,
         agent_outcome: None,
+        adversarial_stage1_outcome: None,
         cancelled: true,
     }
 }
@@ -457,6 +541,7 @@ impl RunWorkflow {
                     error_summary,
                     check_outcome: None,
                     agent_outcome: None,
+                    adversarial_stage1_outcome: None,
                     cancelled: false,
                 })
             }
@@ -496,6 +581,7 @@ impl RunWorkflow {
                                     err_msg,
                                 )),
                                 agent_outcome: None,
+                                adversarial_stage1_outcome: None,
                                 cancelled: false,
                             });
                         }
@@ -516,6 +602,8 @@ impl RunWorkflow {
                     pool: req.pool,
                     timeout_minutes: req.timeout_minutes,
                     extra_refspecs: req.extra_refspecs.clone(),
+                    verification_contract: req.verification_contract.clone(),
+                    autonomy_mode: req.autonomy_mode,
                 };
 
                 let check_opts =
@@ -584,6 +672,145 @@ impl RunWorkflow {
                     error_summary,
                     check_outcome,
                     agent_outcome: None,
+                    adversarial_stage1_outcome: None,
+                    cancelled,
+                })
+            }
+
+            RunTaskKind::AdversarialStage1(req) => {
+                let runner_queue = task_queue_for_pool(req.pool);
+
+                // 1. Request budgeted P1 lease (0 CLI slots) from CapacityCoordinatorWorkflow.
+                if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
+                    let lease_req = LeaseRequest {
+                        run_id: input.run_id,
+                        pool: req.pool,
+                        cli_slot: None,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        max_project_workitems: req.max_project_workitems,
+                        priority: req.priority,
+                        maintenance_barrier: false,
+                    };
+                    match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
+                        LeaseAcquireOutcome::Acquired => {}
+                        LeaseAcquireOutcome::Cancelled => {
+                            return Ok(cancelled_before_lease_output(input.run_id));
+                        }
+                        LeaseAcquireOutcome::SignalFailed(err_msg) => {
+                            return Ok(RunWorkflowOutput {
+                                run_id: input.run_id,
+                                succeeded: false,
+                                effects_published: false,
+                                lease_released: false,
+                                reaped_on_drain: false,
+                                runner_output: None,
+                                error_summary: Some(err_msg.clone()),
+                                check_outcome: None,
+                                agent_outcome: None,
+                                adversarial_stage1_outcome: Some(synthetic_adversarial_failure(
+                                    input.run_id,
+                                    RunnerFailureKind::StartFailed,
+                                    err_msg,
+                                )),
+                                cancelled: false,
+                            });
+                        }
+                    }
+                }
+
+                // 2. Execute Stage-1 0-token `ExecuteAdversarialStage1Run` (`maximum_attempts = 1`).
+                let adv_input = ExecuteAdversarialStage1Input {
+                    run_id: input.run_id,
+                    workitem_id: input.workitem_id.clone().unwrap_or_default(),
+                    project_id: input.project_id.clone(),
+                    owner: req.owner.clone(),
+                    repo: req.repo.clone(),
+                    base_sha: req.base_sha.clone(),
+                    head_sha: req.head_sha.clone(),
+                    pool: req.pool,
+                    timeout_minutes: req.timeout_minutes,
+                    extra_refspecs: req.extra_refspecs.clone(),
+                    verification_contract: req.verification_contract.clone(),
+                    contract_sha256: req.contract_sha256.clone(),
+                    change_kind_hint: req.change_kind_hint,
+                    autonomy_mode: req.autonomy_mode,
+                };
+
+                let adv_opts =
+                    ActivityOptions::with_start_to_close_timeout(input.timing.run_timeout())
+                        .task_queue(runner_queue)
+                        .heartbeat_timeout(input.timing.heartbeat_timeout())
+                        .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                        .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+                        .build();
+
+                let adv_res = ctx
+                    .execute_activity(
+                        RunnerActivities::execute_adversarial_stage1_run,
+                        adv_input,
+                        adv_opts,
+                    )
+                    .await;
+
+                let (succeeded, reaped_on_drain, cancelled, adv_outcome, error_summary) =
+                    match adv_res {
+                        Ok(out) => {
+                            let ok = out.passed;
+                            (ok, false, false, Some(out), None)
+                        }
+                        Err(err) => {
+                            if ctx.cancellation_token().is_cancelled() {
+                                (
+                                    false,
+                                    false,
+                                    true,
+                                    None,
+                                    Some("cancelled: superseded head_sha".into()),
+                                )
+                            } else {
+                                let msg = format_error_chain(&err);
+                                let reaped = matches!(
+                                    classify_activity_fault_code(&err),
+                                    Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
+                                );
+                                let failure_kind = reap_orphan_runner(
+                                    ctx,
+                                    runner_queue,
+                                    input.run_id,
+                                    req.pool,
+                                    msg.clone(),
+                                )
+                                .await;
+                                let synth_out = synthetic_adversarial_failure(
+                                    input.run_id,
+                                    failure_kind,
+                                    msg.clone(),
+                                );
+                                (false, reaped, false, Some(synth_out), Some(msg))
+                            }
+                        }
+                    };
+
+                // 3. ALWAYS release capacity lease in `finally` path using a detached token.
+                let lease_released = release_coordinator_lease(
+                    ctx,
+                    input.coordinator_workflow_id.as_deref(),
+                    input.run_id,
+                )
+                .await;
+
+                Ok(RunWorkflowOutput {
+                    run_id: input.run_id,
+                    succeeded,
+                    effects_published: false,
+                    lease_released,
+                    reaped_on_drain,
+                    runner_output: None,
+                    error_summary,
+                    check_outcome: None,
+                    agent_outcome: None,
+                    adversarial_stage1_outcome: adv_outcome,
                     cancelled,
                 })
             }
@@ -624,6 +851,7 @@ impl RunWorkflow {
                                     RunnerFailureKind::StartFailed,
                                     err_msg,
                                 )),
+                                adversarial_stage1_outcome: None,
                                 cancelled: false,
                             });
                         }
@@ -653,6 +881,9 @@ impl RunWorkflow {
                     claude_in_flight: req.claude_in_flight,
                     granted_cli_slot: Some(effective_cli_slot),
                     broker_context: *req.broker_context,
+                    verification_contract: req.verification_contract.clone(),
+                    contract_sha256: req.contract_sha256.clone(),
+                    autonomy_mode: req.autonomy_mode,
                 };
 
                 let agent_opts =
@@ -722,6 +953,7 @@ impl RunWorkflow {
                     error_summary,
                     check_outcome: None,
                     agent_outcome,
+                    adversarial_stage1_outcome: None,
                     cancelled,
                 })
             }
@@ -746,6 +978,7 @@ impl RunWorkflow {
                     error_summary: None,
                     check_outcome: None,
                     agent_outcome: None,
+                    adversarial_stage1_outcome: None,
                     cancelled: false,
                 })
             }
@@ -772,6 +1005,7 @@ impl RunWorkflow {
                     error_summary: None,
                     check_outcome: None,
                     agent_outcome: None,
+                    adversarial_stage1_outcome: None,
                     cancelled: false,
                 })
             }
@@ -804,6 +1038,7 @@ impl RunWorkflow {
                     error_summary: None,
                     check_outcome: None,
                     agent_outcome: None,
+                    adversarial_stage1_outcome: None,
                     cancelled: false,
                 })
             }
@@ -837,6 +1072,7 @@ impl RunWorkflow {
                                 error_summary: Some(err_msg),
                                 check_outcome: None,
                                 agent_outcome: None,
+                                adversarial_stage1_outcome: None,
                                 cancelled: false,
                             });
                         }
@@ -878,6 +1114,7 @@ impl RunWorkflow {
                         error_summary: None,
                         check_outcome: None,
                         agent_outcome: None,
+                        adversarial_stage1_outcome: None,
                         cancelled: false,
                     }),
                     Err(err) => Err(err.into()),

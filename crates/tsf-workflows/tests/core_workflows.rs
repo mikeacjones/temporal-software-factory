@@ -69,6 +69,10 @@ impl StubActivities {
             archive_path: None,
             started_at_ms: 0,
             finished_at_ms: 10,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
         })
     }
 

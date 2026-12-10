@@ -10,6 +10,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract::{
+    VerificationContract, render_contract_prompt_section, resolve_workitem_verification_contract,
+};
 use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
 use crate::implement::{
     MAX_PROMPT_PACKET_BYTES, PromptCommentInput, PromptDiscoveryInput, compute_issue_body_sha256,
@@ -17,6 +20,7 @@ use crate::implement::{
 };
 use crate::mcp::{AgentTaskRole, ReviewFinding};
 use crate::truncate_utf8_bytes;
+use crate::workitem::DEFAULT_OPERATOR_LOGIN;
 
 /// Maximum number of prior-attempt rollups injected into a `Rework` Run (Spec §1.5, §2.1 #4).
 pub const MAX_PRIOR_ATTEMPT_ROLLUPS: usize = 3;
@@ -61,6 +65,14 @@ pub enum ActiveFailurePacket {
     },
     AutomatedReviewBlocking {
         findings: Vec<ReviewFinding>,
+    },
+    AdversarialFailed {
+        stage: String,
+        summary: String,
+        #[serde(default)]
+        failure_reasons: Vec<String>,
+        #[serde(default)]
+        excerpt: String,
     },
     HumanChangesRequested {
         review_id: u64,
@@ -132,6 +144,10 @@ pub struct ReworkPromptPacket {
     pub markdown: String,
     #[serde(default)]
     pub issue_body_sha256: Option<String>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
     pub included_comments: usize,
     pub stripped_bot_comments: usize,
     pub included_prior_attempts: usize,
@@ -196,6 +212,8 @@ pub fn build_rework_prompt_packet(input: &ReworkPromptInput) -> ReworkPromptPack
     );
 
     let mut issue_body_sha256 = None;
+    let mut contract_sha256 = None;
+    let mut verification_contract = None;
     let mut stripped_bot_comments = 0usize;
     let mut included_comments = 0usize;
     let mut spec_body = String::new();
@@ -215,7 +233,26 @@ pub fn build_rework_prompt_packet(input: &ReworkPromptInput) -> ReworkPromptPack
                 issue_number,
                 issue_title.trim()
             );
-            let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{sha}`\n");
+            if let Ok(Some(parsed)) = resolve_workitem_verification_contract(
+                issue_body,
+                comments,
+                DEFAULT_OPERATOR_LOGIN,
+            ) {
+                let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{sha}`");
+                let _ = writeln!(
+                    &mut header,
+                    "- **Verification Contract SHA-256**: `{}`\n",
+                    parsed.contract_sha256
+                );
+                header.push_str(&render_contract_prompt_section(
+                    &parsed.contract,
+                    &parsed.contract_sha256,
+                ));
+                contract_sha256 = Some(parsed.contract_sha256);
+                verification_contract = Some(parsed.contract);
+            } else {
+                let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{sha}`\n");
+            }
             issue_body_sha256 = Some(sha);
             spec_body = issue_body.trim().to_string();
 
@@ -310,6 +347,8 @@ pub fn build_rework_prompt_packet(input: &ReworkPromptInput) -> ReworkPromptPack
     ReworkPromptPacket {
         markdown,
         issue_body_sha256,
+        contract_sha256,
+        verification_contract,
         included_comments,
         stripped_bot_comments,
         included_prior_attempts,
@@ -365,6 +404,31 @@ fn render_active_failure_section(active: &ActiveFailurePacket) -> String {
                 {
                     let _ = writeln!(&mut out, "   - Suggested fix: `{}`", sug.trim());
                 }
+            }
+        }
+
+        ActiveFailurePacket::AdversarialFailed {
+            stage,
+            summary,
+            failure_reasons,
+            excerpt,
+        } => {
+            out.push_str(
+                "## Active Failure Packet: `tsf/adversarial-verify` Brake Failed\n\n",
+            );
+            let _ = writeln!(&mut out, "- **Stage**: `{stage}`");
+            let _ = writeln!(&mut out, "- **Summary**: {}", summary.trim());
+            if !failure_reasons.is_empty() {
+                out.push_str("\n### Violations to Resolve\n\n");
+                for (idx, reason) in failure_reasons.iter().enumerate() {
+                    let _ = writeln!(&mut out, "{}. {}", idx + 1, reason.trim());
+                }
+            }
+            let bounded_excerpt = truncate_utf8_bytes(excerpt.trim(), 6 * 1024);
+            if !bounded_excerpt.is_empty() {
+                out.push_str("\n### Failing Proof / Transplant Excerpt\n\n```text\n");
+                out.push_str(bounded_excerpt);
+                out.push_str("\n```\n");
             }
         }
 

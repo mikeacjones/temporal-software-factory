@@ -232,6 +232,9 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         broker_context: Box::new(context.broker_context.clone()),
         priority: LeasePriority::P2,
         max_project_workitems: input.max_project_workitems,
+        verification_contract: context.verification_contract.clone(),
+        contract_sha256: context.contract_sha256.clone(),
+        autonomy_mode: input.autonomy_mode,
     };
 
     let mut agent_out = match execute_child_agent_run(
@@ -257,9 +260,10 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         match proposal {
             RunProposal::ReviewVerdict(verdict) => {
                 let is_clean = verdict.blocking.is_empty();
-                let is_paused = ctx.state(|s| s.paused);
+                let (is_paused, force_human_merge) =
+                    ctx.state(|s| (s.paused, s.force_human_merge));
                 let handoff_to_human_review = input.kind == WorkItemKind::Delivery
-                    && input.autonomy_mode == AutonomyMode::HumanMerge
+                    && (input.autonomy_mode == AutonomyMode::HumanMerge || force_human_merge)
                     && is_clean
                     && !is_paused;
 
@@ -642,7 +646,7 @@ pub(crate) async fn run_skip_review_task(
     input: &WorkItemWorkflowInput,
     skip: PendingSkipReview,
 ) -> WorkflowResult<()> {
-    if input.autonomy_mode != AutonomyMode::HumanMerge {
+    if input.autonomy_mode != AutonomyMode::HumanMerge && !ctx.state(|s| s.force_human_merge) {
         return Ok(());
     }
     let eff_owner = skip

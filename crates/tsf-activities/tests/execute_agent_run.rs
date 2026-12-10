@@ -199,6 +199,9 @@ async fn execute_agent_run_maximum_attempts_one_routes_crash_to_reap_and_classif
                     broker_context: Default::default(),
                     priority: tsf_policy::capacity::LeasePriority::P3,
                     max_project_workitems: 2,
+                    verification_contract: None,
+                    contract_sha256: None,
+                    autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                 }),
                 coordinator_workflow_id: None,
                 timing: WorkflowTimingConfig::fast_test(),
@@ -331,6 +334,9 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -582,6 +588,9 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -800,6 +809,9 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -948,6 +960,9 @@ fn build_broker_context_data_hydrates_input_slices_prior_attempts_and_archived_c
             pr_prose: vec![],
             check_logs: BTreeMap::new(),
         },
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
     };
 
     let hydrated = build_broker_context_data(&input, &ledger, &state_dir);
@@ -1224,6 +1239,9 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -1632,6 +1650,9 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
             }],
             check_logs: BTreeMap::from([("check".into(), "log leak".into())]),
         },
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
     };
 
     // 1. Defense-in-depth check on `build_broker_context_data`: cold roles scrub forbidden streams!
