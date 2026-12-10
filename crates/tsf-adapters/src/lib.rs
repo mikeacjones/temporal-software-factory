@@ -4,6 +4,7 @@
 
 pub mod backup;
 pub mod crypto;
+pub mod gh_operator;
 pub mod gh_rulesets;
 pub mod git_mirror;
 pub mod git_publish;

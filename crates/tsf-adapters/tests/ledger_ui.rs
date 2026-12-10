@@ -286,3 +286,178 @@ fn builds_board_snapshot_with_monotonic_cursors_workitems_quotas_inbox_snooze_wa
     let delta_cursors: Vec<i64> = delta.iter().map(|e| e.cursor_id).collect();
     assert_eq!(delta_cursors, vec![c3, c4]);
 }
+
+#[test]
+fn inbox_triage_persists_read_unread_multi_event_snooze_early_wake_and_reply_cursor_with_notify_bump()
+{
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let now_ms = 1_780_000_000_000_i64;
+    let thread = "workitem/mikeacjones/audiobookshelf-ios/issue/44";
+
+    // Two actionable events on the same thread before any human reply (`last_reply_cursor == None`)
+    let c1 = ledger
+        .append_event(&EventInsert {
+            project_id: "audiobookshelf-ios".into(),
+            channel_path: "audiobookshelf-ios/tickets".into(),
+            thread_id: thread.into(),
+            workitem_id: Some(thread.into()),
+            run_ulid: None,
+            block_schema: "clarification-request@1".into(),
+            actionable: true,
+            prompt_rev: Some(1),
+            issue_body_sha256: Some("sha-v1".into()),
+            payload_json: r#"{"question_md":"Support iOS 26 or 27?"}"#.into(),
+            created_at_ms: now_ms - 10_000,
+        })
+        .unwrap();
+    let c2 = ledger
+        .append_event(&EventInsert {
+            project_id: "audiobookshelf-ios".into(),
+            channel_path: "audiobookshelf-ios/prs".into(),
+            thread_id: thread.into(),
+            workitem_id: Some(thread.into()),
+            run_ulid: None,
+            block_schema: CHECK_FAILURE_BLOCK_SCHEMA.into(),
+            actionable: true,
+            prompt_rev: Some(1),
+            issue_body_sha256: Some("sha-v1".into()),
+            payload_json: r#"{"failing_step":"swift-test"}"#.into(),
+            created_at_ms: now_ms - 5_000,
+        })
+        .unwrap();
+
+    // 1. Snoozing a multi-event thread without a prior reply hides it until `snoozed_until_ms`,
+    //    preserving `last_reply_cursor == None` and bumping `ui_ledger_version`.
+    let ver_before = ledger.ui_ledger_version().unwrap();
+    let snooze_until = now_ms + 3_600_000;
+    let st_snoozed = ledger
+        .snooze_ui_inbox_thread(thread, snooze_until, None, now_ms)
+        .unwrap();
+    assert!(st_snoozed.is_unread);
+    assert_eq!(st_snoozed.unread_from_cursor, c2);
+    assert_eq!(st_snoozed.snoozed_until_ms, Some(snooze_until));
+    assert_eq!(st_snoozed.last_reply_cursor, None);
+    assert_ne!(ledger.ui_ledger_version().unwrap(), ver_before);
+
+    assert!(ledger.list_attention_inbox_items(now_ms + 500, 50).unwrap().is_empty());
+    let all_including_snoozed = ledger
+        .list_attention_inbox_items_filtered(now_ms + 500, true, 50)
+        .unwrap();
+    assert_eq!(all_including_snoozed.len(), 1);
+    assert!(all_including_snoozed[0].is_snoozed);
+
+    // Timer expiry wakes the snoozed item cleanly without `early_woken_from_snooze`
+    let after_expiry = ledger
+        .list_attention_inbox_items(snooze_until + 1, 50)
+        .unwrap();
+    assert_eq!(after_expiry.len(), 1);
+    assert!(!after_expiry[0].early_woken_from_snooze);
+    assert!(after_expiry[0].is_unread);
+
+    // Snooze again, then append a newer actionable event `c3`: wakes early before timer expires!
+    ledger
+        .snooze_ui_inbox_thread(thread, snooze_until + 7_200_000, Some(c2), snooze_until + 10)
+        .unwrap();
+    let c3 = ledger
+        .append_event(&EventInsert {
+            project_id: "audiobookshelf-ios".into(),
+            channel_path: "audiobookshelf-ios/prs".into(),
+            thread_id: thread.into(),
+            workitem_id: Some(thread.into()),
+            run_ulid: None,
+            block_schema: RELEASE_GATE_BLOCK_SCHEMA.into(),
+            actionable: true,
+            prompt_rev: Some(2),
+            issue_body_sha256: Some("sha-v2".into()),
+            payload_json: r#"{"tag":"v2.0.0"}"#.into(),
+            created_at_ms: snooze_until + 20,
+        })
+        .unwrap();
+    let early = ledger
+        .list_attention_inbox_items(snooze_until + 20, 50)
+        .unwrap();
+    assert_eq!(early.len(), 1);
+    assert!(early[0].early_woken_from_snooze);
+    assert_eq!(early[0].latest_event.cursor_id, c3);
+
+    // 2. Mark Read hides thread; Mark Unread restores it immediately; Mark Read + 2 new events sets `unread_from_cursor` to first new event `c4`
+    let st_read = ledger
+        .mark_ui_inbox_thread_read(thread, None, snooze_until + 30)
+        .unwrap();
+    assert!(!st_read.is_unread);
+    assert_eq!(st_read.unread_from_cursor, c3);
+    assert_eq!(st_read.snoozed_until_ms, None);
+    assert!(
+        ledger
+            .list_attention_inbox_items(snooze_until + 30, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    let st_unread = ledger
+        .mark_ui_inbox_thread_unread(thread, Some(c1), snooze_until + 40)
+        .unwrap();
+    assert!(st_unread.is_unread);
+    assert_eq!(st_unread.unread_from_cursor, c1);
+    let reopened = ledger
+        .list_attention_inbox_items(snooze_until + 40, 50)
+        .unwrap();
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened[0].unread_from_cursor, c1);
+
+    ledger
+        .mark_ui_inbox_thread_read(thread, Some(c3), snooze_until + 50)
+        .unwrap();
+    let c4 = ledger
+        .append_event(&EventInsert {
+            project_id: "audiobookshelf-ios".into(),
+            channel_path: "audiobookshelf-ios/tickets".into(),
+            thread_id: thread.into(),
+            workitem_id: Some(thread.into()),
+            run_ulid: None,
+            block_schema: "clarification-request@1".into(),
+            actionable: true,
+            prompt_rev: Some(3),
+            issue_body_sha256: Some("sha-v3".into()),
+            payload_json: r#"{"question_md":"Follow-up 1"}"#.into(),
+            created_at_ms: snooze_until + 60,
+        })
+        .unwrap();
+    let c5 = ledger
+        .append_event(&EventInsert {
+            project_id: "audiobookshelf-ios".into(),
+            channel_path: "audiobookshelf-ios/tickets".into(),
+            thread_id: thread.into(),
+            workitem_id: Some(thread.into()),
+            run_ulid: None,
+            block_schema: "clarification-request@1".into(),
+            actionable: true,
+            prompt_rev: Some(3),
+            issue_body_sha256: Some("sha-v3".into()),
+            payload_json: r#"{"question_md":"Follow-up 2"}"#.into(),
+            created_at_ms: snooze_until + 70,
+        })
+        .unwrap();
+    let unread_after_read = ledger
+        .list_attention_inbox_items(snooze_until + 70, 50)
+        .unwrap();
+    assert_eq!(unread_after_read.len(), 1);
+    assert_eq!(unread_after_read[0].unread_from_cursor, c4);
+    assert_eq!(unread_after_read[0].latest_event.cursor_id, c5);
+
+    // 3. Recording an operator HITL reply persists `last_reply_cursor`, clears `is_unread`, and resolves workitem actionable state
+    let st_replied = ledger
+        .record_ui_inbox_thread_reply(thread, None, snooze_until + 80)
+        .unwrap();
+    assert!(!st_replied.is_unread);
+    assert_eq!(st_replied.last_reply_cursor, Some(c5));
+    assert!(
+        ledger
+            .list_attention_inbox_items(snooze_until + 80, 50)
+            .unwrap()
+            .is_empty()
+    );
+    let wi_snaps = ledger.list_workitem_status_snapshots(None, 10).unwrap();
+    assert_eq!(wi_snaps.len(), 1);
+    assert!(!wi_snaps[0].actionable);
+}
