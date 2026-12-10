@@ -7,6 +7,7 @@
 mod check;
 mod implement;
 mod mailbox;
+mod review;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -20,16 +21,24 @@ use temporalio_workflow::{
 use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
-use tsf_policy::harness::UsageStats;
+use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
-use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+use tsf_policy::mcp::ReviewFinding;
+use tsf_policy::review::review_idempotency_key;
+use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, DEFAULT_STALL_WAKING_HOURS, WorkItemKind};
 
 use crate::WorkflowTimingConfig;
-use crate::activities::{ImplementEffectKind, PublishImplementEffectsInput};
+use crate::activities::{
+    ImplementEffectKind, PublishImplementEffectsInput, PublishReviewEffectsInput, ReviewEffectKind,
+};
 use crate::select::{RaceOutcome, race_biased};
 
 use check::run_check_with_six_gate_triage;
 use implement::{publish_implement_effects, run_implement_task};
+use review::{
+    compute_review_stall_deadline_ms, publish_review_effects, run_automated_review_task,
+    run_pr_rework_task, run_skip_review_task,
+};
 
 /// Canonical Workflow ID helpers (`workitem/<owner>/<repo>/issue/<n>` and `/pr/<m>`),
 /// defined once in `tsf_policy::webhook` and re-exported here.
@@ -173,6 +182,32 @@ pub struct WorkItemCarryOverState {
     pub stall_reminders_sent: u32,
     #[serde(default)]
     pub continue_as_new_count: u32,
+    #[serde(default)]
+    pub pr_is_draft: bool,
+    #[serde(default)]
+    pub has_tsf_review_label: bool,
+    #[serde(default)]
+    pub last_coding_family: Option<ModelFamily>,
+    #[serde(default)]
+    pub reviewed_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub pending_review: Option<PendingReview>,
+    #[serde(default)]
+    pub pending_skip_review: Option<PendingSkipReview>,
+    #[serde(default)]
+    pub pending_pr_rework: Option<PendingPrRework>,
+    #[serde(default)]
+    pub quota_resume_review: Option<PendingReview>,
+    #[serde(default)]
+    pub last_review_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub last_review_blocking_count: u32,
+    #[serde(default)]
+    pub last_review_findings: Vec<ReviewFinding>,
+    #[serde(default)]
+    pub completed_review_runs: u64,
+    #[serde(default)]
+    pub cancelled_review_runs: u64,
 }
 
 /// Trigger envelope delivered into `WorkItemWorkflow::on_trigger` by `tsf ingress` or CLI.
@@ -253,9 +288,19 @@ pub struct WorkItemWorkflowSnapshot {
     #[serde(default)]
     pub quota_resume_at_ms: Option<u64>,
     #[serde(default)]
+    pub stall_deadline_ms: Option<u64>,
+    #[serde(default)]
     pub stall_reminders_sent: u32,
     #[serde(default)]
     pub continue_as_new_count: u32,
+    #[serde(default)]
+    pub last_review_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub last_review_blocking_count: u32,
+    #[serde(default)]
+    pub completed_review_runs: u64,
+    #[serde(default)]
+    pub cancelled_review_runs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +312,36 @@ pub struct PendingCheck {
     pub pr_number: Option<u64>,
     #[serde(default)]
     pub issue_number: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReview {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSkipReview {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPrRework {
+    pub pr_number: u64,
+    #[serde(default)]
+    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +395,20 @@ pub struct WorkItemWorkflow {
     pub(crate) stall_reminded: bool,
     pub(crate) stall_reminders_sent: u32,
     pub(crate) continue_as_new_count: u32,
+    // Cold AutomatedReview & standalone pr-review lifecycle state (#32)
+    pub(crate) pr_is_draft: bool,
+    pub(crate) has_tsf_review_label: bool,
+    pub(crate) last_coding_family: Option<ModelFamily>,
+    pub(crate) reviewed_keys: BTreeSet<String>,
+    pub(crate) pending_review: Option<PendingReview>,
+    pub(crate) pending_skip_review: Option<PendingSkipReview>,
+    pub(crate) pending_pr_rework: Option<PendingPrRework>,
+    pub(crate) quota_resume_review: Option<PendingReview>,
+    pub(crate) last_review_conclusion: Option<CheckRunConclusion>,
+    pub(crate) last_review_blocking_count: u32,
+    pub(crate) last_review_findings: Vec<ReviewFinding>,
+    pub(crate) completed_review_runs: u64,
+    pub(crate) cancelled_review_runs: u64,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -380,6 +469,19 @@ impl WorkItemWorkflow {
         self.stall_reminded = carried.stall_reminded;
         self.stall_reminders_sent = carried.stall_reminders_sent;
         self.continue_as_new_count = carried.continue_as_new_count;
+        self.pr_is_draft = carried.pr_is_draft;
+        self.has_tsf_review_label = carried.has_tsf_review_label;
+        self.last_coding_family = carried.last_coding_family;
+        self.reviewed_keys = carried.reviewed_keys;
+        self.pending_review = carried.pending_review;
+        self.pending_skip_review = carried.pending_skip_review;
+        self.pending_pr_rework = carried.pending_pr_rework;
+        self.quota_resume_review = carried.quota_resume_review;
+        self.last_review_conclusion = carried.last_review_conclusion;
+        self.last_review_blocking_count = carried.last_review_blocking_count;
+        self.last_review_findings = carried.last_review_findings;
+        self.completed_review_runs = carried.completed_review_runs;
+        self.cancelled_review_runs = carried.cancelled_review_runs;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -417,6 +519,19 @@ impl WorkItemWorkflow {
             stall_reminded: self.stall_reminded,
             stall_reminders_sent: self.stall_reminders_sent,
             continue_as_new_count: self.continue_as_new_count.saturating_add(1),
+            pr_is_draft: self.pr_is_draft,
+            has_tsf_review_label: self.has_tsf_review_label,
+            last_coding_family: self.last_coding_family,
+            reviewed_keys: self.reviewed_keys.clone(),
+            pending_review: self.pending_review.clone(),
+            pending_skip_review: self.pending_skip_review.clone(),
+            pending_pr_rework: self.pending_pr_rework.clone(),
+            quota_resume_review: self.quota_resume_review.clone(),
+            last_review_conclusion: self.last_review_conclusion,
+            last_review_blocking_count: self.last_review_blocking_count,
+            last_review_findings: self.last_review_findings.clone(),
+            completed_review_runs: self.completed_review_runs,
+            cancelled_review_runs: self.cancelled_review_runs,
         }
     }
 
@@ -454,8 +569,13 @@ impl WorkItemWorkflow {
             issue_body_sha256: self.issue_body_sha256.clone(),
             completed_implement_runs: self.completed_implement_runs,
             quota_resume_at_ms: self.quota_resume_at_ms,
+            stall_deadline_ms: self.stall_deadline_ms,
             stall_reminders_sent: self.stall_reminders_sent,
             continue_as_new_count: self.continue_as_new_count,
+            last_review_conclusion: self.last_review_conclusion,
+            last_review_blocking_count: self.last_review_blocking_count,
+            completed_review_runs: self.completed_review_runs,
+            cancelled_review_runs: self.cancelled_review_runs,
         }
     }
 }
@@ -479,6 +599,7 @@ impl WorkItemWorkflow {
         ctx.state_mut(|s| {
             s.workitem_id = input.workitem_id.clone();
             s.kind = Some(initial_kind);
+            s.pr_is_draft = initial_kind == WorkItemKind::Delivery;
             s.operator_login = if input.operator_login.is_empty() {
                 DEFAULT_OPERATOR_LOGIN.into()
             } else {
@@ -512,6 +633,9 @@ impl WorkItemWorkflow {
             let has_immediate_work = ctx.state(|s| {
                 !s.mailbox.is_empty()
                     || s.pending_check.is_some()
+                    || s.pending_review.is_some()
+                    || s.pending_skip_review.is_some()
+                    || s.pending_pr_rework.is_some()
                     || s.pending_implement.is_some()
                     || s.pending_clarification_resumed.is_some()
                     || s.pending_rejected_clarification.is_some()
@@ -527,6 +651,9 @@ impl WorkItemWorkflow {
                     let wakeup_fut = ctx.wait_condition(|s| {
                         !s.mailbox.is_empty()
                             || s.pending_check.is_some()
+                            || s.pending_review.is_some()
+                            || s.pending_skip_review.is_some()
+                            || s.pending_pr_rework.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
@@ -535,46 +662,78 @@ impl WorkItemWorkflow {
                     });
 
                     if matches!(race_biased(timer_fut, wakeup_fut).await, RaceOutcome::First(_)) {
-                        let (issue_num, pr_number, head_sha, operator_login, epoch_id) =
+                        let (issue_num, pr_number, head_sha, base_sha, operator_login, epoch_id) =
                             ctx.state_mut(|s| {
                                 s.stall_deadline_ms = None;
                                 s.stall_reminded = true;
                                 s.stall_reminders_sent = s.stall_reminders_sent.saturating_add(1);
                                 (
                                     s.resolve_issue_number(None).unwrap_or(0),
-                                    s.last_pr_number,
+                                    s.resolve_pr_number(None),
                                     s.active_head_sha.clone(),
+                                    s.last_base_sha.clone(),
                                     s.operator_login.clone(),
                                     s.epoch_id,
                                 )
                             });
-                        if implement_enabled && issue_num > 0 {
+                        if implement_enabled {
                             let run_id = allocate_deterministic_run_id(ctx);
-                            publish_implement_effects(
-                                ctx,
-                                PublishImplementEffectsInput {
-                                    run_id,
-                                    workitem_id: input.workitem_id.clone(),
-                                    project_id: input.project_id.clone(),
-                                    owner: input.owner.clone(),
-                                    repo: input.repo.clone(),
-                                    issue_number: issue_num,
-                                    epoch_id,
-                                    harness: None,
-                                    model: None,
-                                    duration_ms: 0,
-                                    started_at_ms: 0,
-                                    finished_at_ms: 0,
-                                    usage: UsageStats::default(),
-                                    effect: ImplementEffectKind::StallReminder {
-                                        pr_number,
-                                        head_sha,
-                                        operator_login,
-                                        stall_secs: input.timing.stall_deadline_secs,
+                            if issue_num > 0 {
+                                publish_implement_effects(
+                                    ctx,
+                                    PublishImplementEffectsInput {
+                                        run_id,
+                                        workitem_id: input.workitem_id.clone(),
+                                        project_id: input.project_id.clone(),
+                                        owner: input.owner.clone(),
+                                        repo: input.repo.clone(),
+                                        issue_number: issue_num,
+                                        epoch_id,
+                                        harness: None,
+                                        model: None,
+                                        duration_ms: 0,
+                                        started_at_ms: 0,
+                                        finished_at_ms: 0,
+                                        usage: UsageStats::default(),
+                                        effect: ImplementEffectKind::StallReminder {
+                                            pr_number,
+                                            head_sha,
+                                            operator_login,
+                                            stall_secs: input.timing.stall_deadline_secs,
+                                        },
                                     },
-                                },
-                            )
-                            .await?;
+                                )
+                                .await?;
+                            } else if let Some(pr_num) = pr_number {
+                                publish_review_effects(
+                                    ctx,
+                                    PublishReviewEffectsInput {
+                                        run_id,
+                                        workitem_id: input.workitem_id.clone(),
+                                        project_id: input.project_id.clone(),
+                                        owner: input.owner.clone(),
+                                        repo: input.repo.clone(),
+                                        kind: initial_kind,
+                                        pr_number: pr_num,
+                                        issue_number: None,
+                                        head_sha: head_sha.unwrap_or_default(),
+                                        base_sha: base_sha.unwrap_or_default(),
+                                        epoch_id,
+                                        pool: input.default_pool,
+                                        harness: None,
+                                        model: None,
+                                        duration_ms: 0,
+                                        started_at_ms: 0,
+                                        finished_at_ms: 0,
+                                        usage: UsageStats::default(),
+                                        effect: ReviewEffectKind::StallReminder {
+                                            operator_login,
+                                            waking_hours: DEFAULT_STALL_WAKING_HOURS,
+                                        },
+                                    },
+                                )
+                                .await?;
+                            }
                         }
                         continue;
                     }
@@ -582,6 +741,9 @@ impl WorkItemWorkflow {
                     ctx.wait_condition(|s| {
                         !s.mailbox.is_empty()
                             || s.pending_check.is_some()
+                            || s.pending_review.is_some()
+                            || s.pending_skip_review.is_some()
+                            || s.pending_pr_rework.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
@@ -656,7 +818,7 @@ impl WorkItemWorkflow {
                 .await?;
             }
 
-            // 3. Priority: run Check Brake before starting a new Implement if a Check is queued.
+            // 3. Priority: run Check Brake before AutomatedReview / Implement if a Check is queued.
             if let Some(pending) = ctx.state_mut(|s| s.pending_check.take()) {
                 ctx.state_mut(|s| {
                     s.phase_label = "running_check".into();
@@ -666,32 +828,101 @@ impl WorkItemWorkflow {
                 if ctx.state(|s| s.closed) {
                     break;
                 }
-                // Arm 8h human-review stall timer when a Delivery PR passes Check cleanly.
-                if implement_enabled
-                    && initial_kind == WorkItemKind::Delivery
-                    && input.timing.stall_deadline_secs > 0
-                    && ctx.state(|s| {
-                        s.last_pr_number.is_some()
-                            && s.last_check_conclusion == Some(CheckRunConclusion::Success)
+                if implement_enabled {
+                    let now_ms = deterministic_workflow_time_ms(ctx);
+                    ctx.state_mut(|s| {
+                        if s.last_check_conclusion == Some(CheckRunConclusion::Success)
                             && !s.halted
                             && !s.awaiting_clarification
                             && s.quota_resume_at_ms.is_none()
-                    })
-                {
-                    let now_ms = deterministic_workflow_time_ms(ctx);
-                    let stall_ms = input.timing.stall_deadline_secs.saturating_mul(1_000);
-                    ctx.state_mut(|s| {
-                        s.phase_label = "awaiting_human_review".into();
-                        s.stall_deadline_ms = Some(now_ms.saturating_add(stall_ms));
-                        s.stall_reminded = false;
+                        {
+                            let pr_num = s.resolve_pr_number(None);
+                            let head_sha = s.active_head_sha.clone();
+                            match initial_kind {
+                                WorkItemKind::Delivery => {
+                                    if let (Some(pr), Some(sha)) = (pr_num, head_sha) {
+                                        let key = review_idempotency_key(pr, &sha);
+                                        if !s.reviewed_keys.contains(&key) {
+                                            s.pending_review = Some(PendingReview {
+                                                pr_number: pr,
+                                                head_sha: sha,
+                                                base_sha: s.last_base_sha.clone(),
+                                                issue_number: s.resolve_issue_number(None),
+                                                force: false,
+                                            });
+                                        } else if matches!(
+                                            s.last_review_conclusion,
+                                            Some(
+                                                CheckRunConclusion::Success
+                                                    | CheckRunConclusion::Neutral
+                                            )
+                                        ) && input.autonomy_mode == AutonomyMode::HumanMerge
+                                        {
+                                            s.phase_label = "awaiting_human_review".into();
+                                            s.stall_deadline_ms = compute_review_stall_deadline_ms(
+                                                now_ms,
+                                                input.timing.stall_deadline_secs,
+                                            );
+                                            s.stall_reminded = false;
+                                        }
+                                    }
+                                }
+                                WorkItemKind::PrReview => {
+                                    let should_review = !s.pr_is_draft || s.has_tsf_review_label;
+                                    if should_review
+                                        && let (Some(pr), Some(sha)) = (pr_num, head_sha)
+                                        && !s
+                                            .reviewed_keys
+                                            .contains(&review_idempotency_key(pr, &sha))
+                                    {
+                                        s.pending_review = Some(PendingReview {
+                                            pr_number: pr,
+                                            head_sha: sha,
+                                            base_sha: s.last_base_sha.clone(),
+                                            issue_number: None,
+                                            force: false,
+                                        });
+                                    } else {
+                                        s.phase_label = "report_only_idle".into();
+                                        s.stall_deadline_ms = None;
+                                    }
+                                }
+                            }
+                        } else if initial_kind == WorkItemKind::PrReview && !s.halted {
+                            // Standalone human PRs never auto-wake Rework on Check failure.
+                            s.phase_label = "report_only_idle".into();
+                            s.stall_deadline_ms = None;
+                        }
                     });
+                }
+                continue;
+            }
+
+            // 3b. Operator `/tsf skip-review <reason>` (`human_merge` Projects only).
+            if let Some(skip) = ctx.state_mut(|s| s.pending_skip_review.take()) {
+                run_skip_review_task(ctx, &input, skip).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+
+            // 3c. Stateless cross-family cold `Automated review` Brake (`tsf/automated-review`, P2 lease).
+            if let Some(pending_rev) = ctx.state_mut(|s| s.pending_review.take()) {
+                run_automated_review_task(ctx, &input, pending_rev).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
                 }
                 continue;
             }
 
             // 4. Zero-slot Temporal quota pause timer (`<= 24h` ceiling, 0 strikes).
             if let Some(resume_at_ms) = ctx.state(|s| s.quota_resume_at_ms)
-                && ctx.state(|s| s.pending_implement.is_none())
+                && ctx.state(|s| {
+                    s.pending_implement.is_none()
+                        && s.pending_review.is_none()
+                        && s.pending_pr_rework.is_none()
+                })
             {
                 let now_ms = deterministic_workflow_time_ms(ctx);
                 let wait_ms = resume_at_ms.saturating_sub(now_ms);
@@ -700,16 +931,18 @@ impl WorkItemWorkflow {
 
                 match race_biased(timer_fut, wakeup_fut).await {
                     RaceOutcome::First(_) => {
-                        let issue_num = ctx
-                            .state(|s| s.resolve_issue_number(None))
-                            .unwrap_or(0);
-                        ctx.state_mut(|s| {
+                        let (issue_num, resume_review) = ctx.state_mut(|s| {
                             s.quota_resume_at_ms = None;
-                            if issue_num > 0 {
-                                s.pending_implement = Some(issue_num);
+                            let rev = s.quota_resume_review.take();
+                            let iss = s.resolve_issue_number(None).unwrap_or(0);
+                            if let Some(r) = rev.clone() {
+                                s.pending_review = Some(r);
+                            } else if iss > 0 {
+                                s.pending_implement = Some(iss);
                             }
+                            (iss, rev)
                         });
-                        if issue_num > 0 {
+                        if resume_review.is_none() && issue_num > 0 {
                             let run_id = allocate_deterministic_run_id(ctx);
                             let epoch_id = ctx.state(|s| s.epoch_id);
                             publish_implement_effects(
@@ -741,33 +974,52 @@ impl WorkItemWorkflow {
                         if ctx.state(|s| s.closed) {
                             break;
                         }
-                        if ctx.state(|s| s.pending_implement.is_some()) {
+                        if ctx.state(|s| {
+                            s.pending_implement.is_some()
+                                || s.pending_review.is_some()
+                                || s.pending_pr_rework.is_some()
+                        }) {
                             let issue_num = ctx.state(|s| s.pending_implement).unwrap_or(0);
-                            ctx.state_mut(|s| s.quota_resume_at_ms = None);
-                            let run_id = allocate_deterministic_run_id(ctx);
-                            let epoch_id = ctx.state(|s| s.epoch_id);
-                            publish_implement_effects(
-                                ctx,
-                                PublishImplementEffectsInput {
-                                    run_id,
-                                    workitem_id: input.workitem_id.clone(),
-                                    project_id: input.project_id.clone(),
-                                    owner: input.owner.clone(),
-                                    repo: input.repo.clone(),
-                                    issue_number: issue_num,
-                                    epoch_id,
-                                    harness: None,
-                                    model: None,
-                                    duration_ms: 0,
-                                    started_at_ms: 0,
-                                    finished_at_ms: 0,
-                                    usage: UsageStats::default(),
-                                    effect: ImplementEffectKind::QuotaResumed,
-                                },
-                            )
-                            .await?;
+                            ctx.state_mut(|s| {
+                                s.quota_resume_at_ms = None;
+                                s.quota_resume_review = None;
+                            });
+                            if issue_num > 0 {
+                                let run_id = allocate_deterministic_run_id(ctx);
+                                let epoch_id = ctx.state(|s| s.epoch_id);
+                                publish_implement_effects(
+                                    ctx,
+                                    PublishImplementEffectsInput {
+                                        run_id,
+                                        workitem_id: input.workitem_id.clone(),
+                                        project_id: input.project_id.clone(),
+                                        owner: input.owner.clone(),
+                                        repo: input.repo.clone(),
+                                        issue_number: issue_num,
+                                        epoch_id,
+                                        harness: None,
+                                        model: None,
+                                        duration_ms: 0,
+                                        started_at_ms: 0,
+                                        finished_at_ms: 0,
+                                        usage: UsageStats::default(),
+                                        effect: ImplementEffectKind::QuotaResumed,
+                                    },
+                                )
+                                .await?;
+                            }
                         }
                     }
+                }
+                continue;
+            }
+
+            // 5a. Execute opt-in `/tsf rework` on standalone `PrReview` Work items.
+            if let Some(pr_rework) = ctx.state_mut(|s| s.pending_pr_rework.take()) {
+                ctx.state_mut(|s| s.stall_deadline_ms = None);
+                run_pr_rework_task(ctx, &input, pr_rework).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
                 }
                 continue;
             }

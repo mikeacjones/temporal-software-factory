@@ -1,0 +1,1205 @@
+#![allow(dead_code, clippy::disallowed_types, clippy::disallowed_methods)]
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use temporalio_client::{
+    ClientOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+};
+use temporalio_macros::activities;
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use temporalio_sdk::testing::{
+    EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
+};
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use tokio::task::LocalSet;
+use tsf_policy::capacity::CapacityBudget;
+use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::harness::{HarnessKind, ModelFamily, RoutingTier, UsageStats};
+use tsf_policy::implement::compute_issue_body_sha256;
+use tsf_policy::mcp::{
+    AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal,
+    RunProposal,
+};
+use tsf_policy::review::evaluate_review_verdict_conclusion;
+use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
+use tsf_policy::workitem::{
+    QuietHoursConfig, WorkItemKind, compute_waking_deadline_ms,
+};
+use tsf_workflows::activities::{
+    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, ImplementEffectKind, LookupBaseCheckCacheInput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
+    ReplayMissedWebhooksOutput, ReviewEffectKind, RunHotBackupsInput, RunHotBackupsOutput,
+};
+use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::run::RunWorkflow;
+use tsf_workflows::workitem::{
+    WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, WorkItemWorkflowSnapshot,
+    workitem_issue_workflow_id, workitem_pr_workflow_id,
+};
+use tsf_workflows::{
+    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
+    WorkflowTimingConfig,
+};
+
+#[derive(Clone)]
+struct ScriptedCodingReply {
+    harness: HarnessKind,
+    model: String,
+    landed_sha: String,
+}
+
+#[derive(Default)]
+struct ReviewWorkflowTestState {
+    coding_queue: VecDeque<ScriptedCodingReply>,
+    review_queue: VecDeque<ReviewVerdictProposal>,
+    observed_agent_inputs: Vec<ExecuteAgentRunInput>,
+    published_reviews: Vec<PublishReviewEffectsInput>,
+    published_implements: Vec<PublishImplementEffectsInput>,
+    next_landed_sha: Option<String>,
+    pr_is_draft: bool,
+    pr_has_review_label: bool,
+    pr_head_branch: String,
+    pr_head_sha: String,
+    pr_base_sha: String,
+}
+
+#[derive(Clone)]
+struct ScriptedReviewWorkflowActivities {
+    state: Arc<Mutex<ReviewWorkflowTestState>>,
+}
+
+#[activities]
+impl ScriptedReviewWorkflowActivities {
+    #[activity(definition = tsf_workflows::activities::RunStep)]
+    async fn run_step(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: String,
+    ) -> Result<String, ActivityError> {
+        Ok(input)
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
+    async fn execute_check_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteCheckRunInput,
+    ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+        Ok(ExecuteCheckRunOutput {
+            run_id: input.run_id,
+            passed: true,
+            check_config_sha: "cfg-1".into(),
+            flaky_reruns_allowed: 1,
+            failing_step: None,
+            exit_code: Some(0),
+            raw_excerpt: "ok".into(),
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            duration_ms: 10,
+            step_results: vec![],
+            archive_path: None,
+            started_at_ms: 1000,
+            finished_at_ms: 1010,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
+    async fn execute_agent_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteAgentRunInput,
+    ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        st.observed_agent_inputs.push(input.clone());
+
+        match input.role {
+            AgentTaskRole::Implement | AgentTaskRole::Rework => {
+                let scripted = st.coding_queue.pop_front().unwrap_or(ScriptedCodingReply {
+                    harness: HarnessKind::Agy,
+                    model: "gemini-4-neon-high".into(),
+                    landed_sha: "sha-default".into(),
+                });
+                st.next_landed_sha = Some(scripted.landed_sha);
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(scripted.harness),
+                    model: Some(scripted.model),
+                    proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
+                        pr_title: "feat: update".into(),
+                        summary_md: "Updated code.".into(),
+                        evidence_md: "Tests green.".into(),
+                        merge_danger_md: "Low.".into(),
+                        change_kind: ChangeKind::Bugfix,
+                        review_replies: vec![],
+                    })),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: Some(format!("/tmp/runs/{}/workspace-demo.bundle", input.run_id)),
+                    proposal_path: Some(format!("/tmp/runs/{}/proposal.json", input.run_id)),
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: vec![],
+                    discoveries_recorded: 0,
+                    num_turns: 2,
+                    usage: UsageStats::default(),
+                    duration_ms: 30,
+                    started_at_ms: 1000,
+                    finished_at_ms: 1030,
+                })
+            }
+            AgentTaskRole::AutomatedReview => {
+                let verdict = st
+                    .review_queue
+                    .pop_front()
+                    .unwrap_or(ReviewVerdictProposal {
+                        blocking: vec![],
+                        judgement_calls: vec![],
+                    });
+                let (harness, model) = match input.tier {
+                    RoutingTier::CrossFamilyBrake {
+                        coded_by: ModelFamily::Claude,
+                        ..
+                    } => (HarnessKind::Agy, "gemini-4-carbon-high".to_string()),
+                    _ => (HarnessKind::Claude, "opus".to_string()),
+                };
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(harness),
+                    model: Some(model),
+                    proposal: Some(RunProposal::ReviewVerdict(verdict)),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: Some(format!("/tmp/runs/{}/proposal.json", input.run_id)),
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: vec![],
+                    discoveries_recorded: 0,
+                    num_turns: 1,
+                    usage: UsageStats::default(),
+                    duration_ms: 25,
+                    started_at_ms: 2000,
+                    finished_at_ms: 2025,
+                })
+            }
+            other => panic!("unexpected agent role in test: {other:?}"),
+        }
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
+    async fn reap_and_classify_orphan_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReapOrphanRunInput,
+    ) -> Result<ReapOrphanRunOutput, ActivityError> {
+        Ok(ReapOrphanRunOutput {
+            run_id: input.run_id,
+            failure_kind: RunnerFailureKind::RunnerReaped,
+            container_removed: true,
+            detail: input.error_detail,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchWorkitemContext)]
+    async fn fetch_workitem_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchWorkItemContextInput,
+    ) -> Result<FetchWorkItemContextOutput, ActivityError> {
+        let st = self.state.lock().unwrap();
+        Ok(FetchWorkItemContextOutput {
+            issue_number: input.issue_number,
+            issue_title: "Widget spec".into(),
+            issue_body_sha256: compute_issue_body_sha256("Widget spec body"),
+            open_blockers: 0,
+            base_branch: input.base_branch,
+            base_sha: st.pr_base_sha.clone(),
+            branch_name: format!("tsf/issue-{}-widget-spec", input.issue_number),
+            existing_pr_number: None,
+            existing_head_sha: None,
+            prompt_packet_md: "# Ticket\n\nWidget spec body".into(),
+            included_discoveries: 0,
+            stripped_bot_comments: 0,
+            broker_context: Default::default(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishImplementEffects)]
+    async fn publish_implement_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishImplementEffectsInput,
+    ) -> Result<PublishImplementEffectsOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        st.published_implements.push(input.clone());
+        match &input.effect {
+            ImplementEffectKind::CodeChange {
+                base_sha,
+                branch_name,
+                ..
+            } => {
+                let sha = st
+                    .next_landed_sha
+                    .take()
+                    .unwrap_or_else(|| "sha-landed".into());
+                st.pr_head_sha = sha.clone();
+                st.pr_head_branch = branch_name.clone();
+                let pr_num = if input.workitem_id.contains("/pr/77") {
+                    77
+                } else {
+                    101
+                };
+                Ok(PublishImplementEffectsOutput {
+                    run_id: input.run_id,
+                    published_pr: true,
+                    pr_number: Some(pr_num),
+                    pr_url: Some(format!("https://github.com/mikeacjones/demo/pull/{pr_num}")),
+                    head_sha: Some(sha),
+                    base_sha: Some(base_sha.clone()),
+                    branch_name: Some(branch_name.clone()),
+                    pinned_comment_id: Some(77),
+                    fault_code: None,
+                    fault_detail: None,
+                })
+            }
+            _ => Ok(PublishImplementEffectsOutput {
+                run_id: input.run_id,
+                published_pr: false,
+                pr_number: None,
+                pr_url: None,
+                head_sha: None,
+                base_sha: None,
+                branch_name: None,
+                pinned_comment_id: Some(77),
+                fault_code: None,
+                fault_detail: None,
+            }),
+        }
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchReviewContext)]
+    async fn fetch_review_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchReviewContextInput,
+    ) -> Result<FetchReviewContextOutput, ActivityError> {
+        let st = self.state.lock().unwrap();
+        let head_sha = input
+            .head_sha_hint
+            .unwrap_or_else(|| st.pr_head_sha.clone());
+        let base_sha = input
+            .base_sha_hint
+            .unwrap_or_else(|| st.pr_base_sha.clone());
+        Ok(FetchReviewContextOutput {
+            pr_number: input.pr_number,
+            pr_node_id: format!("PR_node_{}", input.pr_number),
+            pr_title: "PR under cold review".into(),
+            pr_state: "open".into(),
+            pr_is_draft: st.pr_is_draft,
+            has_tsf_review_label: st.pr_has_review_label,
+            head_branch: if st.pr_head_branch.is_empty() {
+                "feat/human-branch".into()
+            } else {
+                st.pr_head_branch.clone()
+            },
+            head_sha,
+            base_branch: "main".into(),
+            base_sha,
+            changed_paths: vec![".tsf.toml".into(), "src/lib.rs".into()],
+            has_tsf_toml_diff: true,
+            prompt_packet_md: "# Cold Automated Review\n\n## Security & Brake Integrity Alert: `.tsf.toml` Modified\n".into(),
+            broker_context: Default::default(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishReviewEffects)]
+    async fn publish_review_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishReviewEffectsInput,
+    ) -> Result<PublishReviewEffectsOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        st.published_reviews.push(input.clone());
+        match &input.effect {
+            ReviewEffectKind::Verdict {
+                verdict,
+                handoff_to_human_review,
+                ..
+            } => {
+                let conclusion = evaluate_review_verdict_conclusion(verdict);
+                let mut undrafted = false;
+                let mut review_requested = false;
+                if *handoff_to_human_review && verdict.blocking.is_empty() {
+                    if st.pr_is_draft {
+                        st.pr_is_draft = false;
+                        undrafted = true;
+                    }
+                    review_requested = true;
+                }
+                Ok(PublishReviewEffectsOutput {
+                    run_id: input.run_id,
+                    check_run_id: Some(9001),
+                    conclusion: Some(conclusion),
+                    review_id: (!verdict.blocking.is_empty() || !verdict.judgement_calls.is_empty())
+                        .then_some(8001),
+                    undrafted,
+                    review_requested,
+                    pinned_comment_id: Some(77),
+                })
+            }
+            ReviewEffectKind::SkipReviewNeutral {
+                handoff_to_human_review,
+                ..
+            } => {
+                let undrafted = *handoff_to_human_review && st.pr_is_draft;
+                if undrafted {
+                    st.pr_is_draft = false;
+                }
+                Ok(PublishReviewEffectsOutput {
+                    run_id: input.run_id,
+                    check_run_id: Some(9002),
+                    conclusion: Some(CheckRunConclusion::Neutral),
+                    review_id: None,
+                    undrafted,
+                    review_requested: *handoff_to_human_review,
+                    pinned_comment_id: Some(77),
+                })
+            }
+            _ => Ok(PublishReviewEffectsOutput {
+                run_id: input.run_id,
+                check_run_id: None,
+                conclusion: None,
+                review_id: None,
+                undrafted: false,
+                review_requested: false,
+                pinned_comment_id: Some(77),
+            }),
+        }
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishRunEffects)]
+    async fn publish_run_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishRunEffectsInput,
+    ) -> Result<PublishRunEffectsOutput, ActivityError> {
+        Ok(PublishRunEffectsOutput {
+            run_id: input.run_id,
+            published: true,
+            summary: input.runner_outcome,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupBaseCheckCache)]
+    async fn lookup_base_check_cache(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: LookupBaseCheckCacheInput,
+    ) -> Result<Option<BaseCheckResult>, ActivityError> {
+        Ok(Some(BaseCheckResult::Passed))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
+    async fn publish_check_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishCheckEffectsInput,
+    ) -> Result<PublishCheckEffectsOutput, ActivityError> {
+        Ok(PublishCheckEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(5001),
+            ledger_recorded: true,
+            base_cache_written: false,
+            pinned_comment_id: Some(77),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::RunHotBackups)]
+    async fn run_hot_backups(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: RunHotBackupsInput,
+    ) -> Result<RunHotBackupsOutput, ActivityError> {
+        unreachable!()
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReplayMissedWebhooks)]
+    async fn replay_missed_webhooks(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: ReplayMissedWebhooksInput,
+    ) -> Result<ReplayMissedWebhooksOutput, ActivityError> {
+        unreachable!()
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReconcileOrphanResources)]
+    async fn reconcile_orphan_resources(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: ReconcileOrphanResourcesInput,
+    ) -> Result<ReconcileOrphanResourcesOutput, ActivityError> {
+        unreachable!()
+    }
+}
+
+fn make_workitem_input(
+    workitem_id: String,
+    kind: WorkItemKind,
+    timing: WorkflowTimingConfig,
+) -> WorkItemWorkflowInput {
+    WorkItemWorkflowInput {
+        workitem_id,
+        project_id: "demo".into(),
+        owner: "mikeacjones".into(),
+        repo: "demo".into(),
+        kind,
+        timing,
+        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+        enable_check_execution: true,
+        enable_implement_execution: true,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        default_pool: RunnerPool::LinuxStandard,
+        max_project_workitems: 2,
+        operator_login: "mikeacjones".into(),
+        base_branch: "main".into(),
+        branch_prefix: "tsf/".into(),
+        continue_as_new_event_threshold: None,
+        carried_state: None,
+    }
+}
+
+#[tokio::test]
+async fn delivery_runs_cross_family_cold_review_deduplicates_sha_and_arms_quiet_hours_8h_stall_timer() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([
+            // Round 1: Gemini-coded diff -> must route cold review to CrossFamilyBrake(Gemini)
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-gemini-1".into(),
+            },
+            // Round 2: Claude-fallback diff (via Agy 3P) -> must route cold review to CrossFamilyBrake(Claude)
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "claude-opus-5-5-high".into(),
+                landed_sha: "sha-claude-2".into(),
+            },
+        ]),
+        review_queue: VecDeque::from([
+            // Review 1 (on sha-gemini-1): 1 blocking finding -> failure, NO undraft!
+            ReviewVerdictProposal {
+                blocking: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/lib.rs".into(),
+                    start_line: 10,
+                    end_line: 12,
+                    message: "Off-by-one frame length.".into(),
+                    suggestion: None,
+                }],
+                judgement_calls: vec![],
+            },
+            // Review 2 (forced via `/tsf review` on sha-gemini-1): still 1 blocking
+            ReviewVerdictProposal {
+                blocking: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/lib.rs".into(),
+                    start_line: 10,
+                    end_line: 12,
+                    message: "Still failing.".into(),
+                    suggestion: None,
+                }],
+                judgement_calls: vec![],
+            },
+            // Review 3 (on sha-claude-2): 0 blocking, 1 judgement_call -> PASS, undraft + request review + 8h quiet-hours stall timer!
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/lib.rs".into(),
+                    start_line: 4,
+                    end_line: 4,
+                    message: "Consider doc comment.".into(),
+                    suggestion: None,
+                }],
+            },
+        ]),
+        pr_is_draft: true,
+        pr_base_sha: "base-000".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::production(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 32);
+            // Use production timing (`stall_deadline_secs = 8 * 3600`) to verify quiet-hours 8-waking-hour deadline!
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    make_workitem_input(
+                        wf_id.clone(),
+                        WorkItemKind::Delivery,
+                        WorkflowTimingConfig::production(),
+                    ),
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-32".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(32),
+                        head_sha: None,
+                        base_sha: None,
+                        head_branch: None,
+                        is_draft: None,
+                        check_name: None,
+                        by_human: Some(true),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        issue_body_sha256: None,
+                        comment_body: None,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Wait for Implement (Gemini) -> Check -> Cold AutomatedReview #1 (blocking failure)
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap1: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap1.completed_implement_runs, 1);
+            assert_eq!(snap1.completed_check_runs, 1);
+            assert_eq!(snap1.completed_review_runs, 1);
+            assert_eq!(
+                snap1.last_review_conclusion,
+                Some(CheckRunConclusion::Failure)
+            );
+            assert_eq!(snap1.last_review_blocking_count, 1);
+            assert!(snap1.stall_deadline_ms.is_none(), "must NOT arm stall timer when blocking > 0");
+            assert!(state.lock().unwrap().pr_is_draft, "PR must stay Draft when blocking > 0");
+
+            // Verify CrossFamilyBrake routed Gemini-coded diff to `coded_by: ModelFamily::Gemini`
+            {
+                let st = state.lock().unwrap();
+                let review_in = st
+                    .observed_agent_inputs
+                    .iter()
+                    .find(|i| i.role == AgentTaskRole::AutomatedReview)
+                    .expect("AutomatedReview input");
+                assert_eq!(
+                    review_in.tier,
+                    RoutingTier::CrossFamilyBrake {
+                        coded_by: ModelFamily::Gemini,
+                        heavy_origin: false,
+                    }
+                );
+            }
+
+            // 2. Duplicate PR webhook for the ALREADY-REVIEWED `(101, "sha-gemini-1")` -> MUST NOT re-review!
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-dup-pr-edited".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("edited".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "edited".into(),
+                        pr_number: Some(101),
+                        issue_number: Some(32),
+                        head_sha: Some("sha-gemini-1".into()),
+                        base_sha: Some("base-000".into()),
+                        head_branch: Some("tsf/issue-32-widget-spec".into()),
+                        is_draft: Some(true),
+                        check_name: None,
+                        by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: None,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let snap_dup: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                snap_dup.completed_review_runs, 1,
+                "(pr_number, head_sha) idempotency must suppress duplicate cold review"
+            );
+
+            // 3. Explicit `/tsf review` from mikeacjones -> forces fresh cold review #2 on same SHA!
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-force-review".into(),
+                        event_type: "issue_comment".into(),
+                        action: Some("created".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "/tsf review".into(),
+                        pr_number: Some(101),
+                        issue_number: Some(32),
+                        head_sha: None,
+                        base_sha: None,
+                        head_branch: None,
+                        is_draft: None,
+                        check_name: None,
+                        by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: Some("/tsf review".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            for _ in 0..60 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // 4. Operator triggers `/tsf rework` -> Claude fallback lands `sha-claude-2` -> Check ->
+            //    CrossFamilyBrake(Claude -> Gemini) passes with 0 blocking + 1 judgement_call ->
+            //    undrafts + requests review + arms quiet-hours-aware 8-waking-hour stall timer!
+            let before_handoff_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-rework-2".into(),
+                        event_type: "issue_comment".into(),
+                        action: Some("created".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "/tsf rework".into(),
+                        pr_number: Some(101),
+                        issue_number: Some(32),
+                        head_sha: None,
+                        base_sha: None,
+                        head_branch: None,
+                        is_draft: None,
+                        check_name: None,
+                        by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: Some("/tsf rework Fix frame length".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 3 && snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let after_handoff_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+
+            let snap3: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap3.phase_label, "awaiting_human_review");
+            assert_eq!(
+                snap3.last_review_conclusion,
+                Some(CheckRunConclusion::Success)
+            );
+            assert_eq!(snap3.last_review_blocking_count, 0);
+            assert!(
+                !state.lock().unwrap().pr_is_draft,
+                "Draft Delivery PR must be undrafted after all Brakes pass"
+            );
+
+            // Verify CrossFamilyBrake flipped to `coded_by: ModelFamily::Claude` on Review #3!
+            {
+                let st = state.lock().unwrap();
+                let review_inputs: Vec<_> = st
+                    .observed_agent_inputs
+                    .iter()
+                    .filter(|i| i.role == AgentTaskRole::AutomatedReview)
+                    .collect();
+                assert_eq!(review_inputs.len(), 3);
+                assert_eq!(
+                    review_inputs[2].tier,
+                    RoutingTier::CrossFamilyBrake {
+                        coded_by: ModelFamily::Claude,
+                        heavy_origin: false,
+                    }
+                );
+            }
+
+            // Verify armed stall_deadline_ms matches quiet-hours-aware 8-waking-hour math!
+            let armed_deadline = snap3.stall_deadline_ms.expect("armed 8h stall_deadline_ms");
+            let quiet = QuietHoursConfig::america_new_york_default();
+            let min_expected = compute_waking_deadline_ms(before_handoff_ms, 8, &quiet);
+            let max_expected = compute_waking_deadline_ms(after_handoff_ms + 2_000, 8, &quiet);
+            assert!(
+                armed_deadline >= min_expected && armed_deadline <= max_expected,
+                "stall_deadline_ms ({armed_deadline}) must match quiet-hours 8-waking-hour window [{min_expected}, {max_expected}]"
+            );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn standalone_pr_review_runs_check_on_push_defers_draft_review_stops_report_only_and_reworks_only_on_slash_command() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([ScriptedCodingReply {
+            harness: HarnessKind::Agy,
+            model: "gemini-4-neon-high".into(),
+            landed_sha: "pr-sha-reworked-2".into(),
+        }]),
+        review_queue: VecDeque::from([
+            // Review 1 (when Draft PR #77 gets `tsf:review` label): 2 blocking findings -> MUST stop report-only (NO auto Rework, NO undraft!)
+            ReviewVerdictProposal {
+                blocking: vec![
+                    ReviewFinding {
+                        repo: "demo".into(),
+                        path: "src/lib.rs".into(),
+                        start_line: 5,
+                        end_line: 5,
+                        message: "Bug 1".into(),
+                        suggestion: None,
+                    },
+                    ReviewFinding {
+                        repo: "demo".into(),
+                        path: "src/lib.rs".into(),
+                        start_line: 9,
+                        end_line: 9,
+                        message: "Bug 2".into(),
+                        suggestion: None,
+                    },
+                ],
+                judgement_calls: vec![],
+            },
+            // Review 2 (after explicit `/tsf rework` lands `pr-sha-reworked-2`): clean pass -> stops report-only!
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+        ]),
+        pr_is_draft: true,
+        pr_has_review_label: false,
+        pr_head_branch: "feat/human-standalone".into(),
+        pr_head_sha: "pr-sha-1".into(),
+        pr_base_sha: "base-main".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_pr_workflow_id("mikeacjones", "demo", 77);
+            // 1. Standalone human Draft PR opened WITHOUT `tsf:review` label -> runs `tsf/check`, skips cold review!
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    make_workitem_input(
+                        wf_id.clone(),
+                        WorkItemKind::PrReview,
+                        WorkflowTimingConfig::fast_test(),
+                    ),
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "pr-open-draft".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("opened".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "opened draft human PR".into(),
+                        pr_number: Some(77),
+                        issue_number: None,
+                        head_sha: Some("pr-sha-1".into()),
+                        base_sha: Some("base-main".into()),
+                        head_branch: Some("feat/human-standalone".into()),
+                        is_draft: Some(true),
+                        check_name: None,
+                        by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: None,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..60 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_check_runs >= 1 && snap.phase_label == "report_only_idle" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let draft_snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(draft_snap.completed_check_runs, 1);
+            assert_eq!(
+                draft_snap.completed_review_runs, 0,
+                "Draft standalone PR without tsf:review must defer cold AutomatedReview"
+            );
+            assert_eq!(draft_snap.phase_label, "report_only_idle");
+
+            // 2. Add `tsf:review` label to Draft PR #77 -> runs report-only cold AutomatedReview (2 blocking findings)
+            //    and STOPS in `report_only_idle` WITHOUT waking Rework and WITHOUT undrafting!
+            state.lock().unwrap().pr_has_review_label = true;
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "pr-label-review".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "labeled tsf:review".into(),
+                        pr_number: Some(77),
+                        issue_number: None,
+                        head_sha: Some("pr-sha-1".into()),
+                        base_sha: Some("base-main".into()),
+                        head_branch: Some("feat/human-standalone".into()),
+                        is_draft: Some(true),
+                        check_name: None,
+                        by_human: Some(true),
+                        label: Some("tsf:review".into()),
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: None,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..60 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 1 && snap.phase_label == "report_only_idle" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let reviewed_snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(reviewed_snap.completed_review_runs, 1);
+            assert_eq!(
+                reviewed_snap.last_review_conclusion,
+                Some(CheckRunConclusion::Failure)
+            );
+            assert_eq!(reviewed_snap.last_review_blocking_count, 2);
+            assert_eq!(
+                reviewed_snap.completed_implement_runs, 0,
+                "standalone pr-review MUST NEVER auto-wake Rework even when blocking > 0"
+            );
+            assert_eq!(reviewed_snap.phase_label, "report_only_idle");
+            assert!(
+                state.lock().unwrap().pr_is_draft,
+                "standalone pr-review must never undraft the human's Draft PR"
+            );
+
+            // 3. Human subsequently marks PR ready_for_review on the SAME `pr-sha-1` -> `(77, pr-sha-1)` idempotency prevents duplicate review!
+            state.lock().unwrap().pr_is_draft = false;
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "pr-ready-same-sha".into(),
+                        event_type: "pull_request".into(),
+                        action: Some("ready_for_review".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "ready_for_review".into(),
+                        pr_number: Some(77),
+                        issue_number: None,
+                        head_sha: Some("pr-sha-1".into()),
+                        base_sha: Some("base-main".into()),
+                        head_branch: Some("feat/human-standalone".into()),
+                        is_draft: Some(false),
+                        check_name: None,
+                        by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: None,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let after_ready_snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(after_ready_snap.completed_review_runs, 1);
+
+            // 4. Operator explicitly posts `/tsf rework Fix both bugs` -> wakes Rework (`AgentTaskRole::Rework`),
+            //    pushes `pr-sha-reworked-2`, runs `tsf/check` + cold `AutomatedReview` #2, and stops in `report_only_idle`!
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "pr-slash-rework".into(),
+                        event_type: "issue_comment".into(),
+                        action: Some("created".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "/tsf rework".into(),
+                        pr_number: Some(77),
+                        issue_number: None,
+                        head_sha: None,
+                        base_sha: None,
+                        head_branch: None,
+                        is_draft: None,
+                        check_name: None,
+                        by_human: Some(true),
+                        label: None,
+                        has_tsf_ready_label: None,
+                        issue_body_sha256: None,
+                        comment_body: Some("/tsf rework Fix both bugs".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 2 && snap.phase_label == "report_only_idle" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let final_snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(final_snap.epoch_id, 2);
+            assert_eq!(final_snap.completed_implement_runs, 1);
+            assert_eq!(final_snap.completed_check_runs, 2);
+            assert_eq!(final_snap.completed_review_runs, 2);
+            assert_eq!(
+                final_snap.active_head_sha.as_deref(),
+                Some("pr-sha-reworked-2")
+            );
+            assert_eq!(
+                final_snap.last_review_conclusion,
+                Some(CheckRunConclusion::Success)
+            );
+            assert_eq!(final_snap.phase_label, "report_only_idle");
+            assert!(
+                final_snap.stall_deadline_ms.is_none(),
+                "standalone pr-review must never arm Delivery stall timer"
+            );
+            {
+                let st = state.lock().unwrap();
+                assert!(
+                    st.observed_agent_inputs
+                        .iter()
+                        .any(|i| i.role == AgentTaskRole::Rework),
+                    "expected explicit /tsf rework to dispatch AgentTaskRole::Rework"
+                );
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
