@@ -1451,6 +1451,7 @@ impl RunnerAgentRunExecutor {
             HarnessKind::Claude => ClaudeHarness.parse_run(&harness_input),
             HarnessKind::Agy => AgyHarness.parse_run(&harness_input),
         };
+        crate::telemetry::record_current_run_tool_calls(harness_result.tool_calls.len() as u64);
 
         // Record any quota snapshots observed in stream (e.g., Claude `rate_limit_event`) to ledger.
         if !harness_result.quota_snapshots.is_empty() {
