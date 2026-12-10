@@ -431,6 +431,7 @@ impl WebhookProcessor {
                     branch_prefix: "tsf/".into(),
                     continue_as_new_event_threshold: None,
                     carried_state: None,
+                    inception: None,
                 };
                 let signal = WorkItemSignal {
                     delivery_id: delivery.delivery_guid.clone(),

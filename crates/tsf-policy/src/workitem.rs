@@ -201,6 +201,7 @@ pub fn parse_slash_command(comment_body: &str) -> Result<SlashCommand, SlashComm
 pub enum WorkItemKind {
     Delivery,
     PrReview,
+    Inception,
 }
 
 /// Factory Task currently executing or scheduled on a Work item.
@@ -1175,6 +1176,7 @@ impl WorkItemState {
                     });
                 }
             }
+            WorkItemKind::Inception => {}
         }
     }
 
@@ -1311,6 +1313,7 @@ impl WorkItemState {
         let head_sha = self.head_sha.clone().unwrap_or_default();
 
         match self.config.kind {
+            WorkItemKind::Inception => {}
             WorkItemKind::PrReview => {
                 self.phase = WorkItemPhase::ReportOnlyIdle {
                     last_reviewed_sha: Some(head_sha),

@@ -629,6 +629,7 @@ async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
                     branch_prefix: "tsf/".into(),
                     continue_as_new_event_threshold: None,
                     carried_state: None,
+                    inception: None,
                 },
                 tsf_workflows::workitem::WorkItemWorkflow::on_trigger,
                 tsf_workflows::workitem::WorkItemSignal {
