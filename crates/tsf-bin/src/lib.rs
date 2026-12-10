@@ -14,4 +14,5 @@ pub mod relay_assets;
 pub mod replay;
 pub mod runs;
 pub mod temporal;
+pub mod ui;
 pub mod worker;

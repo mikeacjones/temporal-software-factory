@@ -50,6 +50,7 @@ use crate::replay::{
 };
 use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::ui::cli::{UiArgs, UiCliError, run_ui_command};
 use crate::worker::{
     WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor,
     spawn_unix_shutdown_listener,
@@ -94,6 +95,9 @@ pub enum CliError {
     Project(#[from] ProjectCliError),
 
     #[error("{0}")]
+    Ui(#[from] UiCliError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -127,6 +131,9 @@ pub enum Commands {
     /// Verify host readiness (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI),
     /// dual-CLI wire contracts, and CLI binary upgrades.
     Doctor(DoctorArgs),
+
+    /// Open the pure-Rust :7334 `tsf ui` Board console locally or print a WireGuard QR pairing link.
+    Ui(UiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -271,6 +278,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
         },
         Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
+        Commands::Ui(args) => Ok(run_ui_command(args)?),
     }
 }
 

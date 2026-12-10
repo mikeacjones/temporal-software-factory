@@ -46,6 +46,7 @@ use tsf_workflows::activities::ReplayMissedWebhooksInput;
 use zeroize::Zeroizing;
 
 use crate::temporal::connect_temporal_client;
+use crate::ui::{UiConsoleConfig, UiConsoleState, build_console_router};
 use crate::worker::spawn_unix_shutdown_listener;
 
 /// Default lookback window (`2h = 120m`) for startup missed-delivery reconciliation (ADR-0004).
@@ -159,8 +160,20 @@ pub fn build_webhook_router(state: Arc<WebhookListenerState>) -> Router {
 
 /// Build the physically isolated `:7334` operator UI & health router (`GET /ui/health`, `404` on `/webhooks/*`).
 pub fn build_ui_router(state: Arc<UiListenerState>) -> Router {
-    Router::new()
-        .route("/ui/health", get(handle_ui_health))
+    build_ui_router_with_console(state, None)
+}
+
+/// Build the physically isolated `:7334` operator UI & health router, optionally mounting the
+/// pure-Rust **`tsf ui`** Board console (`#43`, `#44`) while preserving `/webhooks/*` `404` isolation.
+pub fn build_ui_router_with_console(
+    state: Arc<UiListenerState>,
+    console: Option<Arc<UiConsoleState>>,
+) -> Router {
+    let mut router = Router::new().route("/ui/health", get(handle_ui_health));
+    if let Some(console_state) = console {
+        router = router.merge(build_console_router(console_state));
+    }
+    router
         .method_not_allowed_fallback(not_found_handler)
         .fallback(not_found_handler)
         .layer(middleware::from_fn_with_state(state, enforce_ui_cidr))
@@ -170,6 +183,15 @@ pub fn build_ui_router(state: Arc<UiListenerState>) -> Router {
 /// optionally launching startup missed-delivery reconciliation.
 pub async fn run_ingress_servers(
     cfg: IngressRuntimeConfig,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<BoundIngressServers, IngressError> {
+    run_ingress_servers_with_ui(cfg, None, shutdown_rx).await
+}
+
+/// Bind and serve both isolated listeners concurrently (`:7335` webhook + `:7334` **`tsf ui`** Board console).
+pub async fn run_ingress_servers_with_ui(
+    cfg: IngressRuntimeConfig,
+    ui_console: Option<Arc<UiConsoleState>>,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<BoundIngressServers, IngressError> {
     let ui_allowed_cidrs = CidrAllowlist::from_strings(&cfg.ui_allowed_cidrs)?;
@@ -206,7 +228,8 @@ pub async fn run_ingress_servers(
         webhook_secrets: cfg.webhook_secrets,
         processor: cfg.processor,
     }));
-    let ui_router = build_ui_router(Arc::new(UiListenerState { ui_allowed_cidrs }));
+    let ui_router =
+        build_ui_router_with_console(Arc::new(UiListenerState { ui_allowed_cidrs }), ui_console);
 
     if let Some(replayer) = cfg.startup_replayer {
         let lookback_minutes = cfg.startup_replay_lookback_minutes;
@@ -325,6 +348,7 @@ pub async fn run_ingress_daemon(
     let trigger_client = Arc::new(
         TemporalTriggerClient::new(temporal_client).with_coordinator(COORDINATOR_WORKFLOW_ID),
     );
+    let secret_store: Arc<dyn SecretStore> = Arc::clone(&kc) as Arc<dyn SecretStore>;
     let gh_client = if !host_cfg.github.apps.is_empty() {
         Some(Arc::new(GitHubAppClient::new(
             host_cfg.github.apps.clone(),
@@ -333,6 +357,18 @@ pub async fn run_ingress_daemon(
     } else {
         None
     };
+
+    let ui_allowed_cidrs_parsed =
+        CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
+    let ui_console = Arc::new(UiConsoleState::new(UiConsoleConfig {
+        ledger: Arc::clone(&ledger),
+        projects: Arc::clone(&projects) as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+        secret_store,
+        ui_allowed_cidrs: ui_allowed_cidrs_parsed,
+        quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
+        poll_interval_ms: 200,
+        default_long_poll_timeout_ms: 25_000,
+    }));
 
     let mut processor_builder =
         WebhookProcessor::new(ledger, projects, trigger_client).with_state_dir(state_dir.clone());
@@ -359,7 +395,7 @@ pub async fn run_ingress_daemon(
     let ui_bind = args.ui_bind.unwrap_or(host_cfg.ingress.ui_bind);
 
     let shutdown_rx = spawn_unix_shutdown_listener();
-    let bound = run_ingress_servers(
+    let bound = run_ingress_servers_with_ui(
         IngressRuntimeConfig {
             webhook_bind,
             ui_bind,
@@ -370,6 +406,7 @@ pub async fn run_ingress_daemon(
             startup_replayer,
             startup_replay_lookback_minutes: DEFAULT_STARTUP_REPLAY_LOOKBACK_MINUTES,
         },
+        Some(ui_console),
         shutdown_rx,
     )
     .await?;
@@ -411,6 +448,27 @@ async fn enforce_ui_cidr(
     if !state.ui_allowed_cidrs.contains(peer.ip()) {
         tracing::warn!(peer_ip = %peer.ip(), "rejected :7334 request outside ui_allowed_cidrs");
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if req.headers().contains_key(axum::http::header::HOST)
+        || req.headers().contains_key(axum::http::header::ORIGIN)
+    {
+        let host = req
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok());
+        let origin = req
+            .headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        if let Err(err) = tsf_policy::ui::validate_ui_origin_header(
+            origin,
+            host,
+            false,
+            &state.ui_allowed_cidrs,
+        ) {
+            tracing::warn!(peer_ip = %peer.ip(), error = %err, "rejected :7334 request failing Host/Origin check");
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     next.run(req).await
 }
