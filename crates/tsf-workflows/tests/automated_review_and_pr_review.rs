@@ -486,6 +486,7 @@ fn make_workitem_input(
         branch_prefix: "tsf/".into(),
         continue_as_new_event_threshold: None,
         carried_state: None,
+        inception: None,
     }
 }
 

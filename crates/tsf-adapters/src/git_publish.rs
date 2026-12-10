@@ -581,3 +581,116 @@ fn encode_base64(input: &[u8]) -> String {
     }
     out
 }
+
+/// Request to author and push an initial parentless SSH-signed seed commit onto `refs/heads/<branch_name>`
+/// for a newly created empty greenfield repository (`ProvisionRepository`, `#35`).
+#[derive(Debug, Clone)]
+pub struct SeedCommitPublishRequest {
+    pub remote_url: String,
+    pub auth: GitAuth,
+    pub branch_name: String,
+    /// Top-level starter files (`README.md`, `AGENTS.md`, `.tsf.toml`) keyed by filename.
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub timestamp_secs: i64,
+    pub commit_message: String,
+}
+
+/// Outcome of publishing (or idempotently detecting) the initial signed seed commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedCommitPublishResult {
+    pub commit_sha: String,
+    pub pushed: bool,
+}
+
+/// Author a parentless root commit in an ephemeral bare git directory, sign it in memory
+/// via [`SshCommitSigner`] (`Verified` as `mikeacjones`, zero disk private keys), and push it
+/// to `refs/heads/<branch_name>` guarded by an unborn `--force-with-lease` check.
+///
+/// Idempotent: if `refs/heads/<branch_name>` already exists on `remote_url`, returns the
+/// existing remote commit SHA with `pushed = false`.
+pub fn publish_signed_seed_commit(
+    req: &SeedCommitPublishRequest,
+    signer: &SshCommitSigner,
+) -> Result<SeedCommitPublishResult, GitPublishError> {
+    let temp = tempfile::TempDir::new()?;
+    let temp_bare = temp.path().join("seed.git");
+    {
+        let mut init_cmd = git_cmd(&GitAuth::None, false);
+        init_cmd.args([
+            "init",
+            "--bare",
+            &format!("--initial-branch={}", req.branch_name),
+            temp_bare.to_str().unwrap_or_default(),
+        ]);
+        run_git_checked(init_cmd, "init --bare seed.git")?;
+    }
+
+    let target_ref = format!("refs/heads/{}", req.branch_name);
+    let is_local = is_local_git_url(&req.remote_url);
+    if let Ok(Some(existing_sha)) =
+        ls_remote_ref(&temp_bare, &req.remote_url, &target_ref, &req.auth, is_local)
+    {
+        return Ok(SeedCommitPublishResult {
+            commit_sha: existing_sha,
+            pushed: false,
+        });
+    }
+
+    let mut mktree_input = String::new();
+    for (filename, content) in &req.files {
+        let blob_sha = write_blob_to_git_dir(&temp_bare, content)?;
+        mktree_input.push_str(&format!("100644 blob {blob_sha}\t{filename}\n"));
+    }
+    let tree_sha = write_tree_to_git_dir(&temp_bare, mktree_input.as_bytes())?;
+
+    let message = if req.commit_message.ends_with('\n') {
+        req.commit_message.clone()
+    } else {
+        format!("{}\n", req.commit_message)
+    };
+    let meta = CommitMetadata {
+        tree: tree_sha,
+        parents: Vec::new(),
+        author_name: req.committer_name.clone(),
+        author_email: req.committer_email.clone(),
+        author_timestamp_secs: req.timestamp_secs,
+        author_tz: "+0000".into(),
+        committer_name: req.committer_name.clone(),
+        committer_email: req.committer_email.clone(),
+        committer_timestamp_secs: req.timestamp_secs,
+        committer_tz: "+0000".into(),
+        message,
+    };
+    let commit_sha = signer.write_signed_commit(&temp_bare, &meta)?;
+
+    let lease_arg = format!("--force-with-lease={target_ref}:");
+    let refspec = format!("{commit_sha}:{target_ref}");
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&temp_bare)
+        .args(["push", "--quiet", &lease_arg, &req.remote_url, &refspec]);
+    let output = push_cmd.output()?;
+    if !output.status.success() {
+        // If a concurrent retry just created `refs/heads/<branch_name>`, return its SHA idempotently.
+        if let Ok(Some(existing_sha)) =
+            ls_remote_ref(&temp_bare, &req.remote_url, &target_ref, &req.auth, is_local)
+        {
+            return Ok(SeedCommitPublishResult {
+                commit_sha: existing_sha,
+                pushed: false,
+            });
+        }
+        return Err(GitPublishError::GitCommandFailed {
+            args: format!("push seed commit {target_ref}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+
+    Ok(SeedCommitPublishResult {
+        commit_sha,
+        pushed: true,
+    })
+}

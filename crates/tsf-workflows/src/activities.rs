@@ -12,6 +12,7 @@ use tsf_policy::config::RunnerPool;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
+use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{AgentTaskRole, CodeChangeProposal, ReviewVerdictProposal, RunProposal};
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 use tsf_policy::workitem::WorkItemKind;
@@ -781,6 +782,15 @@ impl OrchestratorActivities {
     ) -> PublishReviewEffectsOutput {
         unimplemented!()
     }
+
+    // --- #35: Greenfield Project Inception ---
+    /// Atomically reserve `(owner, slug)` in `projects.toml`, invoke `gh repo create`, push a
+    /// `Verified` `mikeacjones`-signed seed commit, reconcile all 3 immutability protections,
+    /// initialize the host bare mirror, and open Issue `#1` (`wayfinder:map`) idempotently.
+    #[activity(name = "provision_repository")]
+    pub fn provision_repository(input: ProvisionRepositoryInput) -> ProvisionRepositoryOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -814,3 +824,33 @@ impl MaintenanceActivities {
 pub use maintenance_activities::*;
 pub use orchestrator_activities::*;
 pub use runner_activities::*;
+
+// --- #35: Greenfield Project Inception ---
+
+/// Input to `OrchestratorActivities::provision_repository` (Stage 2 of `workitem/inception/<ulid>`, #35).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionRepositoryInput {
+    pub inception_id: String,
+    pub workitem_id: String,
+    pub owner: InceptionOwner,
+    pub slug: String,
+    pub rationale: String,
+    pub visibility: InceptionVisibility,
+    pub idea: String,
+}
+
+/// Output from `OrchestratorActivities::provision_repository`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionRepositoryOutput {
+    pub project_id: String,
+    pub owner: InceptionOwner,
+    pub slug: String,
+    pub repo_url: String,
+    pub seed_commit_sha: String,
+    pub mirror_path: String,
+    pub wayfinder_issue_number: u64,
+    pub wayfinder_issue_url: String,
+    pub repo_created: bool,
+    pub seed_pushed: bool,
+    pub issue_created: bool,
+}

@@ -388,6 +388,7 @@ pub(crate) async fn run_automated_review_task(
                                 s.stall_deadline_ms = None;
                             }
                         }
+                        WorkItemKind::Inception => {}
                     }
                 });
                 return Ok(());
