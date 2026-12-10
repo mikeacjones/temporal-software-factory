@@ -947,6 +947,70 @@ pub fn validate_changed_paths(
     }
 }
 
+/// Validate `.tsf.toml` `[evidence].require_pr_screenshots_on_globs` against modified repository
+/// paths, staged screenshot artifacts, and `tsf-artifact://<id>` Markdown embeds in `CodeChangeProposal`
+/// (`#34` AC 2, Spec §1.4, §1.5).
+pub fn validate_required_screenshots(
+    changed_paths: &[String],
+    require_pr_screenshots_on_globs: &[String],
+    proposal: &CodeChangeProposal,
+    staged_artifacts: &BTreeSet<String>,
+) -> Result<(), Vec<String>> {
+    if require_pr_screenshots_on_globs.is_empty() {
+        return Ok(());
+    }
+
+    let mut matched_pairs: Vec<(String, String)> = Vec::new();
+    for raw_path in changed_paths {
+        let path = raw_path.trim().trim_start_matches("./");
+        if path.is_empty() {
+            continue;
+        }
+        for glob in require_pr_screenshots_on_globs {
+            let pat = glob.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            // Match either full `<path>` or repo-stripped `<subpath>` when multi-repo prefixes `<repo>/<path>`.
+            let repo_stripped = path.split_once('/').map(|(_, rest)| rest);
+            if glob_match(pat, path) || repo_stripped.is_some_and(|sub| glob_match(pat, sub)) {
+                matched_pairs.push((path.to_string(), pat.to_string()));
+                break;
+            }
+        }
+    }
+
+    if matched_pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut embedded_staged = BTreeSet::new();
+    for text in [&proposal.evidence_md, &proposal.summary_md] {
+        for artifact_id in extract_tsf_artifact_refs(text) {
+            if staged_artifacts.contains(&artifact_id) {
+                embedded_staged.insert(artifact_id);
+            }
+        }
+    }
+
+    if !embedded_staged.is_empty() {
+        return Ok(());
+    }
+
+    let triggers = matched_pairs
+        .iter()
+        .take(5)
+        .map(|(p, g)| format!("'{p}' (matched '{g}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Err(vec![format!(
+        "changed path(s) {triggers} matched .tsf.toml require_pr_screenshots_on_globs, \
+so you must capture at least one PNG/WebP/SVG screenshot, call `stage_artifact`, \
+and embed the returned `![alt](tsf-artifact://<id>)` Markdown link in `CodeChange.evidence_md`"
+    )])
+}
+
 /// Validate a modified `.tsf.toml` file (rejects invalid schema or emptied `[[checks]]`).
 pub fn validate_tsf_toml_update(raw_tsf_toml: &str) -> Result<(), String> {
     let cfg = RepoConfig::from_toml_str(raw_tsf_toml).map_err(|e| e.to_string())?;

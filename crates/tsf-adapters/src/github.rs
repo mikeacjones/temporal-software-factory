@@ -535,6 +535,16 @@ pub trait CheckPublishSurface: Send + Sync {
         issue_number: u64,
         labels: &'a [String],
     ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _branch_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 struct CachedInstallationToken {
@@ -1196,6 +1206,16 @@ impl CheckPublishSurface for GitHubAppClient {
             let _ = check_github_response(resp, now_secs).await?;
             Ok(())
         })
+    }
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        branch_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>>
+    {
+        ImplementGitHubSurface::find_open_pr_for_branch(self, owner, repo, branch_name)
     }
 }
 

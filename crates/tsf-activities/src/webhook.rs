@@ -13,13 +13,14 @@ use temporalio_client::{Client, WorkflowStartOptions};
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use thiserror::Error;
+use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{
     GitHubError, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
 };
 use tsf_adapters::github_rework::ReworkGitHubSurface;
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
-use tsf_policy::config::{AutonomyMode, ProjectsConfig, RunnerPool};
+use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::webhook::{
@@ -279,6 +280,7 @@ pub struct WebhookProcessor {
     trigger_client: Arc<dyn WebhookTriggerClient>,
     dependency_resolver: Option<Arc<dyn BlockerDependencyResolver>>,
     operator_login: String,
+    state_dir: Option<PathBuf>,
 }
 
 impl WebhookProcessor {
@@ -293,6 +295,7 @@ impl WebhookProcessor {
             trigger_client,
             dependency_resolver: None,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
+            state_dir: None,
         }
     }
 
@@ -307,6 +310,35 @@ impl WebhookProcessor {
     ) -> Self {
         self.dependency_resolver = Some(resolver);
         self
+    }
+
+    /// Attach the host state directory so `WorkItemWorkflowInput` auto-detects `default_pool`
+    /// (`RunnerPool::MacosXcode`), `base_branch`, and `branch_prefix` from the primary bare mirror's
+    /// `HEAD:.tsf.toml` (`#34` AC 1).
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
+        self
+    }
+
+    fn resolve_repo_workflow_defaults(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> (RunnerPool, String, String) {
+        if let Some(sd) = &self.state_dir {
+            let mirrors = BareMirrorStore::in_state_dir(sd);
+            if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml")
+                && let Ok(raw) = String::from_utf8(bytes)
+                && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
+            {
+                return (
+                    cfg.runner.pool,
+                    cfg.git.base_branch,
+                    cfg.git.branch_prefix,
+                );
+            }
+        }
+        (RunnerPool::LinuxStandard, "main".into(), "tsf/".into())
     }
 
     /// Check whether `delivery_guid` has already been recorded in `webhook_deliveries`.
@@ -527,6 +559,9 @@ impl WebhookProcessor {
                 let project_id_clone = routed.project_id.clone();
                 let sender_clone = routed.sender.clone();
 
+                let (default_pool, base_branch, branch_prefix) =
+                    self.resolve_repo_workflow_defaults(&routed.owner, &routed.repo);
+
                 let input = WorkItemWorkflowInput {
                     workitem_id: workflow_id.clone(),
                     project_id: routed.project_id,
@@ -539,11 +574,11 @@ impl WebhookProcessor {
                     enable_implement_execution: false,
                     enable_rework_execution: false,
                     autonomy_mode,
-                    default_pool: RunnerPool::LinuxStandard,
+                    default_pool,
                     max_project_workitems,
                     operator_login: self.operator_login.clone(),
-                    base_branch: "main".into(),
-                    branch_prefix: "tsf/".into(),
+                    base_branch: base_branch.clone(),
+                    branch_prefix: branch_prefix.clone(),
                     continue_as_new_event_threshold: None,
                     carried_state: None,
                     inception: None,
@@ -622,11 +657,11 @@ impl WebhookProcessor {
                                     enable_implement_execution: false,
                                     enable_rework_execution: false,
                                     autonomy_mode,
-                                    default_pool: RunnerPool::LinuxStandard,
+                                    default_pool,
                                     max_project_workitems,
                                     operator_login: self.operator_login.clone(),
-                                    base_branch: "main".into(),
-                                    branch_prefix: "tsf/".into(),
+                                    base_branch: base_branch.clone(),
+                                    branch_prefix: branch_prefix.clone(),
                                     continue_as_new_event_threshold: None,
                                     carried_state: None,
                                     inception: None,

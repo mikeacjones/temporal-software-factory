@@ -372,6 +372,27 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             cache_dir.clone(),
         )));
 
+    let mut tart_cfg = tsf_adapters::tart_runner::TartRunnerConfig::default();
+    if let Some(hc) = &host_cfg
+        && !hc.capacity.tart_base_image.trim().is_empty()
+    {
+        tart_cfg.base_image = hc.capacity.tart_base_image.clone();
+    }
+    let tart = tsf_adapters::tart_runner::TartRunner::new(tart_cfg);
+    let mut macos_check_cfg =
+        OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), tart.clone());
+    if let Some(hc) = &host_cfg {
+        macos_check_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+    }
+    macos_check_cfg.github_client = gh_client.clone();
+    let mut macos_runner_impl =
+        RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
+            .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(macos_check_cfg)))
+            .with_reap_executor(Arc::new(OrbStackReapOrphanExecutor::new(
+                tart.clone(),
+                cache_dir.clone(),
+            )));
+
     if let Some(ledger) = &shared_ledger {
         let host_home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -379,7 +400,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         let mut agent_cfg = OrbStackAgentRunConfig::new(
             state_dir.clone(),
             cache_dir.clone(),
-            host_home,
+            host_home.clone(),
             docker,
             Arc::clone(ledger),
         );
@@ -396,7 +417,29 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         runner_impl = runner_impl.with_agent_executor(Arc::new(OrbStackAgentRunExecutor::new(
             agent_cfg,
         )));
+
+        let mut macos_agent_cfg = OrbStackAgentRunConfig::new(
+            state_dir.clone(),
+            cache_dir.clone(),
+            host_home,
+            tart,
+            Arc::clone(ledger),
+        );
+        if let Some(hc) = &host_cfg {
+            macos_agent_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+            macos_agent_cfg.max_concurrent_agy = hc.capacity.max_concurrent_agy;
+            macos_agent_cfg.max_concurrent_claude = hc.capacity.max_concurrent_claude;
+            macos_agent_cfg.quota_reserves = QuotaReserves::from(&hc.capacity);
+        }
+        macos_agent_cfg.github_client = gh_client.clone();
+        macos_agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
+        macos_agent_cfg.embedded_macos_darwin_relay =
+            Some(Arc::from(crate::relay_assets::EMBEDDED_MACOS_DARWIN_RELAY));
+        macos_runner_impl = macos_runner_impl.with_agent_executor(Arc::new(
+            OrbStackAgentRunExecutor::new(macos_agent_cfg),
+        ));
     }
+    cfg.macos_runner_activities = Some(macos_runner_impl);
 
     let mut orch_impl = OrchestratorActivitiesImpl::default();
     let mut cache_pruner = None;
@@ -417,11 +460,10 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
-        orch_impl = orch_impl.with_check_publisher(Arc::new(LiveCheckEffectsPublisher::new(
-            Arc::clone(&ledger),
-            gh_surface,
-            ops_sink.clone(),
-        )));
+        orch_impl = orch_impl.with_check_publisher(Arc::new(
+            LiveCheckEffectsPublisher::new(Arc::clone(&ledger), gh_surface, ops_sink.clone())
+                .with_state_dir(state_dir.clone()),
+        ));
 
         if let Some(gh) = gh_client {
             if let Some(rework_gh) = rework_gh_opt {
@@ -563,7 +605,8 @@ fn build_webhook_replayer(
     ));
     let processor = Arc::new(
         WebhookProcessor::new(ledger, projects, trigger_client)
-            .with_dependency_resolver(resolver),
+            .with_dependency_resolver(resolver)
+            .with_state_dir(state_dir.to_path_buf()),
     );
     let mut replayer = GitHubWebhookReplayer::new(gh, processor);
     if let Some(sink) = ops_sink {
