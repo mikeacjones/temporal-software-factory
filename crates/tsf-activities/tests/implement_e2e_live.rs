@@ -965,6 +965,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         branch_prefix: "tsf/".into(),
                         continue_as_new_event_threshold: None,
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {

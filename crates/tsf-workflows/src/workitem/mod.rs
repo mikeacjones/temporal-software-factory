@@ -6,6 +6,7 @@
 
 mod check;
 mod implement;
+pub mod inception;
 mod mailbox;
 
 use std::collections::BTreeSet;
@@ -30,6 +31,8 @@ use crate::select::{RaceOutcome, race_biased};
 
 use check::run_check_with_six_gate_triage;
 use implement::{publish_implement_effects, run_implement_task};
+pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
+pub use tsf_policy::inception::workitem_inception_workflow_id;
 
 /// Canonical Workflow ID helpers (`workitem/<owner>/<repo>/issue/<n>` and `/pr/<m>`),
 /// defined once in `tsf_policy::webhook` and re-exported here.
@@ -78,6 +81,9 @@ pub struct WorkItemWorkflowInput {
     /// Lossless workflow state carried across proactive `Continue-As-New` boundaries.
     #[serde(default)]
     pub carried_state: Option<WorkItemCarryOverState>,
+    /// Optional greenfield Project inception specification (`WorkItemKind::Inception`, #35).
+    #[serde(default)]
+    pub inception: Option<InceptionWorkflowSpec>,
 }
 
 const fn default_autonomy_mode() -> AutonomyMode {
@@ -256,6 +262,8 @@ pub struct WorkItemWorkflowSnapshot {
     pub stall_reminders_sent: u32,
     #[serde(default)]
     pub continue_as_new_count: u32,
+    #[serde(default)]
+    pub inception: Option<InceptionSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +328,7 @@ pub struct WorkItemWorkflow {
     pub(crate) stall_reminded: bool,
     pub(crate) stall_reminders_sent: u32,
     pub(crate) continue_as_new_count: u32,
+    pub(crate) inception_state: Option<InceptionSnapshot>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -456,6 +465,7 @@ impl WorkItemWorkflow {
             quota_resume_at_ms: self.quota_resume_at_ms,
             stall_reminders_sent: self.stall_reminders_sent,
             continue_as_new_count: self.continue_as_new_count,
+            inception: self.inception_state.clone(),
         }
     }
 }
@@ -467,6 +477,10 @@ impl WorkItemWorkflow {
         ctx: &mut WorkflowContext<Self>,
         input: WorkItemWorkflowInput,
     ) -> WorkflowResult<WorkItemWorkflowSnapshot> {
+        if input.kind == WorkItemKind::Inception {
+            return inception::run_inception(ctx, input).await;
+        }
+
         let initial_kind = input.kind;
         let checks_enabled =
             input.enable_check_execution || input.coordinator_workflow_id.is_some();
@@ -797,6 +811,18 @@ impl WorkItemWorkflow {
     #[signal(name = "close")]
     pub fn close(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
         self.closed = true;
+    }
+
+    /// Select one of the 3 proposed greenfield repository slugs (`"1"`, `"2"`, `"3"`, or exact slug).
+    #[signal(name = "pick_inception_slug")]
+    pub fn pick_inception_slug(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: PickInceptionSlugSignal,
+    ) {
+        if let Some(st) = &mut self.inception_state {
+            st.pending_choice = Some(signal.choice);
+        }
     }
 
     /// Query the current Work item workflow snapshot.

@@ -148,6 +148,13 @@ pub trait GuestProposalValidator: Send + Sync {
         start_line: i64,
         end_line: i64,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn validate_inception_slug<'a>(
+        &'a self,
+        _slug: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// No-op validator for read-only/non-git tasks or unit tests.
@@ -953,6 +960,26 @@ impl HostMcpBroker {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "review verdict anchor validation failed: {}",
                     anchor_errors.join("; ")
+                ))]));
+            }
+        }
+
+        if let RunProposal::InceptionSlugs(slugs) = &proposal {
+            let mut slug_errors = Vec::new();
+            for opt in &slugs.candidates {
+                if let Err(err) = self
+                    .inner
+                    .proposal_validator
+                    .validate_inception_slug(&opt.slug)
+                    .await
+                {
+                    slug_errors.push(err);
+                }
+            }
+            if !slug_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "inception slug availability check failed — replace colliding slugs and call submit_proposal again: {}",
+                    slug_errors.join("; ")
                 ))]));
             }
         }

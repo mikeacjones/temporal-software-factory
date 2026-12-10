@@ -928,6 +928,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         branch_prefix: "tsf/".into(),
                         continue_as_new_event_threshold: None,
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     ready_sig,
@@ -1084,6 +1085,7 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                         // Low threshold so proactive Continue-As-New fires deterministically!
                         continue_as_new_event_threshold: Some(12),
                         carried_state: None,
+                        inception: None,
                     },
                     WorkItemWorkflow::on_trigger,
                     ready_b,
