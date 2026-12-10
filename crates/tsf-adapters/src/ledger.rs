@@ -276,7 +276,7 @@ pub struct ProjectRollupRow {
 
 /// Schema-owned SQLite WAL + FTS5 handle for `runs-ledger.db`.
 pub struct RunsLedger {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl RunsLedger {
@@ -1244,7 +1244,7 @@ fn row_to_run_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     })
 }
 
-fn row_to_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+pub(crate) fn row_to_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     Ok(EventRow {
         cursor_id: row.get(0)?,
         project_id: row.get(1)?,

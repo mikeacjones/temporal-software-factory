@@ -13,6 +13,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::config::{ProjectEntry, ProjectsConfig, RepoRole};
+use crate::evidence::normalize_discovery_paths;
 use crate::implement::compute_issue_body_sha256;
 use crate::workitem::{
     BlockerCloseReason, SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command,
@@ -276,6 +277,7 @@ pub enum WebhookDropReason {
     UnauthorizedSlashCommand { author: String },
     InvalidSlashCommand { message: String },
     UnroutableCheckEvent,
+    IgnoredPushRef { git_ref: String },
 }
 
 /// Typed event detail extracted from a routed GitHub webhook payload.
@@ -368,6 +370,22 @@ impl RoutedWebhookDispatch {
     }
 }
 
+/// Base-branch push Trigger directive for Evidence blackboard path-staleness sweeping (`#42`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedBaseBranchPush {
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub source_owner: String,
+    pub source_repo_name: String,
+    pub source_repo: String,
+    pub branch: String,
+    pub before_sha: Option<String>,
+    pub after_sha: Option<String>,
+    pub sender: Option<String>,
+    pub modified_paths: Vec<String>,
+}
+
 /// Outcome of pure deterministic webhook routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -380,16 +398,35 @@ pub enum WebhookRouteDecision {
         reason: WebhookDropReason,
     },
     Dispatch(Box<RoutedWebhookDispatch>),
+    BaseBranchPush(Box<RoutedBaseBranchPush>),
 }
 
 /// Deterministically route a verified GitHub webhook event into a single serialized
 /// `WorkItemWorkflow` (`workitem/<owner>/<primary>/issue/<n>` or `workitem/<owner>/<repo>/pr/<m>`),
-/// acknowledging `ping` and quietly dropping unenrolled/paused repositories and ignored events.
+/// a base-branch push staleness sweep (`BaseBranchPush`), acknowledging `ping` and quietly
+/// dropping unenrolled/paused repositories and ignored events.
 pub fn route_github_webhook(
     event_type: &str,
     payload: &Value,
     projects: &ProjectsConfig,
     operator_login: &str,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    route_github_webhook_with_base_branch_override(
+        event_type,
+        payload,
+        projects,
+        operator_login,
+        None,
+    )
+}
+
+/// Route a verified GitHub webhook event with an optional `.tsf.toml` `[git].base_branch` override.
+pub fn route_github_webhook_with_base_branch_override(
+    event_type: &str,
+    payload: &Value,
+    projects: &ProjectsConfig,
+    operator_login: &str,
+    base_branch_override: Option<&str>,
 ) -> Result<WebhookRouteDecision, WebhookRouteError> {
     if event_type == "ping" {
         return Ok(WebhookRouteDecision::AcknowledgePing {
@@ -412,6 +449,7 @@ pub fn route_github_webhook(
             | "issue_comment"
             | "check_run"
             | "check_suite"
+            | "push"
     ) {
         return Ok(WebhookRouteDecision::Drop {
             reason: WebhookDropReason::UnsupportedEvent {
@@ -970,6 +1008,64 @@ pub fn route_github_webhook(
             })))
         }
 
+        "push" => {
+            let git_ref = str_at(payload, &["ref"]).ok_or(WebhookRouteError::MissingField {
+                event_type: event_type.into(),
+                field: "ref",
+            })?;
+            let deleted = payload
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if deleted {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            }
+            let Some(pushed_branch) = git_ref.strip_prefix("refs/heads/") else {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            };
+
+            let expected_base = base_branch_override
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .or_else(|| str_at(payload, &["repository", "default_branch"]))
+                .unwrap_or("main");
+            if pushed_branch != expected_base {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            }
+
+            let modified_paths = extract_push_modified_paths(payload);
+            let before_sha = str_at(payload, &["before"]).map(str::to_string);
+            let after_sha = str_at(payload, &["after"]).map(str::to_string);
+
+            Ok(WebhookRouteDecision::BaseBranchPush(Box::new(
+                RoutedBaseBranchPush {
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0,
+                    repo: primary_repo.1,
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    branch: pushed_branch.to_string(),
+                    before_sha,
+                    after_sha,
+                    sender,
+                    modified_paths,
+                },
+            )))
+        }
+
         _ => Ok(WebhookRouteDecision::Drop {
             reason: WebhookDropReason::UnsupportedEvent {
                 event_type: event_type.into(),
@@ -1014,6 +1110,30 @@ fn u64_at(value: &Value, path: &[&str]) -> Option<u64> {
 
 fn render_summary(detail: &RoutedWebhookDetail) -> String {
     serde_json::to_string(detail).unwrap_or_default()
+}
+
+fn extract_push_modified_paths(payload: &Value) -> Vec<String> {
+    let mut raw_paths = Vec::new();
+    let mut collect_commit = |commit: &Value| {
+        for key in ["added", "removed", "modified"] {
+            if let Some(arr) = commit.get(key).and_then(Value::as_array) {
+                for entry in arr {
+                    if let Some(path) = entry.as_str() {
+                        raw_paths.push(path.to_string());
+                    }
+                }
+            }
+        }
+    };
+    if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
+        for commit in commits {
+            collect_commit(commit);
+        }
+    }
+    if let Some(head_commit) = payload.get("head_commit") {
+        collect_commit(head_commit);
+    }
+    normalize_discovery_paths(&raw_paths)
 }
 
 #[cfg(test)]

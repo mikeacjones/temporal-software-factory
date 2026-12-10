@@ -1193,6 +1193,7 @@ impl RunnerAgentRunExecutor {
                 let _ = hb_tx.send(detail.to_string());
             })),
         })
+        .with_workitem_id(input.workitem_id.clone())
         .with_require_pr_screenshots_on_globs(require_pr_screenshots_on_globs.to_vec())
         .with_companion_repo_policies(companion_policies);
 

@@ -5,6 +5,7 @@
 
 pub mod capacity;
 pub mod config;
+pub mod evidence;
 pub mod fault;
 pub mod harness;
 pub mod id;
