@@ -23,19 +23,25 @@ use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::runner::RunArchiveManifest;
 use tsf_adapters::signing::SshCommitSigner;
 use tsf_adapters::time::current_utc_rfc3339;
+use tsf_policy::config::RepoConfig;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, PromptPacketInput,
     build_delivery_branch_name, build_implement_prompt_packet, is_bot_status_comment,
-    render_clarification_comment, render_draft_pr_body,
+    render_clarification_comment, render_coordinated_draft_pr_body, render_draft_pr_body,
 };
-use tsf_policy::mcp::{AgentTaskRole, NeedsClarificationProposal, RunProposal};
+use tsf_policy::mcp::{
+    AgentTaskRole, NeedsClarificationProposal, RunProposal, validate_required_screenshots,
+};
 use tsf_workflows::activities::{
     BrokerContextItemDto, BrokerContextSnapshot, FetchWorkItemContextInput,
     FetchWorkItemContextOutput, ImplementEffectKind, PublishImplementEffectsInput,
     PublishImplementEffectsOutput,
 };
 
+use crate::runner_common::{
+    PersistedCompanionBundleMeta, load_companion_working_repos, read_companion_bundles_meta,
+};
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
 /// Injectable execution seam for `OrchestratorActivities::fetch_workitem_context`.
@@ -516,118 +522,319 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             }
                         });
 
-                    // 2. Load Ed25519 SSH signing key strictly in memory & mint contents:write token for push.
+                    // 2. Load Ed25519 SSH signing key strictly in memory & discover modified working bundles
+                    //    (`primary` + any enrolled `companion_working`, physically excluding `public_release`).
                     let signer = self.load_signer()?;
-                    let (remote_url, is_local_remote) =
-                        self.resolve_remote_url(&input.owner, &input.repo);
-                    let git_auth = if is_local_remote {
-                        GitAuth::None
-                    } else {
-                        let tok = self
-                            .cfg
-                            .github
-                            .mint_contents_write_token(&input.owner, &input.repo)
-                            .await
-                            .map_err(|err| {
-                                github_error_to_activity_error("mint_contents_write_token", err)
-                            })?;
-                        GitAuth::HttpsBearerToken(tok)
-                    };
-
                     let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-                    let mirror_path = mirrors
-                        .repo_mirror_path(&input.owner, &input.repo)
-                        .map_err(|e| {
-                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
-                                format!("invalid repo mirror path: {e}"),
-                            )))
-                        })?;
 
-                    // 3. Defense-in-depth validation + in-memory SSH commit signing + parent-tip-guarded push.
-                    let pub_req = BundlePublishRequest {
-                        mirror_path: mirror_path.clone(),
-                        bundle_path: resolved_bundle,
-                        run_id: input.run_id,
-                        base_sha: base_sha.clone(),
-                        branch_name: branch_name.clone(),
-                        expected_remote_tip: expected_remote_tip.clone(),
-                        allow_force_with_lease_rebase: *allow_force_with_lease_rebase,
-                        remote_url: remote_url.clone(),
-                        auth: git_auth.clone(),
-                        committer_name: self.cfg.committer_name.clone(),
-                        committer_email: self.cfg.committer_email.clone(),
-                        timestamp_secs: manifest_ts_secs,
-                        immutable_globs: immutable_globs.clone(),
-                    };
+                    let enrolled_companions = load_companion_working_repos(
+                        &self.cfg.state_dir,
+                        &input.project_id,
+                        &input.owner,
+                        &input.repo,
+                    );
+                    let active_companions: Vec<PersistedCompanionBundleMeta> =
+                        read_companion_bundles_meta(&self.cfg.state_dir, input.run_id)
+                            .into_iter()
+                            .filter(|meta| {
+                                enrolled_companions.iter().any(|c| {
+                                    c.owner.eq_ignore_ascii_case(&meta.owner)
+                                        && c.name.eq_ignore_ascii_case(&meta.repo)
+                                }) && run_dir.join(&meta.bundle_filename).exists()
+                            })
+                            .collect();
 
-                    let push_result = match publish_bundle_signed_and_guarded(&pub_req, &signer) {
-                        Ok(res) => res,
-                        Err(
-                            err @ (GitPublishError::ForbiddenPath(_)
-                            | GitPublishError::InvalidTsfToml(_)
-                            | GitPublishError::NonAppendOnlyRework { .. }),
-                        ) => {
-                            let fault_code = match &err {
-                                GitPublishError::ForbiddenPath(_) => FaultCode::ForbiddenPath,
-                                GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
-                                GitPublishError::NonAppendOnlyRework { .. } => {
-                                    FaultCode::SchemaProposalInvalid
-                                }
-                                _ => FaultCode::ForbiddenPath,
-                            };
-                            let detail = err.to_string();
-                            let _ = self.cfg.github.add_labels(
-                                &input.owner,
-                                &input.repo,
-                                input.issue_number,
-                                &["needs-human".into(), "tsf:fault".into()],
-                            ).await;
-                            let pinned_id = self
+                    struct WorkingPublishTarget {
+                        is_primary: bool,
+                        owner: String,
+                        repo: String,
+                        base_branch: String,
+                        base_sha: String,
+                        expected_remote_tip: Option<String>,
+                        bundle_path: PathBuf,
+                        immutable_globs: Vec<String>,
+                        require_pr_screenshots_on_globs: Vec<String>,
+                    }
+
+                    let mut targets = Vec::new();
+                    if resolved_bundle.exists() || active_companions.is_empty() {
+                        let primary_screen_globs = mirrors
+                            .read_blob(&input.owner, &input.repo, base_sha, ".tsf.toml")
+                            .ok()
+                            .flatten()
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .and_then(|s| RepoConfig::from_toml_str(&s).ok())
+                            .and_then(|c| c.evidence)
+                            .map(|e| e.require_pr_screenshots_on_globs)
+                            .unwrap_or_default();
+                        targets.push(WorkingPublishTarget {
+                            is_primary: true,
+                            owner: input.owner.clone(),
+                            repo: input.repo.clone(),
+                            base_branch: base_branch.clone(),
+                            base_sha: base_sha.clone(),
+                            expected_remote_tip: expected_remote_tip.clone(),
+                            bundle_path: resolved_bundle,
+                            immutable_globs: immutable_globs.clone(),
+                            require_pr_screenshots_on_globs: primary_screen_globs,
+                        });
+                    }
+                    for comp in active_companions {
+                        targets.push(WorkingPublishTarget {
+                            is_primary: false,
+                            owner: comp.owner,
+                            repo: comp.repo,
+                            base_branch: comp.base_branch,
+                            base_sha: comp.base_sha,
+                            expected_remote_tip: comp.expected_remote_tip,
+                            bundle_path: run_dir.join(comp.bundle_filename),
+                            immutable_globs: comp.immutable_globs,
+                            require_pr_screenshots_on_globs: comp.require_pr_screenshots_on_globs,
+                        });
+                    }
+
+                    struct PublishedWorkingRepo {
+                        is_primary: bool,
+                        owner: String,
+                        repo: String,
+                        mirror_path: PathBuf,
+                        remote_url: String,
+                        git_auth: GitAuth,
+                        push_result: tsf_adapters::git_publish::BundlePublishResult,
+                        pr: tsf_adapters::github::PullRequestInfo,
+                        url_rewrites: BTreeMap<String, String>,
+                    }
+
+                    let staged_ids_set: std::collections::BTreeSet<String> =
+                        staged_artifact_ids.iter().cloned().collect();
+                    let primary_slug = format!("{}/{}", input.owner, input.repo);
+                    let mut published_repos: Vec<PublishedWorkingRepo> =
+                        Vec::with_capacity(targets.len());
+
+                    for target in targets {
+                        let (t_remote_url, t_is_local) =
+                            self.resolve_remote_url(&target.owner, &target.repo);
+                        let t_git_auth = if t_is_local {
+                            GitAuth::None
+                        } else {
+                            let tok = self
                                 .cfg
                                 .github
-                                .upsert_pinned_status_comment(
-                                    &input.owner,
-                                    &input.repo,
-                                    input.issue_number,
-                                    &input.workitem_id,
-                                    &format!(
-                                        "`{task_display}` refused on host validation (`{}`): {detail}\n\nNo branch was pushed.",
-                                        fault_code.as_str()
-                                    ),
-                                )
+                                .mint_contents_write_token(&target.owner, &target.repo)
                                 .await
-                                .ok();
-                            let _ = self
-                                .cfg
-                                .github
-                                .create_comment(
-                                    &input.owner,
-                                    &input.repo,
-                                    input.issue_number,
-                                    &format!(
-                                        "@mikeacjones `{task_display}` failed closed (`{}`): {detail}",
-                                        fault_code.as_str()
-                                    ),
-                                )
-                                .await;
-                            self.record_ledger_run(
-                                &input,
-                                ImplementLedgerEntry {
-                                    task_name,
-                                    base_sha: Some(base_sha.clone()),
-                                    head_sha: None,
-                                    fault_code: Some(fault_code),
-                                    summary: &detail,
-                                    block_schema: "implement-refused@1",
-                                    actionable: true,
-                                    prompt_rev: None,
-                                    issue_body_sha256: None,
-                                    event_payload: serde_json::json!({
-                                        "fault_code": fault_code.as_str(),
-                                        "detail": detail,
-                                    }),
-                                },
-                            )?;
+                                .map_err(|err| {
+                                    github_error_to_activity_error("mint_contents_write_token", err)
+                                })?;
+                            GitAuth::HttpsBearerToken(tok)
+                        };
+                        let t_mirror_path = mirrors
+                            .repo_mirror_path(&target.owner, &target.repo)
+                            .map_err(|e| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "invalid repo mirror path: {e}"
+                                    )),
+                                ))
+                            })?;
+
+                        // 3. Defense-in-depth validation + in-memory SSH commit signing + parent-tip-guarded push.
+                        let pub_req = BundlePublishRequest {
+                            mirror_path: t_mirror_path.clone(),
+                            bundle_path: target.bundle_path,
+                            run_id: input.run_id,
+                            base_sha: target.base_sha.clone(),
+                            branch_name: branch_name.clone(),
+                            expected_remote_tip: target.expected_remote_tip.clone(),
+                            allow_force_with_lease_rebase: *allow_force_with_lease_rebase,
+                            remote_url: t_remote_url.clone(),
+                            auth: t_git_auth.clone(),
+                            committer_name: self.cfg.committer_name.clone(),
+                            committer_email: self.cfg.committer_email.clone(),
+                            timestamp_secs: manifest_ts_secs,
+                            immutable_globs: target.immutable_globs,
+                        };
+
+                        let t_push_result =
+                            match publish_bundle_signed_and_guarded(&pub_req, &signer) {
+                                Ok(res) => res,
+                                Err(
+                                    err @ (GitPublishError::ForbiddenPath(_)
+                                    | GitPublishError::InvalidTsfToml(_)
+                                    | GitPublishError::NonAppendOnlyRework { .. }),
+                                ) => {
+                                    let fault_code = match &err {
+                                        GitPublishError::ForbiddenPath(_) => {
+                                            FaultCode::ForbiddenPath
+                                        }
+                                        GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
+                                        GitPublishError::NonAppendOnlyRework { .. } => {
+                                            FaultCode::SchemaProposalInvalid
+                                        }
+                                        _ => FaultCode::ForbiddenPath,
+                                    };
+                                    let detail = err.to_string();
+                                    let _ = self
+                                        .cfg
+                                        .github
+                                        .add_labels(
+                                            &input.owner,
+                                            &input.repo,
+                                            input.issue_number,
+                                            &["needs-human".into(), "tsf:fault".into()],
+                                        )
+                                        .await;
+                                    let pinned_id = self
+                                        .cfg
+                                        .github
+                                        .upsert_pinned_status_comment(
+                                            &input.owner,
+                                            &input.repo,
+                                            input.issue_number,
+                                            &input.workitem_id,
+                                            &format!(
+                                                "`{task_display}` refused on host validation (`{}`): {detail}\n\nNo branch was pushed.",
+                                                fault_code.as_str()
+                                            ),
+                                        )
+                                        .await
+                                        .ok();
+                                    let _ = self
+                                        .cfg
+                                        .github
+                                        .create_comment(
+                                            &input.owner,
+                                            &input.repo,
+                                            input.issue_number,
+                                            &format!(
+                                                "@mikeacjones `{task_display}` failed closed (`{}`): {detail}",
+                                                fault_code.as_str()
+                                            ),
+                                        )
+                                        .await;
+                                    self.record_ledger_run(
+                                        &input,
+                                        ImplementLedgerEntry {
+                                            task_name,
+                                            base_sha: Some(base_sha.clone()),
+                                            head_sha: None,
+                                            fault_code: Some(fault_code),
+                                            summary: &detail,
+                                            block_schema: "implement-refused@1",
+                                            actionable: true,
+                                            prompt_rev: None,
+                                            issue_body_sha256: None,
+                                            event_payload: serde_json::json!({
+                                                "fault_code": fault_code.as_str(),
+                                                "detail": detail,
+                                            }),
+                                        },
+                                    )?;
+                                    return Ok(PublishImplementEffectsOutput {
+                                        run_id: input.run_id,
+                                        published_pr: false,
+                                        pr_number: *pr_number_hint,
+                                        pr_url: None,
+                                        head_sha: None,
+                                        base_sha: Some(base_sha.clone()),
+                                        branch_name: Some(branch_name.clone()),
+                                        pinned_comment_id: pinned_id,
+                                        fault_code: Some(fault_code),
+                                        fault_detail: Some(detail),
+                                        observed_remote_head_sha: None,
+                                    });
+                                }
+                                Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
+                                    let detail = err.to_string();
+                                    let observed_remote = match self
+                                        .cfg
+                                        .github
+                                        .get_branch_sha(&target.owner, &target.repo, branch_name)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    {
+                                        Some(sha) => Some(sha),
+                                        None => ls_remote_branch_sha(
+                                            &t_mirror_path,
+                                            &t_remote_url,
+                                            branch_name,
+                                            &t_git_auth,
+                                        )
+                                        .ok()
+                                        .flatten(),
+                                    };
+                                    let status_msg = match &observed_remote {
+                                        Some(remote_sha) => format!(
+                                            "`{task_display}` push aborted safely by parent-tip guard (`{}` landed on `{branch_name}`); resetting epoch and re-entering at `tsf/check`.",
+                                            &remote_sha[..remote_sha.len().min(12)]
+                                        ),
+                                        None => format!(
+                                            "`{task_display}` push aborted by parent-tip guard (`NeedsClarification`): {detail}"
+                                        ),
+                                    };
+                                    let pinned_id = self
+                                        .cfg
+                                        .github
+                                        .upsert_pinned_status_comment(
+                                            &input.owner,
+                                            &input.repo,
+                                            input.issue_number,
+                                            &input.workitem_id,
+                                            &status_msg,
+                                        )
+                                        .await
+                                        .ok();
+                                    self.record_ledger_run(
+                                        &input,
+                                        ImplementLedgerEntry {
+                                            task_name,
+                                            base_sha: Some(base_sha.clone()),
+                                            head_sha: None,
+                                            fault_code: Some(FaultCode::NeedsClarification),
+                                            summary: &detail,
+                                            block_schema: "implement-push-rejected@1",
+                                            actionable: observed_remote.is_none(),
+                                            prompt_rev: None,
+                                            issue_body_sha256: None,
+                                            event_payload: serde_json::json!({
+                                                "detail": detail,
+                                                "observed_remote_head_sha": observed_remote,
+                                            }),
+                                        },
+                                    )?;
+                                    return Ok(PublishImplementEffectsOutput {
+                                        run_id: input.run_id,
+                                        published_pr: false,
+                                        pr_number: *pr_number_hint,
+                                        pr_url: None,
+                                        head_sha: None,
+                                        base_sha: Some(base_sha.clone()),
+                                        branch_name: Some(branch_name.clone()),
+                                        pinned_comment_id: pinned_id,
+                                        fault_code: Some(FaultCode::NeedsClarification),
+                                        fault_detail: Some(detail),
+                                        observed_remote_head_sha: observed_remote,
+                                    });
+                                }
+                                Err(err) => {
+                                    return Err(ActivityError::Application(Box::new(
+                                        ApplicationFailure::builder(format!(
+                                            "publish_bundle_signed_and_guarded failed: {err}"
+                                        ))
+                                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                        .build(),
+                                    )));
+                                }
+                            };
+
+                        // Defense-in-depth screenshot glob verification on host.
+                        if let Err(screen_errs) = validate_required_screenshots(
+                            &t_push_result.changed_paths,
+                            &target.require_pr_screenshots_on_globs,
+                            &effective_proposal,
+                            &staged_ids_set,
+                        ) {
+                            let detail = screen_errs.join("; ");
                             return Ok(PublishImplementEffectsOutput {
                                 run_id: input.run_id,
                                 published_pr: false,
@@ -636,182 +843,163 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 head_sha: None,
                                 base_sha: Some(base_sha.clone()),
                                 branch_name: Some(branch_name.clone()),
-                                pinned_comment_id: pinned_id,
-                                fault_code: Some(fault_code),
+                                pinned_comment_id: None,
+                                fault_code: Some(FaultCode::SchemaProposalInvalid),
                                 fault_detail: Some(detail),
                                 observed_remote_head_sha: None,
                             });
                         }
-                        Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
-                            let detail = err.to_string();
-                            let observed_remote = match self
-                                .cfg
-                                .github
-                                .get_branch_sha(&input.owner, &input.repo, branch_name)
-                                .await
-                                .ok()
-                                .flatten()
-                            {
-                                Some(sha) => Some(sha),
-                                None => ls_remote_branch_sha(
-                                    &mirror_path,
-                                    &remote_url,
-                                    branch_name,
-                                    &git_auth,
-                                )
-                                .ok()
-                                .flatten(),
-                            };
-                            let status_msg = match &observed_remote {
-                                Some(remote_sha) => format!(
-                                    "`{task_display}` push aborted safely by parent-tip guard (`{}` landed on `{branch_name}`); resetting epoch and re-entering at `tsf/check`.",
-                                    &remote_sha[..remote_sha.len().min(12)]
-                                ),
-                                None => format!(
-                                    "`{task_display}` push aborted by parent-tip guard (`NeedsClarification`): {detail}"
-                                ),
-                            };
-                            let pinned_id = self
-                                .cfg
-                                .github
-                                .upsert_pinned_status_comment(
-                                    &input.owner,
-                                    &input.repo,
-                                    input.issue_number,
-                                    &input.workitem_id,
-                                    &status_msg,
-                                )
-                                .await
-                                .ok();
-                            self.record_ledger_run(
-                                &input,
-                                ImplementLedgerEntry {
-                                    task_name,
-                                    base_sha: Some(base_sha.clone()),
-                                    head_sha: None,
-                                    fault_code: Some(FaultCode::NeedsClarification),
-                                    summary: &detail,
-                                    block_schema: "implement-push-rejected@1",
-                                    actionable: observed_remote.is_none(),
-                                    prompt_rev: None,
-                                    issue_body_sha256: None,
-                                    event_payload: serde_json::json!({
-                                        "detail": detail,
-                                        "observed_remote_head_sha": observed_remote,
-                                    }),
-                                },
-                            )?;
-                            return Ok(PublishImplementEffectsOutput {
-                                run_id: input.run_id,
-                                published_pr: false,
-                                pr_number: *pr_number_hint,
-                                pr_url: None,
-                                head_sha: None,
-                                base_sha: Some(base_sha.clone()),
-                                branch_name: Some(branch_name.clone()),
-                                pinned_comment_id: pinned_id,
-                                fault_code: Some(FaultCode::NeedsClarification),
-                                fault_detail: Some(detail),
-                                observed_remote_head_sha: observed_remote,
-                            });
-                        }
-                        Err(err) => {
-                            // Transient git push/network error -> retryable Temporal activity error!
-                            return Err(ActivityError::Application(Box::new(
-                                ApplicationFailure::builder(format!(
-                                    "publish_bundle_signed_and_guarded failed: {err}"
-                                ))
-                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                                .build(),
-                            )));
-                        }
-                    };
 
-                    // 4. Open silent Draft PR idempotently (`draft: true`, `requested_reviewers: []`).
-                    let empty_rewrites = BTreeMap::new();
-                    let initial_body = render_draft_pr_body(
-                        input.issue_number,
-                        &effective_proposal,
-                        &empty_rewrites,
-                    );
+                        // 4. Open silent Draft PR idempotently (`draft: true`, `requested_reviewers: []`).
+                        let empty_rewrites = BTreeMap::new();
+                        let target_slug = format!("{}/{}", target.owner, target.repo);
+                        let initial_body = if target.is_primary {
+                            render_draft_pr_body(
+                                input.issue_number,
+                                &effective_proposal,
+                                &empty_rewrites,
+                            )
+                        } else {
+                            render_coordinated_draft_pr_body(
+                                input.issue_number,
+                                &primary_slug,
+                                &target_slug,
+                                &effective_proposal,
+                                &empty_rewrites,
+                                &[],
+                            )
+                        };
 
-                    let existing_pr = self
-                        .cfg
-                        .github
-                        .find_open_pr_for_branch(&input.owner, &input.repo, branch_name)
-                        .await
-                        .map_err(|err| {
-                            github_error_to_activity_error("find_open_pr_for_branch", err)
-                        })?;
-
-                    let mut pr = match existing_pr {
-                        Some(found) => found,
-                        None => self
+                        let existing_pr = self
                             .cfg
                             .github
-                            .create_draft_pull_request(
-                                &input.owner,
-                                &input.repo,
-                                &CreatePullRequestRequest {
-                                    title: effective_proposal.pr_title.clone(),
-                                    head: branch_name.clone(),
-                                    base: base_branch.clone(),
-                                    body: initial_body,
-                                    draft: true,
-                                },
-                            )
+                            .find_open_pr_for_branch(&target.owner, &target.repo, branch_name)
                             .await
                             .map_err(|err| {
-                                github_error_to_activity_error("create_draft_pull_request", err)
-                            })?,
-                    };
+                                github_error_to_activity_error("find_open_pr_for_branch", err)
+                            })?;
 
-                    // 5. If staged screenshot artifacts exist, push orphan `_tsf-artifacts/pr-<m>`
-                    //    and rewrite `tsf-artifact://` links inside the Draft PR description!
+                        let t_pr = match existing_pr {
+                            Some(found) => found,
+                            None => self
+                                .cfg
+                                .github
+                                .create_draft_pull_request(
+                                    &target.owner,
+                                    &target.repo,
+                                    &CreatePullRequestRequest {
+                                        title: effective_proposal.pr_title.clone(),
+                                        head: branch_name.clone(),
+                                        base: target.base_branch.clone(),
+                                        body: initial_body,
+                                        draft: true,
+                                    },
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error(
+                                        "create_draft_pull_request",
+                                        err,
+                                    )
+                                })?,
+                        };
+
+                        published_repos.push(PublishedWorkingRepo {
+                            is_primary: target.is_primary,
+                            owner: target.owner,
+                            repo: target.repo,
+                            mirror_path: t_mirror_path,
+                            remote_url: t_remote_url,
+                            git_auth: t_git_auth,
+                            push_result: t_push_result,
+                            pr: t_pr,
+                            url_rewrites: BTreeMap::new(),
+                        });
+                    }
+
+                    // 5. Upload `_tsf-artifacts/pr-<m>` screenshots per modified working repository
+                    //    and rewrite `tsf-artifact://` links + cross-link sibling multi-repo PRs!
                     if !staged_artifact_ids.is_empty() {
                         let artifacts_dir = run_dir.join("artifacts");
                         if artifacts_dir.exists() {
-                            let art_res = publish_staged_artifacts_branch(
-                                &ArtifactBranchPublishRequest {
-                                    mirror_path,
-                                    owner: input.owner.clone(),
-                                    repo: input.repo.clone(),
-                                    pr_number: pr.number,
-                                    artifacts_dir,
-                                    artifact_ids: staged_artifact_ids.clone(),
-                                    remote_url,
-                                    auth: git_auth,
-                                    committer_name: self.cfg.committer_name.clone(),
-                                    committer_email: self.cfg.committer_email.clone(),
-                                    timestamp_secs: manifest_ts_secs,
-                                    raw_url_base: self.cfg.raw_artifact_url_base.clone(),
-                                },
-                                &signer,
-                            )
-                            .map_err(|e| {
-                                ActivityError::Application(Box::new(
-                                    ApplicationFailure::builder(format!(
-                                        "publish_staged_artifacts_branch failed: {e}"
+                            for pub_repo in &mut published_repos {
+                                let art_res = publish_staged_artifacts_branch(
+                                    &ArtifactBranchPublishRequest {
+                                        mirror_path: pub_repo.mirror_path.clone(),
+                                        owner: pub_repo.owner.clone(),
+                                        repo: pub_repo.repo.clone(),
+                                        pr_number: pub_repo.pr.number,
+                                        artifacts_dir: artifacts_dir.clone(),
+                                        artifact_ids: staged_artifact_ids.clone(),
+                                        remote_url: pub_repo.remote_url.clone(),
+                                        auth: pub_repo.git_auth.clone(),
+                                        committer_name: self.cfg.committer_name.clone(),
+                                        committer_email: self.cfg.committer_email.clone(),
+                                        timestamp_secs: manifest_ts_secs,
+                                        raw_url_base: self.cfg.raw_artifact_url_base.clone(),
+                                    },
+                                    &signer,
+                                )
+                                .map_err(|e| {
+                                    ActivityError::Application(Box::new(
+                                        ApplicationFailure::builder(format!(
+                                            "publish_staged_artifacts_branch failed: {e}"
+                                        ))
+                                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                        .build(),
                                     ))
-                                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                                    .build(),
-                                ))
-                            })?;
+                                })?;
+                                pub_repo.url_rewrites = art_res.url_rewrites;
+                            }
+                        }
+                    }
 
-                            let rewritten_body = render_draft_pr_body(
-                                input.issue_number,
-                                &effective_proposal,
-                                &art_res.url_rewrites,
-                            );
-                            pr = self
+                    let is_coordinated = published_repos.len() > 1;
+                    let all_pr_tuples: Vec<(usize, String, u64, String)> = published_repos
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, r)| {
+                            let slug = format!("{}/{}", r.owner, r.repo);
+                            let url = r.pr.html_url.clone().unwrap_or_else(|| {
+                                format!("https://github.com/{slug}/pull/{}", r.pr.number)
+                            });
+                            (idx, slug, r.pr.number, url)
+                        })
+                        .collect();
+
+                    for (idx, pub_repo) in published_repos.iter_mut().enumerate() {
+                        if is_coordinated || !pub_repo.url_rewrites.is_empty() {
+                            let target_slug = format!("{}/{}", pub_repo.owner, pub_repo.repo);
+                            let sibling_prs: Vec<(String, u64, String)> = all_pr_tuples
+                                .iter()
+                                .filter(|(i, _, _, _)| *i != idx)
+                                .map(|(_, slug, num, url)| (slug.clone(), *num, url.clone()))
+                                .collect();
+                            let body = if is_coordinated || !pub_repo.is_primary {
+                                render_coordinated_draft_pr_body(
+                                    input.issue_number,
+                                    &primary_slug,
+                                    &target_slug,
+                                    &effective_proposal,
+                                    &pub_repo.url_rewrites,
+                                    &sibling_prs,
+                                )
+                            } else {
+                                render_draft_pr_body(
+                                    input.issue_number,
+                                    &effective_proposal,
+                                    &pub_repo.url_rewrites,
+                                )
+                            };
+                            pub_repo.pr = self
                                 .cfg
                                 .github
                                 .update_pull_request_body(
-                                    &input.owner,
-                                    &input.repo,
-                                    pr.number,
+                                    &pub_repo.owner,
+                                    &pub_repo.repo,
+                                    pub_repo.pr.number,
                                     None,
-                                    &rewritten_body,
+                                    &body,
                                 )
                                 .await
                                 .map_err(|err| {
@@ -819,6 +1007,13 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 })?;
                         }
                     }
+
+                    let primary_idx = published_repos
+                        .iter()
+                        .position(|r| r.is_primary)
+                        .unwrap_or(0);
+                    let pr = published_repos[primary_idx].pr.clone();
+                    let push_result = published_repos[primary_idx].push_result.clone();
 
                     // 5b. Post inline review thread replies authored by `Rework` (`#33` AC 1).
                     for reply in &effective_proposal.review_replies {

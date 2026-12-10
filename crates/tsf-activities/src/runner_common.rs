@@ -1,9 +1,17 @@
-//! Shared Runner activity helpers for bare-mirror syncing and fenced `active-runs/<ulid>/lease.json`
-//! lifecycle management (deduplicated across `ExecuteCheckRun` and `ExecuteAgentRun`, ADR-0008).
+//! Shared Runner activity helpers for bare-mirror syncing, multi-repo working checkout
+//! discovery (`primary` + `companion_working`, strictly excluding `public_release`),
+//! companion bundle metadata persistence, and fenced `active-runs/<ulid>/lease.json`
+//! lifecycle management (deduplicated across `ExecuteCheckRun`, `ExecuteAgentRun`,
+//! `PublishImplementEffects`, `PublishCheckEffects`, and `Review`, `#34` AC 3, ADR-0008).
 
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
@@ -11,7 +19,277 @@ use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::process::{OnSpawnCallback, SpawnedProcessInfo};
 use tsf_adapters::reaper::{ActiveRunLease, current_boot_session_uuid, write_active_run_lease};
 use tsf_adapters::time::current_unix_secs;
+use tsf_policy::config::{ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole};
 use tsf_policy::id::RunId;
+
+/// Filename under `<state_dir>/runs/<run_id>/` storing modified `companion_working` bundle metadata.
+pub const COMPANION_BUNDLES_META_FILENAME: &str = "companion-bundles.json";
+
+/// Metadata for one modified `companion_working` git bundle persisted in `runs/<run_id>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedCompanionBundleMeta {
+    pub owner: String,
+    pub repo: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub expected_remote_tip: Option<String>,
+    pub bundle_filename: String,
+    pub immutable_globs: Vec<String>,
+    pub require_pr_screenshots_on_globs: Vec<String>,
+}
+
+impl PersistedCompanionBundleMeta {
+    fn to_json_value(&self) -> Value {
+        json!({
+            "owner": self.owner,
+            "repo": self.repo,
+            "base_branch": self.base_branch,
+            "base_sha": self.base_sha,
+            "expected_remote_tip": self.expected_remote_tip,
+            "bundle_filename": self.bundle_filename,
+            "immutable_globs": self.immutable_globs,
+            "require_pr_screenshots_on_globs": self.require_pr_screenshots_on_globs,
+        })
+    }
+
+    fn from_json_value(v: &Value) -> Option<Self> {
+        let str_vec = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            owner: v.get("owner")?.as_str()?.to_string(),
+            repo: v.get("repo")?.as_str()?.to_string(),
+            base_branch: v.get("base_branch")?.as_str()?.to_string(),
+            base_sha: v.get("base_sha")?.as_str()?.to_string(),
+            expected_remote_tip: v
+                .get("expected_remote_tip")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            bundle_filename: v.get("bundle_filename")?.as_str()?.to_string(),
+            immutable_globs: str_vec("immutable_globs"),
+            require_pr_screenshots_on_globs: str_vec("require_pr_screenshots_on_globs"),
+        })
+    }
+}
+
+/// Resolve all working repositories (`primary` + `companion_working`, physically excluding
+/// `RepoRole::PublicRelease`) for `(project_id, primary_owner, primary_repo)` from `<state_dir>/projects.toml`.
+pub fn load_project_working_repos(
+    state_dir: &Path,
+    project_id: &str,
+    primary_owner: &str,
+    primary_repo: &str,
+) -> Vec<ProjectRepoEntry> {
+    let projects_path = state_dir.join("projects.toml");
+    if let Ok(raw) = fs::read_to_string(&projects_path)
+        && let Ok(cfg) = ProjectsConfig::from_toml_str(&raw)
+    {
+        let matched = cfg
+            .projects
+            .iter()
+            .find(|p| p.project_id == project_id)
+            .or_else(|| {
+                cfg.projects.iter().find(|p| {
+                    p.repos.iter().any(|r| {
+                        r.role != RepoRole::PublicRelease
+                            && r.owner.eq_ignore_ascii_case(primary_owner)
+                            && r.name.eq_ignore_ascii_case(primary_repo)
+                    })
+                })
+            });
+        if let Some(proj) = matched {
+            let working: Vec<ProjectRepoEntry> = proj.working_repos().into_iter().cloned().collect();
+            if !working.is_empty() {
+                return working;
+            }
+        }
+    }
+
+    vec![ProjectRepoEntry {
+        owner: primary_owner.to_string(),
+        name: primary_repo.to_string(),
+        role: RepoRole::Primary,
+    }]
+}
+
+/// Resolve strictly `RepoRole::CompanionWorking` repositories for `(project_id, primary_owner, primary_repo)`.
+pub fn load_companion_working_repos(
+    state_dir: &Path,
+    project_id: &str,
+    primary_owner: &str,
+    primary_repo: &str,
+) -> Vec<ProjectRepoEntry> {
+    load_project_working_repos(state_dir, project_id, primary_owner, primary_repo)
+        .into_iter()
+        .filter(|r| {
+            r.role == RepoRole::CompanionWorking
+                && !(r.owner.eq_ignore_ascii_case(primary_owner)
+                    && r.name.eq_ignore_ascii_case(primary_repo))
+        })
+        .collect()
+}
+
+/// Discover a non-default delivery branch name in `(owner, repo)`'s bare mirror pointing at `head_sha`.
+pub fn find_delivery_branch_at_sha(
+    mirrors: &BareMirrorStore,
+    owner: &str,
+    repo: &str,
+    head_sha: &str,
+    base_branch: &str,
+) -> Option<String> {
+    let mirror_path = mirrors.repo_mirror_path(owner, repo).ok()?;
+    if !mirror_path.exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&mirror_path)
+        .args([
+            "for-each-ref",
+            "--points-at",
+            head_sha,
+            "--format=%(refname:short)",
+            "refs/heads/",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|b| !b.is_empty() && *b != base_branch && !b.starts_with("_tsf-artifacts/"))
+        .map(str::to_string)
+}
+
+/// Resolved checkout and base-branch state for a `companion_working` bare mirror.
+#[derive(Debug, Clone)]
+pub struct CompanionMirrorState {
+    pub checkout_sha: String,
+    pub base_sha: String,
+    pub existing_delivery_tip: Option<String>,
+    pub base_branch: String,
+    pub repo_cfg: Option<RepoConfig>,
+}
+
+/// Resolve [`CompanionMirrorState`] for a `companion_working` bare mirror given an optional
+/// `delivery_branch`.
+pub fn resolve_companion_mirror_state(
+    mirrors: &BareMirrorStore,
+    owner: &str,
+    repo: &str,
+    delivery_branch: Option<&str>,
+) -> Result<CompanionMirrorState, String> {
+    let head_cfg = mirrors
+        .read_blob(owner, repo, "HEAD", ".tsf.toml")
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| RepoConfig::from_toml_str(&s).ok());
+    let base_branch = head_cfg
+        .as_ref()
+        .map(|c| c.git.base_branch.clone())
+        .unwrap_or_else(|| "main".to_string());
+
+    let base_sha = mirrors
+        .resolve_commit_sha(owner, repo, &format!("refs/heads/{base_branch}"))
+        .or_else(|_| mirrors.resolve_commit_sha(owner, repo, &base_branch))
+        .or_else(|_| mirrors.resolve_commit_sha(owner, repo, "HEAD"))
+        .map_err(|e| format!("unable to resolve base branch '{base_branch}' for {owner}/{repo}: {e}"))?;
+
+    let existing_tip = delivery_branch.and_then(|br| {
+        mirrors
+            .resolve_commit_sha(owner, repo, &format!("refs/heads/{br}"))
+            .or_else(|_| mirrors.resolve_commit_sha(owner, repo, br))
+            .ok()
+    });
+
+    let checkout_sha = existing_tip.clone().unwrap_or_else(|| base_sha.clone());
+    let checkout_cfg = mirrors
+        .read_blob(owner, repo, &checkout_sha, ".tsf.toml")
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| RepoConfig::from_toml_str(&s).ok())
+        .or(head_cfg);
+
+    Ok(CompanionMirrorState {
+        checkout_sha,
+        base_sha,
+        existing_delivery_tip: existing_tip,
+        base_branch,
+        repo_cfg: checkout_cfg,
+    })
+}
+
+/// Atomically persist modified `companion_working` `.bundle` files and `companion-bundles.json`
+/// inside `<state_dir>/runs/<run_id>/`.
+pub fn write_companion_bundles_atomic(
+    state_dir: &Path,
+    run_id: RunId,
+    bundles: &[(PersistedCompanionBundleMeta, Vec<u8>)],
+) -> Result<(), std::io::Error> {
+    if bundles.is_empty() {
+        return Ok(());
+    }
+    let run_dir = state_dir.join("runs").join(run_id.to_string());
+    fs::create_dir_all(&run_dir)?;
+    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+
+    let mut metas = Vec::with_capacity(bundles.len());
+    for (meta, bytes) in bundles {
+        let dest = run_dir.join(&meta.bundle_filename);
+        atomic_write_0600(&dest, bytes)?;
+        metas.push(meta.to_json_value());
+    }
+    let json_bytes = serde_json::to_vec_pretty(&Value::Array(metas))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    atomic_write_0600(&run_dir.join(COMPANION_BUNDLES_META_FILENAME), &json_bytes)?;
+    Ok(())
+}
+
+/// Read persisted `companion-bundles.json` from `<state_dir>/runs/<run_id>/` (empty if absent).
+pub fn read_companion_bundles_meta(
+    state_dir: &Path,
+    run_id: RunId,
+) -> Vec<PersistedCompanionBundleMeta> {
+    let path = state_dir
+        .join("runs")
+        .join(run_id.to_string())
+        .join(COMPANION_BUNDLES_META_FILENAME);
+    fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(PersistedCompanionBundleMeta::from_json_value)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn atomic_write_0600(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let tmp = dest.with_extension("tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
 
 /// Mint a short-lived `contents: read` GitHub App installation token for mirror fetch when configured.
 pub async fn resolve_git_read_auth(
@@ -68,16 +346,21 @@ pub async fn sync_bare_mirror_for_run(
     };
     let auth = resolve_git_read_auth(params.github_client, params.owner, params.repo).await;
     let mut refspecs = params.extra_refspecs.to_vec();
-    if !refspecs.iter().any(|r| r.contains(params.target_sha)) {
+    if !params.target_sha.is_empty()
+        && params.target_sha != "HEAD"
+        && !refspecs.iter().any(|r| r.contains(params.target_sha))
+    {
         refspecs.push(params.target_sha.to_string());
     }
+    let target_rev = (!params.target_sha.is_empty() && params.target_sha != "HEAD")
+        .then(|| params.target_sha.to_string());
     let sync_req = MirrorSyncRequest {
         owner: params.owner.to_string(),
         repo: params.repo.to_string(),
         remote_url,
         auth,
         extra_refspecs: refspecs,
-        target_rev: Some(params.target_sha.to_string()),
+        target_rev,
     };
 
     let sync_res = tokio::task::spawn_blocking(move || mirrors.sync_repo(&sync_req))

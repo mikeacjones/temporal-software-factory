@@ -17,8 +17,10 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
+use tsf_policy::config::RunnerPool;
 use tsf_policy::harness::{HarnessKind, QuotaPool, QuotaSnapshot};
 use tsf_policy::id::RunId;
+use tsf_policy::macos::mobilebuildmcp_telemetry_disabled_env;
 use zeroize::Zeroizing;
 
 use crate::harness::parse_agy_usage_json;
@@ -253,6 +255,22 @@ impl StagedRunnerHome {
         &self.claude_plugin_dirs
     }
 
+    /// Guest plugin directories remapped to an explicit `guest_home` (e.g. `"/Users/admin"` on `TartRunner`).
+    pub fn claude_plugin_dirs_for_home(&self, guest_home: &str) -> Vec<String> {
+        let trimmed_home = guest_home.trim_end_matches('/');
+        if trimmed_home == GUEST_RUNNER_HOME {
+            return self.claude_plugin_dirs.clone();
+        }
+        let prefix = format!("{GUEST_RUNNER_HOME}/");
+        self.claude_plugin_dirs
+            .iter()
+            .map(|p| match p.strip_prefix(&prefix) {
+                Some(rest) => format!("{trimmed_home}/{rest}"),
+                None => p.clone(),
+            })
+            .collect()
+    }
+
     /// Keychain-backed `CLAUDE_CODE_OAUTH_TOKEN` held strictly in zeroized memory.
     pub fn claude_oauth_token(&self) -> Option<&Zeroizing<String>> {
         self.claude_oauth_token.as_ref()
@@ -423,17 +441,23 @@ pub fn stage_runner_home(
 /// attribution + `PreToolUse`/`PostToolUse`/`StopFailure` logging to `/run/hooks.ndjson` +
 /// `T - 3m` `TSF_RUN_DEADLINE_EPOCH` wrap-up reminder, Spec §1.5 / ADR-0006).
 pub fn build_claude_settings_json() -> String {
+    build_claude_settings_json_for_hooks_path(GUEST_HOOKS_NDJSON_PATH)
+}
+
+/// Build clean synthesized `settings.json` for headless `claude -p` writing hook telemetry
+/// to `hooks_path` (e.g. `/run/hooks.ndjson` on Linux or `/Users/admin/.tsf-run/hooks.ndjson` on macOS Tart).
+pub fn build_claude_settings_json_for_hooks_path(hooks_path: &str) -> String {
     let pre_tool_cmd = format!(
         r#"bash -c 'payload=$(cat); printf "%s\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
-        hooks = GUEST_HOOKS_NDJSON_PATH
+        hooks = hooks_path
     );
     let post_tool_cmd = format!(
         r#"bash -c 'cat >> {hooks}; printf "\n" >> {hooks}'"#,
-        hooks = GUEST_HOOKS_NDJSON_PATH
+        hooks = hooks_path
     );
     let stop_failure_cmd = format!(
         r#"bash -c 'cat >> {hooks}; printf "\n" >> {hooks}'"#,
-        hooks = GUEST_HOOKS_NDJSON_PATH
+        hooks = hooks_path
     );
 
     serde_json::to_string_pretty(&json!({
@@ -471,41 +495,84 @@ pub fn build_claude_settings_json() -> String {
     .expect("claude settings JSON serialization cannot fail")
 }
 
+fn mobilebuildmcp_env_json() -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (k, v) in mobilebuildmcp_telemetry_disabled_env() {
+        map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+    }
+    serde_json::Value::Object(map)
+}
+
 /// Build `/run/mcp.json` for `claude --strict-mcp-config --mcp-config /run/mcp.json`
 /// with `"alwaysLoad": true` on `tsf` (Spec §1.5, ADR-0011).
 pub fn build_claude_mcp_json() -> String {
-    serde_json::to_string_pretty(&json!({
-        "mcpServers": {
-            "tsf": {
+    build_claude_mcp_json_for_pool(RunnerPool::LinuxStandard)
+}
+
+/// Build `mcp.json` for `claude` tailored to `pool` (adding Sentry-disabled `MobileBuildMCP`
+/// on `RunnerPool::MacosXcode`, `#34` AC 1).
+pub fn build_claude_mcp_json_for_pool(pool: RunnerPool) -> String {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "tsf".into(),
+        json!({
+            "type": "stdio",
+            "command": GUEST_RELAY_BIN_PATH,
+            "args": ["connect", GUEST_RELAY_SOCK_PATH],
+            "alwaysLoad": true
+        }),
+    );
+    if pool == RunnerPool::MacosXcode {
+        servers.insert(
+            "mobilebuildmcp".into(),
+            json!({
                 "type": "stdio",
-                "command": GUEST_RELAY_BIN_PATH,
-                "args": ["connect", GUEST_RELAY_SOCK_PATH],
-                "alwaysLoad": true
-            }
-        }
-    }))
-    .expect("claude mcp JSON serialization cannot fail")
+                "command": "mobilebuildmcp",
+                "args": [],
+                "env": mobilebuildmcp_env_json()
+            }),
+        );
+    }
+    serde_json::to_string_pretty(&json!({ "mcpServers": servers }))
+        .expect("claude mcp JSON serialization cannot fail")
 }
 
 /// Build `<workspace>/<repo>/.agents/mcp_config.json` for `agy` with `"eager": true`
 /// and `"background": "off"` on all 5 Host-Brokered MCP tools (Spec §1.5, ADR-0011).
 pub fn build_agy_workspace_mcp_json() -> String {
-    serde_json::to_string_pretty(&json!({
-        "mcpServers": {
-            "tsf": {
-                "command": GUEST_RELAY_BIN_PATH,
-                "args": ["connect", GUEST_RELAY_SOCK_PATH],
-                "tools": {
-                    "get_context": { "eager": true, "background": "off" },
-                    "get_check_log": { "eager": true, "background": "off" },
-                    "record_discovery": { "eager": true, "background": "off" },
-                    "stage_artifact": { "eager": true, "background": "off" },
-                    "submit_proposal": { "eager": true, "background": "off" }
-                }
+    build_agy_workspace_mcp_json_for_pool(RunnerPool::LinuxStandard)
+}
+
+/// Build `<workspace>/<repo>/.agents/mcp_config.json` for `agy` tailored to `pool`
+/// (adding Sentry-disabled `MobileBuildMCP` on `RunnerPool::MacosXcode`, `#34` AC 1).
+pub fn build_agy_workspace_mcp_json_for_pool(pool: RunnerPool) -> String {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "tsf".into(),
+        json!({
+            "command": GUEST_RELAY_BIN_PATH,
+            "args": ["connect", GUEST_RELAY_SOCK_PATH],
+            "tools": {
+                "get_context": { "eager": true, "background": "off" },
+                "get_check_log": { "eager": true, "background": "off" },
+                "record_discovery": { "eager": true, "background": "off" },
+                "stage_artifact": { "eager": true, "background": "off" },
+                "submit_proposal": { "eager": true, "background": "off" }
             }
-        }
-    }))
-    .expect("agy mcp_config JSON serialization cannot fail")
+        }),
+    );
+    if pool == RunnerPool::MacosXcode {
+        servers.insert(
+            "mobilebuildmcp".into(),
+            json!({
+                "command": "mobilebuildmcp",
+                "args": [],
+                "env": mobilebuildmcp_env_json()
+            }),
+        );
+    }
+    serde_json::to_string_pretty(&json!({ "mcpServers": servers }))
+        .expect("agy mcp_config JSON serialization cannot fail")
 }
 
 /// Build `<workspace>/<repo>/.agents/hooks.json` for `agy` implementing:
@@ -513,6 +580,14 @@ pub fn build_agy_workspace_mcp_json() -> String {
 /// - `PreInvocation`: enforces `T - 3m` wrap-up reminder and `T - 30s` `{"decision":"terminate","terminationBehavior":"terminate"}` yield.
 /// - `Stop`: logs terminal hook payload to `/run/hooks.ndjson`.
 pub fn build_agy_workspace_hooks_json(system_prompt: &str) -> String {
+    build_agy_workspace_hooks_json_for_hooks_path(system_prompt, GUEST_HOOKS_NDJSON_PATH)
+}
+
+/// Build `<workspace>/<repo>/.agents/hooks.json` for `agy` writing hook telemetry to `hooks_path`.
+pub fn build_agy_workspace_hooks_json_for_hooks_path(
+    system_prompt: &str,
+    hooks_path: &str,
+) -> String {
     let encoded_prompt = serde_json::to_string(&json!({
         "systemMessage": system_prompt
     }))
@@ -521,18 +596,18 @@ pub fn build_agy_workspace_hooks_json(system_prompt: &str) -> String {
 
     let session_start_cmd = format!(
         "bash -c 'payload=$(cat); printf \"{{\"event\":\"SessionStart\",\"payload\":%s}}\\n\" \"${{payload:-{{}}}}\" >> {hooks}; printf \"%s\\n\" '\\''{msg}'\\'''",
-        hooks = GUEST_HOOKS_NDJSON_PATH,
+        hooks = hooks_path,
         msg = escaped_prompt,
     );
 
     let pre_invocation_cmd = format!(
         r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PreInvocation\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 30 ]; then printf "{{\"decision\":\"terminate\",\"terminationBehavior\":\"terminate\",\"errorMessage\":\"Run deadline reached (T-30s); terminating cleanly.\"}}\n"; elif [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
-        hooks = GUEST_HOOKS_NDJSON_PATH,
+        hooks = hooks_path,
     );
 
     let stop_cmd = format!(
         r#"bash -c 'payload=$(cat); printf "{{\"event\":\"Stop\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}'"#,
-        hooks = GUEST_HOOKS_NDJSON_PATH,
+        hooks = hooks_path,
     );
 
     serde_json::to_string_pretty(&json!({
