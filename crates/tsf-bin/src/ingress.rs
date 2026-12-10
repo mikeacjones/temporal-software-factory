@@ -541,6 +541,19 @@ async fn handle_github_webhook(
                 "workflow_id": workflow_id,
             })),
         ),
+        Ok(WebhookProcessOutcome::BaseBranchSwept {
+            project_id,
+            repo,
+            stale_discoveries,
+        }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "base_branch_swept",
+                "project_id": project_id,
+                "repo": repo,
+                "stale_discoveries": stale_discoveries,
+            })),
+        ),
         Ok(WebhookProcessOutcome::Duplicate) => (
             StatusCode::OK,
             Json(json!({
