@@ -382,6 +382,7 @@ mod main_v1_workitem_fixture {
                         loud_escalation_message: None,
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
+                        step_results: Vec::new(),
                     },
                     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
                         .task_queue(ORCHESTRATOR_TASK_QUEUE)

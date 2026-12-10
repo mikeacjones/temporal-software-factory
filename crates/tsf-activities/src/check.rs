@@ -45,7 +45,8 @@ use tsf_workflows::activities::{
 use crate::runner_common::{
     CompanionMirrorState, MirrorRunSyncParams, find_delivery_branch_at_sha,
     load_companion_working_repos, make_lease_pgid_updater, resolve_companion_mirror_state,
-    sync_bare_mirror_for_run, write_initial_active_run_lease,
+    resolve_public_release_project_context, sync_bare_mirror_for_run,
+    write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -227,17 +228,39 @@ impl RunnerCheckRunExecutor {
         }
 
         // 3. Sync bare mirror (when configured) and read/validate `<head_sha>:.tsf.toml`
-        //    plus `<base_sha>:.tsf.toml` policy floors (`#46` AC 2).
+        //    (falling back to paired `primary` `.tsf.toml` for zero-bot `public_release` clean-room Checks)
+        //    plus `<base_sha>:.tsf.toml` policy floors (`#45`, `#46` AC 2).
         let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-        if self.cfg.sync_mirror_before_checkout {
+        let public_release_ctx = resolve_public_release_project_context(
+            &self.cfg.state_dir,
+            &input.project_id,
+            &input.owner,
+            &input.repo,
+        );
+        let skip_sync = public_release_ctx.is_some()
+            && mirrors
+                .resolve_commit_sha(&input.owner, &input.repo, &input.head_sha)
+                .is_ok();
+        let filtered_refspecs: Vec<String> = input
+            .extra_refspecs
+            .iter()
+            .filter(|r| !r.starts_with("tsf-primary-config:"))
+            .cloned()
+            .collect();
+        if self.cfg.sync_mirror_before_checkout && !skip_sync {
+            let gh_for_sync = if public_release_ctx.is_some() {
+                None
+            } else {
+                self.cfg.github_client.as_ref()
+            };
             let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
                 state_dir: &self.cfg.state_dir,
-                github_client: self.cfg.github_client.as_ref(),
+                github_client: gh_for_sync,
                 git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
                 owner: &input.owner,
                 repo: &input.repo,
                 target_sha: &input.head_sha,
-                extra_refspecs: &input.extra_refspecs,
+                extra_refspecs: &filtered_refspecs,
             })
             .await?;
             if let Err(err) = sync_res {
@@ -252,7 +275,7 @@ impl RunnerCheckRunExecutor {
             }
         }
 
-        let base_repo_cfg = if !input.is_base_check {
+        let base_repo_cfg = if !input.is_base_check && public_release_ctx.is_none() {
             input.base_sha.as_deref().and_then(|bsha| {
                 mirrors
                     .read_blob(&input.owner, &input.repo, bsha, ".tsf.toml")
@@ -265,12 +288,30 @@ impl RunnerCheckRunExecutor {
             None
         };
 
-        let raw_tsf_toml = match mirrors.read_blob(
+        let blob_res = match mirrors.read_blob(
             &input.owner,
             &input.repo,
             &input.head_sha,
             ".tsf.toml",
         ) {
+            Ok(None) if public_release_ctx.is_some() => {
+                let (primary_entry, _) = public_release_ctx.as_ref().unwrap();
+                let primary_rev = input
+                    .extra_refspecs
+                    .iter()
+                    .find_map(|r| r.strip_prefix("tsf-primary-config:"))
+                    .unwrap_or("HEAD");
+                mirrors.read_blob(
+                    &primary_entry.owner,
+                    &primary_entry.name,
+                    primary_rev,
+                    ".tsf.toml",
+                )
+            }
+            other => other,
+        };
+
+        let raw_tsf_toml = match blob_res {
             Ok(Some(bytes)) => match String::from_utf8(bytes) {
                 Ok(s) => s,
                 Err(err) => {
@@ -363,7 +404,7 @@ impl RunnerCheckRunExecutor {
             effective_ui_globs,
             force_human_merge,
             policy_floor_relaxations,
-        ) = if !input.is_base_check && input.base_sha.is_some() {
+        ) = if !input.is_base_check && input.base_sha.is_some() && public_release_ctx.is_none() {
             let floor = evaluate_base_anchored_repo_config(
                 base_repo_cfg.as_ref(),
                 &repo_cfg,
@@ -458,6 +499,7 @@ impl RunnerCheckRunExecutor {
         };
 
         if !input.is_base_check
+            && public_release_ctx.is_none()
             && let Some(ref base_sha) = input.base_sha
             && !effective_ui_globs.is_empty()
             && let Ok(mirror_dir) = mirrors.repo_mirror_path(&input.owner, &input.repo)
@@ -570,12 +612,16 @@ impl RunnerCheckRunExecutor {
                 &repo_cfg.git.base_branch,
             )
         };
-        let companion_entries = load_companion_working_repos(
-            &self.cfg.state_dir,
-            &input.project_id,
-            &input.owner,
-            &input.repo,
-        );
+        let companion_entries = if public_release_ctx.is_some() {
+            Vec::new()
+        } else {
+            load_companion_working_repos(
+                &self.cfg.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            )
+        };
         let mut companion_checkouts: Vec<(String, Vec<u8>, Option<RepoConfig>, bool)> = Vec::new();
         for comp in &companion_entries {
             if self.cfg.sync_mirror_before_checkout {
@@ -1487,23 +1533,76 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     .upsert_run(&record, Some(&fts))
                     .map_err(|e| ledger_activity_err("upsert_run", e))?;
 
-                guard
-                    .record_ci_health(&CiHealthRow {
-                        sighting_id: 0,
-                        project_id: input.project_id.clone(),
-                        repo: repo_slug.clone(),
-                        step_name: input
-                            .failing_step
-                            .clone()
-                            .unwrap_or_else(|| "tsf/check".into()),
-                        event_kind: input.ci_health_kind.as_str().into(),
-                        duration_ms: input.duration_ms as i64,
-                        failure_sig_hash: input.failure_sig_hash.clone(),
-                        fault_code: input.fault_code.map(|c| c.as_str().into()),
-                        run_ulid: input.run_id.to_string(),
-                        recorded_at_ms: now_ms,
-                    })
-                    .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                let default_step_name = input
+                    .failing_step
+                    .clone()
+                    .unwrap_or_else(|| "tsf/check".into());
+
+                if input.step_results.is_empty() {
+                    guard
+                        .record_ci_health(&CiHealthRow {
+                            sighting_id: 0,
+                            project_id: input.project_id.clone(),
+                            repo: repo_slug.clone(),
+                            step_name: default_step_name.clone(),
+                            event_kind: input.ci_health_kind.as_str().into(),
+                            duration_ms: input.duration_ms as i64,
+                            failure_sig_hash: input.failure_sig_hash.clone(),
+                            fault_code: input.fault_code.map(|c| c.as_str().into()),
+                            run_ulid: input.run_id.to_string(),
+                            recorded_at_ms: now_ms,
+                        })
+                        .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                } else {
+                    let mut recorded_non_pass = false;
+                    for step in &input.step_results {
+                        let (step_kind, sig_hash, fault_str) = if step.passed {
+                            ("pass", None, None)
+                        } else {
+                            recorded_non_pass = true;
+                            let kind = match input.ci_health_kind {
+                                CiHealthKind::Flake => "flake",
+                                CiHealthKind::Refused => "refused",
+                                CiHealthKind::Fail | CiHealthKind::Pass => "fail",
+                            };
+                            (
+                                kind,
+                                input.failure_sig_hash.clone(),
+                                input.fault_code.map(|c| c.as_str().to_string()),
+                            )
+                        };
+                        guard
+                            .record_ci_health(&CiHealthRow {
+                                sighting_id: 0,
+                                project_id: input.project_id.clone(),
+                                repo: repo_slug.clone(),
+                                step_name: step.name.clone(),
+                                event_kind: step_kind.into(),
+                                duration_ms: step.duration_ms as i64,
+                                failure_sig_hash: sig_hash,
+                                fault_code: fault_str,
+                                run_ulid: input.run_id.to_string(),
+                                recorded_at_ms: now_ms,
+                            })
+                            .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                    }
+                    if input.ci_health_kind != CiHealthKind::Pass && !recorded_non_pass {
+                        guard
+                            .record_ci_health(&CiHealthRow {
+                                sighting_id: 0,
+                                project_id: input.project_id.clone(),
+                                repo: repo_slug.clone(),
+                                step_name: default_step_name.clone(),
+                                event_kind: input.ci_health_kind.as_str().into(),
+                                duration_ms: input.duration_ms as i64,
+                                failure_sig_hash: input.failure_sig_hash.clone(),
+                                fault_code: input.fault_code.map(|c| c.as_str().into()),
+                                run_ulid: input.run_id.to_string(),
+                                recorded_at_ms: now_ms,
+                            })
+                            .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                    }
+                }
 
                 let wrote_base = if input.is_base_check {
                     guard
@@ -1538,6 +1637,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         "head_sha": input.head_sha,
                         "conclusion": input.conclusion.as_str(),
                         "fault_code": input.fault_code.map(|c| c.as_str()),
+                        "step_name": default_step_name,
                         "failing_step": input.failing_step,
                         "failure_sig_hash": input.failure_sig_hash,
                         "summary": input.summary,

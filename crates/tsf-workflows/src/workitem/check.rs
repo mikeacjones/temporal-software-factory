@@ -288,6 +288,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     )),
                     add_labels: vec!["needs-human".into(), "tsf:fault".into()],
                     trigger_global_ops: false,
+                    step_results: check_out.step_results.clone(),
                 },
             )
             .await?;
@@ -344,6 +345,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     loud_escalation_message: None,
                     add_labels: Vec::new(),
                     trigger_global_ops: false,
+                    step_results: check_out.step_results.clone(),
                 },
             )
             .await?;
@@ -398,6 +400,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     loud_escalation_message: None,
                     add_labels: vec!["tsf:paused-ops".into()],
                     trigger_global_ops: true,
+                    step_results: check_out.step_results.clone(),
                 },
             )
             .await?;
@@ -528,6 +531,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         loud_escalation_message: None,
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
+                        step_results: check_out.step_results.clone(),
                     },
                 )
                 .await?;
@@ -647,6 +651,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                                 loud_escalation_message: None,
                                 add_labels: Vec::new(),
                                 trigger_global_ops: false,
+                                step_results: base_out.step_results.clone(),
                             },
                         )
                         .await?;
@@ -734,6 +739,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         add_labels: labels,
                         trigger_global_ops: policy.global_ops.file_tsf_ops_ticket
                             || triggers_autonomy_demotion,
+                        step_results: check_out.step_results.clone(),
                     },
                 )
                 .await?;
@@ -795,6 +801,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         loud_escalation_message: None,
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
+                        step_results: check_out.step_results.clone(),
                     },
                 )
                 .await?;

@@ -36,21 +36,32 @@ pub fn verify_github_webhook_signature(
 }
 
 /// Verify raw webhook bytes against all configured per-owner GitHub App webhook secrets,
-/// returning the matching owner key if any secret validates `signature_header`.
+/// returning every owner key whose secret validates `signature_header` (evaluating all
+/// entries without short-circuiting).
+pub fn matching_webhook_secret_owners(
+    secrets: &[(String, Zeroizing<Vec<u8>>)],
+    payload: &[u8],
+    signature_header: &str,
+) -> Vec<String> {
+    let mut matched = Vec::new();
+    for (owner, secret) in secrets {
+        if verify_github_webhook_signature(secret.as_slice(), payload, signature_header) {
+            matched.push(owner.clone());
+        }
+    }
+    matched
+}
+
+/// Verify raw webhook bytes against all configured per-owner GitHub App webhook secrets,
+/// returning the first matching owner key if any secret validates `signature_header`.
 pub fn verify_webhook_signature_across_secrets(
     secrets: &[(String, Zeroizing<Vec<u8>>)],
     payload: &[u8],
     signature_header: &str,
 ) -> Option<String> {
-    let mut matched_owner = None;
-    for (owner, secret) in secrets {
-        if verify_github_webhook_signature(secret.as_slice(), payload, signature_header)
-            && matched_owner.is_none()
-        {
-            matched_owner = Some(owner.clone());
-        }
-    }
-    matched_owner
+    matching_webhook_secret_owners(secrets, payload, signature_header)
+        .into_iter()
+        .next()
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

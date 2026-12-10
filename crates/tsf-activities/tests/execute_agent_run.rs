@@ -462,8 +462,7 @@ async fn orbstack_streams_musl_relay_runs_mcp_roundtrip_and_extracts_clean_bundl
     // git bundle extraction, and atomic host fsync!
     let synthetic_cli_script = r#"set -e
 # Confirm .agents/mcp_config.json and .agents/hooks.json exist before wipe (for agy hygiene check)
-mkdir -p .agents
-echo '{"temp":true}' > .agents/extra-temp.json
+test -f .agents/mcp_config.json && test -f .agents/hooks.json
 
 # 1. Create a real committed code change inside /workspace/agent-smoke
 echo "hello from mcp agent" > feature.txt

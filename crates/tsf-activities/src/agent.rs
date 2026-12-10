@@ -67,8 +67,8 @@ use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteA
 use crate::runner_common::{
     CompanionMirrorState, MirrorRunSyncParams, PersistedCompanionBundleMeta,
     find_delivery_branch_at_sha, load_companion_working_repos, make_lease_pgid_updater,
-    resolve_companion_mirror_state, sync_bare_mirror_for_run, write_companion_bundles_atomic,
-    write_initial_active_run_lease,
+    resolve_companion_mirror_state, resolve_public_release_project_context,
+    sync_bare_mirror_for_run, write_companion_bundles_atomic, write_initial_active_run_lease,
 };
 
 // Re-export isolated-process-group deadline-yield helper confined in `tsf-adapters` (ADR-0010).
@@ -479,10 +479,19 @@ impl RunnerAgentRunExecutor {
                 .clone()
                 .unwrap_or_else(|| input.base_sha.clone());
             let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-            if self.cfg.sync_mirror_before_checkout {
+            let skip_sync = input.role == AgentTaskRole::PublicRelease
+                && mirrors
+                    .resolve_commit_sha(&input.owner, &input.repo, &checkout_sha)
+                    .is_ok();
+            if self.cfg.sync_mirror_before_checkout && !skip_sync {
+                let gh_for_sync = if input.role == AgentTaskRole::PublicRelease {
+                    None
+                } else {
+                    self.cfg.github_client.as_ref()
+                };
                 let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
                     state_dir: &self.cfg.state_dir,
-                    github_client: self.cfg.github_client.as_ref(),
+                    github_client: gh_for_sync,
                     git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
                     owner: &input.owner,
                     repo: &input.repo,
@@ -601,12 +610,16 @@ impl RunnerAgentRunExecutor {
                 )
             });
 
-            let comp_entries = load_companion_working_repos(
-                &self.cfg.state_dir,
-                &input.project_id,
-                &input.owner,
-                &input.repo,
-            );
+            let comp_entries = if input.role == AgentTaskRole::PublicRelease {
+                Vec::new()
+            } else {
+                load_companion_working_repos(
+                    &self.cfg.state_dir,
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                )
+            };
             let mut staged_companions = Vec::with_capacity(comp_entries.len());
             for comp in comp_entries {
                 if self.cfg.sync_mirror_before_checkout {
@@ -1202,6 +1215,19 @@ impl RunnerAgentRunExecutor {
                 )
             };
 
+        let public_allowed_globs = if input.role == AgentTaskRole::PublicRelease {
+            resolve_public_release_project_context(
+                &self.cfg.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            )
+            .map(|(_, owned)| owned)
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let broker = HostMcpBroker::new(HostMcpBrokerConfig {
             run_id: input.run_id,
             project_id: input.project_id.clone(),
@@ -1220,6 +1246,8 @@ impl RunnerAgentRunExecutor {
                 let _ = hb_tx.send(detail.to_string());
             })),
         })
+        .with_workitem_id(input.workitem_id.clone())
+        .with_allowed_write_globs(public_allowed_globs.clone())
         .with_require_pr_screenshots_on_globs(require_pr_screenshots_on_globs.to_vec())
         .with_companion_repo_policies(companion_policies)
         .with_verification_contract(input.verification_contract.clone())
@@ -1480,6 +1508,7 @@ impl RunnerAgentRunExecutor {
             HarnessKind::Claude => ClaudeHarness.parse_run(&harness_input),
             HarnessKind::Agy => AgyHarness.parse_run(&harness_input),
         };
+        crate::telemetry::record_current_run_tool_calls(harness_result.tool_calls.len() as u64);
 
         // Record any quota snapshots observed in stream (e.g., Claude `rate_limit_event`) to ledger.
         if !harness_result.quota_snapshots.is_empty() {
@@ -1553,6 +1582,16 @@ impl RunnerAgentRunExecutor {
                             }
                         }
                         if let RunProposal::CodeChange(ref cc) = prop {
+                            if !public_allowed_globs.is_empty()
+                                && let Some(ref gs) = fallback_git_state
+                                && let Err(errs) =
+                                    tsf_policy::public_release::validate_allowed_write_paths(
+                                        &gs.changed_paths,
+                                        &public_allowed_globs,
+                                    )
+                            {
+                                collision_errs.extend(errs);
+                            }
                             if let Some(ref gs) = fallback_git_state {
                                 if let Err(errs) = validate_required_screenshots(
                                     &gs.changed_paths,

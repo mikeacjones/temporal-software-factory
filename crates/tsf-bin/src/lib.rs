@@ -13,5 +13,6 @@ pub mod project_new;
 pub mod relay_assets;
 pub mod replay;
 pub mod runs;
+pub mod telemetry;
 pub mod temporal;
 pub mod worker;

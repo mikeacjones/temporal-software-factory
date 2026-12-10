@@ -27,6 +27,10 @@ use tsf_policy::config::{AutonomyMode, RepoConfig};
 use tsf_policy::contract::{
     VerificationContract, evaluate_base_anchored_repo_config, validate_code_change_against_contract,
 };
+use tsf_policy::evidence::{
+    DISCOVERY_TTL_MS, compute_discovery_anchor_hash, discovery_id_from_anchor_hash,
+    normalize_discovery_paths,
+};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{
@@ -53,9 +57,6 @@ pub const GUEST_RELAY_BIN_PATH: &str = "/usr/local/bin/tsf-mcp-relay";
 
 /// Default guest Unix socket path inside `--tmpfs /tmp`.
 pub const GUEST_RELAY_SOCK_PATH: &str = "/tmp/tsf-mcp.sock";
-
-/// Discovery TTL in milliseconds (`30 days`, Spec §1.6).
-const DISCOVERY_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Environment variable overriding the static `aarch64-unknown-linux-musl` relay binary path.
 pub const RELAY_LINUX_BIN_ENV: &str = "TSF_MCP_RELAY_LINUX_BIN";
@@ -585,10 +586,12 @@ struct BrokerMutableState {
 struct BrokerInner {
     run_id: RunId,
     project_id: String,
+    workitem_id: Mutex<Option<String>>,
     role: AgentTaskRole,
     state_dir: PathBuf,
     max_screenshots: usize,
     immutable_globs: Vec<String>,
+    allowed_write_globs: Mutex<Vec<String>>,
     require_pr_screenshots_on_globs: Mutex<Vec<String>>,
     companion_policies: Mutex<BTreeMap<String, CompanionRepoBrokerPolicy>>,
     verification_contract: Mutex<Option<VerificationContract>>,
@@ -615,10 +618,12 @@ impl HostMcpBroker {
             inner: Arc::new(BrokerInner {
                 run_id: cfg.run_id,
                 project_id: cfg.project_id,
+                workitem_id: Mutex::new(None),
                 role: cfg.role,
                 state_dir: cfg.state_dir,
                 max_screenshots: cfg.max_screenshots,
                 immutable_globs: cfg.immutable_globs,
+                allowed_write_globs: Mutex::new(Vec::new()),
                 require_pr_screenshots_on_globs: Mutex::new(Vec::new()),
                 companion_policies: Mutex::new(BTreeMap::new()),
                 verification_contract: Mutex::new(None),
@@ -632,6 +637,27 @@ impl HostMcpBroker {
             }),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Attach the owning `workitem_id` so `discovery@1` ledger events link back to the Work item (`#42`).
+    pub fn with_workitem_id(self, workitem_id: Option<String>) -> Self {
+        *self
+            .inner
+            .workitem_id
+            .lock()
+            .expect("poisoned workitem_id lock") = workitem_id;
+        self
+    }
+
+    /// Restrict `submit_proposal` git commits strictly to `globs` (used by
+    /// `AgentTaskRole::PublicRelease` to confine doc updates to `public_owned_paths`, `#45` AC 2).
+    pub fn with_allowed_write_globs(self, globs: Vec<String>) -> Self {
+        *self
+            .inner
+            .allowed_write_globs
+            .lock()
+            .expect("poisoned allowed write globs lock") = globs;
+        self
     }
 
     /// Enforce `.tsf.toml` `[evidence].require_pr_screenshots_on_globs` synchronously inside
@@ -781,7 +807,7 @@ impl HostMcpBroker {
                 let now_ms = now_unix_ms();
                 let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
                 let rows = guard
-                    .list_active_discoveries(&self.inner.project_id, now_ms, 100)
+                    .list_active_discoveries(&self.inner.project_id, now_ms, 500)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 rows.into_iter()
                     .map(|r| ContextItem {
@@ -792,14 +818,11 @@ impl HostMcpBroker {
                     .collect()
             }
             ContextStreamKind::CiHealth => {
+                let now_ms = now_unix_ms();
                 let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
-                // Fetch across all repos of project by listing runs/ci_health; if context_data has repo hints use them, else query directly.
-                let mut rows = Vec::new();
-                for repo in discover_project_repos(&guard, &self.inner.project_id) {
-                    if let Ok(mut list) = guard.list_ci_health(&self.inner.project_id, &repo, 50) {
-                        rows.append(&mut list);
-                    }
-                }
+                let rows = guard
+                    .list_rolling_ci_health(&self.inner.project_id, None, now_ms, 500)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 rows.into_iter()
                     .map(|r| ContextItem {
                         id: format!("ci-{}", r.sighting_id),
@@ -945,18 +968,29 @@ impl HostMcpBroker {
             ))]));
         }
 
+        let normalized_paths = normalize_discovery_paths(&params.paths);
+        if normalized_paths.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "record_discovery.paths must contain at least one repository-relative path",
+            )]));
+        }
+
         let now_ms = now_unix_ms();
-        let paths_json = serde_json::to_string(&params.paths).unwrap_or_else(|_| "[]".into());
-        let anchor_seed = format!(
-            "{}|{}|{}|{}|{}",
-            self.inner.project_id,
+        let clean_symbol = params
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let paths_json = serde_json::to_string(&normalized_paths).unwrap_or_else(|_| "[]".into());
+        let anchor_hash = compute_discovery_anchor_hash(
+            &self.inner.project_id,
             params.repo.trim(),
-            params.kind.as_str(),
-            paths_json,
-            params.symbol.as_deref().unwrap_or("")
+            params.kind,
+            &normalized_paths,
+            clean_symbol.as_deref(),
         );
-        let anchor_hash = sha256_hex(anchor_seed.as_bytes());
-        let discovery_id = format!("disc-{}", &anchor_hash[..16]);
+        let discovery_id = discovery_id_from_anchor_hash(&anchor_hash);
 
         let row = DiscoveryRow {
             discovery_id: discovery_id.clone(),
@@ -965,7 +999,7 @@ impl HostMcpBroker {
             kind: params.kind.as_str().to_string(),
             anchor_hash,
             paths_json,
-            symbol: params.symbol.clone(),
+            symbol: clean_symbol,
             summary: summary.to_string(),
             status: "active".into(),
             source_run_ulid: self.inner.run_id.to_string(),
@@ -973,10 +1007,16 @@ impl HostMcpBroker {
             expires_at_ms: now_ms.saturating_add(DISCOVERY_TTL_MS),
         };
 
+        let workitem_id = self
+            .inner
+            .workitem_id
+            .lock()
+            .expect("poisoned workitem_id lock")
+            .clone();
         {
             let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
             guard
-                .upsert_discovery(&row)
+                .record_discovery_with_event(&row, workitem_id.as_deref())
                 .map_err(|e| McpError::internal_error(format!("ledger write failed: {e}"), None))?;
         }
         {
@@ -1186,6 +1226,20 @@ impl HostMcpBroker {
                     validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
                 {
                     git_errors.extend(path_errs);
+                }
+                let allowed_globs = self
+                    .inner
+                    .allowed_write_globs
+                    .lock()
+                    .expect("poisoned allowed write globs lock")
+                    .clone();
+                if !allowed_globs.is_empty()
+                    && let Err(write_errs) = tsf_policy::public_release::validate_allowed_write_paths(
+                        &git_state.changed_paths,
+                        &allowed_globs,
+                    )
+                {
+                    git_errors.extend(write_errs);
                 }
                 if let Some(raw_toml) = &git_state.modified_tsf_toml {
                     if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
@@ -1813,25 +1867,6 @@ fn matches_log_filter(line: &str, pattern: &str) -> bool {
         let p = part.trim();
         !p.is_empty() && line.contains(p)
     })
-}
-
-fn discover_project_repos(ledger: &RunsLedger, project_id: &str) -> Vec<String> {
-    let mut repos = BTreeSet::new();
-    if let Ok(runs) = ledger.list_runs(&crate::ledger::RunListFilter {
-        project_id: Some(project_id.to_string()),
-        limit: Some(100),
-        ..Default::default()
-    }) {
-        for r in runs {
-            repos.insert(r.repo);
-        }
-    }
-    if repos.is_empty() {
-        // Fallback: check common slug `mikeacjones/<project_id>` and `<project_id>`
-        repos.insert(format!("mikeacjones/{project_id}"));
-        repos.insert(project_id.to_string());
-    }
-    repos.into_iter().collect()
 }
 
 fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) -> bool {

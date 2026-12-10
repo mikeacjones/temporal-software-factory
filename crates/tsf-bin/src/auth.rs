@@ -310,9 +310,19 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             "--webhook-secret / --webhook-secret-stdin / TSF_WEBHOOK_SECRET",
         )?;
 
+        let owner_key = args.owner.trim().to_ascii_lowercase();
+        if owner_key.is_empty()
+            || owner_key.contains('/')
+            || owner_key.chars().any(char::is_whitespace)
+        {
+            return Err(AuthError::MissingArgument(
+                "valid --owner (non-empty GitHub account or org login)".into(),
+            ));
+        }
+
         let pem_bytes = Zeroizing::new(fs::read(pem_file)?);
-        let pem_account = format!("github-app-pem-{}", args.owner);
-        let webhook_account = format!("github-webhook-secret-{}", args.owner);
+        let pem_account = format!("github-app-pem-{owner_key}");
+        let webhook_account = format!("github-webhook-secret-{owner_key}");
 
         kc.init()?;
         kc.set_generic_password(&pem_account, pem_bytes.as_slice(), &[bin_path.as_path()])?;
@@ -323,8 +333,12 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         )?;
 
         let mut host_cfg = load_or_default_host_config(&state_dir)?;
+        host_cfg
+            .github
+            .apps
+            .retain(|existing, _| !existing.trim().eq_ignore_ascii_case(&owner_key));
         host_cfg.github.apps.insert(
-            args.owner.clone(),
+            owner_key.clone(),
             GitHubAppConfig {
                 app_slug: args.app_slug.clone(),
                 app_id,
@@ -339,7 +353,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
             shred_and_remove_file(pem_file)?;
             report.pem_deleted = true;
         }
-        report.github_app_owner = Some(args.owner.clone());
+        report.github_app_owner = Some(owner_key);
     }
 
     if args.import_claude_token {
