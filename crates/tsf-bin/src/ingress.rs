@@ -35,7 +35,7 @@ use tsf_activities::webhook::{
     WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
-use tsf_adapters::crypto::verify_webhook_signature_across_secrets;
+use tsf_adapters::crypto::matching_webhook_secret_owners;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
@@ -441,15 +441,15 @@ async fn handle_github_webhook(
         );
     };
 
-    let Some(owner_app) =
-        verify_webhook_signature_across_secrets(&state.webhook_secrets, &body, sig_header)
-    else {
+    let matched_owners =
+        matching_webhook_secret_owners(&state.webhook_secrets, &body, sig_header);
+    if matched_owners.is_empty() {
         tracing::warn!(peer_ip = %peer.ip(), "rejected :7335 webhook with invalid HMAC signature");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid webhook signature" })),
         );
-    };
+    }
 
     // 3. Require X-GitHub-Event and X-GitHub-Delivery headers.
     let Some(event_type) = headers
@@ -476,7 +476,7 @@ async fn handle_github_webhook(
         );
     };
 
-    // 4. Deserialize JSON ONLY after HMAC verification passed.
+    // 4. Deserialize JSON ONLY after HMAC verification passed, then enforce per-owner secret binding.
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -485,6 +485,36 @@ async fn handle_github_webhook(
                 Json(json!({ "error": format!("invalid JSON payload: {err}") })),
             );
         }
+    };
+
+    let owner_app = if let Some(repo_owner) = payload
+        .get("repository")
+        .and_then(|r| r.get("owner"))
+        .and_then(|o| o.get("login"))
+        .and_then(|l| l.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(matched) = matched_owners
+            .into_iter()
+            .find(|o| o.trim().eq_ignore_ascii_case(repo_owner))
+        else {
+            tracing::warn!(
+                peer_ip = %peer.ip(),
+                repo_owner = %repo_owner,
+                "rejected :7335 webhook whose HMAC secret belongs to a different GitHub App owner"
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "webhook signature owner does not match repository owner" })),
+            );
+        };
+        matched
+    } else {
+        matched_owners
+            .into_iter()
+            .next()
+            .expect("matched_owners checked non-empty above")
     };
 
     let received_at_ms = SystemTime::now()
