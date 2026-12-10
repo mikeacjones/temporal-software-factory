@@ -26,7 +26,7 @@ use tsf_activities::webhook::{
 };
 use tsf_activities::{MaintenanceActivitiesImpl, OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_rework::ReworkGitHubSurface;
+use tsf_adapters::github::HumanSurface;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::{RunRecord, RunsLedger};
 use tsf_adapters::prune::{DAY_MS, FilesystemRunnerCacheBackend};
@@ -304,7 +304,7 @@ async fn issues_closed_queries_reverse_dependencies_wakes_unblocked_ready_depend
         recorded: recorded.clone(),
     });
     let resolver = Arc::new(LiveBlockerDependencyResolver::new(
-        gh as Arc<dyn ReworkGitHubSurface>,
+        gh as Arc<dyn HumanSurface>,
     ));
 
     let processor = WebhookProcessor::new(
@@ -436,7 +436,7 @@ async fn prune_caches_schedule_waits_for_zero_active_linux_leases_barrier_prunes
     std::fs::create_dir_all(&cache_root).unwrap();
 
     // Write enrolled `projects.toml` so artifact branch cleanup inspects `mikeacjones/temporal-sdk-zig`.
-    let projects_toml = sample_projects().to_toml_pretty().unwrap();
+    let projects_toml = sample_projects().to_toml_string().unwrap();
     std::fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
 
     // Seed two Runner caches (`cache-old` = 600B, `cache-new` = 500B) with a 700B ceiling -> evicts `cache-old`.
@@ -499,7 +499,7 @@ async fn prune_caches_schedule_waits_for_zero_active_linux_leases_barrier_prunes
         ..Default::default()
     }));
     let base_url = start_mock_dep_github(gh_state.clone()).await;
-    let gh = build_gh_client(&base_url) as Arc<dyn ReworkGitHubSurface>;
+    let gh = build_gh_client(&base_url) as Arc<dyn HumanSurface>;
 
     let prune_started = Arc::new(Notify::new());
     let pruner = Arc::new(NotifyingPruneExecutor {

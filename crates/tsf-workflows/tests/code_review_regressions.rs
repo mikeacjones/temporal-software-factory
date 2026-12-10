@@ -277,6 +277,7 @@ impl GatedAgentActivities {
             fault_code: None,
             fault_detail: None,
             observed_remote_head_sha: None,
+            published_repos: Vec::new(),
         })
     }
 
@@ -788,6 +789,7 @@ impl LifecycleActivities {
                 fault_code: None,
                 fault_detail: None,
                 observed_remote_head_sha: None,
+                published_repos: Vec::new(),
             }),
             ImplementEffectKind::StallReminder { .. } => {
                 self.state.lock().unwrap().stall_reminders += 1;
@@ -803,6 +805,7 @@ impl LifecycleActivities {
                     fault_code: None,
                     fault_detail: None,
                     observed_remote_head_sha: None,
+                    published_repos: Vec::new(),
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -817,6 +820,7 @@ impl LifecycleActivities {
                 fault_code: None,
                 fault_detail: None,
                 observed_remote_head_sha: None,
+                published_repos: Vec::new(),
             }),
         }
     }

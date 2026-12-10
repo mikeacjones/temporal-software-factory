@@ -17,7 +17,7 @@ use tsf_activities::review::{
 };
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_review::ReviewGitHubSurface;
+use tsf_adapters::github::HumanSurface;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::{CiHealthRow, DiscoveryRow, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_policy::config::{GitHubAppConfig, RunnerPool};
@@ -432,7 +432,7 @@ async fn fetch_review_context_and_publish_review_effects_enforce_cold_barrier_le
             webhook_secret_keychain_account: "gh-hook".into(),
         },
     );
-    let gh_client: Arc<dyn ReviewGitHubSurface> = Arc::new(
+    let gh_client: Arc<dyn HumanSurface> = Arc::new(
         GitHubAppClient::new(apps, secrets)
             .unwrap()
             .with_api_base_url(format!("http://{addr}")),

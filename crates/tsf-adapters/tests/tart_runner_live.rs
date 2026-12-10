@@ -16,12 +16,12 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::mcp_broker::{
-    BrokerContextData, DockerGuestFileReader, GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH,
+    BrokerContextData, RunnerGuestFileReader, GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH,
     HostMcpBroker, HostMcpBrokerConfig, NoopGuestProposalValidator,
     locate_or_build_native_relay_binary,
 };
 use tsf_adapters::reaper::list_host_tart_vms;
-use tsf_adapters::runner::{DockerContainerSpec, EgressGuardStatus, Runner};
+use tsf_adapters::runner::{RunnerContainerSpec, EgressGuardStatus, Runner};
 use tsf_adapters::tart_runner::{
     DEFAULT_TART_BASE_IMAGE, TartRunner, TartRunnerConfig, provision_and_boot_simulators,
     verify_macos_zero_apple_certs,
@@ -70,7 +70,7 @@ async fn live_tart_runner_vsock_relay_simulator_adhoc_signing_and_screenshot_sta
     };
 
     // 2. Cold APFS clone + 6 vCPU / 24 GiB RAM + `--no-graphics --net-softnet` + `< 60s` `tart exec` ready.
-    let spec = DockerContainerSpec {
+    let spec = RunnerContainerSpec {
         run_id,
         workitem_id: Some("mikeacjones/IronPath#34".into()),
         pool: RunnerPool::MacosXcode,
@@ -177,7 +177,7 @@ codesign --force --sign - /Users/admin/.tsf-run/signcheck/probe
         immutable_globs: vec![],
         ledger,
         context_data: BrokerContextData::default(),
-        guest_files: Arc::new(DockerGuestFileReader::new(runner.clone(), &vm_name)),
+        guest_files: Arc::new(RunnerGuestFileReader::new(runner.clone(), &vm_name)),
         proposal_validator: Arc::new(NoopGuestProposalValidator),
         on_heartbeat: None,
     });

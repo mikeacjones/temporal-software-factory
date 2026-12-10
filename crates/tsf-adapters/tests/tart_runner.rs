@@ -19,7 +19,7 @@ use tsf_adapters::mcp_broker::{
     BrokerContextData, ContextItem, GuestFileReader, HostMcpBroker, HostMcpBrokerConfig,
     McpRelaySession, NoopGuestProposalValidator, locate_or_build_native_relay_binary,
 };
-use tsf_adapters::runner::{DockerContainerSpec, EgressGuardStatus, Runner, RunnerError};
+use tsf_adapters::runner::{RunnerContainerSpec, EgressGuardStatus, Runner, RunnerError};
 use tsf_adapters::stage_home::{
     StageRunnerHomeRequest, build_agy_workspace_hooks_json_for_hooks_path,
     build_agy_workspace_mcp_json_for_pool, build_claude_mcp_json_for_pool,
@@ -166,7 +166,7 @@ esac
     let run_id: RunId = TEST_RUN_ULID.parse().unwrap();
 
     // Linux pools must be rejected on TartRunner.
-    let linux_spec = DockerContainerSpec {
+    let linux_spec = RunnerContainerSpec {
         run_id,
         workitem_id: None,
         pool: RunnerPool::LinuxStandard,
@@ -179,7 +179,7 @@ esac
         Err(RunnerError::UnsupportedPool(RunnerPool::LinuxStandard))
     ));
 
-    let macos_spec = DockerContainerSpec {
+    let macos_spec = RunnerContainerSpec {
         run_id,
         workitem_id: Some("mikeacjones/IronPath#1".into()),
         pool: RunnerPool::MacosXcode,
@@ -297,7 +297,7 @@ esac
     });
 
     let run_id: RunId = TEST_RUN_ULID.parse().unwrap();
-    let spec = DockerContainerSpec {
+    let spec = RunnerContainerSpec {
         run_id,
         workitem_id: None,
         pool: RunnerPool::MacosXcode,
@@ -678,4 +678,133 @@ fn stage_runner_home_macos_xcode_includes_sentry_disabled_mobilebuildmcp_and_apf
         staged.claude_plugin_dirs_for_home(TART_GUEST_HOME),
         vec!["/Users/admin/.claude/plugins/cache/tsf-local/swift-helper/1.0.0".to_string()]
     );
+}
+
+#[tokio::test]
+async fn tart_runner_hydrates_and_persists_macos_runner_caches_across_runs() {
+    use tsf_adapters::prune::{FilesystemRunnerCacheBackend, RunnerCacheBackend};
+    use tsf_adapters::tart_runner::macos_cache_guest_paths;
+
+    for cache in [
+        RunnerCache::Cargo,
+        RunnerCache::Sccache,
+        RunnerCache::Zig,
+        RunnerCache::Gomod,
+        RunnerCache::Pnpm,
+        RunnerCache::Npm,
+        RunnerCache::Uv,
+        RunnerCache::Swiftpm,
+        RunnerCache::Bundler,
+    ] {
+        let paths = macos_cache_guest_paths(cache);
+        assert!(
+            !paths.is_empty(),
+            "every RunnerCache variant must map to >= 1 macOS guest cache path: {cache:?}"
+        );
+        for &(_, gp) in paths {
+            assert!(
+                !gp.contains("DerivedData") && !gp.ends_with("/target"),
+                "macOS cache path must never share mutable DerivedData or Cargo target/: {gp}"
+            );
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cache_root = tmp.path().join("runner-caches");
+    let guest_run1 = tmp.path().join("guest-run1");
+    let guest_run2 = tmp.path().join("guest-run2");
+    fs::create_dir_all(&guest_run1).unwrap();
+    fs::create_dir_all(&guest_run2).unwrap();
+    let active_guest_ptr = tmp.path().join("active-guest-path");
+    fs::write(&active_guest_ptr, guest_run1.display().to_string()).unwrap();
+
+    let fake_tart = tmp.path().join("fake-tart-caches.sh");
+    let script = format!(
+        r#"#!/bin/bash
+set -euo pipefail
+sub="${{1:-}}"
+shift || true
+case "$sub" in
+  clone|set|stop|delete) exit 0 ;;
+  run) sleep 30; exit 0 ;;
+  exec)
+    if [ "${{1:-}}" = "-i" ]; then shift; fi
+    vm="$1"
+    shift
+    if [ "$1" = "true" ]; then exit 0; fi
+    export TSF_FAKE_GUEST_ROOT="$(cat "{ptr}")"
+    exec "$@"
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+        ptr = active_guest_ptr.display()
+    );
+    write_executable(&fake_tart, &script);
+
+    let runner = TartRunner::new(TartRunnerConfig {
+        tart_bin: fake_tart,
+        runner_caches_dir: Some(cache_root.clone()),
+        exec_ready_timeout: Duration::from_secs(5),
+        exec_ready_poll_interval: Duration::from_millis(20),
+        ..TartRunnerConfig::default()
+    });
+
+    // Run 1 (cold cache): write SwiftPM and Cargo package files inside guest1, then tear down.
+    let run1 = RunId::from_parts(1_765_400_100_000, 1);
+    let spec1 = RunnerContainerSpec {
+        run_id: run1,
+        workitem_id: None,
+        pool: RunnerPool::MacosXcode,
+        image: DEFAULT_TART_BASE_IMAGE.into(),
+        caches: vec![RunnerCache::Swiftpm, RunnerCache::Cargo],
+        env: vec![],
+    };
+    let vm1 = runner.start_container(&spec1).await.unwrap();
+    let populate = runner
+        .exec_shell(
+            &vm1,
+            None,
+            r#"mkdir -p "$TSF_FAKE_GUEST_ROOT/Users/admin/Library/Caches/org.swift.swiftpm/repositories" \
+               "$TSF_FAKE_GUEST_ROOT/Users/admin/.cargo/registry" && \
+               printf 'swiftpm-pkg-v1' > "$TSF_FAKE_GUEST_ROOT/Users/admin/Library/Caches/org.swift.swiftpm/repositories/pkg.txt" && \
+               printf 'cargo-crate-v1' > "$TSF_FAKE_GUEST_ROOT/Users/admin/.cargo/registry/index.txt""#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(populate.exit_code, Some(0));
+    runner.remove_container(&vm1).await.unwrap();
+
+    // Verify HostRunnerCacheBackend / FilesystemRunnerCacheBackend discovers `cargo` and `swiftpm`!
+    let fs_backend = FilesystemRunnerCacheBackend::new(&cache_root);
+    let listed = fs_backend.list_caches().unwrap();
+    let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"swiftpm"), "expected swiftpm cache dir, got {names:?}");
+    assert!(names.contains(&"cargo"), "expected cargo cache dir, got {names:?}");
+
+    // Run 2 (fresh cold-cloned VM guest_run2): start_container must hydrate both caches into guest2!
+    fs::write(&active_guest_ptr, guest_run2.display().to_string()).unwrap();
+    let run2 = RunId::from_parts(1_765_400_200_000, 2);
+    let spec2 = RunnerContainerSpec {
+        run_id: run2,
+        workitem_id: None,
+        pool: RunnerPool::MacosXcode,
+        image: DEFAULT_TART_BASE_IMAGE.into(),
+        caches: vec![RunnerCache::Swiftpm, RunnerCache::Cargo],
+        env: vec![],
+    };
+    let vm2 = runner.start_container(&spec2).await.unwrap();
+    let verify = runner
+        .exec_shell(
+            &vm2,
+            None,
+            r#"printf '%s|%s' \
+               "$(cat "$TSF_FAKE_GUEST_ROOT/Users/admin/Library/Caches/org.swift.swiftpm/repositories/pkg.txt")" \
+               "$(cat "$TSF_FAKE_GUEST_ROOT/Users/admin/.cargo/registry/index.txt")""#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify.exit_code, Some(0));
+    assert_eq!(verify.combined_output.trim(), "swiftpm-pkg-v1|cargo-crate-v1");
+    runner.remove_container(&vm2).await.unwrap();
 }

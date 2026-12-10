@@ -16,10 +16,10 @@ use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, Wor
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
-use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
+use tsf_activities::agent::{RunnerAgentRunConfig, RunnerAgentRunExecutor};
 use tsf_activities::check::{
-    LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
-    OrbStackReapOrphanExecutor,
+    LiveCheckEffectsPublisher, RunnerCheckRunConfig, RunnerCheckRunExecutor,
+    RunnerReapOrphanExecutor,
 };
 use tsf_activities::implement::{
     ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
@@ -35,9 +35,7 @@ use tsf_activities::webhook::{
 };
 use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
-use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, ImplementGitHubSurface};
-use tsf_adapters::github_review::ReviewGitHubSurface;
-use tsf_adapters::github_rework::ReworkGitHubSurface;
+use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, HumanSurface};
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::{DiscoveryRow, RunListFilter, RunsLedger};
 use tsf_adapters::prune::FilesystemRunnerCacheBackend;
@@ -660,7 +658,7 @@ role = "primary"
     .unwrap();
     fs::write(
         state_dir.join("projects.toml"),
-        projects.to_toml_pretty().unwrap(),
+        projects.to_toml_string().unwrap(),
     )
     .unwrap();
 
@@ -1042,7 +1040,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
         }
     }
 
-    let mut agent_cfg = OrbStackAgentRunConfig::new(
+    let mut agent_cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir.clone(),
         host_home,
@@ -1053,13 +1051,13 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     agent_cfg.secret_store = Some(secrets.clone());
     agent_cfg.agy_usage_runner = Arc::new(HealthyAgyUsageRunner);
     agent_cfg.override_guest_cli_script = Some(guest_script.to_string());
-    let agent_exec = Arc::new(OrbStackAgentRunExecutor::new(agent_cfg));
+    let agent_exec = Arc::new(RunnerAgentRunExecutor::new(agent_cfg));
 
     let mut check_cfg =
-        OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+        RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
     check_cfg.sync_mirror_before_checkout = false;
-    let check_exec = Arc::new(OrbStackCheckRunExecutor::new(check_cfg));
-    let reap_exec = Arc::new(OrbStackReapOrphanExecutor::new(docker, cache_dir.clone()));
+    let check_exec = Arc::new(RunnerCheckRunExecutor::new(check_cfg));
+    let reap_exec = Arc::new(RunnerReapOrphanExecutor::new(docker, cache_dir.clone()));
 
     let runner_impl = RunnerActivitiesImpl::default()
         .with_agent_executor(agent_exec)
@@ -1069,9 +1067,9 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     let ctx_fetcher = Arc::new(LiveWorkItemContextFetcher::new(
         state_dir.clone(),
         ledger.clone(),
-        gh_client.clone() as Arc<dyn ImplementGitHubSurface>,
+        gh_client.clone() as Arc<dyn HumanSurface>,
     ));
-    let rework_gh: Arc<dyn ReworkGitHubSurface> = gh_client.clone();
+    let rework_gh: Arc<dyn HumanSurface> = gh_client.clone();
     let rework_fetcher = Arc::new(LiveReworkContextFetcher::new(
         state_dir.clone(),
         ledger.clone(),
@@ -1081,7 +1079,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
         ImplementPublisherConfig {
             state_dir: state_dir.clone(),
             ledger: ledger.clone(),
-            github: gh_client.clone() as Arc<dyn ImplementGitHubSurface>,
+            github: gh_client.clone() as Arc<dyn HumanSurface>,
             secret_store: secrets.clone(),
             signing_key_account: "github-ssh-signing-ed25519".into(),
             committer_name: "Michael Jones".into(),
@@ -1091,7 +1089,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
             ops_sink: None,
         },
     ));
-    let review_gh: Arc<dyn ReviewGitHubSurface> = gh_client.clone();
+    let review_gh: Arc<dyn HumanSurface> = gh_client.clone();
     let review_fetcher = Arc::new(LiveReviewContextFetcher::new(
         state_dir.clone(),
         Arc::clone(&review_gh),

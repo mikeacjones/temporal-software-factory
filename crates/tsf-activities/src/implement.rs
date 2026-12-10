@@ -6,29 +6,30 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
-    ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError, ls_remote_branch_sha,
-    publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
+    ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
+    inspect_bundle_changed_paths, ls_remote_branch_sha, publish_bundle_signed_and_guarded,
+    publish_staged_artifacts_branch,
 };
 use tsf_adapters::github::{
-    CreatePullRequestRequest, ImplementGitHubSurface, OpsFaultReport,
+    CreatePullRequestRequest, HumanSurface, OpsFaultReport,
 };
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::runner::RunArchiveManifest;
 use tsf_adapters::signing::SshCommitSigner;
-use tsf_adapters::time::current_utc_rfc3339;
+use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::RepoConfig;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, PromptPacketInput,
-    build_delivery_branch_name, build_implement_prompt_packet, is_bot_status_comment,
-    render_clarification_comment, render_coordinated_draft_pr_body, render_draft_pr_body,
+    append_standalone_pr_screenshots_body, build_delivery_branch_name,
+    build_implement_prompt_packet, is_bot_status_comment, render_clarification_comment,
+    render_coordinated_draft_pr_body, render_draft_pr_body,
 };
 use tsf_policy::mcp::{
     AgentTaskRole, NeedsClarificationProposal, RunProposal, validate_required_screenshots,
@@ -36,7 +37,7 @@ use tsf_policy::mcp::{
 use tsf_workflows::activities::{
     BrokerContextItemDto, BrokerContextSnapshot, FetchWorkItemContextInput,
     FetchWorkItemContextOutput, ImplementEffectKind, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput,
+    PublishImplementEffectsOutput, PublishedRepoEffect,
 };
 
 use crate::runner_common::{
@@ -68,14 +69,14 @@ pub trait ImplementEffectsPublisher: Send + Sync {
 pub struct LiveWorkItemContextFetcher {
     state_dir: PathBuf,
     ledger: Arc<Mutex<RunsLedger>>,
-    github: Arc<dyn ImplementGitHubSurface>,
+    github: Arc<dyn HumanSurface>,
 }
 
 impl LiveWorkItemContextFetcher {
     pub fn new(
         state_dir: PathBuf,
         ledger: Arc<Mutex<RunsLedger>>,
-        github: Arc<dyn ImplementGitHubSurface>,
+        github: Arc<dyn HumanSurface>,
     ) -> Self {
         Self {
             state_dir,
@@ -112,7 +113,7 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                 .map_err(|err| github_error_to_activity_error("list_issue_comments", err))?;
 
             // 2. Fetch active `<project>/discoveries` from `RunsLedger`.
-            let now_ms = now_unix_ms();
+            let now_ms = current_unix_ms();
             let discoveries: Vec<PromptDiscoveryInput> = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 let rows = guard
@@ -260,7 +261,7 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
 pub struct ImplementPublisherConfig {
     pub state_dir: PathBuf,
     pub ledger: Arc<Mutex<RunsLedger>>,
-    pub github: Arc<dyn ImplementGitHubSurface>,
+    pub github: Arc<dyn HumanSurface>,
     pub secret_store: Arc<dyn SecretStore>,
     /// Keychain account holding the OpenSSH Ed25519 signing private key (default `github-ssh-signing-ed25519`).
     pub signing_key_account: String,
@@ -339,7 +340,7 @@ impl LiveImplementEffectsPublisher {
         let now_ms = if input.finished_at_ms > 0 {
             input.finished_at_ms
         } else {
-            now_unix_ms()
+            current_unix_ms()
         };
         let started_at_ms = if input.started_at_ms > 0 {
             input.started_at_ms
@@ -356,7 +357,7 @@ impl LiveImplementEffectsPublisher {
             repo: repo_slug,
             task: entry.task_name.into(),
             tier: "standard".into(),
-            runner_pool: "linux-standard".into(),
+            runner_pool: input.pool.as_str().into(),
             harness: input.harness.map(|h| h.as_str().to_string()),
             model: input.model.clone(),
             effort: Some("high".into()),
@@ -392,19 +393,29 @@ impl LiveImplementEffectsPublisher {
             ))))
         })?;
 
-        let _ = guard.append_event(&EventInsert {
-            project_id: input.project_id.clone(),
-            channel_path: format!("{}/issues", input.project_id),
-            thread_id: input.workitem_id.clone(),
-            workitem_id: Some(input.workitem_id.clone()),
-            run_ulid: Some(input.run_id.to_string()),
-            block_schema: entry.block_schema.into(),
-            actionable: entry.actionable,
-            prompt_rev: entry.prompt_rev,
-            issue_body_sha256: entry.issue_body_sha256,
-            payload_json: entry.event_payload.to_string(),
-            created_at_ms: now_ms,
-        });
+        // Spec §1.6: emit strictly Spec-defined `ops-fault@1` on `"ops/"` for global ops faults;
+        // never pollute `events` with non-spec `<project>/issues` rows.
+        if entry.emit_ops_fault_event
+            && let Some(fc) = entry.fault_code
+        {
+            let _ = guard.append_event(&EventInsert {
+                project_id: input.project_id.clone(),
+                channel_path: "ops/".into(),
+                thread_id: input.workitem_id.clone(),
+                workitem_id: Some(input.workitem_id.clone()),
+                run_ulid: Some(input.run_id.to_string()),
+                block_schema: "ops-fault@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: serde_json::json!({
+                    "fault_code": fc.as_str(),
+                    "summary": entry.summary,
+                })
+                .to_string(),
+                created_at_ms: now_ms,
+            });
+        }
         Ok(())
     }
 }
@@ -415,11 +426,7 @@ struct ImplementLedgerEntry<'a> {
     head_sha: Option<String>,
     fault_code: Option<FaultCode>,
     summary: &'a str,
-    block_schema: &'a str,
-    actionable: bool,
-    prompt_rev: Option<i64>,
-    issue_body_sha256: Option<String>,
-    event_payload: serde_json::Value,
+    emit_ops_fault_event: bool,
 }
 
 impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
@@ -430,6 +437,23 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
         Box<dyn Future<Output = Result<PublishImplementEffectsOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let effective_role = match &input.effect {
+                ImplementEffectKind::CodeChange { task_role, .. } => task_role.or(input.task_role),
+                ImplementEffectKind::ReworkCapReached { .. } => Some(AgentTaskRole::Rework),
+                _ => input.task_role,
+            };
+            let is_rework_default = matches!(effective_role, Some(AgentTaskRole::Rework));
+            let default_task_name = if is_rework_default {
+                "rework"
+            } else {
+                "implement"
+            };
+            let default_task_display = if is_rework_default {
+                "Rework"
+            } else {
+                "Implement"
+            };
+
             match &input.effect {
                 ImplementEffectKind::BlockedOnDependencies { open_blockers } => {
                     let msg = format!(
@@ -461,6 +485,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -518,7 +543,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             if input.finished_at_ms > 0 {
                                 input.finished_at_ms / 1_000
                             } else {
-                                now_unix_ms() / 1_000
+                                current_unix_ms() / 1_000
                             }
                         });
 
@@ -557,7 +582,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     }
 
                     let mut targets = Vec::new();
-                    if resolved_bundle.exists() || active_companions.is_empty() {
+                    if resolved_bundle.exists() {
                         let primary_screen_globs = mirrors
                             .read_blob(&input.owner, &input.repo, base_sha, ".tsf.toml")
                             .ok()
@@ -593,6 +618,52 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         });
                     }
 
+                    if targets.is_empty() {
+                        let detail = format!(
+                            "no modified working repository git bundle found in '{}'",
+                            run_dir.display()
+                        );
+                        let pinned_id = self
+                            .cfg
+                            .github
+                            .upsert_pinned_status_comment(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &input.workitem_id,
+                                &format!(
+                                    "`{task_display}` refused (`SchemaProposalInvalid`): {detail}\n\nNo branch was pushed."
+                                ),
+                            )
+                            .await
+                            .ok();
+                        self.record_ledger_run(
+                            &input,
+                            ImplementLedgerEntry {
+                                task_name,
+                                base_sha: Some(base_sha.clone()),
+                                head_sha: None,
+                                fault_code: Some(FaultCode::SchemaProposalInvalid),
+                                summary: &detail,
+                                emit_ops_fault_event: false,
+                            },
+                        )?;
+                        return Ok(PublishImplementEffectsOutput {
+                            run_id: input.run_id,
+                            published_pr: false,
+                            pr_number: *pr_number_hint,
+                            pr_url: None,
+                            head_sha: None,
+                            base_sha: Some(base_sha.clone()),
+                            branch_name: Some(branch_name.clone()),
+                            pinned_comment_id: pinned_id,
+                            fault_code: Some(FaultCode::SchemaProposalInvalid),
+                            fault_detail: Some(detail),
+                            observed_remote_head_sha: None,
+                            published_repos: Vec::new(),
+                        });
+                    }
+
                     struct PublishedWorkingRepo {
                         is_primary: bool,
                         owner: String,
@@ -608,6 +679,162 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     let staged_ids_set: std::collections::BTreeSet<String> =
                         staged_artifact_ids.iter().cloned().collect();
                     let primary_slug = format!("{}/{}", input.owner, input.repo);
+
+                    // 2b. PREFLIGHT BEFORE ANY REMOTE PUSH (ADR-0006, ADR-0007):
+                    //     Verify `ForbiddenPath`, `.tsf.toml`, and `validate_required_screenshots`
+                    //     across ALL modified working repositories before pushing a single branch!
+                    for target in &targets {
+                        let t_mirror_path = mirrors
+                            .repo_mirror_path(&target.owner, &target.repo)
+                            .map_err(|e| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "invalid repo mirror path: {e}"
+                                    )),
+                                ))
+                            })?;
+                        let preflight_paths = match inspect_bundle_changed_paths(
+                            &t_mirror_path,
+                            &target.bundle_path,
+                            input.run_id,
+                            &target.base_sha,
+                            target.expected_remote_tip.as_deref(),
+                            &target.immutable_globs,
+                        ) {
+                            Ok(paths) => paths,
+                            Err(
+                                err @ (GitPublishError::ForbiddenPath(_)
+                                | GitPublishError::InvalidTsfToml(_)),
+                            ) => {
+                                let fault_code = match &err {
+                                    GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
+                                    _ => FaultCode::ForbiddenPath,
+                                };
+                                let detail = err.to_string();
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .add_labels(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &["needs-human".into(), "tsf:fault".into()],
+                                    )
+                                    .await;
+                                let pinned_id = self
+                                    .cfg
+                                    .github
+                                    .upsert_pinned_status_comment(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &input.workitem_id,
+                                        &format!(
+                                            "`{task_display}` refused on host validation (`{}`): {detail}\n\nNo branch was pushed.",
+                                            fault_code.as_str()
+                                        ),
+                                    )
+                                    .await
+                                    .ok();
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .create_comment(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &format!(
+                                            "@mikeacjones `{task_display}` failed closed (`{}`): {detail}",
+                                            fault_code.as_str()
+                                        ),
+                                    )
+                                    .await;
+                                self.record_ledger_run(
+                                    &input,
+                                    ImplementLedgerEntry {
+                                        task_name,
+                                        base_sha: Some(base_sha.clone()),
+                                        head_sha: None,
+                                        fault_code: Some(fault_code),
+                                        summary: &detail,
+                                        emit_ops_fault_event: false,
+                                    },
+                                )?;
+                                return Ok(PublishImplementEffectsOutput {
+                                    run_id: input.run_id,
+                                    published_pr: false,
+                                    pr_number: *pr_number_hint,
+                                    pr_url: None,
+                                    head_sha: None,
+                                    base_sha: Some(base_sha.clone()),
+                                    branch_name: Some(branch_name.clone()),
+                                    pinned_comment_id: pinned_id,
+                                    fault_code: Some(fault_code),
+                                    fault_detail: Some(detail),
+                                    observed_remote_head_sha: None,
+                                    published_repos: Vec::new(),
+                                });
+                            }
+                            Err(err) => {
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::builder(format!(
+                                        "inspect_bundle_changed_paths failed: {err}"
+                                    ))
+                                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                    .build(),
+                                )));
+                            }
+                        };
+
+                        if let Err(screen_errs) = validate_required_screenshots(
+                            &preflight_paths,
+                            &target.require_pr_screenshots_on_globs,
+                            &effective_proposal,
+                            &staged_ids_set,
+                        ) {
+                            let detail = screen_errs.join("; ");
+                            let pinned_id = self
+                                .cfg
+                                .github
+                                .upsert_pinned_status_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    input.issue_number,
+                                    &input.workitem_id,
+                                    &format!(
+                                        "`{task_display}` refused on screenshot policy (`SchemaProposalInvalid`): {detail}\n\nNo branch was pushed."
+                                    ),
+                                )
+                                .await
+                                .ok();
+                            self.record_ledger_run(
+                                &input,
+                                ImplementLedgerEntry {
+                                    task_name,
+                                    base_sha: Some(base_sha.clone()),
+                                    head_sha: None,
+                                    fault_code: Some(FaultCode::SchemaProposalInvalid),
+                                    summary: &detail,
+                                    emit_ops_fault_event: false,
+                                },
+                            )?;
+                            return Ok(PublishImplementEffectsOutput {
+                                run_id: input.run_id,
+                                published_pr: false,
+                                pr_number: *pr_number_hint,
+                                pr_url: None,
+                                head_sha: None,
+                                base_sha: Some(base_sha.clone()),
+                                branch_name: Some(branch_name.clone()),
+                                pinned_comment_id: pinned_id,
+                                fault_code: Some(FaultCode::SchemaProposalInvalid),
+                                fault_detail: Some(detail),
+                                observed_remote_head_sha: None,
+                                published_repos: Vec::new(),
+                            });
+                        }
+                    }
+
                     let mut published_repos: Vec<PublishedWorkingRepo> =
                         Vec::with_capacity(targets.len());
 
@@ -719,14 +946,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             head_sha: None,
                                             fault_code: Some(fault_code),
                                             summary: &detail,
-                                            block_schema: "implement-refused@1",
-                                            actionable: true,
-                                            prompt_rev: None,
-                                            issue_body_sha256: None,
-                                            event_payload: serde_json::json!({
-                                                "fault_code": fault_code.as_str(),
-                                                "detail": detail,
-                                            }),
+                                            emit_ops_fault_event: false,
                                         },
                                     )?;
                                     return Ok(PublishImplementEffectsOutput {
@@ -741,6 +961,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                         fault_code: Some(fault_code),
                                         fault_detail: Some(detail),
                                         observed_remote_head_sha: None,
+                                        published_repos: Vec::new(),
                                     });
                                 }
                                 Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
@@ -792,14 +1013,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             head_sha: None,
                                             fault_code: Some(FaultCode::NeedsClarification),
                                             summary: &detail,
-                                            block_schema: "implement-push-rejected@1",
-                                            actionable: observed_remote.is_none(),
-                                            prompt_rev: None,
-                                            issue_body_sha256: None,
-                                            event_payload: serde_json::json!({
-                                                "detail": detail,
-                                                "observed_remote_head_sha": observed_remote,
-                                            }),
+                                            emit_ops_fault_event: false,
                                         },
                                     )?;
                                     return Ok(PublishImplementEffectsOutput {
@@ -814,6 +1028,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                         fault_code: Some(FaultCode::NeedsClarification),
                                         fault_detail: Some(detail),
                                         observed_remote_head_sha: observed_remote,
+                                        published_repos: Vec::new(),
                                     });
                                 }
                                 Err(err) => {
@@ -826,29 +1041,6 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     )));
                                 }
                             };
-
-                        // Defense-in-depth screenshot glob verification on host.
-                        if let Err(screen_errs) = validate_required_screenshots(
-                            &t_push_result.changed_paths,
-                            &target.require_pr_screenshots_on_globs,
-                            &effective_proposal,
-                            &staged_ids_set,
-                        ) {
-                            let detail = screen_errs.join("; ");
-                            return Ok(PublishImplementEffectsOutput {
-                                run_id: input.run_id,
-                                published_pr: false,
-                                pr_number: *pr_number_hint,
-                                pr_url: None,
-                                head_sha: None,
-                                base_sha: Some(base_sha.clone()),
-                                branch_name: Some(branch_name.clone()),
-                                pinned_comment_id: None,
-                                fault_code: Some(FaultCode::SchemaProposalInvalid),
-                                fault_detail: Some(detail),
-                                observed_remote_head_sha: None,
-                            });
-                        }
 
                         // 4. Open silent Draft PR idempotently (`draft: true`, `requested_reviewers: []`).
                         let empty_rewrites = BTreeMap::new();
@@ -967,6 +1159,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         })
                         .collect();
 
+                    let is_standalone_pr_workitem = input.workitem_id.contains("/pr/");
                     for (idx, pub_repo) in published_repos.iter_mut().enumerate() {
                         if is_coordinated || !pub_repo.url_rewrites.is_empty() {
                             let target_slug = format!("{}/{}", pub_repo.owner, pub_repo.repo);
@@ -975,7 +1168,16 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .filter(|(i, _, _, _)| *i != idx)
                                 .map(|(_, slug, num, url)| (slug.clone(), *num, url.clone()))
                                 .collect();
-                            let body = if is_coordinated || !pub_repo.is_primary {
+                            let body = if is_standalone_pr_workitem
+                                && !is_coordinated
+                                && pub_repo.is_primary
+                            {
+                                append_standalone_pr_screenshots_body(
+                                    &pub_repo.pr.body,
+                                    &effective_proposal,
+                                    &pub_repo.url_rewrites,
+                                )
+                            } else if is_coordinated || !pub_repo.is_primary {
                                 render_coordinated_draft_pr_body(
                                     input.issue_number,
                                     &primary_slug,
@@ -1008,12 +1210,22 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         }
                     }
 
-                    let primary_idx = published_repos
+                    let published_repo_effects: Vec<PublishedRepoEffect> = published_repos
                         .iter()
-                        .position(|r| r.is_primary)
-                        .unwrap_or(0);
-                    let pr = published_repos[primary_idx].pr.clone();
-                    let push_result = published_repos[primary_idx].push_result.clone();
+                        .map(|r| PublishedRepoEffect {
+                            owner: r.owner.clone(),
+                            repo: r.repo.clone(),
+                            is_primary: r.is_primary,
+                            pr_number: r.pr.number,
+                            pr_url: r.pr.html_url.clone(),
+                            head_sha: r.push_result.head_sha.clone(),
+                            base_sha: r.push_result.base_sha.clone(),
+                            branch_name: r.push_result.branch_name.clone(),
+                        })
+                        .collect();
+
+                    let primary_repo_opt = published_repos.iter().find(|r| r.is_primary);
+                    let display_repo = primary_repo_opt.unwrap_or(&published_repos[0]);
 
                     // 5b. Post inline review thread replies authored by `Rework` (`#33` AC 1).
                     for reply in &effective_proposal.review_replies {
@@ -1031,9 +1243,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .cfg
                                 .github
                                 .reply_to_review_comment(
-                                    &input.owner,
-                                    &input.repo,
-                                    pr.number,
+                                    &display_repo.owner,
+                                    &display_repo.repo,
+                                    display_repo.pr.number,
                                     comment_id,
                                     body,
                                 )
@@ -1044,9 +1256,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     .cfg
                                     .github
                                     .create_comment(
-                                        &input.owner,
-                                        &input.repo,
-                                        pr.number,
+                                        &display_repo.owner,
+                                        &display_repo.repo,
+                                        display_repo.pr.number,
                                         &format!("Re thread `{}`: {body}", reply.thread_id),
                                     )
                                     .await;
@@ -1056,9 +1268,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .cfg
                                 .github
                                 .create_comment(
-                                    &input.owner,
-                                    &input.repo,
-                                    pr.number,
+                                    &display_repo.owner,
+                                    &display_repo.repo,
+                                    display_repo.pr.number,
                                     &format!("Re `{}`: {body}", reply.thread_id),
                                 )
                                 .await;
@@ -1066,16 +1278,22 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     }
 
                     // 6. Update ONE quiet pinned status comment in place (zero @mention spam).
-                    let short = &push_result.head_sha[..push_result.head_sha.len().min(12)];
+                    let short = &display_repo.push_result.head_sha
+                        [..display_repo.push_result.head_sha.len().min(12)];
                     let pinned_msg = if is_rework {
                         format!(
                             "`Rework` pushed {} signed commit(s) to PR #{} (`{}` at `{short}`, epoch {}); starting fresh-Runner `tsf/check`.",
-                            push_result.signed_commit_count, pr.number, branch_name, input.epoch_id
+                            display_repo.push_result.signed_commit_count,
+                            display_repo.pr.number,
+                            branch_name,
+                            input.epoch_id
                         )
                     } else {
                         format!(
                             "Draft PR #{} opened on `{}` (`{short}`, {} signed commit(s)); starting fresh-Runner `tsf/check`.",
-                            pr.number, branch_name, push_result.signed_commit_count
+                            display_repo.pr.number,
+                            branch_name,
+                            display_repo.push_result.signed_commit_count
                         )
                     };
                     let pinned_id = self
@@ -1093,57 +1311,43 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             github_error_to_activity_error("upsert_pinned_status_comment", err)
                         })?;
 
-                    // 7. Record `runs`, `runs_fts`, and `events` in `RunsLedger`.
+                    // 7. Record `runs` and `runs_fts` in `RunsLedger`.
                     let summary = if is_rework {
                         format!(
                             "Rework updated PR #{} ({}) to {}",
-                            pr.number, branch_name, push_result.head_sha
+                            display_repo.pr.number, branch_name, display_repo.push_result.head_sha
                         )
                     } else {
                         format!(
                             "Opened silent Draft PR #{} ({}) at {}",
-                            pr.number, branch_name, push_result.head_sha
+                            display_repo.pr.number, branch_name, display_repo.push_result.head_sha
                         )
-                    };
-                    let block_schema = if is_rework {
-                        "rework-landed@1"
-                    } else {
-                        "implement-landed@1"
                     };
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
                             task_name,
-                            base_sha: Some(push_result.base_sha.clone()),
-                            head_sha: Some(push_result.head_sha.clone()),
+                            base_sha: Some(display_repo.push_result.base_sha.clone()),
+                            head_sha: Some(display_repo.push_result.head_sha.clone()),
                             fault_code: None,
                             summary: &summary,
-                            block_schema,
-                            actionable: false,
-                            prompt_rev: None,
-                            issue_body_sha256: None,
-                            event_payload: serde_json::json!({
-                                "pr_number": pr.number,
-                                "branch": branch_name,
-                                "head_sha": push_result.head_sha,
-                                "base_sha": push_result.base_sha,
-                                "signed_commit_count": push_result.signed_commit_count,
-                            }),
+                            emit_ops_fault_event: false,
                         },
                     )?;
 
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: true,
-                        pr_number: Some(pr.number),
-                        pr_url: pr.html_url,
-                        head_sha: Some(push_result.head_sha),
-                        base_sha: Some(push_result.base_sha),
-                        branch_name: Some(push_result.branch_name),
+                        pr_number: primary_repo_opt.map(|r| r.pr.number),
+                        pr_url: primary_repo_opt.and_then(|r| r.pr.html_url.clone()),
+                        head_sha: primary_repo_opt.map(|r| r.push_result.head_sha.clone()),
+                        base_sha: primary_repo_opt.map(|r| r.push_result.base_sha.clone()),
+                        branch_name: Some(branch_name.clone()),
                         pinned_comment_id: Some(pinned_id),
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: published_repo_effects,
                     })
                 }
 
@@ -1205,19 +1409,12 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
-                            task_name: "implement",
+                            task_name: default_task_name,
                             base_sha: None,
                             head_sha: None,
                             fault_code: Some(FaultCode::NeedsClarification),
                             summary: question_md,
-                            block_schema: "needs-clarification@1",
-                            actionable: true,
-                            prompt_rev: Some(i64::from(*prompt_rev)),
-                            issue_body_sha256: Some(issue_body_sha256.clone()),
-                            event_payload: serde_json::json!({
-                                "prompt_rev": prompt_rev,
-                                "issue_body_sha256": issue_body_sha256,
-                            }),
+                            emit_ops_fault_event: false,
                         },
                     )?;
 
@@ -1233,6 +1430,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: Some(FaultCode::NeedsClarification),
                         fault_detail: Some(question_md.clone()),
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1269,6 +1467,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1304,6 +1503,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1369,19 +1569,12 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
-                            task_name: "implement",
+                            task_name: default_task_name,
                             base_sha: None,
                             head_sha: None,
                             fault_code: Some(FaultCode::QuotaExhausted),
                             summary: reason,
-                            block_schema: "quota-paused@1",
-                            actionable: *escalate_needs_human,
-                            prompt_rev: None,
-                            issue_body_sha256: None,
-                            event_payload: serde_json::json!({
-                                "resets_at_ms": resets_at_ms,
-                                "escalate_needs_human": escalate_needs_human,
-                            }),
+                            emit_ops_fault_event: false,
                         },
                     )?;
 
@@ -1397,6 +1590,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: Some(FaultCode::QuotaExhausted),
                         fault_detail: Some(reason.clone()),
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1419,7 +1613,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
-                            "Quota reset timer fired; resuming `Implement` (0 strikes).",
+                            &format!("Quota reset timer fired; resuming `{default_task_display}` (0 strikes)."),
                         )
                         .await
                         .map_err(|err| {
@@ -1437,6 +1631,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1478,6 +1673,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1504,7 +1700,10 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
-                            &format!("`Implement` halted (`{}`): {message}", fault_code.as_str()),
+                            &format!(
+                                "`{default_task_display}` halted (`{}`): {message}",
+                                fault_code.as_str()
+                            ),
                         )
                         .await
                         .map_err(|err| {
@@ -1518,7 +1717,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 &input.repo,
                                 input.issue_number,
                                 &format!(
-                                    "@{operator_login} `Implement` halted (`{}`): {message}",
+                                    "@{operator_login} `{default_task_display}` halted (`{}`): {message}",
                                     fault_code.as_str()
                                 ),
                             )
@@ -1532,7 +1731,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .report_ops_fault(OpsFaultReport {
                                 fault_code: *fault_code,
                                 summary: format!(
-                                    "Implement halted on {}/{} #{}: {}",
+                                    "{default_task_display} halted on {}/{} #{}: {}",
                                     input.owner,
                                     input.repo,
                                     input.issue_number,
@@ -1546,19 +1745,12 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
-                            task_name: "implement",
+                            task_name: default_task_name,
                             base_sha: None,
                             head_sha: None,
                             fault_code: Some(*fault_code),
                             summary: message,
-                            block_schema: "implement-fault@1",
-                            actionable: *loud_escalation,
-                            prompt_rev: None,
-                            issue_body_sha256: None,
-                            event_payload: serde_json::json!({
-                                "fault_code": fault_code.as_str(),
-                                "message": message,
-                            }),
+                            emit_ops_fault_event: *trigger_global_ops,
                         },
                     )?;
                     Ok(PublishImplementEffectsOutput {
@@ -1573,6 +1765,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: Some(*fault_code),
                         fault_detail: Some(message.clone()),
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1589,7 +1782,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             &input.owner,
                             &input.repo,
                             input.issue_number,
-                            &["needs-human".into(), "tsf:fault".into()],
+                            &["needs-human".into()],
                         )
                         .await
                         .map_err(|err| github_error_to_activity_error("add_labels", err))?;
@@ -1632,16 +1825,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             head_sha: None,
                             fault_code: Some(FaultCode::ReworkCapReached),
                             summary: &msg,
-                            block_schema: "rework-cap-reached@1",
-                            actionable: true,
-                            prompt_rev: None,
-                            issue_body_sha256: None,
-                            event_payload: serde_json::json!({
-                                "pr_number": pr_number,
-                                "attempts": attempts,
-                                "max_attempts": max_attempts,
-                                "triggering_fault": triggering_fault.as_str(),
-                            }),
+                            emit_ops_fault_event: false,
                         },
                     )?;
                     Ok(PublishImplementEffectsOutput {
@@ -1656,6 +1840,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: Some(FaultCode::ReworkCapReached),
                         fault_detail: Some(msg),
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1696,6 +1881,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1737,6 +1923,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: None,
                         fault_detail: None,
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
 
@@ -1796,16 +1983,10 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_code: Some(FaultCode::NeedsClarification),
                         fault_detail: Some(msg),
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     })
                 }
             }
         })
     }
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

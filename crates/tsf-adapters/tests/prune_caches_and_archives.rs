@@ -291,7 +291,7 @@ async fn prune_caches_and_archives_enforces_cache_ceiling_7d_30d_archive_tiers_s
     };
     fs::write(
         state_dir.join("projects.toml"),
-        projects.to_toml_pretty().unwrap(),
+        projects.to_toml_string().unwrap(),
     )
     .unwrap();
 

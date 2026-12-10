@@ -4,7 +4,7 @@ use std::process::Command;
 use tempfile::TempDir;
 use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest, GitAuth, MirrorSyncRequest};
 use tsf_adapters::runner::{
-    DEFAULT_LINUX_RUNNER_IMAGE, DockerContainerSpec, DockerRunner, DockerRunnerConfig,
+    DEFAULT_LINUX_RUNNER_IMAGE, RunnerContainerSpec, DockerRunner, DockerRunnerConfig,
     EgressGuardStatus, RunArchiveManifest, build_docker_run_args, parse_docker_oom_inspect,
     verify_egress_guard_rules, write_check_archive_zst,
 };
@@ -14,7 +14,7 @@ use tsf_policy::id::RunId;
 #[test]
 fn docker_run_args_enforce_ulid_labels_cgroup_caps_tmpfs_and_safe_named_caches() {
     let run_id = RunId::from_parts(1_765_300_000_000, 42);
-    let std_spec = DockerContainerSpec {
+    let std_spec = RunnerContainerSpec {
         run_id,
         workitem_id: Some("workitem/mikeacjones/demo/pr/7".into()),
         pool: RunnerPool::LinuxStandard,
@@ -55,7 +55,7 @@ fn docker_run_args_enforce_ulid_labels_cgroup_caps_tmpfs_and_safe_named_caches()
     );
 
     // Heavy pool uses 16g / 8 vCPU
-    let heavy_spec = DockerContainerSpec {
+    let heavy_spec = RunnerContainerSpec {
         pool: RunnerPool::LinuxHeavy,
         caches: vec![],
         ..std_spec
@@ -255,7 +255,7 @@ async fn orbstack_live_egress_guard_cgroup_caps_and_bare_mirror_streaming() {
     // 3. Start labeled disposable container, assert cgroup v2 limits + egress block + tar exec-i
     let run_id = RunId::from_parts(1_765_300_123_456, 777);
     let container_name = run_id.runner_name();
-    let spec = DockerContainerSpec {
+    let spec = RunnerContainerSpec {
         run_id,
         workitem_id: Some("workitem/mikeacjones/orb-smoke/pr/1".into()),
         pool: RunnerPool::LinuxStandard,

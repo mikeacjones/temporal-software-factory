@@ -17,7 +17,7 @@ use temporalio_sdk::testing::{
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tsf_activities::agent::{
-    AgentRunExecutor, DeadlineYieldOutcome, OrbStackAgentRunConfig, OrbStackAgentRunExecutor,
+    AgentRunExecutor, DeadlineYieldOutcome, RunnerAgentRunConfig, RunnerAgentRunExecutor,
     run_child_with_deadline_yield,
 };
 use tsf_activities::check::ReapOrphanRunExecutor;
@@ -292,7 +292,7 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
         .unwrap();
     }
 
-    let mut cfg = OrbStackAgentRunConfig::new(
+    let mut cfg = RunnerAgentRunConfig::new(
         tmp.path().join("state"),
         tmp.path().join("cache"),
         tmp.path().join("host-home"),
@@ -304,7 +304,7 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
     cfg.agy_usage_runner = Arc::new(ExhaustedAgyUsageRunner);
     cfg.secret_store = Some(Arc::new(InMemorySecretStore::new()));
 
-    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let executor = RunnerAgentRunExecutor::new(cfg);
 
     let run_id = RunId::from_parts(1_765_300_600_000, 7);
     let out = executor
@@ -544,7 +544,7 @@ printf '{"event":"result","conversation_id":"conv-smoke","result":{"conversation
 printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n' >> /run/hooks.ndjson
 "#;
 
-    let mut cfg = OrbStackAgentRunConfig::new(
+    let mut cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir.clone(),
         host_home,
@@ -557,7 +557,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     cfg.override_guest_cli_script = Some(synthetic_cli_script.to_string());
     cfg.deadline_budget_override = Some(Duration::from_secs(20));
 
-    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let executor = RunnerAgentRunExecutor::new(cfg);
     let run_id = RunId::from_parts(1_765_300_700_000, 99);
     let out = executor
         .run_without_temporal_ctx(
@@ -763,7 +763,7 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
     docker.reconcile_egress_guard().await.expect("reconcile DOCKER-USER");
 
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
-    let mut cfg = OrbStackAgentRunConfig::new(
+    let mut cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir.clone(),
         real_home,
@@ -775,7 +775,7 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
         cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&real_state_dir)));
     }
 
-    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let executor = RunnerAgentRunExecutor::new(cfg);
     let run_id = RunId::from_parts(1_765_300_800_000, 101);
     let out = executor
         .run_without_temporal_ctx(
@@ -976,7 +976,7 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
     use tsf_adapters::process::OnSpawnCallback;
     use tsf_adapters::reaper::ActiveRunLease;
     use tsf_adapters::runner::{
-        ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
         RunnerCliExecRequest, RunnerError,
     };
 
@@ -1001,7 +1001,7 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
         }
         fn start_container<'a>(
             &'a self,
-            spec: &'a DockerContainerSpec,
+            spec: &'a RunnerContainerSpec,
         ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
             let lease_path = self
                 .cache_dir
@@ -1187,7 +1187,7 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
         observed_lease: Arc::clone(&observed_lease),
     });
 
-    let mut cfg = OrbStackAgentRunConfig::new(
+    let mut cfg = RunnerAgentRunConfig::new(
         state_dir,
         cache_dir,
         host_home,
@@ -1200,7 +1200,7 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
     cfg.embedded_linux_musl_relay = Some(Arc::from(&b"\x7fELFmock"[..]));
     cfg.agy_usage_runner = Arc::new(HealthyAgyUsageRunner);
 
-    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let executor = RunnerAgentRunExecutor::new(cfg);
     let out = executor
         .run_without_temporal_ctx(
             ExecuteAgentRunInput {
@@ -1258,7 +1258,7 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
     };
     use tsf_adapters::process::OnSpawnCallback;
     use tsf_adapters::runner::{
-        ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
         RunnerCliExecRequest, RunnerError,
     };
     use tsf_policy::harness::ModelFamily;
@@ -1285,7 +1285,7 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
         }
         fn start_container<'a>(
             &'a self,
-            spec: &'a DockerContainerSpec,
+            spec: &'a RunnerContainerSpec,
         ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
             let name = spec.run_id.runner_name();
             Box::pin(async move { Ok(name) })
@@ -1575,7 +1575,7 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
         guest_root: guest_root.clone(),
         cache_dir: cache_dir.clone(),
     });
-    let mut cfg = OrbStackAgentRunConfig::new(
+    let mut cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir,
         host_home,
@@ -1644,7 +1644,7 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
     assert!(cold_ctx.check_logs.is_empty());
 
     // 2. Run cold AutomatedReview: must route to Claude, discard dirty edits & stray commits, and skip git bundle!
-    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let executor = RunnerAgentRunExecutor::new(cfg);
     let out = executor
         .run_without_temporal_ctx(input, None)
         .await

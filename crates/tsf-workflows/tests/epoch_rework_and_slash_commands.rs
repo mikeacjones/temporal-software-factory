@@ -314,6 +314,7 @@ impl ScriptedEpochReworkActivities {
                         fault_code: Some(FaultCode::NeedsClarification),
                         fault_detail: Some("ParentTipMismatch".into()),
                         observed_remote_head_sha: Some(human_sha),
+                        published_repos: Vec::new(),
                     });
                 }
                 let next_sha = st
@@ -333,6 +334,7 @@ impl ScriptedEpochReworkActivities {
                     fault_code: None,
                     fault_detail: None,
                     observed_remote_head_sha: None,
+                    published_repos: Vec::new(),
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -347,6 +349,7 @@ impl ScriptedEpochReworkActivities {
                 fault_code: None,
                 fault_detail: None,
                 observed_remote_head_sha: None,
+                published_repos: Vec::new(),
             }),
         }
     }
@@ -524,6 +527,7 @@ fn make_signal(delivery_id: &str, event_type: &str, action: &str) -> WorkItemSig
         review_id: None,
         review_state: None,
         review_body: None,
+        ..Default::default()
     }
 }
 

@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
+use tsf_activities::agent::{RunnerAgentRunConfig, RunnerAgentRunExecutor};
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::RunsLedger;
@@ -286,7 +286,7 @@ printf '{"event":"result","conversation_id":"conv-inc","result":{"conversation_i
 printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n' >> /run/hooks.ndjson
 "#;
 
-    let mut cfg = OrbStackAgentRunConfig::new(
+    let mut cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir,
         host_home,
@@ -300,7 +300,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     cfg.override_guest_cli_script = Some(synthetic_cli_script.to_string());
     cfg.deadline_budget_override = Some(Duration::from_secs(25));
 
-    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let executor = RunnerAgentRunExecutor::new(cfg);
     let run_id = RunId::from_parts(1_765_500_000_000, 101);
     let workitem_id = "workitem/inception/01JFG8K3N4P5Q6R7S8T9V0WXYZ";
     let out = executor

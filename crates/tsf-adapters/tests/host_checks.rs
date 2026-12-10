@@ -180,3 +180,42 @@ async fn temporal_endpoint_check_probes_tcp_reachability() {
     let fail = check_temporal_endpoint(&addr.to_string(), Duration::from_secs(2)).await;
     assert_eq!(fail.status, CheckStatus::Fail);
 }
+
+#[test]
+fn tart_base_image_check_verifies_tsf_macos_xcode_27_2_presence() {
+    use tsf_adapters::host_checks::{check_tart_base_image, evaluate_tart_image_list};
+
+    // Exact match in `tart list -q` output -> Pass
+    let pass_quiet = evaluate_tart_image_list(
+        "tsf-macos-xcode-27.2\ntsf-run-01jqxk7g2m8v9n3p4r5s6t7w8y\n",
+        "tsf-macos-xcode-27.2",
+    );
+    assert_eq!(pass_quiet.name, "tart_base_image");
+    assert_eq!(pass_quiet.status, CheckStatus::Pass);
+
+    // Substring / prefix without exact match -> Fail
+    let fail_missing = evaluate_tart_image_list(
+        "tsf-macos-xcode-26.0\nother-vm\n",
+        "tsf-macos-xcode-27.2",
+    );
+    assert_eq!(fail_missing.status, CheckStatus::Fail);
+    assert!(fail_missing.detail.contains("tsf-macos-xcode-27.2"));
+
+    // Stub tart CLI integration check
+    let dir = TempDir::new().unwrap();
+    let tart_ok = dir.path().join("tart-ok");
+    fs::write(&tart_ok, "#!/bin/sh\necho 'tsf-macos-xcode-27.2'\nexit 0\n").unwrap();
+    fs::set_permissions(&tart_ok, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        check_tart_base_image(&tart_ok, "tsf-macos-xcode-27.2").status,
+        CheckStatus::Pass
+    );
+
+    let tart_missing_img = dir.path().join("tart-empty");
+    fs::write(&tart_missing_img, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&tart_missing_img, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        check_tart_base_image(&tart_missing_img, "tsf-macos-xcode-27.2").status,
+        CheckStatus::Fail
+    );
+}

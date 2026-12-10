@@ -5,16 +5,10 @@
 //! - GraphQL `markPullRequestReadyForReview` (`POST /graphql`), and
 //! - `POST /repos/{owner}/{repo}/pulls/{pr_number}/requested_reviewers` (Spec §2.1 #3, ADR-0004).
 
-use std::future::Future;
-use std::pin::Pin;
-
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::github::{
-    CheckPublishSurface, CheckRunResponse, CreateCheckRunRequest, GITHUB_API_VERSION,
-    GitHubAppClient, GitHubError, GitHubIssueComment, GitHubIssueDetail, ImplementGitHubSurface,
-    TokenScope, check_github_response,
+    GITHUB_API_VERSION, GitHubAppClient, GitHubError, TokenScope, check_github_response,
 };
 use crate::time::current_unix_secs;
 
@@ -68,115 +62,6 @@ pub struct SubmitPullRequestReviewRequest {
     pub commit_id: String,
     pub body: String,
     pub comments: Vec<InlinePullRequestReviewComment>,
-}
-
-/// Object-safe GitHub seam for `FetchReviewContext` and retryable `PublishReviewEffects` (`#32`).
-pub trait ReviewGitHubSurface: Send + Sync {
-    fn get_pull_request<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        pr_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<ReviewPullRequestDetail, GitHubError>> + Send + 'a>>;
-
-    fn get_issue<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<GitHubIssueDetail, GitHubError>> + Send + 'a>>;
-
-    fn list_issue_comments<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<GitHubIssueComment>, GitHubError>> + Send + 'a>>;
-
-    fn list_pull_request_reviews<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        pr_number: u64,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Vec<ExistingPullRequestReview>, GitHubError>> + Send + 'a>,
-    >;
-
-    fn submit_pull_request_review<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        pr_number: u64,
-        req: &'a SubmitPullRequestReviewRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>>;
-
-    fn mark_pull_request_ready_for_review<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        pr_node_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
-
-    fn request_pull_request_reviewers<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        pr_number: u64,
-        reviewers: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
-
-    fn create_check_run<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        req: &'a CreateCheckRunRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<CheckRunResponse, GitHubError>> + Send + 'a>>;
-
-    fn upsert_pinned_status_comment<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_or_pr_number: u64,
-        workitem_id: &'a str,
-        body: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>>;
-
-    fn create_comment<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_or_pr_number: u64,
-        body: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>>;
-
-    fn add_labels<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_or_pr_number: u64,
-        labels: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
-
-    fn mint_contents_write_token<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>>;
-
-    fn find_open_pr_for_branch<'a>(
-        &'a self,
-        _owner: &'a str,
-        _repo: &'a str,
-        _branch_name: &'a str,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Option<crate::github::PullRequestInfo>, GitHubError>>
-                + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async { Ok(None) })
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,331 +135,228 @@ const MARK_PR_READY_MUTATION: &str = "mutation($pullRequestId: ID!) { \
     } \
 }";
 
-impl ReviewGitHubSurface for GitHubAppClient {
-    fn get_pull_request<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
+impl GitHubAppClient {
+    pub(crate) async fn fetch_pull_request_detail(
+        &self,
+        owner: &str,
+        repo: &str,
         pr_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<ReviewPullRequestDetail, GitHubError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
-            let token = self.installation_token(owner, &scope, now_secs).await?;
+    ) -> Result<ReviewPullRequestDetail, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
 
-            let resp = self
-                .http
-                .get(format!(
-                    "{}/repos/{owner}/{repo}/pulls/{pr_number}",
-                    self.api_base_url
-                ))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .send()
-                .await?;
-            let resp = check_github_response(resp, now_secs).await?;
-            let parsed: ReviewPullRequestApi = resp.json().await?;
-            let (author_login, author_is_bot) = match parsed.user {
-                Some(u) => {
-                    let is_bot = u.user_type.eq_ignore_ascii_case("Bot")
-                        || u.login.ends_with("[bot]");
-                    (u.login, is_bot)
-                }
-                None => (String::new(), false),
-            };
-            Ok(ReviewPullRequestDetail {
-                number: parsed.number,
-                node_id: parsed.node_id,
-                title: parsed.title,
-                body: parsed.body.unwrap_or_default(),
-                state: parsed.state,
-                draft: parsed.draft,
-                mergeable: parsed.mergeable,
-                html_url: parsed.html_url,
-                author_login,
-                author_is_bot,
-                labels: parsed.labels.into_iter().map(|l| l.name).collect(),
-                requested_reviewers: parsed
-                    .requested_reviewers
-                    .into_iter()
-                    .map(|u| u.login)
-                    .filter(|l| !l.is_empty())
-                    .collect(),
-                head_ref: parsed.head.branch_ref,
-                head_sha: parsed.head.sha,
-                base_ref: parsed.base.branch_ref,
-                base_sha: parsed.base.sha,
-            })
-        })
-    }
-
-    fn get_issue<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<GitHubIssueDetail, GitHubError>> + Send + 'a>> {
-        ImplementGitHubSurface::get_issue(self, owner, repo, issue_number)
-    }
-
-    fn list_issue_comments<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<GitHubIssueComment>, GitHubError>> + Send + 'a>>
-    {
-        ImplementGitHubSurface::list_issue_comments(self, owner, repo, issue_number)
-    }
-
-    fn list_pull_request_reviews<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        pr_number: u64,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<Vec<ExistingPullRequestReview>, GitHubError>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
-            let token = self.installation_token(owner, &scope, now_secs).await?;
-
-            let resp = self
-                .http
-                .get(format!(
-                    "{}/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
-                    self.api_base_url
-                ))
-                .query(&[("per_page", "100")])
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .send()
-                .await?;
-            let resp = check_github_response(resp, now_secs).await?;
-            let items: Vec<ExistingReviewApi> = resp.json().await?;
-            Ok(items
+        let resp = self
+            .http
+            .get(format!(
+                "{}/repos/{owner}/{repo}/pulls/{pr_number}",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let parsed: ReviewPullRequestApi = resp.json().await?;
+        let (author_login, author_is_bot) = match parsed.user {
+            Some(u) => {
+                let is_bot = u.user_type.eq_ignore_ascii_case("Bot") || u.login.ends_with("[bot]");
+                (u.login, is_bot)
+            }
+            None => (String::new(), false),
+        };
+        Ok(ReviewPullRequestDetail {
+            number: parsed.number,
+            node_id: parsed.node_id,
+            title: parsed.title,
+            body: parsed.body.unwrap_or_default(),
+            state: parsed.state,
+            draft: parsed.draft,
+            mergeable: parsed.mergeable,
+            html_url: parsed.html_url,
+            author_login,
+            author_is_bot,
+            labels: parsed.labels.into_iter().map(|l| l.name).collect(),
+            requested_reviewers: parsed
+                .requested_reviewers
                 .into_iter()
-                .map(|r| ExistingPullRequestReview {
-                    id: r.id,
-                    state: r.state,
-                    body: r.body.unwrap_or_default(),
-                    commit_id: r.commit_id,
-                })
-                .collect())
+                .map(|u| u.login)
+                .filter(|l| !l.is_empty())
+                .collect(),
+            head_ref: parsed.head.branch_ref,
+            head_sha: parsed.head.sha,
+            base_ref: parsed.base.branch_ref,
+            base_sha: parsed.base.sha,
         })
     }
 
-    fn submit_pull_request_review<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
+    pub(crate) async fn fetch_pull_request_reviews(
+        &self,
+        owner: &str,
+        repo: &str,
         pr_number: u64,
-        req: &'a SubmitPullRequestReviewRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
-            let token = self.installation_token(owner, &scope, now_secs).await?;
+    ) -> Result<Vec<ExistingPullRequestReview>, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
 
-            let comments_json: Vec<serde_json::Value> = req
-                .comments
+        let resp = self
+            .http
+            .get(format!(
+                "{}/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
+                self.api_base_url
+            ))
+            .query(&[("per_page", "100")])
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let items: Vec<ExistingReviewApi> = resp.json().await?;
+        Ok(items
+            .into_iter()
+            .map(|r| ExistingPullRequestReview {
+                id: r.id,
+                state: r.state,
+                body: r.body.unwrap_or_default(),
+                commit_id: r.commit_id,
+            })
+            .collect())
+    }
+
+    pub(crate) async fn post_pull_request_comment_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        req: &SubmitPullRequestReviewRequest,
+    ) -> Result<u64, GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+
+        let comments_json: Vec<serde_json::Value> = req
+            .comments
+            .iter()
+            .map(|c| match c.start_line {
+                Some(start) if start < c.line => serde_json::json!({
+                    "path": c.path,
+                    "start_line": start,
+                    "start_side": "RIGHT",
+                    "line": c.line,
+                    "side": "RIGHT",
+                    "body": c.body,
+                }),
+                _ => serde_json::json!({
+                    "path": c.path,
+                    "line": c.line,
+                    "side": "RIGHT",
+                    "body": c.body,
+                }),
+            })
+            .collect();
+
+        let payload = serde_json::json!({
+            "commit_id": req.commit_id,
+            "event": "COMMENT",
+            "body": req.body,
+            "comments": comments_json,
+        });
+
+        let resp = self
+            .http
+            .post(format!(
+                "{}/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&payload)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let created: CreatedReviewApi = resp.json().await?;
+        Ok(created.id)
+    }
+
+    pub(crate) async fn graphql_mark_pull_request_ready(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_node_id: &str,
+    ) -> Result<(), GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+
+        let payload = serde_json::json!({
+            "query": MARK_PR_READY_MUTATION,
+            "variables": {
+                "pullRequestId": pr_node_id,
+            }
+        });
+
+        let resp = self
+            .http
+            .post(format!("{}/graphql", self.api_base_url))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&payload)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let json_body: serde_json::Value = resp.json().await?;
+        if let Some(errs) = json_body.get("errors").and_then(serde_json::Value::as_array)
+            && !errs.is_empty()
+        {
+            let msg = errs
                 .iter()
-                .map(|c| match c.start_line {
-                    Some(start) if start < c.line => serde_json::json!({
-                        "path": c.path,
-                        "start_line": start,
-                        "start_side": "RIGHT",
-                        "line": c.line,
-                        "side": "RIGHT",
-                        "body": c.body,
-                    }),
-                    _ => serde_json::json!({
-                        "path": c.path,
-                        "line": c.line,
-                        "side": "RIGHT",
-                        "body": c.body,
-                    }),
-                })
-                .collect();
-
-            let payload = serde_json::json!({
-                "commit_id": req.commit_id,
-                "event": "COMMENT",
-                "body": req.body,
-                "comments": comments_json,
+                .filter_map(|e| e.get("message").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(GitHubError::Api {
+                status: 422,
+                message: if msg.is_empty() {
+                    json_body.to_string()
+                } else {
+                    msg
+                },
             });
-
-            let resp = self
-                .http
-                .post(format!(
-                    "{}/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
-                    self.api_base_url
-                ))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .json(&payload)
-                .send()
-                .await?;
-            let resp = check_github_response(resp, now_secs).await?;
-            let created: CreatedReviewApi = resp.json().await?;
-            Ok(created.id)
-        })
+        }
+        Ok(())
     }
 
-    fn mark_pull_request_ready_for_review<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        pr_node_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
-            let token = self.installation_token(owner, &scope, now_secs).await?;
-
-            let payload = serde_json::json!({
-                "query": MARK_PR_READY_MUTATION,
-                "variables": {
-                    "pullRequestId": pr_node_id,
-                }
-            });
-
-            let resp = self
-                .http
-                .post(format!("{}/graphql", self.api_base_url))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .json(&payload)
-                .send()
-                .await?;
-            let resp = check_github_response(resp, now_secs).await?;
-            let json_body: serde_json::Value = resp.json().await?;
-            if let Some(errs) = json_body.get("errors").and_then(serde_json::Value::as_array)
-                && !errs.is_empty()
-            {
-                let msg = errs
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(serde_json::Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(GitHubError::Api {
-                    status: 422,
-                    message: if msg.is_empty() {
-                        json_body.to_string()
-                    } else {
-                        msg
-                    },
-                });
-            }
-            Ok(())
-        })
-    }
-
-    fn request_pull_request_reviewers<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
+    pub(crate) async fn post_pull_request_reviewers(
+        &self,
+        owner: &str,
+        repo: &str,
         pr_number: u64,
-        reviewers: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            if reviewers.is_empty() {
-                return Ok(());
-            }
-            let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
-            let token = self.installation_token(owner, &scope, now_secs).await?;
+        reviewers: &[String],
+    ) -> Result<(), GitHubError> {
+        if reviewers.is_empty() {
+            return Ok(());
+        }
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
 
-            let resp = self
-                .http
-                .post(format!(
-                    "{}/repos/{owner}/{repo}/pulls/{pr_number}/requested_reviewers",
-                    self.api_base_url
-                ))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .json(&serde_json::json!({ "reviewers": reviewers }))
-                .send()
-                .await?;
-            let _ = check_github_response(resp, now_secs).await?;
-            Ok(())
-        })
-    }
-
-    fn create_check_run<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        req: &'a CreateCheckRunRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<CheckRunResponse, GitHubError>> + Send + 'a>> {
-        CheckPublishSurface::create_check_run(self, owner, repo, req)
-    }
-
-    fn upsert_pinned_status_comment<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_or_pr_number: u64,
-        workitem_id: &'a str,
-        body: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
-        CheckPublishSurface::upsert_pinned_status_comment(
-            self,
-            owner,
-            repo,
-            issue_or_pr_number,
-            workitem_id,
-            body,
-        )
-    }
-
-    fn create_comment<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_or_pr_number: u64,
-        body: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
-        ImplementGitHubSurface::create_comment(self, owner, repo, issue_or_pr_number, body)
-    }
-
-    fn add_labels<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        issue_or_pr_number: u64,
-        labels: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
-        CheckPublishSurface::add_labels(self, owner, repo, issue_or_pr_number, labels)
-    }
-
-    fn mint_contents_write_token<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
-        ImplementGitHubSurface::mint_contents_write_token(self, owner, repo)
-    }
-
-    fn find_open_pr_for_branch<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        branch_name: &'a str,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Option<crate::github::PullRequestInfo>, GitHubError>>
-                + Send
-                + 'a,
-        >,
-    > {
-        ImplementGitHubSurface::find_open_pr_for_branch(self, owner, repo, branch_name)
+        let resp = self
+            .http
+            .post(format!(
+                "{}/repos/{owner}/{repo}/pulls/{pr_number}/requested_reviewers",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&serde_json::json!({ "reviewers": reviewers }))
+            .send()
+            .await?;
+        let _ = check_github_response(resp, now_secs).await?;
+        Ok(())
     }
 }

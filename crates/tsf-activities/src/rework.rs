@@ -10,15 +10,14 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
-use tsf_adapters::git_mirror::BareMirrorStore;
-use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_rework::ReworkGitHubSurface;
+use tsf_adapters::git_mirror::{BareMirrorStore, git_commit_exists};
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
 use tsf_adapters::ledger::{RunListFilter, RunsLedger};
 use tsf_adapters::runner::decode_zstd_bytes;
+use tsf_adapters::time::current_unix_ms;
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, is_bot_status_comment,
 };
@@ -49,7 +48,7 @@ pub trait ReworkContextFetcher: Send + Sync {
 pub struct LiveReworkContextFetcher {
     state_dir: PathBuf,
     ledger: Arc<Mutex<RunsLedger>>,
-    github: Arc<dyn ReworkGitHubSurface>,
+    github: Arc<dyn HumanSurface>,
     github_app_client: Option<Arc<GitHubAppClient>>,
     git_remote_base_url: Option<String>,
 }
@@ -58,7 +57,7 @@ impl LiveReworkContextFetcher {
     pub fn new(
         state_dir: PathBuf,
         ledger: Arc<Mutex<RunsLedger>>,
-        github: Arc<dyn ReworkGitHubSurface>,
+        github: Arc<dyn HumanSurface>,
     ) -> Self {
         Self {
             state_dir,
@@ -152,7 +151,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
 
             // 2. Load `<= 8 KiB` active `<project>/discoveries`, `<= 3` prior-attempt rollups,
             //    and hydrate `check.log.zst` for `HostMcpBroker::get_check_log`.
-            let now_ms = now_unix_ms();
+            let now_ms = current_unix_ms();
             let (discoveries, prior_attempts, mut check_logs) = {
                 let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                 let disc_rows = guard
@@ -496,20 +495,6 @@ fn read_check_log_zst(state_dir: &Path, run_ulid: &str) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-fn git_commit_exists(mirror_dir: &Path, sha: &str) -> bool {
-    if sha.is_empty() || !mirror_dir.exists() {
-        return false;
-    }
-    Command::new("git")
-        .arg("--git-dir")
-        .arg(mirror_dir)
-        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn detect_conflicted_files(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> Vec<String> {
     if !mirror_dir.exists() || base_sha.is_empty() || head_sha.is_empty() {
         return Vec::new();
@@ -547,11 +532,4 @@ fn detect_conflicted_files(mirror_dir: &Path, base_sha: &str, head_sha: &str) ->
         files.insert(trimmed.to_string());
     }
     files.into_iter().collect()
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

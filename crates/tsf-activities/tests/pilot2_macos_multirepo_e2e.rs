@@ -35,10 +35,10 @@ use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, Wor
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
-use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
+use tsf_activities::agent::{RunnerAgentRunConfig, RunnerAgentRunExecutor};
 use tsf_activities::check::{
-    LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
-    OrbStackReapOrphanExecutor,
+    LiveCheckEffectsPublisher, RunnerCheckRunConfig, RunnerCheckRunExecutor,
+    RunnerReapOrphanExecutor,
 };
 use tsf_activities::implement::{
     ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
@@ -52,14 +52,13 @@ use tsf_activities::webhook::{
 };
 use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
-use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, ImplementGitHubSurface};
-use tsf_adapters::github_review::ReviewGitHubSurface;
+use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, HumanSurface};
 use tsf_adapters::host_checks::DEFAULT_SOFTNET_PATH;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::mcp_broker::locate_or_build_native_relay_binary;
 use tsf_adapters::runner::{
-    ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+    ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
     RunnerCliExecRequest, RunnerError,
 };
 use tsf_adapters::signing::generate_ed25519_signing_key;
@@ -178,7 +177,7 @@ impl Runner for ForbiddenLinuxRunner {
     }
     fn start_container<'a>(
         &'a self,
-        _spec: &'a DockerContainerSpec,
+        _spec: &'a RunnerContainerSpec,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, RunnerError>> + Send + 'a>,
     > {
@@ -1466,27 +1465,27 @@ fi
     let forbidden_linux = Arc::new(ForbiddenLinuxRunner {
         calls: Arc::clone(&linux_calls),
     });
-    let mut linux_check_cfg = OrbStackCheckRunConfig::new(
+    let mut linux_check_cfg = RunnerCheckRunConfig::new(
         state_dir.clone(),
         cache_dir.clone(),
         Arc::clone(&forbidden_linux) as Arc<dyn Runner>,
     );
     linux_check_cfg.free_ssd_floor_gib = 1;
     let linux_runner_impl = RunnerActivitiesImpl::default()
-        .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(linux_check_cfg)))
-        .with_reap_executor(Arc::new(OrbStackReapOrphanExecutor::new(
+        .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(linux_check_cfg)))
+        .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
             Arc::clone(&forbidden_linux) as Arc<dyn Runner>,
             cache_dir.clone(),
         )));
 
     let mut macos_check_cfg =
-        OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), tart_runner.clone());
+        RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), tart_runner.clone());
     macos_check_cfg.free_ssd_floor_gib = 1;
     macos_check_cfg.verify_egress_guard = verify_softnet;
     macos_check_cfg.git_remote_base_url = Some(remotes_dir.display().to_string());
     macos_check_cfg.simctl_boot_timeout = Duration::from_secs(5);
 
-    let mut macos_agent_cfg = OrbStackAgentRunConfig::new(
+    let mut macos_agent_cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir.clone(),
         host_home.clone(),
@@ -1504,16 +1503,16 @@ fi
     macos_agent_cfg.simctl_boot_timeout = Duration::from_secs(5);
 
     let macos_runner_impl = RunnerActivitiesImpl::default()
-        .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(macos_check_cfg)))
-        .with_agent_executor(Arc::new(OrbStackAgentRunExecutor::new(macos_agent_cfg)))
-        .with_reap_executor(Arc::new(OrbStackReapOrphanExecutor::new(
+        .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(macos_check_cfg)))
+        .with_agent_executor(Arc::new(RunnerAgentRunExecutor::new(macos_agent_cfg)))
+        .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
             tart_runner,
             cache_dir.clone(),
         )));
 
-    let impl_gh: Arc<dyn ImplementGitHubSurface> = Arc::clone(&gh_client) as _;
+    let impl_gh: Arc<dyn HumanSurface> = Arc::clone(&gh_client) as _;
     let check_gh: Arc<dyn CheckPublishSurface> = Arc::clone(&gh_client) as _;
-    let review_gh: Arc<dyn ReviewGitHubSurface> = Arc::clone(&gh_client) as _;
+    let review_gh: Arc<dyn HumanSurface> = Arc::clone(&gh_client) as _;
 
     let orch_impl = OrchestratorActivitiesImpl::default()
         .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(

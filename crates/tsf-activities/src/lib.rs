@@ -24,7 +24,8 @@ use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
 use tsf_adapters::github::{
     GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
 };
-use tsf_adapters::time::current_utc_rfc3339;
+use tsf_adapters::ledger::{EventInsert, RunsLedger};
+use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
@@ -38,7 +39,7 @@ use tsf_workflows::activities::{
     PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
     PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
+    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
 };
 
 use crate::agent::AgentRunExecutor;
@@ -161,19 +162,19 @@ impl RunnerActivitiesImpl {
         self
     }
 
-    /// Attach a concrete `ExecuteCheckRun` executor (`OrbStackCheckRunExecutor` in production).
+    /// Attach a concrete `ExecuteCheckRun` executor (`RunnerCheckRunExecutor` in production).
     pub fn with_check_executor(mut self, check_executor: Arc<dyn CheckRunExecutor>) -> Self {
         self.check_executor = Some(check_executor);
         self
     }
 
-    /// Attach a concrete `ExecuteAgentRun` executor (`OrbStackAgentRunExecutor` in production).
+    /// Attach a concrete `ExecuteAgentRun` executor (`RunnerAgentRunExecutor` in production).
     pub fn with_agent_executor(mut self, agent_executor: Arc<dyn AgentRunExecutor>) -> Self {
         self.agent_executor = Some(agent_executor);
         self
     }
 
-    /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`OrbStackReapOrphanExecutor` in production).
+    /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`RunnerReapOrphanExecutor` in production).
     pub fn with_reap_executor(mut self, reap_executor: Arc<dyn ReapOrphanRunExecutor>) -> Self {
         self.reap_executor = Some(reap_executor);
         self
@@ -319,20 +320,26 @@ pub struct OrchestratorActivitiesImpl {
     review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
     rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
 
 impl OrchestratorActivitiesImpl {
     pub fn with_observer(observer: PublishObserver) -> Self {
         Self {
             observer: Some(observer),
-            check_publisher: None,
-            context_fetcher: None,
-            implement_publisher: None,
-            review_context_fetcher: None,
-            review_publisher: None,
-            rework_context_fetcher: None,
-            provision_repository: None,
+            ..Self::default()
         }
+    }
+
+    pub fn with_ops_sink(mut self, ops_sink: Arc<dyn OpsAlertSink>) -> Self {
+        self.ops_sink = Some(ops_sink);
+        self
+    }
+
+    pub fn with_ledger(mut self, ledger: Arc<std::sync::Mutex<RunsLedger>>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     pub fn with_check_publisher(mut self, publisher: Arc<dyn CheckEffectsPublisher>) -> Self {
@@ -527,6 +534,57 @@ impl OrchestratorActivitiesImpl {
                 "ProvisionRepository executor not configured on this worker",
             ),
         )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReportOpsFault)]
+    pub async fn report_ops_fault(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReportOpsFaultInput,
+    ) -> Result<bool, ActivityError> {
+        if let Some(ledger) = &self.ledger
+            && let Ok(guard) = ledger.lock()
+        {
+            let _ = guard.append_event(&EventInsert {
+                project_id: "_ops".into(),
+                channel_path: "ops/".into(),
+                thread_id: input
+                    .workitem_id
+                    .clone()
+                    .unwrap_or_else(|| format!("ops/{}", input.fault_code.as_str())),
+                workitem_id: input.workitem_id.clone(),
+                run_ulid: input.run_id.map(|r| r.to_string()),
+                block_schema: "ops-fault@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json: serde_json::json!({
+                    "fault_code": input.fault_code.as_str(),
+                    "summary": input.summary,
+                    "detail": input.detail,
+                })
+                .to_string(),
+                created_at_ms: current_unix_ms(),
+            });
+        }
+        if let Some(sink) = &self.ops_sink {
+            sink.report_ops_fault(OpsFaultReport {
+                fault_code: input.fault_code,
+                summary: input.summary,
+                detail: input.detail,
+                occurred_at_utc: current_utc_rfc3339(),
+            })
+            .await
+            .map_err(|err| {
+                ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!("report_ops_fault failed: {err}"))
+                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                        .build(),
+                ))
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 

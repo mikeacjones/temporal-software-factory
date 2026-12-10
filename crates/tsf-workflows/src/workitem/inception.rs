@@ -32,7 +32,7 @@ use tsf_policy::workitem::WorkItemKind;
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
     BrokerContextSnapshot, ExecuteAgentRunOutput, OrchestratorActivities, ProvisionRepositoryInput,
-    ProvisionRepositoryOutput,
+    ProvisionRepositoryOutput, ReportOpsFaultInput,
 };
 use crate::run::{RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
@@ -256,6 +256,29 @@ async fn execute_stage1_with_retry(
                 s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
             });
             continue;
+        }
+
+        if policy.global_ops.file_tsf_ops_ticket {
+            let ops_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+                .task_queue(ORCHESTRATOR_TASK_QUEUE)
+                .build();
+            let _ = ctx
+                .execute_activity(
+                    OrchestratorActivities::report_ops_fault,
+                    ReportOpsFaultInput {
+                        fault_code: fault,
+                        summary: format!(
+                            "Inception `{}` Stage 1 halted with {}",
+                            spec.inception_id,
+                            fault.as_str()
+                        ),
+                        detail: detail.clone(),
+                        workitem_id: Some(input.workitem_id.clone()),
+                        run_id: Some(agent_out.run_id),
+                    },
+                    ops_opts,
+                )
+                .await?;
         }
 
         ctx.state_mut(|s| {

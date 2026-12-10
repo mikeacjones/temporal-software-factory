@@ -40,6 +40,17 @@ pub enum RunnerPool {
     MacosXcode,
 }
 
+impl RunnerPool {
+    /// Canonical `.tsf.toml` and `runs-ledger.db` string identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxStandard => "linux-standard",
+            Self::LinuxHeavy => "linux-heavy",
+            Self::MacosXcode => "macos-xcode",
+        }
+    }
+}
+
 /// Whitelisted package/build cache names managed under the 40 GiB host cache ceiling.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -55,6 +66,23 @@ pub enum RunnerCache {
     Uv,
     Swiftpm,
     Bundler,
+}
+
+impl RunnerCache {
+    /// Canonical `.tsf.toml` and `runner-caches/<name>/` directory identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Sccache => "sccache",
+            Self::Zig => "zig",
+            Self::Gomod => "gomod",
+            Self::Pnpm => "pnpm",
+            Self::Npm => "npm",
+            Self::Uv => "uv",
+            Self::Swiftpm => "swiftpm",
+            Self::Bundler => "bundler",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

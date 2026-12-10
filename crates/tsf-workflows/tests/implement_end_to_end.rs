@@ -398,6 +398,7 @@ impl ScriptedImplementActivities {
                         fault_code: Some(FaultCode::ForbiddenPath),
                         fault_detail: Some(".github/workflows/ci.yml forbidden".into()),
                         observed_remote_head_sha: None,
+                        published_repos: Vec::new(),
                     });
                 }
                 Ok(PublishImplementEffectsOutput {
@@ -412,6 +413,7 @@ impl ScriptedImplementActivities {
                     fault_code: None,
                     fault_detail: None,
                     observed_remote_head_sha: None,
+                    published_repos: Vec::new(),
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -426,6 +428,7 @@ impl ScriptedImplementActivities {
                 fault_code: None,
                 fault_detail: None,
                 observed_remote_head_sha: None,
+                published_repos: Vec::new(),
             }),
         }
     }

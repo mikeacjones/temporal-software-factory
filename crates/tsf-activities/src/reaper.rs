@@ -14,11 +14,14 @@ use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus
 use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeWorkflowExecutionRequest;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
+use tsf_adapters::github_inception::{
+    list_inception_reservations_in_state_dir, release_inception_reservation_atomic,
+};
 use tsf_adapters::reaper::{
-    ActiveRunDirEntry, FenceError, ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OrphanReaper,
-    OrphanReconcileReport, OrphanResourceBackend, RunWorkflowFenceStatus, StagingRefEntry,
-    WorkflowStatusFence, current_boot_session_uuid, delete_bare_mirror_staging_ref,
-    list_active_run_directories, list_bare_mirror_staging_refs,
+    ActiveRunDirEntry, FenceError, InceptionReservationEntry, ManagedContainer,
+    ORPHAN_GRACE_WINDOW_MS, OrphanReaper, OrphanReconcileReport, OrphanResourceBackend,
+    RunWorkflowFenceStatus, StagingRefEntry, WorkflowStatusFence, current_boot_session_uuid,
+    delete_bare_mirror_staging_ref, list_active_run_directories, list_bare_mirror_staging_refs,
     list_host_managed_docker_containers, list_host_tart_vms, process_start_time_secs,
     remove_host_docker_container, remove_host_tart_vm, send_sigkill_process_group,
 };
@@ -94,6 +97,7 @@ impl WorkflowStatusFence for TemporalWorkflowFence {
 /// ephemeral `active-runs/<ulid>/` directories, and `coordinator/mac-studio` leases.
 pub struct HostOrphanResourceBackend {
     docker_bin: PathBuf,
+    state_dir: PathBuf,
     mirrors_dir: PathBuf,
     cache_dir: PathBuf,
     client: Client,
@@ -109,6 +113,7 @@ impl HostOrphanResourceBackend {
     ) -> Self {
         Self {
             docker_bin,
+            state_dir: state_dir.to_path_buf(),
             mirrors_dir: state_dir.join("mirrors"),
             cache_dir,
             client,
@@ -245,6 +250,28 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
                 .map_err(|e| e.to_string())
         })
     }
+
+    fn list_inception_reservations<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<InceptionReservationEntry>, String>> + Send + 'a>>
+    {
+        Box::pin(async move { list_inception_reservations_in_state_dir(&self.state_dir) })
+    }
+
+    fn remove_inception_reservation<'a>(
+        &'a self,
+        entry: &'a InceptionReservationEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            release_inception_reservation_atomic(
+                &self.state_dir,
+                &entry.inception_id,
+                &entry.owner,
+                &entry.slug,
+            )
+            .map(|_| ())
+        })
+    }
 }
 
 /// Live `ReconcileOrphanResources` executor wrapping [`OrphanReaper`].
@@ -316,6 +343,7 @@ impl OrphanReconcileExecutor for LiveOrphanReconcileExecutor {
                 reaped_active_dirs: report.reaped_active_dirs,
                 killed_process_groups: report.killed_process_groups.len() as u64,
                 released_leases: report.released_leases.len() as u64,
+                reaped_inception_reservations: report.reaped_inception_reservations.len() as u64,
                 skipped_grace_window: report.skipped_grace_window,
                 skipped_running: report.skipped_running,
             })
