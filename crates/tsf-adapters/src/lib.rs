@@ -17,6 +17,7 @@ pub mod keychain;
 pub mod launchd;
 pub mod ledger;
 pub mod ledger_evidence;
+pub mod ledger_readiness;
 pub mod mcp_broker;
 pub mod process;
 pub mod prune;

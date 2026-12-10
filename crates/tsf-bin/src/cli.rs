@@ -49,6 +49,7 @@ use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
 };
 use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
+use crate::schedule::{ScheduleArgs, ScheduleCliError, run_ctl_schedule};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
 use crate::worker::{
     WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor_with_telemetry,
@@ -92,6 +93,9 @@ pub enum CliError {
 
     #[error("{0}")]
     Project(#[from] ProjectCliError),
+
+    #[error("{0}")]
+    Schedule(#[from] ScheduleCliError),
 
     #[error("{0}")]
     Unsupported(String),
@@ -194,8 +198,11 @@ pub enum CtlCommands {
     /// Inspect and full-text search persisted Runs in `runs-ledger.db` (`list`, `show`, `search`).
     Runs(RunsArgs),
 
-    /// Onboard, list, pause, and resume enrolled Projects (`onboard`, `list`, `pause`, `resume`).
+    /// Onboard, list, pause, resume, and check readiness of enrolled Projects (`onboard`, `list`, `pause`, `resume`, `readiness`).
     Project(ProjectArgs),
+
+    /// Inspect, trigger, pause, and resume Temporal Schedules (`list`, `trigger`, `pause`, `resume`).
+    Schedule(ScheduleArgs),
 
     /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
     Deploy(DeployArgs),
@@ -578,8 +585,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     tsf_activities::public_release::LivePublicReleaseExecutor::new(
                         tsf_activities::public_release::LivePublicReleaseConfig {
                             state_dir: state_dir.clone(),
-                            ledger,
-                            github: human_surface,
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
                             secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                             signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
                             committer_name: hc.signing.committer_name.clone(),
@@ -587,6 +594,21 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             gh_bin: None,
                             git_remote_base_url: None,
                             forge_override: None,
+                        },
+                    ),
+                ));
+                orch_impl = orch_impl.with_scout_retro_executor(Arc::new(
+                    tsf_activities::scout_retro::LiveScoutRetroExecutor::new(
+                        tsf_activities::scout_retro::LiveScoutRetroConfig {
+                            state_dir: state_dir.clone(),
+                            ledger,
+                            github: human_surface,
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                            sweep_runner: None,
                         },
                     ),
                 ));
@@ -730,6 +752,7 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
         }
         CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
         CtlCommands::Project(args) => Ok(run_ctl_project(args).await?),
+        CtlCommands::Schedule(args) => Ok(run_ctl_schedule(args).await?),
         CtlCommands::Deploy(args) => {
             let report = run_ctl_deploy(args)?;
             println!(
