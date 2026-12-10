@@ -73,6 +73,19 @@ impl AgentTaskRole {
     pub const fn is_cold_brake(self) -> bool {
         matches!(self, Self::AutomatedReview | Self::AdversarialVerify)
     }
+
+    /// Return `true` for coding Tasks whose committed git output should be extracted as a
+    /// `workspace-<repo>.bundle` (read-only / cold-Brake Tasks discard any dirty edits on exit).
+    pub const fn requires_git_commits(self) -> bool {
+        matches!(
+            self,
+            Self::Implement
+                | Self::Rework
+                | Self::Ratchet
+                | Self::Retro
+                | Self::PublicRelease
+        )
+    }
 }
 
 impl fmt::Display for AgentTaskRole {
@@ -142,13 +155,12 @@ pub enum ContextFilter {
 /// Rust-enforced Role Read-Grant Matrix for `get_context` (Spec §1.5).
 pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamKind) -> bool {
     match stream {
-        ContextStreamKind::IssueComments
-        | ContextStreamKind::PrThreads
-        | ContextStreamKind::Commits => true,
+        ContextStreamKind::IssueComments | ContextStreamKind::Commits => true,
 
-        ContextStreamKind::PrProse | ContextStreamKind::PriorAttempts => !role.is_cold_brake(),
-
-        ContextStreamKind::Discoveries => !role.is_cold_brake(),
+        ContextStreamKind::PrThreads
+        | ContextStreamKind::PrProse
+        | ContextStreamKind::PriorAttempts
+        | ContextStreamKind::Discoveries => !role.is_cold_brake(),
 
         ContextStreamKind::CiHealth => matches!(
             role,

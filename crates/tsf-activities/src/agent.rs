@@ -791,6 +791,7 @@ impl OrbStackAgentRunExecutor {
         let context_data =
             build_broker_context_data(input, &self.cfg.ledger, &self.cfg.state_dir);
 
+        let checkout_sha = input.head_sha.as_deref().unwrap_or(&input.base_sha);
         let proposal_validator: Arc<dyn GuestProposalValidator> =
             if input.role == AgentTaskRole::Inception {
                 let gh_surface = self.cfg.inception_github_surface.clone().or_else(|| {
@@ -815,12 +816,16 @@ impl OrbStackAgentRunExecutor {
                     }),
                 }
             } else {
-                Arc::new(DockerGuestProposalValidator::new(
-                    Arc::clone(&self.cfg.runner),
-                    container_name,
-                    workdir,
-                    &input.base_sha,
-                ))
+                Arc::new(
+                    DockerGuestProposalValidator::new(
+                        Arc::clone(&self.cfg.runner),
+                        container_name,
+                        workdir,
+                        &input.base_sha,
+                    )
+                    .with_expected_repo(&input.owner, &input.repo)
+                    .with_head_sha(checkout_sha),
+                )
             };
 
         let broker = HostMcpBroker::new(HostMcpBrokerConfig {
@@ -932,7 +937,10 @@ impl OrbStackAgentRunExecutor {
 
         // 6. BEFORE destroying the container:
         //    - Strip ephemeral `.agents/` so zero `.agents/*` ever leaks!
-        //    - Extract `workspace-<repo>.bundle` if commits exist ahead of `base_sha`.
+        //    - For coding roles (`input.role.requires_git_commits()`), extract `workspace-<repo>.bundle`
+        //      if commits exist ahead of `base_sha`.
+        //    - For cold Brakes / non-commit roles (`AutomatedReview`, etc.), explicitly discard any
+        //      dirty working-tree edits, untracked files, or stray commits and NEVER extract a bundle!
         //    - Read `/run/hooks.ndjson`.
         let _ = self
             .cfg
@@ -940,7 +948,7 @@ impl OrbStackAgentRunExecutor {
             .exec_shell(container_name, Some(workdir), "rm -rf .agents")
             .await;
 
-        let bundle_bytes = if input.role != AgentTaskRole::Inception {
+        let bundle_bytes = if input.role.requires_git_commits() {
             let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
             let bundle_script = format!(
                 "if [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
@@ -961,6 +969,17 @@ impl OrbStackAgentRunExecutor {
                 .ok()
                 .filter(|b| !b.is_empty())
         } else {
+            if input.role != AgentTaskRole::Inception {
+                let discard_script = format!(
+                    "git reset --hard {} >/dev/null 2>&1 || true; git clean -fdx >/dev/null 2>&1 || true",
+                    shell_single_quote(checkout_sha),
+                );
+                let _ = self
+                    .cfg
+                    .runner
+                    .exec_shell(container_name, Some(workdir), &discard_script)
+                    .await;
+            }
             None
         };
 
@@ -1301,6 +1320,17 @@ pub fn build_broker_context_data(
             })
             .collect()
     };
+
+    if input.role.is_cold_brake() {
+        return BrokerContextData {
+            issue_comments: map_items(&input.broker_context.issue_comments),
+            pr_threads: Vec::new(),
+            commits: map_items(&input.broker_context.commits),
+            pr_prose: Vec::new(),
+            prior_attempts: Vec::new(),
+            check_logs: BTreeMap::new(),
+        };
+    }
 
     let mut data = BrokerContextData {
         issue_comments: map_items(&input.broker_context.issue_comments),

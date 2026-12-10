@@ -11,6 +11,7 @@ pub mod id;
 pub mod implement;
 pub mod inception;
 pub mod mcp;
+pub mod review;
 pub mod rulesets;
 pub mod triage;
 pub mod webhook;

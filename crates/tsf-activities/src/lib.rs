@@ -6,6 +6,7 @@ pub mod check;
 pub mod implement;
 pub mod inception;
 pub mod reaper;
+pub mod review;
 pub mod runner_common;
 pub mod webhook;
 
@@ -27,10 +28,12 @@ use tsf_policy::harness::UsageStats;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, LookupBaseCheckCacheInput,
-    ProvisionRepositoryInput, ProvisionRepositoryOutput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, LookupBaseCheckCacheInput, ProvisionRepositoryInput,
+    ProvisionRepositoryOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
@@ -40,6 +43,7 @@ use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecuto
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
 use crate::reaper::OrphanReconcileExecutor;
+use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
 /// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
@@ -306,6 +310,8 @@ pub struct OrchestratorActivitiesImpl {
     check_publisher: Option<Arc<dyn CheckEffectsPublisher>>,
     context_fetcher: Option<Arc<dyn WorkItemContextFetcher>>,
     implement_publisher: Option<Arc<dyn ImplementEffectsPublisher>>,
+    review_context_fetcher: Option<Arc<dyn ReviewContextFetcher>>,
+    review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
 }
 
@@ -316,6 +322,8 @@ impl OrchestratorActivitiesImpl {
             check_publisher: None,
             context_fetcher: None,
             implement_publisher: None,
+            review_context_fetcher: None,
+            review_publisher: None,
             provision_repository: None,
         }
     }
@@ -335,6 +343,16 @@ impl OrchestratorActivitiesImpl {
         publisher: Arc<dyn ImplementEffectsPublisher>,
     ) -> Self {
         self.implement_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_review_context_fetcher(mut self, fetcher: Arc<dyn ReviewContextFetcher>) -> Self {
+        self.review_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_review_publisher(mut self, publisher: Arc<dyn ReviewEffectsPublisher>) -> Self {
+        self.review_publisher = Some(publisher);
         self
     }
 
@@ -430,6 +448,38 @@ impl OrchestratorActivitiesImpl {
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
                 "PublishImplementEffects publisher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchReviewContext)]
+    pub async fn fetch_review_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchReviewContextInput,
+    ) -> Result<FetchReviewContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.review_context_fetcher {
+            return fetcher.fetch_review_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "FetchReviewContext fetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishReviewEffects)]
+    pub async fn publish_review_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishReviewEffectsInput,
+    ) -> Result<PublishReviewEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.review_publisher {
+            return pub_impl.publish_review_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublishReviewEffects publisher not configured on this worker",
             ),
         )))
     }

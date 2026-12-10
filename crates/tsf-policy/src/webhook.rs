@@ -298,6 +298,10 @@ pub enum RoutedWebhookDetail {
         base_sha: Option<String>,
         #[serde(default)]
         is_draft: bool,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        has_tsf_review_label: bool,
     },
     PullRequestReview {
         pr_number: u64,
@@ -523,6 +527,17 @@ pub fn route_github_webhook(
                 .and_then(|p| p.get("draft"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let label = str_at(payload, &["label", "name"]).map(str::to_string);
+            let has_tsf_review_label = label.as_deref() == Some("tsf:review")
+                || payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("labels"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.get("name").and_then(Value::as_str))
+                            .any(|name| name == "tsf:review")
+                    });
             let pr_body = str_at(payload, &["pull_request", "body"]);
             let linked_issue = extract_factory_issue_number(head_branch.as_deref(), pr_body);
 
@@ -559,6 +574,8 @@ pub fn route_github_webhook(
                 head_sha,
                 base_sha,
                 is_draft,
+                label,
+                has_tsf_review_label,
             };
             let payload_summary = render_summary(&detail);
 

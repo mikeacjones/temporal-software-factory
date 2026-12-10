@@ -489,7 +489,13 @@ async fn host_mcp_broker_enforces_five_tools_cold_grants_discovery_artifacts_and
     let mut r2 = BufReader::new(r2);
     let _ = initialize_mcp(&mut w2, &mut r2, "2025-11-25").await;
 
-    for denied_stream in ["discoveries", "ci_health", "pr_prose", "prior_attempts"] {
+    for denied_stream in [
+        "discoveries",
+        "ci_health",
+        "pr_prose",
+        "prior_attempts",
+        "pr_threads",
+    ] {
         let resp = send_jsonrpc(
             &mut w2,
             &mut r2,
@@ -644,4 +650,242 @@ async fn multiplexed_relay_session_serves_four_concurrent_streams_zero_ports() {
     }
 
     session.shutdown().await;
+}
+
+
+#[tokio::test]
+async fn docker_guest_proposal_validator_verifies_repo_name_and_pins_diff_to_head_sha() {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use tsf_adapters::mcp_broker::{
+        DockerGuestProposalValidator, RelayError, locate_or_build_native_relay_binary,
+    };
+    use tsf_adapters::process::{DeadlineYieldOutcome, OnSpawnCallback};
+    use tsf_adapters::runner::{
+        ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        RunnerCliExecRequest, RunnerError,
+    };
+
+    struct LocalDirRunner {
+        root: PathBuf,
+    }
+
+    impl Runner for LocalDirRunner {
+        fn image(&self) -> &str {
+            "local-dir"
+        }
+        fn reconcile_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn verify_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(EgressGuardStatus::Verified) })
+        }
+        fn start_container<'a>(
+            &'a self,
+            spec: &'a DockerContainerSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+            let name = spec.run_id.runner_name();
+            Box::pin(async move { Ok(name) })
+        }
+        fn stream_tar_to_workspace<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _tar_bytes: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_file_to_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_path: &'a str,
+            _bytes: &'a [u8],
+            _mode: &'a str,
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_tar_to_path<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _target_dir: &'a str,
+            _tar_bytes: &'a [u8],
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn read_file_from_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_path: &'a str,
+            _max_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn exec_shell<'a>(
+            &'a self,
+            _container_name: &'a str,
+            workdir: Option<&'a str>,
+            script: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            let cwd = workdir
+                .and_then(|w| w.strip_prefix("/workspace/"))
+                .map(|rel| self.root.join(rel))
+                .unwrap_or_else(|| self.root.clone());
+            let script_owned = script.to_string();
+            Box::pin(async move {
+                let out = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&script_owned)
+                    .current_dir(&cwd)
+                    .output()
+                    .map_err(RunnerError::Io)?;
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                Ok(ContainerExecOutput {
+                    exit_code: out.status.code(),
+                    combined_output: combined,
+                })
+            })
+        }
+        fn exec_shell_isolated<'a>(
+            &'a self,
+            container_name: &'a str,
+            workdir: Option<&'a str>,
+            script: &'a str,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            self.exec_shell(container_name, workdir, script)
+        }
+        fn exec_cli_with_deadline<'a>(
+            &'a self,
+            _req: RunnerCliExecRequest<'a>,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn spawn_mcp_relay<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _user: Option<&'a str>,
+            _relay_guest_path: &'a str,
+            _sock_path: &'a str,
+            broker: HostMcpBroker,
+        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+            let sock = self.root.join("relay.sock");
+            Box::pin(async move {
+                let bin = locate_or_build_native_relay_binary()?;
+                let mut cmd = tokio::process::Command::new(bin);
+                cmd.arg("serve").arg(&sock);
+                McpRelaySession::spawn_command(cmd, broker).await
+            })
+        }
+        fn inspect_oom<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(DockerOomInspect {
+                    oom_killed: false,
+                    exit_code: Some(0),
+                })
+            })
+        }
+        fn remove_container<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("demo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "--initial-branch=main"]);
+    std::fs::write(
+        repo_dir.join("lib.rs"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "base"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // Modify line 9 in PR head_sha
+    std::fs::write(
+        repo_dir.join("lib.rs"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9_changed\nline10\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "pr-change"]);
+    let head_sha = run_git(&["rev-parse", "HEAD"]);
+
+    // Simulate a rogue guest stray commit adding stray.rs and editing line 2!
+    std::fs::write(repo_dir.join("stray.rs"), "rogue\n").unwrap();
+    std::fs::write(
+        repo_dir.join("lib.rs"),
+        "line1\nline2_rogue\nline3\nline4\nline5\nline6\nline7\nline8\nline9_changed\nline10\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "stray-guest-commit"]);
+
+    let runner: Arc<dyn Runner> = Arc::new(LocalDirRunner {
+        root: tmp.path().to_path_buf(),
+    });
+    let validator = DockerGuestProposalValidator::new(runner, "c1", "/workspace/demo", &base_sha)
+        .with_expected_repo("mikeacjones", "demo")
+        .with_head_sha(&head_sha);
+
+    // 1. Both short repo name and owner/repo slug succeed on line 9
+    validator
+        .validate_review_anchor("demo", "lib.rs", 9, 9)
+        .await
+        .expect("demo:lib.rs:9 should pass");
+    validator
+        .validate_review_anchor("mikeacjones/demo", "lib.rs", 9, 9)
+        .await
+        .expect("mikeacjones/demo:lib.rs:9 should pass");
+
+    // 2. Wrong repo name is rejected
+    let wrong_repo = validator
+        .validate_review_anchor("other-repo", "lib.rs", 9, 9)
+        .await
+        .expect_err("wrong repo must fail");
+    assert!(wrong_repo.contains("other-repo"), "got: {wrong_repo}");
+
+    // 3. Unchanged line 1 and rogue guest commit line 2 / stray.rs are rejected because diff is pinned to head_sha!
+    assert!(
+        validator
+            .validate_review_anchor("demo", "lib.rs", 2, 2)
+            .await
+            .is_err(),
+        "rogue guest commit line 2 must NOT validate against pinned head_sha"
+    );
+    assert!(
+        validator
+            .validate_review_anchor("demo", "stray.rs", 1, 1)
+            .await
+            .is_err(),
+        "rogue guest commit file stray.rs must NOT validate against pinned head_sha"
+    );
 }

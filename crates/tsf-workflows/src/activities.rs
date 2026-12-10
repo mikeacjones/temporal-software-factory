@@ -13,8 +13,9 @@ use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
-use tsf_policy::mcp::{AgentTaskRole, CodeChangeProposal, RunProposal};
+use tsf_policy::mcp::{AgentTaskRole, CodeChangeProposal, ReviewVerdictProposal, RunProposal};
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
+use tsf_policy::workitem::WorkItemKind;
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +592,137 @@ impl RunnerActivities {
     }
 }
 
+// --- #32: Cross-family cold `Automated review` Brake & standalone `pr-review` ---
+
+/// Input to `OrchestratorActivities::fetch_review_context` (`orchestrator` Task Queue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReviewContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub head_sha_hint: Option<String>,
+    #[serde(default)]
+    pub base_sha_hint: Option<String>,
+}
+
+/// Output from `OrchestratorActivities::fetch_review_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReviewContextOutput {
+    pub pr_number: u64,
+    pub pr_node_id: String,
+    pub pr_title: String,
+    pub pr_state: String,
+    pub pr_is_draft: bool,
+    #[serde(default)]
+    pub has_tsf_review_label: bool,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub has_tsf_toml_diff: bool,
+    pub prompt_packet_md: String,
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Variant of retryable `PublishReviewEffects` operation executed on `orchestrator`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewEffectKind {
+    Verdict {
+        verdict: ReviewVerdictProposal,
+        #[serde(default)]
+        handoff_to_human_review: bool,
+        operator_login: String,
+    },
+    SkipReviewNeutral {
+        reason: String,
+        #[serde(default)]
+        handoff_to_human_review: bool,
+        operator_login: String,
+    },
+    StallReminder {
+        operator_login: String,
+        waking_hours: u32,
+    },
+    QuotaPaused {
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        #[serde(default)]
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    Fault {
+        fault_code: FaultCode,
+        message: String,
+        #[serde(default)]
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+/// Input to `OrchestratorActivities::publish_review_effects` (`orchestrator` Task Queue).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishReviewEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub epoch_id: u32,
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: ReviewEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_review_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishReviewEffectsOutput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub check_run_id: Option<u64>,
+    #[serde(default)]
+    pub conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub review_id: Option<u64>,
+    #[serde(default)]
+    pub undrafted: bool,
+    #[serde(default)]
+    pub review_requested: bool,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
+}
+
 /// Retryable Orchestrator-side effect publication activities (`orchestrator` Task Queue).
 pub struct OrchestratorActivities;
 
@@ -632,6 +764,22 @@ impl OrchestratorActivities {
     pub fn publish_implement_effects(
         input: PublishImplementEffectsInput,
     ) -> PublishImplementEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Fetch cold-barrier PR + ticket context and compute `.tsf.toml` diff highlights (`#32`).
+    #[activity(name = "fetch_review_context")]
+    pub fn fetch_review_context(input: FetchReviewContextInput) -> FetchReviewContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of cold `Automated review` Brake outcomes (`tsf/automated-review`
+    /// Check Run, `event: "COMMENT"` anchored PR review threads, `review-finding@1` ledger
+    /// events, and GraphQL `markPullRequestReadyForReview` -> REST `requested_reviewers` handoff).
+    #[activity(name = "publish_review_effects")]
+    pub fn publish_review_effects(
+        input: PublishReviewEffectsInput,
+    ) -> PublishReviewEffectsOutput {
         unimplemented!()
     }
 
