@@ -27,8 +27,12 @@ use tsf_policy::webhook::{
     RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
     route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
 };
+use tsf_policy::readiness::{is_retro_branch_or_pr, should_trigger_watermark_retro};
 use tsf_policy::workitem::{BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput};
+use tsf_workflows::scheduled::{
+    ScheduledRetroInput, ScheduledTaskKind, ScheduledTriggerInput, ScheduledTriggerWorkflow,
+};
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -97,6 +101,16 @@ pub trait WebhookTriggerClient: Send + Sync {
         input: WorkItemWorkflowInput,
         signal: WorkItemSignal,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Start a `1-in-10` watermark `Retro` workflow (`sched/<project>/retro-watermark-<count>`)
+    /// idempotently (`#50` AC 4). Default no-op on lightweight unit-test stubs.
+    fn start_watermark_retro<'a>(
+        &'a self,
+        _workflow_id: String,
+        _input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Live Temporal `signal_with_start_workflow` Trigger client targeting `WorkItemWorkflow` on `orchestrator`.
@@ -155,6 +169,35 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
+        })
+    }
+
+    fn start_watermark_retro<'a>(
+        &'a self,
+        workflow_id: String,
+        mut input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            input.timing = self.timing;
+            match self
+                .client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    input,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, workflow_id).build(),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("AlreadyExists") || msg.contains("already started") {
+                        Ok(())
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
         })
     }
 }
@@ -470,8 +513,16 @@ impl WebhookProcessor {
             }
             WebhookRouteDecision::Drop { reason } => Ok(WebhookProcessOutcome::Dropped { reason }),
             WebhookRouteDecision::BaseBranchPush(push) => {
+                let is_human_revert = is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
                 let stale_discoveries = {
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    if is_human_revert {
+                        let _ = guard.record_human_revert(
+                            &push.project_id,
+                            push.after_sha.as_deref(),
+                            delivery.received_at_ms,
+                        );
+                    }
                     guard.sweep_stale_discoveries_for_push(
                         &push.project_id,
                         &push.source_owner,
@@ -768,6 +819,59 @@ impl WebhookProcessor {
                     );
                 }
 
+                // Mark scheduled / intake ticket as triaged (`open` -> `ready`) when promoted to `tsf:ready`.
+                if is_primary_source
+                    && signal.event_type == "issues"
+                    && signal.label.as_deref() == Some("tsf:ready")
+                    && signal.action.as_deref() != Some("unlabeled")
+                    && let Some(promoted_num) = issue_number
+                {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    let _ = guard.mark_ticket_dedupe_triaged_ready(
+                        &project_id_clone,
+                        promoted_num as i64,
+                    );
+                }
+
+                // Record merged primary `Delivery` PRs (excluding `tsf/retro-*` PRs) and check `1-in-10` Retro watermark.
+                let pr_merged = signal.event_type == "pull_request"
+                    && signal.action.as_deref() == Some("closed")
+                    && delivery
+                        .payload
+                        .get("pull_request")
+                        .and_then(|p| p.get("merged"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let raw_pr_body = delivery
+                    .payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("body"))
+                    .and_then(Value::as_str);
+                let is_retro_pr =
+                    is_retro_branch_or_pr(signal.head_branch.as_deref(), raw_pr_body);
+                let mut retro_watermark_to_dispatch: Option<i64> = None;
+                if pr_merged
+                    && is_primary_source
+                    && workitem_kind == WorkItemKind::Delivery
+                    && !is_retro_pr
+                    && let Some(merged_pr_num) = pr_number
+                {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    if let Ok(rollup) = guard.record_merged_delivery_pr(
+                        &project_id_clone,
+                        &workflow_id,
+                        merged_pr_num,
+                        true,
+                        delivery.received_at_ms,
+                    ) && should_trigger_watermark_retro(
+                        rollup.merged_delivery_prs,
+                        rollup.retro_watermark_pr_count,
+                        false,
+                    ) {
+                        retro_watermark_to_dispatch = Some(rollup.merged_delivery_prs);
+                    }
+                }
+
                 if let Err(message) = self
                     .trigger_client
                     .signal_with_start_workitem(input, signal)
@@ -783,6 +887,36 @@ impl WebhookProcessor {
                         workflow_id,
                         message,
                     });
+                }
+
+                if let Some(merged_count) = retro_watermark_to_dispatch {
+                    let retro_wf_id =
+                        format!("sched/{project_id_clone}/retro-watermark-{merged_count}");
+                    let retro_input = ScheduledTriggerInput {
+                        schedule_name: format!("retro-watermark-{merged_count}"),
+                        project_id: project_id_clone.clone(),
+                        task_kind: ScheduledTaskKind::Retro(ScheduledRetroInput {
+                            owner: owner_clone.clone(),
+                            repo: repo_clone.clone(),
+                            trigger_label: format!("watermark-{merged_count}"),
+                            prompt_file: None,
+                            pool: None,
+                            is_scheduled_tick: false,
+                            manual_trigger: false,
+                        }),
+                        timing: WorkflowTimingConfig::default(),
+                    };
+                    if let Err(err) = self
+                        .trigger_client
+                        .start_watermark_retro(retro_wf_id.clone(), retro_input)
+                        .await
+                    {
+                        tracing::warn!(
+                            workflow_id = %retro_wf_id,
+                            error = %err,
+                            "failed to dispatch 1-in-10 watermark Retro workflow"
+                        );
+                    }
                 }
 
                 // Reverse-dependency wakeup on `issues.closed` (`#33` AC 3):
@@ -1122,4 +1256,35 @@ fn extract_repo_slug(payload: &Value) -> String {
         (Some(o), Some(n)) => format!("{o}/{n}"),
         _ => "_unknown".to_string(),
     }
+}
+
+fn is_human_revert_base_push(payload: &Value, sender: Option<&str>) -> bool {
+    if sender.is_some_and(|s| s.ends_with("[bot]")) {
+        return false;
+    }
+    let is_revert_msg = |msg: &str| {
+        let lower = msg.trim().to_ascii_lowercase();
+        lower.starts_with("revert \"")
+            || lower.starts_with("revert:")
+            || lower.starts_with("revert(")
+            || lower.contains("this reverts commit ")
+    };
+    if payload
+        .get("head_commit")
+        .and_then(|c| c.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(is_revert_msg)
+    {
+        return true;
+    }
+    payload
+        .get("commits")
+        .and_then(Value::as_array)
+        .is_some_and(|commits| {
+            commits.iter().any(|c| {
+                c.get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_revert_msg)
+            })
+        })
 }
