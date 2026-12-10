@@ -321,6 +321,7 @@ fn routes_pull_request_review_submitted_by_review_id_and_ignores_standalone_revi
                     pr_number: 12,
                     review_id: 9001,
                     state: Some("changes_requested".into()),
+                    body: None,
                     linked_issue: Some(4),
                 }
             );

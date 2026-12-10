@@ -172,6 +172,7 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
         reconcile_hot_backups_schedule: true,
         reconcile_webhook_replay_schedule: true,
         reconcile_orphans_schedule: true,
+        reconcile_prune_caches_schedule: true,
         drain_deadline_expired: drain_flag,
         ops_sink: None,
     };
@@ -384,6 +385,7 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
         reconcile_hot_backups_schedule: false,
         reconcile_webhook_replay_schedule: false,
         reconcile_orphans_schedule: false,
+        reconcile_prune_caches_schedule: false,
         drain_deadline_expired: drain_flag.clone(),
         ops_sink: Some(ops_sink.clone()),
     };
@@ -599,6 +601,7 @@ async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
         reconcile_hot_backups_schedule: false,
         reconcile_webhook_replay_schedule: false,
         reconcile_orphans_schedule: false,
+        reconcile_prune_caches_schedule: false,
         drain_deadline_expired: Arc::new(AtomicBool::new(false)),
         ops_sink: None,
     };
@@ -621,6 +624,7 @@ async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
                     coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                     enable_check_execution: true,
                     enable_implement_execution: false,
+                    enable_rework_execution: false,
                     autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                     default_pool: tsf_policy::config::RunnerPool::LinuxStandard,
                     max_project_workitems: 2,
@@ -650,6 +654,7 @@ async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
                     has_tsf_ready_label: None,
                     issue_body_sha256: None,
                     comment_body: None,
+                    ..Default::default()
                 },
                 WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wi_id).build(),
             )
@@ -689,6 +694,7 @@ async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
                     has_tsf_ready_label: None,
                     issue_body_sha256: None,
                     comment_body: None,
+                    ..Default::default()
                 },
                 temporalio_client::WorkflowSignalOptions::default(),
             )

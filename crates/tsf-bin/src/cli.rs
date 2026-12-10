@@ -399,7 +399,21 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     }
 
     let mut orch_impl = OrchestratorActivitiesImpl::default();
+    let mut cache_pruner = None;
     if let Some(ledger) = shared_ledger {
+        let rework_gh_opt: Option<Arc<dyn tsf_adapters::github_rework::ReworkGitHubSurface>> =
+            gh_client.as_ref().map(|c| {
+                Arc::clone(c) as Arc<dyn tsf_adapters::github_rework::ReworkGitHubSurface>
+            });
+        cache_pruner = Some(Arc::new(
+            tsf_activities::prune::LiveCacheArchivePruneExecutor::for_host(
+                state_dir.clone(),
+                cache_dir.clone(),
+                Arc::clone(&ledger),
+                rework_gh_opt.clone(),
+            ),
+        ));
+
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
@@ -410,6 +424,16 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         )));
 
         if let Some(gh) = gh_client {
+            if let Some(rework_gh) = rework_gh_opt {
+                orch_impl = orch_impl.with_rework_context_fetcher(Arc::new(
+                    tsf_activities::rework::LiveReworkContextFetcher::new(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        rework_gh,
+                    )
+                    .with_github_app_client(Arc::clone(&gh)),
+                ));
+            }
             let review_gh: Arc<dyn ReviewGitHubSurface> =
                 Arc::clone(&gh) as Arc<dyn ReviewGitHubSurface>;
             orch_impl = orch_impl
@@ -490,6 +514,9 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     if let Some(replayer) = webhook_replayer {
         maint_impl = maint_impl.with_webhook_replayer(replayer);
     }
+    if let Some(pruner) = cache_pruner {
+        maint_impl = maint_impl.with_cache_pruner(pruner);
+    }
 
     let shutdown_rx = spawn_unix_shutdown_listener();
     let report = run_worker_supervisor(
@@ -531,7 +558,13 @@ fn build_webhook_replayer(
     let trigger_client = Arc::new(
         TemporalTriggerClient::new(client).with_coordinator(COORDINATOR_WORKFLOW_ID),
     );
-    let processor = Arc::new(WebhookProcessor::new(ledger, projects, trigger_client));
+    let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
+        Arc::clone(&gh) as Arc<dyn tsf_adapters::github_rework::ReworkGitHubSurface>,
+    ));
+    let processor = Arc::new(
+        WebhookProcessor::new(ledger, projects, trigger_client)
+            .with_dependency_resolver(resolver),
+    );
     let mut replayer = GitHubWebhookReplayer::new(gh, processor);
     if let Some(sink) = ops_sink {
         replayer = replayer.with_ops_sink(sink);

@@ -397,6 +397,7 @@ impl ScriptedImplementActivities {
                         pinned_comment_id: Some(77),
                         fault_code: Some(FaultCode::ForbiddenPath),
                         fault_detail: Some(".github/workflows/ci.yml forbidden".into()),
+                        observed_remote_head_sha: None,
                     });
                 }
                 Ok(PublishImplementEffectsOutput {
@@ -410,6 +411,7 @@ impl ScriptedImplementActivities {
                     pinned_comment_id: Some(77),
                     fault_code: None,
                     fault_detail: None,
+                    observed_remote_head_sha: None,
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -423,6 +425,7 @@ impl ScriptedImplementActivities {
                 pinned_comment_id: Some(77),
                 fault_code: None,
                 fault_detail: None,
+                observed_remote_head_sha: None,
             }),
         }
     }
@@ -557,6 +560,7 @@ fn ready_signal(delivery_id: &str, issue_number: u64) -> WorkItemSignal {
         has_tsf_ready_label: Some(true),
         issue_body_sha256: None,
         comment_body: None,
+        ..Default::default()
     }
 }
 
@@ -571,6 +575,7 @@ fn delivery_input(issue_number: u64, timing: WorkflowTimingConfig) -> WorkItemWo
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
         enable_check_execution: true,
         enable_implement_execution: true,
+        enable_rework_execution: false,
         autonomy_mode: AutonomyMode::HumanMerge,
         default_pool: RunnerPool::LinuxStandard,
         max_project_workitems: 2,
@@ -894,6 +899,7 @@ async fn needs_clarification_enforces_prompt_rev_body_sha_and_resumes_on_valid_r
                             "{}\nGo with option 1",
                             clarification_marker(0, &body_sha)
                         )),
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -927,6 +933,7 @@ async fn needs_clarification_enforces_prompt_rev_body_sha_and_resumes_on_valid_r
                             "{}\nGo with option 2",
                             clarification_marker(1, &body_sha)
                         )),
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )

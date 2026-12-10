@@ -28,7 +28,7 @@ use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
     ExecuteAgentRunOutput, FetchReviewContextInput, FetchReviewContextOutput, ImplementEffectKind,
     OrchestratorActivities, PublishImplementEffectsInput, PublishReviewEffectsInput,
-    PublishReviewEffectsOutput, ReviewEffectKind,
+    PublishReviewEffectsOutput, ReviewEffectKind, ReworkTriggerSpec,
 };
 use crate::run::{RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
@@ -215,9 +215,10 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 let checks_enabled =
                     input.enable_check_execution || input.coordinator_workflow_id.is_some();
                 let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox(
+                    s.process_mailbox_with_rework(
                         checks_enabled,
                         input.enable_implement_execution,
+                        input.enable_rework_execution,
                         Some(&context.head_sha),
                         false,
                     )
@@ -357,6 +358,7 @@ pub(crate) async fn run_automated_review_task(
                     s.completed_review_runs = s.completed_review_runs.saturating_add(1);
                     s.last_review_conclusion = Some(conclusion);
                     s.last_review_blocking_count = verdict.blocking.len() as u32;
+                    let blocking_findings = verdict.blocking.clone();
                     s.last_review_findings = verdict.blocking;
 
                     match input.kind {
@@ -369,6 +371,7 @@ pub(crate) async fn run_automated_review_task(
                             if is_clean {
                                 s.halted = false;
                                 s.last_fault_code = None;
+                                s.last_halted_rework = None;
                                 if handoff_to_human_review {
                                     s.pr_is_draft = false;
                                     s.phase_label = "awaiting_human_review".into();
@@ -386,6 +389,15 @@ pub(crate) async fn run_automated_review_task(
                                 s.phase_label = "review_changes_requested".into();
                                 s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
                                 s.stall_deadline_ms = None;
+                                if input.enable_rework_execution && !s.paused {
+                                    s.try_wake_automated_rework(
+                                        FaultCode::ReviewChangesRequested,
+                                        ReworkTriggerSpec::AutomatedReviewBlocking {
+                                            findings: blocking_findings,
+                                        },
+                                        false,
+                                    );
+                                }
                             }
                         }
                         WorkItemKind::Inception => {}
@@ -809,6 +821,9 @@ pub(crate) async fn run_pr_rework_task(
                     proposal_path: agent_out.proposal_path,
                     staged_artifact_ids: agent_out.staged_artifact_ids,
                     immutable_globs: Vec::new(),
+                    task_role: Some(AgentTaskRole::Rework),
+                    pr_number_hint: Some(context.pr_number),
+                    allow_force_with_lease_rebase: false,
                 },
             },
         )
@@ -825,6 +840,7 @@ pub(crate) async fn run_pr_rework_task(
                 s.last_base_sha = Some(base_sha.clone());
                 s.last_pr_number = Some(context.pr_number);
                 s.completed_implement_runs = s.completed_implement_runs.saturating_add(1);
+                s.completed_rework_runs = s.completed_rework_runs.saturating_add(1);
                 s.pending_check = Some(PendingCheck {
                     head_sha: new_sha,
                     base_sha: Some(base_sha),

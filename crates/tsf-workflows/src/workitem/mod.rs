@@ -9,6 +9,7 @@ mod implement;
 pub mod inception;
 mod mailbox;
 mod review;
+mod rework;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -26,11 +27,14 @@ use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::ReviewFinding;
 use tsf_policy::review::review_idempotency_key;
-use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, DEFAULT_STALL_WAKING_HOURS, WorkItemKind};
+use tsf_policy::workitem::{
+    BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, DEFAULT_STALL_WAKING_HOURS, WorkItemKind,
+};
 
 use crate::WorkflowTimingConfig;
 use crate::activities::{
     ImplementEffectKind, PublishImplementEffectsInput, PublishReviewEffectsInput, ReviewEffectKind,
+    ReworkTriggerSpec,
 };
 use crate::select::{RaceOutcome, race_biased};
 
@@ -41,6 +45,7 @@ use review::{
     compute_review_stall_deadline_ms, publish_review_effects, run_automated_review_task,
     run_pr_rework_task, run_skip_review_task,
 };
+use rework::run_rework_task;
 pub use tsf_policy::inception::workitem_inception_workflow_id;
 
 /// Canonical Workflow ID helpers (`workitem/<owner>/<repo>/issue/<n>` and `/pr/<m>`),
@@ -49,6 +54,13 @@ pub use tsf_policy::webhook::{workitem_issue_workflow_id, workitem_pr_workflow_i
 
 /// Proactive `Continue-As-New` history length threshold (Spec §1.2: `>= 500` events).
 pub const DEFAULT_CONTINUE_AS_NEW_EVENTS: u32 = 500;
+
+/// Maximum automated `Rework` attempts permitted in a single epoch before halting at
+/// `PolicyStop:ReworkCapReached` (`#33`, Spec §2.1 #4, §2.3).
+pub const MAX_REWORK_ATTEMPTS_PER_EPOCH: u8 = 3;
+
+/// Maximum automated pre-merge base-conflict resolution `Rework` attempts per epoch (`#33`).
+pub const MAX_CONFLICT_REWORK_PER_EPOCH: u8 = 1;
 
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
@@ -72,6 +84,12 @@ pub struct WorkItemWorkflowInput {
     /// `PublishImplementEffects` -> automatic fresh-Runner `Check`.
     #[serde(default)]
     pub enable_implement_execution: bool,
+    /// When `true` (set by production `TemporalTriggerClient` and `#33` tests), `CheckFailed`,
+    /// blocking `AutomatedReview` verdicts, human `changes_requested` reviews, `/tsf rework`,
+    /// and pre-merge base conflicts actively run epoch-bounded `FetchReworkContext` ->
+    /// `ExecuteAgentRun(Rework)` -> `PublishImplementEffects`.
+    #[serde(default)]
+    pub enable_rework_execution: bool,
     #[serde(default = "default_autonomy_mode")]
     pub autonomy_mode: AutonomyMode,
     #[serde(default = "default_runner_pool")]
@@ -214,10 +232,28 @@ pub struct WorkItemCarryOverState {
     pub completed_review_runs: u64,
     #[serde(default)]
     pub cancelled_review_runs: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub completed_rework_runs: u64,
+    #[serde(default)]
+    pub cancelled_rework_runs: u64,
+    #[serde(default)]
+    pub conflict_rework_attempts_in_epoch: u8,
+    #[serde(default)]
+    pub last_failed_check: Option<FailedCheckContext>,
+    #[serde(default)]
+    pub pending_rework: Option<PendingRework>,
+    #[serde(default)]
+    pub quota_resume_rework: Option<PendingRework>,
+    #[serde(default)]
+    pub last_halted_rework: Option<PendingRework>,
+    #[serde(default)]
+    pub pending_lifecycle_effects: Vec<PendingLifecycleEffect>,
 }
 
 /// Trigger envelope delivered into `WorkItemWorkflow::on_trigger` by `tsf ingress` or CLI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItemSignal {
     pub delivery_id: String,
     pub event_type: String,
@@ -251,6 +287,20 @@ pub struct WorkItemSignal {
     pub issue_body_sha256: Option<String>,
     #[serde(default)]
     pub comment_body: Option<String>,
+    #[serde(default)]
+    pub close_reason: Option<BlockerCloseReason>,
+    #[serde(default)]
+    pub blocker_issue_number: Option<u64>,
+    #[serde(default)]
+    pub remaining_open_blockers: Option<u32>,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
+    #[serde(default)]
+    pub review_id: Option<u64>,
+    #[serde(default)]
+    pub review_state: Option<String>,
+    #[serde(default)]
+    pub review_body: Option<String>,
 }
 
 /// Queryable snapshot of a `WorkItemWorkflow`'s mailbox, active Check Brake state, and lifecycle status.
@@ -308,6 +358,12 @@ pub struct WorkItemWorkflowSnapshot {
     #[serde(default)]
     pub cancelled_review_runs: u64,
     #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub completed_rework_runs: u64,
+    #[serde(default)]
+    pub cancelled_rework_runs: u64,
+    #[serde(default)]
     pub inception: Option<InceptionSnapshot>,
 }
 
@@ -350,6 +406,56 @@ pub struct PendingPrRework {
     pub pr_number: u64,
     #[serde(default)]
     pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedCheckContext {
+    pub check_run_id: String,
+    pub failing_step: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRework {
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub trigger: ReworkTriggerSpec,
+    pub attempt_in_epoch: u8,
+    pub max_attempts_in_epoch: u8,
+    #[serde(default)]
+    pub allow_force_with_lease_rebase: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingLifecycleEffect {
+    ReworkCapReached {
+        issue_number: u64,
+        #[serde(default)]
+        pr_number: Option<u64>,
+        triggering_fault: FaultCode,
+        attempts: u8,
+        max_attempts: u8,
+    },
+    OperatorPaused {
+        issue_number: u64,
+        #[serde(default)]
+        pr_number: Option<u64>,
+    },
+    ClearLabels {
+        issue_number: u64,
+        labels: Vec<String>,
+        #[serde(default)]
+        status_message: Option<String>,
+    },
+    BlockerClosedEscalation {
+        issue_number: u64,
+        blocker_issue_number: u64,
+        reason: BlockerCloseReason,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +523,16 @@ pub struct WorkItemWorkflow {
     pub(crate) last_review_findings: Vec<ReviewFinding>,
     pub(crate) completed_review_runs: u64,
     pub(crate) cancelled_review_runs: u64,
+    // Epoch-bounded Rework, operator pause, & conflict state (#33)
+    pub(crate) paused: bool,
+    pub(crate) completed_rework_runs: u64,
+    pub(crate) cancelled_rework_runs: u64,
+    pub(crate) conflict_rework_attempts_in_epoch: u8,
+    pub(crate) last_failed_check: Option<FailedCheckContext>,
+    pub(crate) pending_rework: Option<PendingRework>,
+    pub(crate) quota_resume_rework: Option<PendingRework>,
+    pub(crate) last_halted_rework: Option<PendingRework>,
+    pub(crate) pending_lifecycle_effects: Vec<PendingLifecycleEffect>,
     pub(crate) inception_state: Option<InceptionSnapshot>,
 }
 
@@ -491,6 +607,15 @@ impl WorkItemWorkflow {
         self.last_review_findings = carried.last_review_findings;
         self.completed_review_runs = carried.completed_review_runs;
         self.cancelled_review_runs = carried.cancelled_review_runs;
+        self.paused = carried.paused;
+        self.completed_rework_runs = carried.completed_rework_runs;
+        self.cancelled_rework_runs = carried.cancelled_rework_runs;
+        self.conflict_rework_attempts_in_epoch = carried.conflict_rework_attempts_in_epoch;
+        self.last_failed_check = carried.last_failed_check;
+        self.pending_rework = carried.pending_rework;
+        self.quota_resume_rework = carried.quota_resume_rework;
+        self.last_halted_rework = carried.last_halted_rework;
+        self.pending_lifecycle_effects = carried.pending_lifecycle_effects;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -541,6 +666,15 @@ impl WorkItemWorkflow {
             last_review_findings: self.last_review_findings.clone(),
             completed_review_runs: self.completed_review_runs,
             cancelled_review_runs: self.cancelled_review_runs,
+            paused: self.paused,
+            completed_rework_runs: self.completed_rework_runs,
+            cancelled_rework_runs: self.cancelled_rework_runs,
+            conflict_rework_attempts_in_epoch: self.conflict_rework_attempts_in_epoch,
+            last_failed_check: self.last_failed_check.clone(),
+            pending_rework: self.pending_rework.clone(),
+            quota_resume_rework: self.quota_resume_rework.clone(),
+            last_halted_rework: self.last_halted_rework.clone(),
+            pending_lifecycle_effects: self.pending_lifecycle_effects.clone(),
         }
     }
 
@@ -585,6 +719,9 @@ impl WorkItemWorkflow {
             last_review_blocking_count: self.last_review_blocking_count,
             completed_review_runs: self.completed_review_runs,
             cancelled_review_runs: self.cancelled_review_runs,
+            paused: self.paused,
+            completed_rework_runs: self.completed_rework_runs,
+            cancelled_rework_runs: self.cancelled_rework_runs,
             inception: self.inception_state.clone(),
         }
     }
@@ -605,6 +742,7 @@ impl WorkItemWorkflow {
         let checks_enabled =
             input.enable_check_execution || input.coordinator_workflow_id.is_some();
         let implement_enabled = input.enable_implement_execution;
+        let rework_enabled = input.enable_rework_execution;
         let can_threshold = input
             .continue_as_new_event_threshold
             .unwrap_or(DEFAULT_CONTINUE_AS_NEW_EVENTS)
@@ -646,9 +784,11 @@ impl WorkItemWorkflow {
 
             let has_immediate_work = ctx.state(|s| {
                 !s.mailbox.is_empty()
+                    || !s.pending_lifecycle_effects.is_empty()
                     || s.pending_check.is_some()
                     || s.pending_review.is_some()
                     || s.pending_skip_review.is_some()
+                    || s.pending_rework.is_some()
                     || s.pending_pr_rework.is_some()
                     || s.pending_implement.is_some()
                     || s.pending_clarification_resumed.is_some()
@@ -664,9 +804,11 @@ impl WorkItemWorkflow {
                     let timer_fut = ctx.timer(Duration::from_millis(wait_ms));
                     let wakeup_fut = ctx.wait_condition(|s| {
                         !s.mailbox.is_empty()
+                            || !s.pending_lifecycle_effects.is_empty()
                             || s.pending_check.is_some()
                             || s.pending_review.is_some()
                             || s.pending_skip_review.is_some()
+                            || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_clarification_resumed.is_some()
@@ -754,9 +896,11 @@ impl WorkItemWorkflow {
                 } else {
                     ctx.wait_condition(|s| {
                         !s.mailbox.is_empty()
+                            || !s.pending_lifecycle_effects.is_empty()
                             || s.pending_check.is_some()
                             || s.pending_review.is_some()
                             || s.pending_skip_review.is_some()
+                            || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_clarification_resumed.is_some()
@@ -769,11 +913,94 @@ impl WorkItemWorkflow {
             }
 
             ctx.state_mut(|s| {
-                s.process_mailbox(checks_enabled, implement_enabled, None, false);
+                s.process_mailbox_with_rework(
+                    checks_enabled,
+                    implement_enabled,
+                    rework_enabled,
+                    None,
+                    false,
+                );
             });
 
             if ctx.state(|s| s.closed) {
                 break;
+            }
+
+            // 0. Drain queued lifecycle publication effects (`ReworkCapReached`, `OperatorPaused`,
+            //    `ClearLabels`, `BlockerClosedEscalation`).
+            let lifecycle_effects =
+                ctx.state_mut(|s| std::mem::take(&mut s.pending_lifecycle_effects));
+            if implement_enabled || rework_enabled {
+                for eff in lifecycle_effects {
+                    let run_id = allocate_deterministic_run_id(ctx);
+                    let (epoch_id, operator_login) =
+                        ctx.state(|s| (s.epoch_id, s.operator_login.clone()));
+                    let (issue_number, kind) = match eff {
+                        PendingLifecycleEffect::ReworkCapReached {
+                            issue_number,
+                            pr_number,
+                            triggering_fault,
+                            attempts,
+                            max_attempts,
+                        } => (
+                            issue_number,
+                            ImplementEffectKind::ReworkCapReached {
+                                pr_number,
+                                triggering_fault,
+                                attempts,
+                                max_attempts,
+                                operator_login,
+                            },
+                        ),
+                        PendingLifecycleEffect::OperatorPaused {
+                            issue_number,
+                            pr_number,
+                        } => (issue_number, ImplementEffectKind::OperatorPaused { pr_number }),
+                        PendingLifecycleEffect::ClearLabels {
+                            issue_number,
+                            labels,
+                            status_message,
+                        } => (
+                            issue_number,
+                            ImplementEffectKind::ClearLabels {
+                                labels,
+                                status_message,
+                            },
+                        ),
+                        PendingLifecycleEffect::BlockerClosedEscalation {
+                            issue_number,
+                            blocker_issue_number,
+                            reason,
+                        } => (
+                            issue_number,
+                            ImplementEffectKind::BlockerClosedEscalation {
+                                blocker_issue_number,
+                                reason,
+                                operator_login,
+                            },
+                        ),
+                    };
+                    publish_implement_effects(
+                        ctx,
+                        PublishImplementEffectsInput {
+                            run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: input.owner.clone(),
+                            repo: input.repo.clone(),
+                            issue_number,
+                            epoch_id,
+                            harness: None,
+                            model: None,
+                            duration_ms: 0,
+                            started_at_ms: 0,
+                            finished_at_ms: 0,
+                            usage: UsageStats::default(),
+                            effect: kind,
+                        },
+                    )
+                    .await?;
+                }
             }
 
             // 1. Emit quiet pinned-comment notice if a stale HITL clarification reply was rejected.
@@ -842,9 +1069,12 @@ impl WorkItemWorkflow {
                 if ctx.state(|s| s.closed) {
                     break;
                 }
-                if implement_enabled {
+                if implement_enabled || rework_enabled {
                     let now_ms = deterministic_workflow_time_ms(ctx);
                     ctx.state_mut(|s| {
+                        if s.paused {
+                            return;
+                        }
                         if s.last_check_conclusion == Some(CheckRunConclusion::Success)
                             && !s.halted
                             && !s.awaiting_clarification
@@ -854,7 +1084,9 @@ impl WorkItemWorkflow {
                             let head_sha = s.active_head_sha.clone();
                             match initial_kind {
                                 WorkItemKind::Delivery => {
-                                    if let (Some(pr), Some(sha)) = (pr_num, head_sha) {
+                                    if implement_enabled
+                                        && let (Some(pr), Some(sha)) = (pr_num, head_sha)
+                                    {
                                         let key = review_idempotency_key(pr, &sha);
                                         if !s.reviewed_keys.contains(&key) {
                                             s.pending_review = Some(PendingReview {
@@ -883,7 +1115,8 @@ impl WorkItemWorkflow {
                                 }
                                 WorkItemKind::PrReview => {
                                     let should_review = !s.pr_is_draft || s.has_tsf_review_label;
-                                    if should_review
+                                    if implement_enabled
+                                        && should_review
                                         && let (Some(pr), Some(sha)) = (pr_num, head_sha)
                                         && !s
                                             .reviewed_keys
@@ -903,6 +1136,23 @@ impl WorkItemWorkflow {
                                 }
                                 WorkItemKind::Inception => {}
                             }
+                        } else if rework_enabled
+                            && initial_kind == WorkItemKind::Delivery
+                            && !s.halted
+                            && !s.awaiting_clarification
+                            && s.last_check_conclusion == Some(CheckRunConclusion::Failure)
+                            && let Some(failed) = s.last_failed_check.take()
+                        {
+                            s.try_wake_automated_rework(
+                                FaultCode::CheckFailed,
+                                ReworkTriggerSpec::CheckFailed {
+                                    check_run_id: failed.check_run_id,
+                                    failing_step: failed.failing_step,
+                                    exit_code: failed.exit_code,
+                                    excerpt: failed.excerpt,
+                                },
+                                false,
+                            );
                         } else if initial_kind == WorkItemKind::PrReview && !s.halted {
                             // Standalone human PRs never auto-wake Rework on Check failure.
                             s.phase_label = "report_only_idle".into();
@@ -936,6 +1186,7 @@ impl WorkItemWorkflow {
                 && ctx.state(|s| {
                     s.pending_implement.is_none()
                         && s.pending_review.is_none()
+                        && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
                 })
             {
@@ -949,9 +1200,12 @@ impl WorkItemWorkflow {
                         let (issue_num, resume_review) = ctx.state_mut(|s| {
                             s.quota_resume_at_ms = None;
                             let rev = s.quota_resume_review.take();
+                            let rw = s.quota_resume_rework.take();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
                             if let Some(r) = rev.clone() {
                                 s.pending_review = Some(r);
+                            } else if let Some(rework_task) = rw {
+                                s.pending_rework = Some(rework_task);
                             } else if iss > 0 {
                                 s.pending_implement = Some(iss);
                             }
@@ -984,7 +1238,13 @@ impl WorkItemWorkflow {
                     }
                     RaceOutcome::Second(_) => {
                         ctx.state_mut(|s| {
-                            s.process_mailbox(checks_enabled, implement_enabled, None, false);
+                            s.process_mailbox_with_rework(
+                                checks_enabled,
+                                implement_enabled,
+                                rework_enabled,
+                                None,
+                                false,
+                            );
                         });
                         if ctx.state(|s| s.closed) {
                             break;
@@ -992,12 +1252,16 @@ impl WorkItemWorkflow {
                         if ctx.state(|s| {
                             s.pending_implement.is_some()
                                 || s.pending_review.is_some()
+                                || s.pending_rework.is_some()
                                 || s.pending_pr_rework.is_some()
                         }) {
-                            let issue_num = ctx.state(|s| s.pending_implement).unwrap_or(0);
+                            let issue_num = ctx
+                                .state(|s| s.resolve_issue_number(s.pending_implement))
+                                .unwrap_or(0);
                             ctx.state_mut(|s| {
                                 s.quota_resume_at_ms = None;
                                 s.quota_resume_review = None;
+                                s.quota_resume_rework = None;
                             });
                             if issue_num > 0 {
                                 let run_id = allocate_deterministic_run_id(ctx);
@@ -1024,6 +1288,18 @@ impl WorkItemWorkflow {
                                 .await?;
                             }
                         }
+                    }
+                }
+                continue;
+            }
+
+            // 5. Execute serialized epoch-bounded `Rework` Task (`AgentTaskRole::Rework`, P2 lease).
+            if let Some(rework) = ctx.state_mut(|s| s.pending_rework.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_rework_task(ctx, &input, rework).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
                     }
                 }
                 continue;

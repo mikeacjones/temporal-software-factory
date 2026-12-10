@@ -43,6 +43,12 @@ pub enum GitPublishError {
         stderr: String,
     },
 
+    #[error("non-append-only rework on branch '{branch}': expected parent tip '{expected_tip}' is not an ancestor of bundle HEAD (force-with-lease rebase is allowed solely on pre-review base rebase)")]
+    NonAppendOnlyRework {
+        branch: String,
+        expected_tip: String,
+    },
+
     #[error("in-memory SSH commit signing failed: {0}")]
     Signing(#[from] SigningError),
 
@@ -63,6 +69,8 @@ pub struct BundlePublishRequest {
     pub branch_name: String,
     /// Expected remote tip SHA on `refs/heads/<branch_name>` (`None` enforces brand-new branch creation).
     pub expected_remote_tip: Option<String>,
+    /// Allowed strictly on pre-review base-branch conflict rebase (`false` enforces append-only rework).
+    pub allow_force_with_lease_rebase: bool,
     pub remote_url: String,
     pub auth: GitAuth,
     pub committer_name: String,
@@ -158,17 +166,42 @@ pub fn publish_bundle_signed_and_guarded(
         .arg(format!("HEAD:{staging_ref}"));
     run_git_checked(fetch_cmd, "fetch bundle into staging ref")?;
 
-    // 2. Enumerate commits in chronological order.
-    //    When pushing onto an existing branch tip (`expected_remote_tip`) that is an ancestor
-    //    of `staging_ref`, walk strictly `<expected_remote_tip>..staging_ref` so previously
-    //    landed commits are NOT re-authored and duplicated on the branch.
-    let commit_walk_base = if let Some(expected_tip) = req.expected_remote_tip.as_deref()
-        && is_ancestor_in_git_dir(&req.mirror_path, expected_tip, &staging_ref)
-    {
-        expected_tip
-    } else {
-        req.base_sha.as_str()
-    };
+    // 2. Enumerate commits in chronological order and enforce append-only Rework vs pre-review rebase.
+    let target_ref = format!("refs/heads/{}", req.branch_name);
+    let is_local = is_local_git_url(&req.remote_url);
+    let (commit_walk_base, initial_parent) =
+        if let Some(expected_tip) = req.expected_remote_tip.as_deref() {
+            if is_ancestor_in_git_dir(&req.mirror_path, expected_tip, &staging_ref) {
+                (expected_tip, expected_tip.to_string())
+            } else if req.allow_force_with_lease_rebase {
+                (req.base_sha.as_str(), req.base_sha.clone())
+            } else {
+                // Before flagging NonAppendOnlyRework, check if the remote tip moved away from
+                // `expected_tip` (e.g., a direct human commit landed concurrently).
+                if let Ok(Some(remote_sha)) = ls_remote_ref(
+                    &req.mirror_path,
+                    &req.remote_url,
+                    &target_ref,
+                    &req.auth,
+                    is_local,
+                ) && remote_sha != expected_tip
+                {
+                    return Err(GitPublishError::ParentTipMismatch {
+                        branch: req.branch_name.clone(),
+                        expected: req.expected_remote_tip.clone(),
+                        stderr: format!(
+                            "remote '{target_ref}' is at '{remote_sha}', expected '{expected_tip}'"
+                        ),
+                    });
+                }
+                return Err(GitPublishError::NonAppendOnlyRework {
+                    branch: req.branch_name.clone(),
+                    expected_tip: expected_tip.to_string(),
+                });
+            }
+        } else {
+            (req.base_sha.as_str(), req.base_sha.clone())
+        };
 
     let rev_list_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
@@ -243,10 +276,7 @@ pub fn publish_bundle_signed_and_guarded(
     }
 
     // 4. Re-author & Ed25519-sign every commit in memory via SshCommitSigner (zero disk keys!).
-    let mut current_parent = req
-        .expected_remote_tip
-        .clone()
-        .unwrap_or_else(|| req.base_sha.clone());
+    let mut current_parent = initial_parent;
     let mut signed_head_sha = current_parent.clone();
 
     for (idx, orig_sha) in commits.iter().enumerate() {
@@ -256,6 +286,17 @@ pub fn publish_bundle_signed_and_guarded(
                 .arg(&req.mirror_path)
                 .args(["rev-parse", &format!("{orig_sha}^{{tree}}")]);
             run_git_checked(cmd, "rev-parse commit tree")?.trim().to_string()
+        };
+        let extra_parents: Vec<String> = {
+            let mut cmd = git_cmd(&GitAuth::None, false);
+            cmd.arg("--git-dir")
+                .arg(&req.mirror_path)
+                .args(["rev-list", "--parents", "-n", "1", orig_sha]);
+            let line = run_git_checked(cmd, "rev-list --parents -n 1")?;
+            line.split_whitespace()
+                .skip(2)
+                .map(str::to_string)
+                .collect()
         };
         let raw_msg = {
             let mut cmd = git_cmd(&GitAuth::None, false);
@@ -272,10 +313,17 @@ pub fn publish_bundle_signed_and_guarded(
             format!("{raw_msg}\n")
         };
 
+        let mut parents = vec![current_parent.clone()];
+        for extra in extra_parents {
+            if !parents.contains(&extra) {
+                parents.push(extra);
+            }
+        }
+
         let commit_ts = req.timestamp_secs.saturating_add(idx as i64);
         let meta = CommitMetadata {
             tree: tree_sha,
-            parents: vec![current_parent.clone()],
+            parents,
             author_name: req.committer_name.clone(),
             author_email: req.committer_email.clone(),
             author_timestamp_secs: commit_ts,
@@ -301,8 +349,6 @@ pub fn publish_bundle_signed_and_guarded(
     }
 
     // 5. Idempotency check: if remote branch ALREADY equals `signed_head_sha`, skip re-pushing!
-    let target_ref = format!("refs/heads/{}", req.branch_name);
-    let is_local = is_local_git_url(&req.remote_url);
     if let Ok(Some(remote_sha)) =
         ls_remote_ref(&req.mirror_path, &req.remote_url, &target_ref, &req.auth, is_local)
         && remote_sha == signed_head_sha
@@ -442,6 +488,18 @@ pub fn publish_staged_artifacts_branch(
         commit_sha,
         url_rewrites,
     })
+}
+
+/// Query the remote commit SHA of `refs/heads/<branch_name>` using `git ls-remote`.
+pub fn ls_remote_branch_sha(
+    mirror_path: &Path,
+    remote_url: &str,
+    branch_name: &str,
+    auth: &GitAuth,
+) -> Result<Option<String>, GitPublishError> {
+    let full_ref = format!("refs/heads/{}", branch_name.trim_start_matches("refs/heads/"));
+    let is_local = is_local_git_url(remote_url);
+    ls_remote_ref(mirror_path, remote_url, &full_ref, auth, is_local)
 }
 
 fn is_ancestor_in_git_dir(mirror_path: &Path, ancestor: &str, descendant: &str) -> bool {
