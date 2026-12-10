@@ -162,6 +162,21 @@ pub trait ReviewGitHubSurface: Send + Sync {
         owner: &'a str,
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>>;
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _branch_name: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<crate::github::PullRequestInfo>, GitHubError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -546,5 +561,20 @@ impl ReviewGitHubSurface for GitHubAppClient {
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
         ImplementGitHubSurface::mint_contents_write_token(self, owner, repo)
+    }
+
+    fn find_open_pr_for_branch<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        branch_name: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<crate::github::PullRequestInfo>, GitHubError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        ImplementGitHubSurface::find_open_pr_for_branch(self, owner, repo, branch_name)
     }
 }

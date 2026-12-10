@@ -281,13 +281,66 @@ pub fn render_draft_pr_body(
     proposal: &CodeChangeProposal,
     artifact_url_rewrites: &BTreeMap<String, String>,
 ) -> String {
+    render_coordinated_draft_pr_body(
+        issue_number,
+        "",
+        "",
+        proposal,
+        artifact_url_rewrites,
+        &[],
+    )
+}
+
+/// Render a structured silent Draft PR body for a `1..N` working-repository Project (`#34` AC 3):
+/// - Embeds `<!-- tsf-workitem: issue/<n> -->` on all coordinated PRs so webhook events route to
+///   `workitem/<owner>/<primary>/issue/<n>`.
+/// - Uses `Closes #<n>` on the `primary` repository PR and `Part of <primary_owner>/<primary_repo>#<n>`
+///   on `companion_working` repository PRs.
+/// - Rewrites `tsf-artifact://<id>` inline screenshot URLs for the target repository's
+///   `_tsf-artifacts/pr-<m>` branch.
+/// - Cross-links sibling working PRs (`(full_repo, pr_number, pr_url)`) when `>= 2` repositories
+///   were modified in the coordinated change.
+pub fn render_coordinated_draft_pr_body(
+    issue_number: u64,
+    primary_full_repo: &str,
+    target_full_repo: &str,
+    proposal: &CodeChangeProposal,
+    artifact_url_rewrites: &BTreeMap<String, String>,
+    sibling_prs: &[(String, u64, String)],
+) -> String {
     let summary = rewrite_tsf_artifact_links(proposal.summary_md.trim(), artifact_url_rewrites);
     let evidence = rewrite_tsf_artifact_links(proposal.evidence_md.trim(), artifact_url_rewrites);
     let merge_danger =
         rewrite_tsf_artifact_links(proposal.merge_danger_md.trim(), artifact_url_rewrites);
 
+    let is_companion = !primary_full_repo.is_empty()
+        && !target_full_repo.is_empty()
+        && !primary_full_repo.eq_ignore_ascii_case(target_full_repo);
+
+    let issue_link_line = if is_companion {
+        format!("Part of {primary_full_repo}#{issue_number}")
+    } else {
+        format!("Closes #{issue_number}")
+    };
+
+    let mut sibling_section = String::new();
+    if !sibling_prs.is_empty() {
+        sibling_section.push_str("\n## Coordinated Pull Requests\n\n");
+        for (repo_slug, pr_num, pr_url) in sibling_prs {
+            if pr_url.trim().is_empty() {
+                let _ = writeln!(&mut sibling_section, "- `{repo_slug}` PR #{pr_num}");
+            } else {
+                let _ = writeln!(
+                    &mut sibling_section,
+                    "- [`{repo_slug}` #{pr_num}]({})",
+                    pr_url.trim()
+                );
+            }
+        }
+    }
+
     format!(
-        "<!-- tsf-workitem: issue/{issue_number} -->\nCloses #{issue_number}\n\n## Summary\n\n{summary}\n\n## Evidence\n\n{evidence}\n\n## Merge Danger\n\n{merge_danger}\n"
+        "<!-- tsf-workitem: issue/{issue_number} -->\n{issue_link_line}\n\n## Summary\n\n{summary}\n\n## Evidence\n\n{evidence}\n\n## Merge Danger\n\n{merge_danger}\n{sibling_section}"
     )
 }
 

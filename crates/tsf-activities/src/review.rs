@@ -24,6 +24,7 @@ use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{
     CLARIFICATION_MARKER_PREFIX, PromptCommentInput, is_bot_status_comment,
 };
+use tsf_policy::mcp::ReviewVerdictProposal;
 use tsf_policy::review::{
     AUTOMATED_REVIEW_CHECK_NAME, ColdReviewOrigin, ColdReviewPromptInput,
     build_cold_review_prompt_packet, contains_review_run_marker,
@@ -36,7 +37,10 @@ use tsf_workflows::activities::{
     PublishReviewEffectsInput, PublishReviewEffectsOutput, ReviewEffectKind,
 };
 
-use crate::runner_common::{MirrorRunSyncParams, sync_bare_mirror_for_run};
+use crate::runner_common::{
+    CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
+    resolve_companion_mirror_state, sync_bare_mirror_for_run,
+};
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
 /// Injectable execution seam for `OrchestratorActivities::fetch_review_context`.
@@ -142,8 +146,47 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 .await;
             }
 
-            let (changed_paths, tsf_toml_diff) =
+            let (mut changed_paths, tsf_toml_diff) =
                 inspect_mirror_diff(&mirror_dir, &base_sha, &head_sha);
+
+            // Include changed file paths across any modified `companion_working` sibling repositories (`#34` AC 3).
+            for comp in load_companion_working_repos(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            ) {
+                if self.github_app_client.is_some() || self.git_remote_base_url.is_some() {
+                    let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                        state_dir: &self.state_dir,
+                        github_client: self.github_app_client.as_ref(),
+                        git_remote_base_url: self.git_remote_base_url.as_deref(),
+                        owner: &comp.owner,
+                        repo: &comp.name,
+                        target_sha: "HEAD",
+                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                    })
+                    .await;
+                }
+                if let Ok(CompanionMirrorState {
+                    checkout_sha: comp_head,
+                    base_sha: comp_base,
+                    existing_delivery_tip: Some(_),
+                    ..
+                }) = resolve_companion_mirror_state(
+                    &mirrors,
+                    &comp.owner,
+                    &comp.name,
+                    Some(&pr.head_ref),
+                ) && comp_head != comp_base
+                    && let Ok(comp_mirror) = mirrors.repo_mirror_path(&comp.owner, &comp.name)
+                {
+                    let (comp_paths, _) = inspect_mirror_diff(&comp_mirror, &comp_base, &comp_head);
+                    for p in comp_paths {
+                        changed_paths.push(format!("{}/{p}", comp.name));
+                    }
+                }
+            }
 
             // Cold barrier: NEVER query RunsLedger discoveries, ci_health, or prior_attempts,
             // NEVER fetch prior PR review threads, and NEVER pass agent-authored PR prose!
@@ -533,16 +576,42 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 status: "completed".into(),
                                 conclusion: Some(conclusion),
                                 external_id: Some(input.run_id.to_string()),
-                                output_title: title,
+                                output_title: title.clone(),
                                 output_summary: summary.clone(),
-                                output_text: (!findings_fts.is_empty()).then_some(findings_fts),
+                                output_text: (!findings_fts.is_empty()).then_some(findings_fts.clone()),
                             },
                         )
                         .await
                         .map_err(|err| github_error_to_activity_error("create_check_run", err))?;
 
-                    // 3. Post anchored PR review comments with `event: "COMMENT"` (deduplicated by `run_id`).
-                    let inline_comments = render_inline_review_comments(verdict);
+                    // 3. Post anchored PR review comments with `event: "COMMENT"` (deduplicated by `run_id`),
+                    //    scoping findings to `(input.owner, input.repo)` when multi-repo findings exist.
+                    let primary_slug = format!("{}/{}", input.owner, input.repo);
+                    let primary_verdict = ReviewVerdictProposal {
+                        blocking: verdict
+                            .blocking
+                            .iter()
+                            .filter(|f| {
+                                let r = f.repo.trim();
+                                r.is_empty()
+                                    || r.eq_ignore_ascii_case(&input.repo)
+                                    || r.eq_ignore_ascii_case(&primary_slug)
+                            })
+                            .cloned()
+                            .collect(),
+                        judgement_calls: verdict
+                            .judgement_calls
+                            .iter()
+                            .filter(|f| {
+                                let r = f.repo.trim();
+                                r.is_empty()
+                                    || r.eq_ignore_ascii_case(&input.repo)
+                                    || r.eq_ignore_ascii_case(&primary_slug)
+                            })
+                            .cloned()
+                            .collect(),
+                    };
+                    let inline_comments = render_inline_review_comments(&primary_verdict);
                     let mut review_id = None;
                     if !inline_comments.is_empty() {
                         let run_id_str = input.run_id.to_string();
@@ -564,7 +633,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 &run_id_str,
                                 input.pr_number,
                                 &input.head_sha,
-                                verdict,
+                                &primary_verdict,
                             );
                             let comments = inline_comments
                                 .into_iter()
@@ -613,6 +682,125 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                         } else {
                             (false, false)
                         };
+
+                    // 4b. Propagate `tsf/automated-review`, companion-scoped inline comments, and
+                    //     undraft-before-request-review across coordinated `companion_working` PRs (`#34` AC 3).
+                    let companion_entries = load_companion_working_repos(
+                        &self.cfg.state_dir,
+                        &input.project_id,
+                        &input.owner,
+                        &input.repo,
+                    );
+                    if !companion_entries.is_empty()
+                        && let Ok(primary_pr) = self
+                            .cfg
+                            .github
+                            .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                            .await
+                    {
+                        for comp in companion_entries {
+                            let Ok(Some(comp_pr)) = self
+                                .cfg
+                                .github
+                                .find_open_pr_for_branch(
+                                    &comp.owner,
+                                    &comp.name,
+                                    &primary_pr.head_ref,
+                                )
+                                .await
+                            else {
+                                continue;
+                            };
+                            if !comp_pr.head_sha.is_empty() {
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .create_check_run(
+                                        &comp.owner,
+                                        &comp.name,
+                                        &CreateCheckRunRequest {
+                                            name: AUTOMATED_REVIEW_CHECK_NAME.into(),
+                                            head_sha: comp_pr.head_sha.clone(),
+                                            status: "completed".into(),
+                                            conclusion: Some(conclusion),
+                                            external_id: Some(input.run_id.to_string()),
+                                            output_title: title.clone(),
+                                            output_summary: summary.clone(),
+                                            output_text: (!findings_fts.is_empty())
+                                                .then_some(findings_fts.clone()),
+                                        },
+                                    )
+                                    .await;
+
+                                let comp_slug = format!("{}/{}", comp.owner, comp.name);
+                                let comp_verdict = ReviewVerdictProposal {
+                                    blocking: verdict
+                                        .blocking
+                                        .iter()
+                                        .filter(|f| {
+                                            let r = f.repo.trim();
+                                            r.eq_ignore_ascii_case(&comp.name)
+                                                || r.eq_ignore_ascii_case(&comp_slug)
+                                        })
+                                        .cloned()
+                                        .collect(),
+                                    judgement_calls: verdict
+                                        .judgement_calls
+                                        .iter()
+                                        .filter(|f| {
+                                            let r = f.repo.trim();
+                                            r.eq_ignore_ascii_case(&comp.name)
+                                                || r.eq_ignore_ascii_case(&comp_slug)
+                                        })
+                                        .cloned()
+                                        .collect(),
+                                };
+                                let comp_inline = render_inline_review_comments(&comp_verdict);
+                                if !comp_inline.is_empty() {
+                                    let run_id_str = input.run_id.to_string();
+                                    let body = render_pull_request_review_body(
+                                        &run_id_str,
+                                        comp_pr.number,
+                                        &comp_pr.head_sha,
+                                        &comp_verdict,
+                                    );
+                                    let comments = comp_inline
+                                        .into_iter()
+                                        .map(|c| InlinePullRequestReviewComment {
+                                            path: c.path,
+                                            start_line: c.start_line,
+                                            line: c.line,
+                                            body: c.body,
+                                        })
+                                        .collect();
+                                    let _ = self
+                                        .cfg
+                                        .github
+                                        .submit_pull_request_review(
+                                            &comp.owner,
+                                            &comp.name,
+                                            comp_pr.number,
+                                            &SubmitPullRequestReviewRequest {
+                                                commit_id: comp_pr.head_sha,
+                                                body,
+                                                comments,
+                                            },
+                                        )
+                                        .await;
+                                }
+                            }
+                            if *handoff_to_human_review && blocking_count == 0 {
+                                let _ = self
+                                    .handoff_draft_pr_to_human_reviewer(
+                                        &comp.owner,
+                                        &comp.name,
+                                        comp_pr.number,
+                                        operator_login,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
 
                     // 5. Quietly update the single pinned status comment on the owning issue/PR.
                     let pinned_body = if blocking_count == 0 && *handoff_to_human_review {
