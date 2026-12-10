@@ -537,11 +537,26 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     },
                 )));
 
-            orch_impl = orch_impl.with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
-                state_dir.clone(),
-                Arc::clone(&ledger),
-                Arc::clone(&human_surface),
-            )));
+            orch_impl = orch_impl
+                .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
+                    state_dir.clone(),
+                    Arc::clone(&ledger),
+                    Arc::clone(&human_surface),
+                )))
+                .with_decompose_executor(Arc::new(
+                    tsf_activities::decompose::LiveDecomposeExecutor::new(
+                        tsf_activities::decompose::LiveDecomposeConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            trigger_client: Some(Arc::new(
+                                tsf_activities::webhook::TemporalTriggerClient::new(client.clone())
+                                    .with_coordinator(tsf_workflows::COORDINATOR_WORKFLOW_ID),
+                            )),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
+                ));
             if let Some(hc) = &host_cfg {
                 let app_ids_by_owner = hc.github.app_ids_by_owner();
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(
