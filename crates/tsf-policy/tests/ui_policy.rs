@@ -251,3 +251,106 @@ role = "primary"
     assert_eq!(err.expected_prompt_rev, 2);
     assert_eq!(err.actual_prompt_rev, 3);
 }
+
+#[test]
+fn derives_canonical_ui_write_through_webhook_echo_keys_and_normalizes_slash_commands() {
+    use serde_json::json;
+    use tsf_policy::ui::{
+        UiWebhookEchoKey, extract_ui_echo_key_from_webhook, normalize_ui_slash_command,
+        ui_echo_delivery_key_for_comment, ui_echo_delivery_key_for_issue_label,
+        ui_echo_delivery_key_for_pr_merge, ui_echo_delivery_key_for_pr_review,
+    };
+    use tsf_policy::workitem::SlashCommand;
+
+    // 1. Comment echo key matches `issue_comment.created` webhook payload
+    let comment_key = ui_echo_delivery_key_for_comment("MikeAcJones", "Temporal-SDK-Zig", 987_654);
+    assert_eq!(
+        comment_key,
+        "ui-echo:issue_comment:mikeacjones/temporal-sdk-zig:987654"
+    );
+    let comment_wh = json!({
+        "action": "created",
+        "repository": { "owner": { "login": "mikeacjones" }, "name": "temporal-sdk-zig" },
+        "comment": { "id": 987_654, "body": "/tsf retry" }
+    });
+    assert_eq!(
+        extract_ui_echo_key_from_webhook("issue_comment", &comment_wh),
+        Some(UiWebhookEchoKey::Immutable(comment_key))
+    );
+
+    // 2. PR review echo key matches `pull_request_review.submitted` webhook payload
+    let review_key = ui_echo_delivery_key_for_pr_review("mikeacjones", "IronPath", 55_443);
+    assert_eq!(
+        extract_ui_echo_key_from_webhook(
+            "pull_request_review",
+            &json!({
+                "action": "submitted",
+                "repository": { "owner": { "login": "mikeacjones" }, "name": "IronPath" },
+                "review": { "id": 55_443, "state": "approved" }
+            })
+        ),
+        Some(UiWebhookEchoKey::Immutable(review_key))
+    );
+
+    // 3. PR merge echo key matches `pull_request.closed` ONLY when `merged == true`
+    let merge_key = ui_echo_delivery_key_for_pr_merge("mikeacjones", "SpokenShelf", 17);
+    assert_eq!(
+        extract_ui_echo_key_from_webhook(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "repository": { "owner": { "login": "mikeacjones" }, "name": "SpokenShelf" },
+                "pull_request": { "number": 17, "merged": true }
+            })
+        ),
+        Some(UiWebhookEchoKey::Immutable(merge_key))
+    );
+    assert_eq!(
+        extract_ui_echo_key_from_webhook(
+            "pull_request",
+            &json!({
+                "action": "closed",
+                "repository": { "owner": { "login": "mikeacjones" }, "name": "SpokenShelf" },
+                "pull_request": { "number": 17, "merged": false }
+            })
+        ),
+        None
+    );
+
+    // 4. Label promotion echo key is Consumable so future re-labels on later epochs still fire
+    let label_key =
+        ui_echo_delivery_key_for_issue_label("mikeacjones", "audiobookshelf-ios", 42, "tsf:ready");
+    assert_eq!(
+        extract_ui_echo_key_from_webhook(
+            "issues",
+            &json!({
+                "action": "labeled",
+                "repository": { "owner": { "login": "mikeacjones" }, "name": "audiobookshelf-ios" },
+                "issue": { "number": 42 },
+                "label": { "name": "tsf:ready" }
+            })
+        ),
+        Some(UiWebhookEchoKey::Consumable(label_key))
+    );
+
+    // 5. UI slash-command normalizer accepts bare or `/tsf`-prefixed commands and rejects non-commands
+    for (raw, expected_cmd, expected_body) in [
+        ("retry", SlashCommand::Retry, "/tsf retry"),
+        ("/tsf review", SlashCommand::Review, "/tsf review"),
+        ("verify", SlashCommand::Verify, "/tsf verify"),
+        ("/tsf pause", SlashCommand::Pause, "/tsf pause"),
+        (
+            "rework handle empty queue",
+            SlashCommand::Rework {
+                instructions: Some("handle empty queue".into()),
+            },
+            "/tsf rework handle empty queue",
+        ),
+    ] {
+        let (parsed, rendered) = normalize_ui_slash_command(raw).unwrap();
+        assert_eq!(parsed, expected_cmd);
+        assert_eq!(rendered, expected_body);
+    }
+    assert!(normalize_ui_slash_command("ship-everything").is_err());
+    assert!(normalize_ui_slash_command("skip-review").is_err());
+}

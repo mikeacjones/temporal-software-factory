@@ -15,6 +15,10 @@
     quotaGauges: [],
     blackboards: {},
     pollGeneration: 0,
+    inboxIndex: 0,
+    showAllInbox: false,
+    allInboxItems: [],
+    composerOpen: false,
     cmdkOpen: false,
     cmdkItems: [],
     cmdkIndex: 0,
@@ -37,7 +41,17 @@
     authForm: document.getElementById("auth-form"),
     authTokenInput: document.getElementById("auth-token-input"),
     authError: document.getElementById("auth-error"),
+    actionBanner: document.getElementById("action-banner"),
     feedContainer: document.getElementById("feed-container"),
+    newProjectBtn: document.getElementById("new-project-btn"),
+    newProjectBackdrop: document.getElementById("new-project-backdrop"),
+    newProjectForm: document.getElementById("new-project-form"),
+    newProjectClose: document.getElementById("new-project-close"),
+    newProjectCancel: document.getElementById("new-project-cancel"),
+    newProjectIdea: document.getElementById("new-project-idea"),
+    newProjectOwner: document.getElementById("new-project-owner"),
+    newProjectVisibility: document.getElementById("new-project-visibility"),
+    newProjectAuto: document.getElementById("new-project-auto"),
     logoutBtn: document.getElementById("logout-btn"),
     cmdkTrigger: document.getElementById("cmdk-trigger"),
     cmdkBackdrop: document.getElementById("cmdk-backdrop"),
@@ -120,6 +134,7 @@
     state.pollGeneration += 1;
     setConnStatus("locked", "AUTH REQUIRED");
     els.logoutBtn.classList.add("hidden");
+    if (els.newProjectBtn) els.newProjectBtn.classList.add("hidden");
     els.authGate.classList.remove("hidden");
     els.feedContainer.replaceChildren();
     if (errMsg) {
@@ -128,6 +143,83 @@
     } else {
       els.authError.classList.add("hidden");
     }
+  }
+
+  function showActionBanner(message, isConflict) {
+    if (!els.actionBanner) return;
+    els.actionBanner.textContent = message;
+    els.actionBanner.className = "action-banner " + (isConflict ? "action-banner-conflict" : "action-banner-ok");
+    els.actionBanner.classList.remove("hidden");
+  }
+
+  async function postAuthedJson(url, payload) {
+    const headers = { "Content-Type": "application/json" };
+    if (state.csrfToken) headers["x-tsf-csrf"] = state.csrfToken;
+    const resp = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const csrf = resp.headers.get("x-tsf-csrf");
+    if (csrf) state.csrfToken = csrf;
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) {
+      showAuthGate("Session expired; please re-authenticate.");
+      throw new Error("Session expired");
+    }
+    if (resp.status === 409) {
+      showActionBanner("Conflict: " + (data.error || "Ticket or PR advanced; refresh state."), true);
+      await loadInitialSnapshot().catch(() => {});
+      throw new Error(data.error || "Concurrency conflict");
+    }
+    if (!resp.ok) {
+      showActionBanner("Action error: " + (data.error || "HTTP " + resp.status), true);
+      throw new Error(data.error || "HTTP " + resp.status);
+    }
+    return data;
+  }
+
+  async function triageInboxThread(payload, okNotice) {
+    try {
+      const data = await postAuthedJson("/ui/api/inbox", payload);
+      if (Array.isArray(data.attention_inbox)) {
+        state.attentionInbox = data.attention_inbox;
+        if (state.inboxIndex >= state.attentionInbox.length) {
+          state.inboxIndex = Math.max(0, state.attentionInbox.length - 1);
+        }
+      }
+      if (state.showAllInbox) {
+        await refreshFullInbox();
+      }
+      if (okNotice) showActionBanner(okNotice, false);
+      renderSidebar();
+      renderMainView();
+    } catch (_) {}
+  }
+
+  async function refreshFullInbox() {
+    try {
+      const resp = await fetch("/ui/api/inbox?include_all=true&limit=100", { credentials: "same-origin" });
+      if (!resp.ok) return;
+      const body = await resp.json();
+      if (Array.isArray(body.attention_inbox)) {
+        state.allInboxItems = body.attention_inbox;
+      }
+    } catch (_) {}
+  }
+
+  function parseWorkItemRef(workitemId) {
+    if (!workitemId || typeof workitemId !== "string") return null;
+    const parts = workitemId.split("/");
+    // workitem/<owner>/<repo>/issue/<n> or workitem/<owner>/<repo>/pr/<m>
+    if (parts.length === 5 && parts[0] === "workitem" && (parts[3] === "issue" || parts[3] === "pr")) {
+      const num = Number(parts[4]);
+      if (Number.isFinite(num) && num > 0) {
+        return { owner: parts[1], repo: parts[2], kind: parts[3], number: num };
+      }
+    }
+    return null;
   }
 
   function ingestEvents(events) {
@@ -181,6 +273,7 @@
     const snap = await resp.json();
     els.authGate.classList.add("hidden");
     els.logoutBtn.classList.remove("hidden");
+    if (els.newProjectBtn) els.newProjectBtn.classList.remove("hidden");
     applyPayload(snap, true);
     setConnStatus("live", "LIVE · #" + state.cursor);
     return true;
@@ -489,10 +582,40 @@
         wrap.appendChild(el("div", "card-headline", p.summary_md || "Greenfield Repository Candidates"));
         if (Array.isArray(p.candidates)) {
           const ul = el("ul", "slug-list");
+          const bar = el("div", "action-bar");
           p.candidates.forEach((cand, idx) => {
             const slug = typeof cand === "string" ? cand : cand.slug || JSON.stringify(cand);
             const rationale = cand && cand.rationale ? " — " + cand.rationale : "";
             ul.appendChild(el("li", "slug-option", (idx + 1) + ". " + slug + rationale));
+            if (evt.workitem_id) {
+              const pickBtn = el("button", "tiny-btn", "Pick #" + (idx + 1) + " (" + slug + ")");
+              pickBtn.type = "button";
+              pickBtn.addEventListener("click", async () => {
+                try {
+                  const res = await postAuthedJson("/ui/api/actions/inception/pick", {
+                    workflow_id: evt.workitem_id,
+                    thread_id: evt.thread_id,
+                    cursor_id: evt.cursor_id,
+                    choice: String(idx + 1),
+                  });
+                  showActionBanner("Selected slug '" + res.selected_slug + "' as " + res.actor, false);
+                  await loadInitialSnapshot();
+                } catch (_) {}
+              });
+              bar.appendChild(pickBtn);
+            }
+          });
+          wrap.appendChild(ul);
+          if (bar.childNodes.length) wrap.appendChild(bar);
+        }
+        break;
+      }
+      case "clarification-request@1": {
+        wrap.appendChild(el("div", "card-headline", p.question_md || "Clarification needed"));
+        if (Array.isArray(p.options) && p.options.length) {
+          const ul = el("ul", "slug-list");
+          p.options.forEach((opt, idx) => {
+            ul.appendChild(el("li", "slug-option", (idx + 1) + ". " + opt));
           });
           wrap.appendChild(ul);
         }
@@ -526,8 +649,179 @@
     return wrap;
   }
 
-  function renderEventCard(evt, extraBadgeText) {
-    const card = el("article", ("block-card " + schemaAccentClass(evt.block_schema)).trim());
+  function renderHitlActionBar(evt, inboxItem) {
+    const bar = el("div", "action-bar");
+    const p = evt.payload && typeof evt.payload === "object" ? evt.payload : {};
+    const wiRef = parseWorkItemRef(evt.workitem_id);
+    const hasConcurrency =
+      typeof evt.prompt_rev === "number" && typeof evt.issue_body_sha256 === "string" && evt.issue_body_sha256.length > 0;
+    const concurrencyObj = hasConcurrency
+      ? { prompt_rev: evt.prompt_rev, issue_body_sha256: evt.issue_body_sha256 }
+      : undefined;
+
+    if (inboxItem) {
+      if (inboxItem.is_unread) {
+        const readBtn = el("button", "tiny-btn", "Mark read");
+        readBtn.type = "button";
+        readBtn.addEventListener("click", () =>
+          triageInboxThread(
+            { action: "mark_read", thread_id: inboxItem.thread_id, cursor_id: evt.cursor_id },
+            "Marked thread read"
+          )
+        );
+        bar.appendChild(readBtn);
+      } else {
+        const unreadBtn = el("button", "tiny-btn", "Mark unread");
+        unreadBtn.type = "button";
+        unreadBtn.addEventListener("click", () =>
+          triageInboxThread(
+            { action: "mark_unread", thread_id: inboxItem.thread_id, unread_from_cursor: evt.cursor_id },
+            "Marked thread unread"
+          )
+        );
+        bar.appendChild(unreadBtn);
+      }
+
+      for (const [lbl, durMs] of [["Snooze 1h", 3600000], ["Snooze 4h", 14400000]]) {
+        const snz = el("button", "tiny-btn", lbl);
+        snz.type = "button";
+        snz.addEventListener("click", () =>
+          triageInboxThread(
+            { action: "snooze", thread_id: inboxItem.thread_id, duration_ms: durMs, cursor_id: evt.cursor_id },
+            "Snoozed thread (" + lbl + "; wakes early on newer actionable events)"
+          )
+        );
+        bar.appendChild(snz);
+      }
+      if (inboxItem.is_snoozed) {
+        const unsnz = el("button", "tiny-btn", "Unsnooze");
+        unsnz.type = "button";
+        unsnz.addEventListener("click", () =>
+          triageInboxThread({ action: "unsnooze", thread_id: inboxItem.thread_id }, "Unsnoozed thread")
+        );
+        bar.appendChild(unsnz);
+      }
+    }
+
+    if (wiRef && wiRef.kind === "issue") {
+      if (evt.block_schema === "clarification-request@1" && hasConcurrency) {
+        const input = el("input", "text-input inline-input");
+        input.type = "text";
+        input.placeholder = "Answer clarification as mikeacjones…";
+        const sendBtn = el("button", "tiny-btn", "Send Answer");
+        sendBtn.type = "button";
+        sendBtn.addEventListener("click", async () => {
+          const val = input.value.trim();
+          if (!val) return;
+          try {
+            await postAuthedJson("/ui/api/actions/clarification", {
+              owner: wiRef.owner,
+              repo: wiRef.repo,
+              issue_number: wiRef.number,
+              answer: val,
+              concurrency: concurrencyObj,
+              thread_id: evt.thread_id,
+              cursor_id: evt.cursor_id,
+            });
+            input.value = "";
+            showActionBanner("Posted clarification reply on #" + wiRef.number, false);
+            await loadInitialSnapshot();
+          } catch (_) {}
+        });
+        bar.appendChild(input);
+        bar.appendChild(sendBtn);
+      }
+
+      const promoteBtn = el("button", "tiny-btn", "Promote tsf:ready");
+      promoteBtn.type = "button";
+      promoteBtn.addEventListener("click", async () => {
+        try {
+          await postAuthedJson("/ui/api/actions/promote-intake", {
+            owner: wiRef.owner,
+            repo: wiRef.repo,
+            issue_number: wiRef.number,
+            concurrency: concurrencyObj,
+            thread_id: evt.thread_id,
+            cursor_id: evt.cursor_id,
+          });
+          showActionBanner("Promoted #" + wiRef.number + " to tsf:ready", false);
+          await loadInitialSnapshot();
+        } catch (_) {}
+      });
+      bar.appendChild(promoteBtn);
+    }
+
+    if (wiRef) {
+      for (const cmd of ["/tsf retry", "/tsf review", "/tsf verify", "/tsf pause"]) {
+        const btn = el("button", "tiny-btn", cmd);
+        btn.type = "button";
+        btn.addEventListener("click", async () => {
+          try {
+            await postAuthedJson("/ui/api/actions/slash-command", {
+              owner: wiRef.owner,
+              repo: wiRef.repo,
+              target_number: wiRef.number,
+              is_pr: wiRef.kind === "pr",
+              command: cmd,
+              concurrency: wiRef.kind === "issue" ? concurrencyObj : undefined,
+              thread_id: evt.thread_id,
+              cursor_id: evt.cursor_id,
+            });
+            showActionBanner("Posted " + cmd + " as mikeacjones", false);
+            await loadInitialSnapshot();
+          } catch (_) {}
+        });
+        bar.appendChild(btn);
+      }
+    }
+
+    const prNumber = p.pr_number || (wiRef && wiRef.kind === "pr" ? wiRef.number : null);
+    if (prNumber && (wiRef || evt.project_id)) {
+      const targetPayloadBase = wiRef
+        ? { owner: wiRef.owner, repo: wiRef.repo, pr_number: Number(prNumber) }
+        : { project_id: evt.project_id, pr_number: Number(prNumber) };
+
+      const approveBtn = el("button", "tiny-btn", "Approve PR #" + prNumber);
+      approveBtn.type = "button";
+      approveBtn.addEventListener("click", async () => {
+        try {
+          await postAuthedJson("/ui/api/actions/pr/review", {
+            ...targetPayloadBase,
+            decision: "approve",
+            expected_head_sha: p.head_sha || undefined,
+            thread_id: evt.thread_id,
+            cursor_id: evt.cursor_id,
+          });
+          showActionBanner("Approved PR #" + prNumber + " as mikeacjones", false);
+          await loadInitialSnapshot();
+        } catch (_) {}
+      });
+      bar.appendChild(approveBtn);
+
+      const mergeBtn = el("button", "tiny-btn", "Squash Merge #" + prNumber);
+      mergeBtn.type = "button";
+      mergeBtn.addEventListener("click", async () => {
+        try {
+          await postAuthedJson("/ui/api/actions/pr/merge", {
+            ...targetPayloadBase,
+            merge_method: "squash",
+            expected_head_sha: p.head_sha || undefined,
+            thread_id: evt.thread_id,
+            cursor_id: evt.cursor_id,
+          });
+          showActionBanner("Merged PR #" + prNumber + " as mikeacjones", false);
+          await loadInitialSnapshot();
+        } catch (_) {}
+      });
+      bar.appendChild(mergeBtn);
+    }
+
+    return bar.childNodes.length ? bar : null;
+  }
+
+  function renderEventCard(evt, extraBadgeText, inboxItem, isFocused) {
+    const cls = ("block-card " + schemaAccentClass(evt.block_schema) + (isFocused ? " inbox-focused" : "")).trim();
+    const card = el("article", cls);
     const meta = el("div", "card-meta");
     const left = el("div", "card-meta-left");
     left.appendChild(el("span", "pill", evt.block_schema));
@@ -548,6 +842,10 @@
     meta.appendChild(right);
     card.appendChild(meta);
     card.appendChild(renderTypedBlockBody(evt));
+    if (evt.actionable || inboxItem) {
+      const bar = renderHitlActionBar(evt, inboxItem);
+      if (bar) card.appendChild(bar);
+    }
     return card;
   }
 
@@ -672,14 +970,44 @@
     if (view.kind === "inbox") {
       els.viewTitle.textContent = "Attention Inbox";
       els.viewSubtitle.textContent = "Actionable brakes, clarifications, release gates, and ops alerts";
-      if (!state.attentionInbox.length) {
+
+      const items = state.showAllInbox ? state.allInboxItems : state.attentionInbox;
+      const toolbar = el("div", "inbox-toolbar");
+      toolbar.appendChild(
+        el(
+          "span",
+          null,
+          "Keyboard triage: ← / → focus item (" +
+            (items.length ? Math.min(state.inboxIndex + 1, items.length) + "/" + items.length : "0/0") +
+            ")"
+        )
+      );
+      const toggleHistoryBtn = el(
+        "button",
+        "tiny-btn",
+        state.showAllInbox ? "Active unread only" : "Show read & snoozed"
+      );
+      toggleHistoryBtn.type = "button";
+      toggleHistoryBtn.addEventListener("click", async () => {
+        state.showAllInbox = !state.showAllInbox;
+        state.inboxIndex = 0;
+        if (state.showAllInbox) await refreshFullInbox();
+        renderMainView();
+      });
+      toolbar.appendChild(toggleHistoryBtn);
+      els.feedContainer.appendChild(toolbar);
+
+      if (!items.length) {
         els.feedContainer.appendChild(el("div", "empty-state", "Inbox zero — no actionable Work items waiting on human input."));
         return;
       }
-      for (const item of state.attentionInbox) {
-        const badge = item.early_woken_from_snooze ? "early-woken snooze" : null;
-        els.feedContainer.appendChild(renderEventCard(item.latest_event, badge));
-      }
+      if (state.inboxIndex >= items.length) state.inboxIndex = items.length - 1;
+      items.forEach((item, idx) => {
+        let badge = item.early_woken_from_snooze ? "early-woken snooze" : null;
+        if (!badge && item.is_snoozed) badge = "snoozed";
+        if (!badge && !item.is_unread) badge = "read";
+        els.feedContainer.appendChild(renderEventCard(item.latest_event, badge, item, idx === state.inboxIndex));
+      });
       return;
     }
 
@@ -729,11 +1057,24 @@
     els.drawerToggle.setAttribute("aria-expanded", "false");
   }
 
-  // --- Cmd+K Quick Switcher Palette ---
+  // --- Cmd+K Quick Switcher Palette & New Project Composer ---
+  function openNewProjectComposer() {
+    if (!els.newProjectBackdrop) return;
+    state.composerOpen = true;
+    els.newProjectBackdrop.classList.remove("hidden");
+    if (els.newProjectIdea) els.newProjectIdea.focus();
+  }
+
+  function closeNewProjectComposer() {
+    state.composerOpen = false;
+    if (els.newProjectBackdrop) els.newProjectBackdrop.classList.add("hidden");
+  }
+
   function buildCmdkCatalog() {
     const items = [
       { label: "Attention Inbox", hint: "view", action: () => selectView({ kind: "inbox" }) },
       { label: "Work Items", hint: "view", action: () => selectView({ kind: "workitems" }) },
+      { label: "New Project (Greenfield Inception)", hint: "action", action: () => openNewProjectComposer() },
     ];
     for (const proj of state.channelTree.projects || []) {
       for (const ch of proj.channels || []) {
@@ -825,6 +1166,39 @@
     });
     els.cmdkInput.addEventListener("input", () => filterCmdk(els.cmdkInput.value));
 
+    if (els.newProjectBtn) {
+      els.newProjectBtn.addEventListener("click", openNewProjectComposer);
+    }
+    if (els.newProjectClose) {
+      els.newProjectClose.addEventListener("click", closeNewProjectComposer);
+    }
+    if (els.newProjectCancel) {
+      els.newProjectCancel.addEventListener("click", closeNewProjectComposer);
+    }
+    if (els.newProjectBackdrop) {
+      els.newProjectBackdrop.addEventListener("click", (e) => {
+        if (e.target === els.newProjectBackdrop) closeNewProjectComposer();
+      });
+    }
+    if (els.newProjectForm) {
+      els.newProjectForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const idea = (els.newProjectIdea.value || "").trim();
+        if (!idea) return;
+        try {
+          const res = await postAuthedJson("/ui/api/actions/inception/new", {
+            idea,
+            owner: els.newProjectOwner ? els.newProjectOwner.value : "mikeacjones",
+            visibility: els.newProjectVisibility ? els.newProjectVisibility.value : "private",
+            auto_accept_first: Boolean(els.newProjectAuto && els.newProjectAuto.checked),
+          });
+          els.newProjectIdea.value = "";
+          closeNewProjectComposer();
+          showActionBanner("Started greenfield inception " + res.workflow_id + " as " + res.actor, false);
+        } catch (_) {}
+      });
+    }
+
     document.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -832,23 +1206,49 @@
         else openCmdk();
         return;
       }
-      if (!state.cmdkOpen) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeCmdk();
-      } else if (e.key === "ArrowDown" && state.cmdkItems.length) {
-        e.preventDefault();
-        state.cmdkIndex = (state.cmdkIndex + 1) % state.cmdkItems.length;
-        renderCmdkList();
-      } else if (e.key === "ArrowUp" && state.cmdkItems.length) {
-        e.preventDefault();
-        state.cmdkIndex = (state.cmdkIndex - 1 + state.cmdkItems.length) % state.cmdkItems.length;
-        renderCmdkList();
-      } else if (e.key === "Enter" && state.cmdkItems[state.cmdkIndex]) {
-        e.preventDefault();
-        const chosen = state.cmdkItems[state.cmdkIndex];
-        closeCmdk();
-        chosen.action();
+      if (state.composerOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeNewProjectComposer();
+        }
+        return;
+      }
+      if (state.cmdkOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeCmdk();
+        } else if (e.key === "ArrowDown" && state.cmdkItems.length) {
+          e.preventDefault();
+          state.cmdkIndex = (state.cmdkIndex + 1) % state.cmdkItems.length;
+          renderCmdkList();
+        } else if (e.key === "ArrowUp" && state.cmdkItems.length) {
+          e.preventDefault();
+          state.cmdkIndex = (state.cmdkIndex - 1 + state.cmdkItems.length) % state.cmdkItems.length;
+          renderCmdkList();
+        } else if (e.key === "Enter" && state.cmdkItems[state.cmdkIndex]) {
+          e.preventDefault();
+          const chosen = state.cmdkItems[state.cmdkIndex];
+          closeCmdk();
+          chosen.action();
+        }
+        return;
+      }
+
+      // Keyboard triage (`→` / `←`) in Attention Inbox when not typing in an input control
+      const activeTag = document.activeElement ? document.activeElement.tagName : "";
+      if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT") return;
+      if (state.authenticated && state.activeView.kind === "inbox") {
+        const list = state.showAllInbox ? state.allInboxItems : state.attentionInbox;
+        if (!list.length) return;
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          state.inboxIndex = (state.inboxIndex + 1) % list.length;
+          renderMainView();
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          state.inboxIndex = (state.inboxIndex - 1 + list.length) % list.length;
+          renderMainView();
+        }
       }
     });
 

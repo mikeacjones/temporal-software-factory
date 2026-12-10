@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use crate::config::{AutonomyMode, ProjectsConfig};
 use crate::webhook::CidrAllowlist;
+use crate::workitem::{SlashCommand, SlashCommandParseError, parse_slash_command};
 
 /// Typed `events.block_schema` for `Check` Brake failures (`Spec §1.6`).
 pub const CHECK_FAILURE_BLOCK_SCHEMA: &str = "check-failure@1";
@@ -638,4 +639,185 @@ pub fn verify_prompt_concurrency(
         });
     }
     Ok(())
+}
+
+/// Classification of a `tsf ui` write-through deduplication key in `webhook_deliveries` (`#44`, Spec §1.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiWebhookEchoKey {
+    /// Bound to a permanently unique GitHub artifact (`comment.id`, `review.id`, or merged `pr.number`);
+    /// retained across the `7d` `webhook_deliveries` TTL so both live `:7335` echoes and 3-minute
+    /// `GET /app/hook/deliveries` replays are deduplicated.
+    Immutable(String),
+    /// Bound to a repeatable label transition (`issues.labeled`); consumed once the matching
+    /// inbound GitHub `X-GitHub-Delivery` GUID has been recorded so future re-labels on later
+    /// epochs still trigger normally.
+    Consumable(String),
+}
+
+impl UiWebhookEchoKey {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Immutable(k) | Self::Consumable(k) => k.as_str(),
+        }
+    }
+}
+
+fn lower_repo_slug(owner: &str, repo: &str) -> String {
+    format!(
+        "{}/{}",
+        owner.trim().to_ascii_lowercase(),
+        repo.trim().to_ascii_lowercase()
+    )
+}
+
+/// Deterministic `webhook_deliveries` echo key for an operator comment posted via host `gh` CLI.
+pub fn ui_echo_delivery_key_for_comment(owner: &str, repo: &str, comment_id: u64) -> String {
+    format!(
+        "ui-echo:issue_comment:{}:{comment_id}",
+        lower_repo_slug(owner, repo)
+    )
+}
+
+/// Deterministic `webhook_deliveries` echo key for an operator PR review submitted via host `gh` CLI.
+pub fn ui_echo_delivery_key_for_pr_review(owner: &str, repo: &str, review_id: u64) -> String {
+    format!(
+        "ui-echo:pull_request_review:{}:{review_id}",
+        lower_repo_slug(owner, repo)
+    )
+}
+
+/// Deterministic `webhook_deliveries` echo key for an operator PR merge executed via host `gh` CLI.
+pub fn ui_echo_delivery_key_for_pr_merge(owner: &str, repo: &str, pr_number: u64) -> String {
+    format!(
+        "ui-echo:pull_request_closed:{}:{pr_number}",
+        lower_repo_slug(owner, repo)
+    )
+}
+
+/// Deterministic `webhook_deliveries` echo key for an operator issue label addition via host `gh` CLI.
+pub fn ui_echo_delivery_key_for_issue_label(
+    owner: &str,
+    repo: &str,
+    issue_number: u64,
+    label: &str,
+) -> String {
+    format!(
+        "ui-echo:issue_labeled:{}:{issue_number}:{}",
+        lower_repo_slug(owner, repo),
+        label.trim().to_ascii_lowercase()
+    )
+}
+
+/// Derive the canonical [`UiWebhookEchoKey`] for an inbound GitHub webhook payload so `:7335`
+/// (`WebhookProcessor`) and 3-minute missed-delivery replay reconcile cleanly with `:7334`
+/// **`tsf ui`** host-`gh` write-through signals (`#44`, Spec §1.6).
+pub fn extract_ui_echo_key_from_webhook(
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> Option<UiWebhookEchoKey> {
+    let owner = payload
+        .get("repository")
+        .and_then(|r| r.get("owner"))
+        .and_then(|o| o.get("login"))
+        .and_then(serde_json::Value::as_str)?;
+    let repo = payload
+        .get("repository")
+        .and_then(|r| r.get("name"))
+        .and_then(serde_json::Value::as_str)?;
+    let action = payload
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    match (event_type.trim(), action) {
+        ("issue_comment", "created") => {
+            let comment_id = payload
+                .get("comment")
+                .and_then(|c| c.get("id"))
+                .and_then(serde_json::Value::as_u64)?;
+            Some(UiWebhookEchoKey::Immutable(
+                ui_echo_delivery_key_for_comment(owner, repo, comment_id),
+            ))
+        }
+        ("pull_request_review", "submitted") => {
+            let review_id = payload
+                .get("review")
+                .and_then(|r| r.get("id"))
+                .and_then(serde_json::Value::as_u64)?;
+            Some(UiWebhookEchoKey::Immutable(
+                ui_echo_delivery_key_for_pr_review(owner, repo, review_id),
+            ))
+        }
+        ("pull_request", "closed") => {
+            let pr = payload.get("pull_request")?;
+            let merged = pr
+                .get("merged")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !merged {
+                return None;
+            }
+            let pr_number = pr.get("number").and_then(serde_json::Value::as_u64)?;
+            Some(UiWebhookEchoKey::Immutable(
+                ui_echo_delivery_key_for_pr_merge(owner, repo, pr_number),
+            ))
+        }
+        ("issues", "labeled") => {
+            let issue_number = payload
+                .get("issue")
+                .and_then(|i| i.get("number"))
+                .and_then(serde_json::Value::as_u64)?;
+            let label_name = payload
+                .get("label")
+                .and_then(|l| l.get("name"))
+                .and_then(serde_json::Value::as_str)?;
+            Some(UiWebhookEchoKey::Consumable(
+                ui_echo_delivery_key_for_issue_label(owner, repo, issue_number, label_name),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Format a validated [`SlashCommand`] into its canonical single-line `/tsf ...` comment text.
+pub fn format_slash_command(cmd: &SlashCommand) -> String {
+    match cmd {
+        SlashCommand::Retry => "/tsf retry".into(),
+        SlashCommand::Rework {
+            instructions: Some(instr),
+        } if !instr.trim().is_empty() => format!("/tsf rework {}", instr.trim()),
+        SlashCommand::Rework { .. } => "/tsf rework".into(),
+        SlashCommand::Review => "/tsf review".into(),
+        SlashCommand::Verify => "/tsf verify".into(),
+        SlashCommand::SkipReview { reason } => format!("/tsf skip-review {}", reason.trim()),
+        SlashCommand::SkipVerify { reason } => format!("/tsf skip-verify {}", reason.trim()),
+        SlashCommand::Explore => "/tsf explore".into(),
+        SlashCommand::Decompose => "/tsf decompose".into(),
+        SlashCommand::ApprovePlan => "/tsf approve-plan".into(),
+        SlashCommand::Pause => "/tsf pause".into(),
+    }
+}
+
+/// Validate and normalize a UI-submitted `/tsf` slash command (accepting either `"/tsf retry"`
+/// or bare `"retry"`), returning the parsed [`SlashCommand`] and canonical comment body.
+pub fn normalize_ui_slash_command(
+    raw_command: &str,
+) -> Result<(SlashCommand, String), SlashCommandParseError> {
+    let first_line = raw_command
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .ok_or(SlashCommandParseError::NotACommand)?;
+
+    let candidate = if first_line.starts_with("/tsf") {
+        first_line.to_string()
+    } else if first_line.starts_with('/') {
+        return Err(SlashCommandParseError::NotACommand);
+    } else {
+        format!("/tsf {first_line}")
+    };
+
+    let parsed = parse_slash_command(&candidate)?;
+    let rendered = format_slash_command(&parsed);
+    Ok((parsed, rendered))
 }
