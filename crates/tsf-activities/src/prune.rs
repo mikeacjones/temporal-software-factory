@@ -4,16 +4,18 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
-use tsf_adapters::github_rework::ReworkGitHubSurface;
+use tsf_adapters::github::HumanSurface;
+use tsf_adapters::host_checks::GIB_BYTES;
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::prune::{
     DEFAULT_RUN_ARCHIVE_CEILING_BYTES, DEFAULT_RUNNER_CACHE_CEILING_BYTES, HostRunnerCacheBackend,
     PruneCachesConfig, RunnerCacheBackend, prune_caches_and_archives,
 };
+use tsf_adapters::time::current_unix_ms;
+use tsf_policy::config::HostConfig;
 use tsf_workflows::activities::{PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput};
 
 /// Injectable execution seam for `MaintenanceActivities::prune_caches_and_archives`.
@@ -31,8 +33,10 @@ pub struct LiveCacheArchivePruneExecutor {
     state_dir: PathBuf,
     ledger: Arc<Mutex<RunsLedger>>,
     cache_backend: Arc<dyn RunnerCacheBackend>,
-    github: Option<Arc<dyn ReworkGitHubSurface>>,
+    github: Option<Arc<dyn HumanSurface>>,
     git_remote_base_url: Option<String>,
+    default_runner_cache_ceiling_bytes: Option<u64>,
+    default_run_archive_ceiling_bytes: Option<u64>,
 }
 
 impl LiveCacheArchivePruneExecutor {
@@ -40,7 +44,7 @@ impl LiveCacheArchivePruneExecutor {
         state_dir: PathBuf,
         ledger: Arc<Mutex<RunsLedger>>,
         cache_backend: Arc<dyn RunnerCacheBackend>,
-        github: Option<Arc<dyn ReworkGitHubSurface>>,
+        github: Option<Arc<dyn HumanSurface>>,
     ) -> Self {
         Self {
             state_dir,
@@ -48,6 +52,8 @@ impl LiveCacheArchivePruneExecutor {
             cache_backend,
             github,
             git_remote_base_url: None,
+            default_runner_cache_ceiling_bytes: None,
+            default_run_archive_ceiling_bytes: None,
         }
     }
 
@@ -55,7 +61,7 @@ impl LiveCacheArchivePruneExecutor {
         state_dir: PathBuf,
         cache_dir: PathBuf,
         ledger: Arc<Mutex<RunsLedger>>,
-        github: Option<Arc<dyn ReworkGitHubSurface>>,
+        github: Option<Arc<dyn HumanSurface>>,
     ) -> Self {
         Self::new(
             state_dir,
@@ -63,6 +69,16 @@ impl LiveCacheArchivePruneExecutor {
             Arc::new(HostRunnerCacheBackend::new(&cache_dir)),
             github,
         )
+    }
+
+    pub fn with_default_ceilings(
+        mut self,
+        runner_cache_ceiling_bytes: u64,
+        run_archive_ceiling_bytes: u64,
+    ) -> Self {
+        self.default_runner_cache_ceiling_bytes = Some(runner_cache_ceiling_bytes);
+        self.default_run_archive_ceiling_bytes = Some(run_archive_ceiling_bytes);
+        self
     }
 
     pub fn with_git_remote_base_url(mut self, url: impl Into<String>) -> Self {
@@ -83,20 +99,28 @@ impl CacheArchivePruneExecutor for LiveCacheArchivePruneExecutor {
                 .state_dir
                 .map(PathBuf::from)
                 .unwrap_or_else(|| self.state_dir.clone());
-            let now_ms = input.now_ms.unwrap_or_else(|| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0)
-            });
+            let now_ms = input.now_ms.unwrap_or_else(current_unix_ms);
+            let host_ceilings = std::fs::read_to_string(state_dir.join("host.toml"))
+                .ok()
+                .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
+                .map(|hc| {
+                    (
+                        u64::from(hc.capacity.runner_cache_ceiling_gib).saturating_mul(GIB_BYTES),
+                        u64::from(hc.capacity.run_archive_ceiling_gib).saturating_mul(GIB_BYTES),
+                    )
+                });
             let cfg = PruneCachesConfig {
                 state_dir,
                 now_ms,
                 runner_cache_ceiling_bytes: input
                     .runner_cache_ceiling_bytes
+                    .or(self.default_runner_cache_ceiling_bytes)
+                    .or_else(|| host_ceilings.map(|(c, _)| c))
                     .unwrap_or(DEFAULT_RUNNER_CACHE_CEILING_BYTES),
                 run_archive_ceiling_bytes: input
                     .run_archive_ceiling_bytes
+                    .or(self.default_run_archive_ceiling_bytes)
+                    .or_else(|| host_ceilings.map(|(_, a)| a))
                     .unwrap_or(DEFAULT_RUN_ARCHIVE_CEILING_BYTES),
                 git_remote_base_url: self.git_remote_base_url.clone(),
             };

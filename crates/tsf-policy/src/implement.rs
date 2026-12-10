@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::mcp::{CodeChangeProposal, NeedsClarificationProposal};
+use crate::truncate_utf8_bytes;
 use crate::triage::sha256_hex;
 
 /// Hard UTF-8 byte ceiling for `/run/context/workitem.md` (`32 KiB`, Spec §2.1 #1).
@@ -344,6 +345,44 @@ pub fn render_coordinated_draft_pr_body(
     )
 }
 
+const STANDALONE_PR_EVIDENCE_START: &str = "<!-- tsf-pr-rework-evidence:start -->";
+const STANDALONE_PR_EVIDENCE_END: &str = "<!-- tsf-pr-rework-evidence:end -->";
+
+/// Append or refresh inline `Rework` evidence/screenshots on a standalone human PR (`pr-review`)
+/// while preserving the human-authored PR body verbatim and NEVER injecting `Closes #<pr>` or
+/// `<!-- tsf-workitem: issue/... -->` markers.
+pub fn append_standalone_pr_screenshots_body(
+    existing_pr_body: &str,
+    proposal: &CodeChangeProposal,
+    artifact_url_rewrites: &BTreeMap<String, String>,
+) -> String {
+    let base_body = if let Some(start) = existing_pr_body.find(STANDALONE_PR_EVIDENCE_START) {
+        if let Some(end_rel) = existing_pr_body[start..].find(STANDALONE_PR_EVIDENCE_END) {
+            let after_end = start + end_rel + STANDALONE_PR_EVIDENCE_END.len();
+            format!(
+                "{}{}",
+                existing_pr_body[..start].trim_end(),
+                existing_pr_body[after_end..].trim_end()
+            )
+        } else {
+            existing_pr_body[..start].trim_end().to_string()
+        }
+    } else {
+        existing_pr_body.trim_end().to_string()
+    };
+
+    let evidence = rewrite_tsf_artifact_links(proposal.evidence_md.trim(), artifact_url_rewrites);
+    if base_body.is_empty() {
+        format!(
+            "{STANDALONE_PR_EVIDENCE_START}\n## Rework Evidence\n\n{evidence}\n{STANDALONE_PR_EVIDENCE_END}"
+        )
+    } else {
+        format!(
+            "{base_body}\n\n{STANDALONE_PR_EVIDENCE_START}\n## Rework Evidence\n\n{evidence}\n{STANDALONE_PR_EVIDENCE_END}"
+        )
+    }
+}
+
 /// Build the hidden HTML marker stamping a `NeedsClarification` escalation comment with
 /// `(prompt_rev, issue_body_sha256)`.
 pub fn clarification_marker(prompt_rev: u32, issue_body_sha256: &str) -> String {
@@ -435,15 +474,4 @@ pub fn evaluate_quota_pause(
             ),
         }
     }
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }

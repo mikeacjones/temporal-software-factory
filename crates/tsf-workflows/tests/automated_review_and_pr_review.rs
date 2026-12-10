@@ -30,11 +30,12 @@ use tsf_policy::workitem::{
 };
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FetchReviewContextInput, FetchReviewContextOutput, FetchWorkItemContextInput,
-    FetchWorkItemContextOutput, ImplementEffectKind, LookupBaseCheckCacheInput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
-    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
+    FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
+    ImplementEffectKind, LookupBaseCheckCacheInput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, ReviewEffectKind, RunHotBackupsInput, RunHotBackupsOutput,
 };
@@ -282,6 +283,7 @@ impl ScriptedReviewWorkflowActivities {
                     fault_code: None,
                     fault_detail: None,
                     observed_remote_head_sha: None,
+                    published_repos: Vec::new(),
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -296,8 +298,43 @@ impl ScriptedReviewWorkflowActivities {
                 fault_code: None,
                 fault_detail: None,
                 observed_remote_head_sha: None,
+                published_repos: Vec::new(),
             }),
         }
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchReworkContext)]
+    async fn fetch_rework_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchReworkContextInput,
+    ) -> Result<FetchReworkContextOutput, ActivityError> {
+        let st = self.state.lock().unwrap();
+        let head_sha = input
+            .head_sha_hint
+            .unwrap_or_else(|| st.pr_head_sha.clone());
+        let base_sha = input
+            .base_sha_hint
+            .unwrap_or_else(|| st.pr_base_sha.clone());
+        Ok(FetchReworkContextOutput {
+            pr_number: input.pr_number,
+            issue_number: input.issue_number,
+            pr_title: "PR under rework".into(),
+            pr_is_draft: st.pr_is_draft,
+            head_branch: if st.pr_head_branch.is_empty() {
+                "feat/human-branch".into()
+            } else {
+                st.pr_head_branch.clone()
+            },
+            head_sha,
+            base_branch: "main".into(),
+            base_sha,
+            issue_body_sha256: Some(compute_issue_body_sha256("PR under rework")),
+            prompt_packet_md: "# Rework Packet".into(),
+            included_prior_attempts: 0,
+            included_discoveries: 0,
+            broker_context: Default::default(),
+        })
     }
 
     #[activity(definition = tsf_workflows::activities::FetchReviewContext)]
@@ -1174,7 +1211,7 @@ async fn standalone_pr_review_runs_check_on_push_defers_draft_review_stops_repor
                 .await
                 .unwrap();
             assert_eq!(final_snap.epoch_id, 2);
-            assert_eq!(final_snap.completed_implement_runs, 1);
+            assert_eq!(final_snap.completed_rework_runs, 1);
             assert_eq!(final_snap.completed_check_runs, 2);
             assert_eq!(final_snap.completed_review_runs, 2);
             assert_eq!(

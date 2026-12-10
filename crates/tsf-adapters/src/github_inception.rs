@@ -13,9 +13,11 @@ use tsf_policy::inception::InceptionOwner;
 use zeroize::Zeroizing;
 
 use crate::github::{
-    GITHUB_API_VERSION, GitHubAppClient, GitHubError, TokenScope, check_github_response,
+    GITHUB_API_VERSION, GitHubAppClient, GitHubError, HumanSurface, TokenScope,
+    check_github_response,
 };
 use crate::mcp_broker::{GuestGitValidation, GuestProposalValidator};
+use crate::reaper::InceptionReservationEntry;
 use crate::time::current_unix_secs;
 
 /// Issue metadata returned when listing or creating Issue `#1` (`wayfinder:map`).
@@ -60,243 +62,171 @@ struct GitRefApi {
     object: GitRefObjApi,
 }
 
-/// Object-safe GitHub seam for Stage 1 live slug collision checks (`GET /repos/{owner}/{slug}`)
-/// and Stage 2 retryable `ProvisionRepository` operations (`#35`).
-pub trait InceptionGitHubSurface: Send + Sync {
-    /// Probe `GET /repos/{owner}/{repo}` using an installation-wide token so non-existent
-    /// candidate slugs return `Ok(false)` (`404`) rather than a `422` downscoping failure.
-    fn repo_exists<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, GitHubError>> + Send + 'a>>;
-
-    /// Probe `GET /repos/{owner}/{repo}/git/ref/heads/{branch}`, returning `Ok(None)` on
-    /// `404 Not Found` or `409 Git Repository is empty`.
-    fn get_branch_sha<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        branch: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, GitHubError>> + Send + 'a>>;
-
-    /// Ensure a repository label exists (`POST /repos/{owner}/{repo}/labels`, tolerating `422` already-exists).
-    fn ensure_label<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        name: &'a str,
-        color_hex: &'a str,
-        description: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>>;
-
-    /// List repository issues across all states (`GET /repos/{owner}/{repo}/issues?state=all`),
-    /// excluding pull requests, for idempotent Issue `#1` deduplication.
-    fn list_repo_issues<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        per_page: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<InceptionIssueSummary>, GitHubError>> + Send + 'a>>;
-
-    /// Create Issue `#1` (`wayfinder:map`) seeded with the operator's idea.
-    fn create_seeded_issue<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        title: &'a str,
-        body: &'a str,
-        labels: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<InceptionIssueSummary, GitHubError>> + Send + 'a>>;
-
-    /// Mint a `contents: write` installation token for pushing the signed seed commit & syncing the bare mirror.
-    fn mint_git_write_token<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>>;
-}
-
-impl InceptionGitHubSurface for GitHubAppClient {
-    fn repo_exists<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let token = self
-                .installation_token(owner, &TokenScope::installation_wide(), now_secs)
-                .await?;
-            let resp = self
-                .http
-                .get(format!("{}/repos/{owner}/{repo}", self.api_base_url))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .send()
-                .await?;
-
-            if resp.status().as_u16() == 404 {
-                return Ok(false);
-            }
-            let _ = check_github_response(resp, now_secs).await?;
-            Ok(true)
-        })
-    }
-
-    fn get_branch_sha<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        branch: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let token = self
-                .installation_token(owner, &TokenScope::installation_wide(), now_secs)
-                .await?;
-            let resp = self
-                .http
-                .get(format!(
-                    "{}/repos/{owner}/{repo}/git/ref/heads/{branch}",
-                    self.api_base_url
-                ))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .send()
-                .await?;
-
-            let code = resp.status().as_u16();
-            if code == 404 || code == 409 {
-                return Ok(None);
-            }
-            let resp = check_github_response(resp, now_secs).await?;
-            let parsed: GitRefApi = resp.json().await?;
-            Ok(Some(parsed.object.sha))
-        })
-    }
-
-    fn ensure_label<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        name: &'a str,
-        color_hex: &'a str,
-        description: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let token = self
-                .mint_repo_or_wide_token(owner, repo, "issues", "write", now_secs)
-                .await?;
-            let payload = serde_json::json!({
-                "name": name,
-                "color": color_hex.trim_start_matches('#'),
-                "description": description,
-            });
-            let resp = self
-                .http
-                .post(format!("{}/repos/{owner}/{repo}/labels", self.api_base_url))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .json(&payload)
-                .send()
-                .await?;
-
-            if resp.status().as_u16() == 422 {
-                return Ok(());
-            }
-            let _ = check_github_response(resp, now_secs).await?;
-            Ok(())
-        })
-    }
-
-    fn list_repo_issues<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        per_page: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<InceptionIssueSummary>, GitHubError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let token = self
-                .mint_repo_or_wide_token(owner, repo, "issues", "read", now_secs)
-                .await?;
-            let per_page_str = per_page.clamp(1, 100).to_string();
-            let resp = self
-                .http
-                .get(format!("{}/repos/{owner}/{repo}/issues", self.api_base_url))
-                .query(&[
-                    ("state", "all"),
-                    ("direction", "asc"),
-                    ("per_page", per_page_str.as_str()),
-                ])
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .send()
-                .await?;
-            let resp = check_github_response(resp, now_secs).await?;
-            let items: Vec<InceptionIssueApi> = resp.json().await?;
-            Ok(items
-                .into_iter()
-                .filter(|item| item.pull_request.is_none())
-                .map(into_issue_summary)
-                .collect())
-        })
-    }
-
-    fn create_seeded_issue<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-        title: &'a str,
-        body: &'a str,
-        labels: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Result<InceptionIssueSummary, GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            let token = self
-                .mint_repo_or_wide_token(owner, repo, "issues", "write", now_secs)
-                .await?;
-            let payload = serde_json::json!({
-                "title": title,
-                "body": body,
-                "labels": labels,
-            });
-            let resp = self
-                .http
-                .post(format!("{}/repos/{owner}/{repo}/issues", self.api_base_url))
-                .bearer_auth(token.as_str())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .json(&payload)
-                .send()
-                .await?;
-            let resp = check_github_response(resp, now_secs).await?;
-            let item: InceptionIssueApi = resp.json().await?;
-            Ok(into_issue_summary(item))
-        })
-    }
-
-    fn mint_git_write_token<'a>(
-        &'a self,
-        owner: &'a str,
-        repo: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
-        Box::pin(async move {
-            let now_secs = current_unix_secs();
-            self.mint_repo_or_wide_token(owner, repo, "contents", "write", now_secs)
-                .await
-        })
-    }
-}
-
 impl GitHubAppClient {
+    pub(crate) async fn probe_repo_exists(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<bool, GitHubError> {
+        let now_secs = current_unix_secs();
+        let token = self
+            .installation_token(owner, &TokenScope::installation_wide(), now_secs)
+            .await?;
+        let resp = self
+            .http
+            .get(format!("{}/repos/{owner}/{repo}", self.api_base_url))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+
+        if resp.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        let _ = check_github_response(resp, now_secs).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn probe_branch_sha_installation_wide(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        let now_secs = current_unix_secs();
+        let token = self
+            .installation_token(owner, &TokenScope::installation_wide(), now_secs)
+            .await?;
+        let resp = self
+            .http
+            .get(format!(
+                "{}/repos/{owner}/{repo}/git/ref/heads/{branch}",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+
+        let code = resp.status().as_u16();
+        if code == 404 || code == 409 {
+            return Ok(None);
+        }
+        let resp = check_github_response(resp, now_secs).await?;
+        let parsed: GitRefApi = resp.json().await?;
+        Ok(Some(parsed.object.sha))
+    }
+
+    pub(crate) async fn post_ensure_label(
+        &self,
+        owner: &str,
+        repo: &str,
+        name: &str,
+        color_hex: &str,
+        description: &str,
+    ) -> Result<(), GitHubError> {
+        let now_secs = current_unix_secs();
+        let token = self
+            .mint_repo_or_wide_token(owner, repo, "issues", "write", now_secs)
+            .await?;
+        let payload = serde_json::json!({
+            "name": name,
+            "color": color_hex.trim_start_matches('#'),
+            "description": description,
+        });
+        let resp = self
+            .http
+            .post(format!("{}/repos/{owner}/{repo}/labels", self.api_base_url))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&payload)
+            .send()
+            .await?;
+
+        if resp.status().as_u16() == 422 {
+            return Ok(());
+        }
+        let _ = check_github_response(resp, now_secs).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn fetch_repo_issues_all_states(
+        &self,
+        owner: &str,
+        repo: &str,
+        per_page: u32,
+    ) -> Result<Vec<InceptionIssueSummary>, GitHubError> {
+        let now_secs = current_unix_secs();
+        let token = self
+            .mint_repo_or_wide_token(owner, repo, "issues", "read", now_secs)
+            .await?;
+        let per_page_str = per_page.clamp(1, 100).to_string();
+        let resp = self
+            .http
+            .get(format!("{}/repos/{owner}/{repo}/issues", self.api_base_url))
+            .query(&[
+                ("state", "all"),
+                ("direction", "asc"),
+                ("per_page", per_page_str.as_str()),
+            ])
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let items: Vec<InceptionIssueApi> = resp.json().await?;
+        Ok(items
+            .into_iter()
+            .filter(|item| item.pull_request.is_none())
+            .map(into_issue_summary)
+            .collect())
+    }
+
+    pub(crate) async fn post_seeded_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<InceptionIssueSummary, GitHubError> {
+        let now_secs = current_unix_secs();
+        let token = self
+            .mint_repo_or_wide_token(owner, repo, "issues", "write", now_secs)
+            .await?;
+        let payload = serde_json::json!({
+            "title": title,
+            "body": body,
+            "labels": labels,
+        });
+        let resp = self
+            .http
+            .post(format!("{}/repos/{owner}/{repo}/issues", self.api_base_url))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&payload)
+            .send()
+            .await?;
+        let resp = check_github_response(resp, now_secs).await?;
+        let item: InceptionIssueApi = resp.json().await?;
+        Ok(into_issue_summary(item))
+    }
+
+    pub(crate) async fn mint_git_write_token_wide_fallback(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Zeroizing<String>, GitHubError> {
+        let now_secs = current_unix_secs();
+        self.mint_repo_or_wide_token(owner, repo, "contents", "write", now_secs)
+            .await
+    }
+
     async fn mint_repo_or_wide_token(
         &self,
         owner: &str,
@@ -391,14 +321,14 @@ pub fn check_local_registry_collision(
 pub struct LiveInceptionProposalValidator {
     owner: InceptionOwner,
     state_dir: PathBuf,
-    github: Arc<dyn InceptionGitHubSurface>,
+    github: Arc<dyn HumanSurface>,
 }
 
 impl LiveInceptionProposalValidator {
     pub fn new(
         owner: InceptionOwner,
         state_dir: PathBuf,
-        github: Arc<dyn InceptionGitHubSurface>,
+        github: Arc<dyn HumanSurface>,
     ) -> Self {
         Self {
             owner,
@@ -653,40 +583,78 @@ pub fn upsert_inception_project_atomic(
     Ok(projects_path)
 }
 
-/// Mark an `(owner, slug)` reservation record `completed = true` after Issue `#1` succeeds.
+/// Atomically release an `(owner, slug)` reservation owned by `inception_id`, deleting the
+/// local reservation lock file so zero shadow state lingers after enrollment, failure, or reap.
+pub fn release_inception_reservation_atomic(
+    state_dir: &Path,
+    inception_id: &str,
+    owner: &str,
+    slug: &str,
+) -> Result<(), String> {
+    let _lock = RegistryFlockGuard::acquire(state_dir)?;
+    let res_path = inception_reservation_path(state_dir, owner, slug);
+    if !res_path.exists() {
+        return Ok(());
+    }
+    if let Ok(raw) = fs::read_to_string(&res_path)
+        && let Ok(record) = serde_json::from_str::<InceptionReservationRecord>(&raw)
+        && record.inception_id != inception_id
+    {
+        return Ok(());
+    }
+    fs::remove_file(&res_path)
+        .map_err(|e| format!("failed to remove reservation {}: {e}", res_path.display()))?;
+    Ok(())
+}
+
+/// Complete an `(owner, slug)` reservation after `projects.toml` enrollment and Issue `#1` succeed,
+/// removing the transient lock file so `projects.toml` remains the single authoritative registry.
 pub fn mark_inception_reservation_completed(
     state_dir: &Path,
     inception_id: &str,
     owner: &str,
     slug: &str,
 ) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    release_inception_reservation_atomic(state_dir, inception_id, owner, slug)
+}
 
-    let _lock = RegistryFlockGuard::acquire(state_dir)?;
-    let res_path = inception_reservation_path(state_dir, owner, slug);
-    if !res_path.exists() {
-        return Ok(());
+/// Discover all active `<state_dir>/inception-reservations/*.json` records for `OrphanReaper`
+/// `DescribeWorkflowExecution("workitem/inception/<id>")`-fenced reconciliation (ADR-0008).
+pub fn list_inception_reservations_in_state_dir(
+    state_dir: &Path,
+) -> Result<Vec<InceptionReservationEntry>, String> {
+    let dir = state_dir.join("inception-reservations");
+    if !dir.exists() {
+        return Ok(Vec::new());
     }
-    let raw = fs::read_to_string(&res_path)
-        .map_err(|e| format!("failed to read reservation {}: {e}", res_path.display()))?;
-    let mut record: InceptionReservationRecord = serde_json::from_str(&raw)
-        .map_err(|e| format!("corrupt reservation {}: {e}", res_path.display()))?;
-    if record.inception_id != inception_id {
-        return Ok(());
+    let rd = fs::read_dir(&dir)
+        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    let mut entries = Vec::new();
+    for item in rd {
+        let item = item.map_err(|e| format!("read_dir entry failed: {e}"))?;
+        let path = item.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<InceptionReservationRecord>(&raw) else {
+            continue;
+        };
+        entries.push(InceptionReservationEntry {
+            path,
+            inception_id: record.inception_id,
+            owner: record.owner,
+            slug: record.slug,
+            reserved_at_ms: record.reserved_at_secs.saturating_mul(1_000),
+        });
     }
-    record.completed = true;
-    let payload = serde_json::to_vec_pretty(&record)
-        .map_err(|e| format!("failed to serialize reservation: {e}"))?;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&res_path)
-        .map_err(|e| format!("failed to update {}: {e}", res_path.display()))?;
-    f.write_all(&payload)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("failed to flush {}: {e}", res_path.display()))?;
-    Ok(())
+    entries.sort_by(|a, b| {
+        a.owner
+            .cmp(&b.owner)
+            .then_with(|| a.slug.cmp(&b.slug))
+            .then_with(|| a.inception_id.cmp(&b.inception_id))
+    });
+    Ok(entries)
 }

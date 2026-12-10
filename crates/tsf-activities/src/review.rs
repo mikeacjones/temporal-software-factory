@@ -8,18 +8,17 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
-use tsf_adapters::git_mirror::BareMirrorStore;
-use tsf_adapters::github::{CreateCheckRunRequest, GitHubAppClient, OpsFaultReport};
+use tsf_adapters::git_mirror::{BareMirrorStore, git_commit_exists};
+use tsf_adapters::github::{CreateCheckRunRequest, GitHubAppClient, HumanSurface, OpsFaultReport};
 use tsf_adapters::github_review::{
-    InlinePullRequestReviewComment, ReviewGitHubSurface, SubmitPullRequestReviewRequest,
+    InlinePullRequestReviewComment, SubmitPullRequestReviewRequest,
 };
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
-use tsf_adapters::time::current_utc_rfc3339;
+use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{
     CLARIFICATION_MARKER_PREFIX, PromptCommentInput, is_bot_status_comment,
@@ -65,13 +64,13 @@ pub trait ReviewEffectsPublisher: Send + Sync {
 /// `.tsf.toml` diffs from the host bare mirror (`#32` AC 1).
 pub struct LiveReviewContextFetcher {
     state_dir: PathBuf,
-    github: Arc<dyn ReviewGitHubSurface>,
+    github: Arc<dyn HumanSurface>,
     github_app_client: Option<Arc<GitHubAppClient>>,
     git_remote_base_url: Option<String>,
 }
 
 impl LiveReviewContextFetcher {
-    pub fn new(state_dir: PathBuf, github: Arc<dyn ReviewGitHubSurface>) -> Self {
+    pub fn new(state_dir: PathBuf, github: Arc<dyn HumanSurface>) -> Self {
         Self {
             state_dir,
             github,
@@ -305,7 +304,7 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
 pub struct ReviewPublisherConfig {
     pub state_dir: PathBuf,
     pub ledger: Arc<Mutex<RunsLedger>>,
-    pub github: Arc<dyn ReviewGitHubSurface>,
+    pub github: Arc<dyn HumanSurface>,
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
@@ -385,7 +384,7 @@ impl LiveReviewEffectsPublisher {
         let now_ms = if input.finished_at_ms > 0 {
             input.finished_at_ms
         } else {
-            now_unix_ms()
+            current_unix_ms()
         };
         let started_at_ms = if input.started_at_ms > 0 {
             input.started_at_ms
@@ -414,12 +413,7 @@ impl LiveReviewEffectsPublisher {
             repo: repo_slug,
             task: "automated_review".into(),
             tier: "cross-family-brake".into(),
-            runner_pool: match input.pool {
-                tsf_policy::config::RunnerPool::LinuxStandard => "linux-standard",
-                tsf_policy::config::RunnerPool::LinuxHeavy => "linux-heavy",
-                tsf_policy::config::RunnerPool::MacosXcode => "macos-xcode",
-            }
-            .into(),
+            runner_pool: input.pool.as_str().into(),
             harness: input.harness.map(|h| h.as_str().to_string()),
             model: input.model.clone(),
             effort: Some("high".into()),
@@ -1027,6 +1021,18 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                 } => {
                     self.record_review_ledger(&input, Some(*fault_code), message, "", &[])?;
 
+                    let conclusion = tsf_policy::fault::classify_fault(
+                        *fault_code,
+                        &tsf_policy::fault::FaultContext {
+                            consecutive_runner_faults: 0,
+                            persistent_transient_duration_ms: 0,
+                            quota_wait_duration_ms: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                        },
+                    )
+                    .check_run_conclusion
+                    .unwrap_or(CheckRunConclusion::ActionRequired);
+
                     let check_resp = self
                         .cfg
                         .github
@@ -1037,7 +1043,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 name: AUTOMATED_REVIEW_CHECK_NAME.into(),
                                 head_sha: input.head_sha.clone(),
                                 status: "completed".into(),
-                                conclusion: Some(CheckRunConclusion::ActionRequired),
+                                conclusion: Some(conclusion),
                                 external_id: Some(input.run_id.to_string()),
                                 output_title: format!(
                                     "{AUTOMATED_REVIEW_CHECK_NAME} halted ({})",
@@ -1112,7 +1118,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     Ok(PublishReviewEffectsOutput {
                         run_id: input.run_id,
                         check_run_id: Some(check_resp.id),
-                        conclusion: Some(CheckRunConclusion::ActionRequired),
+                        conclusion: Some(conclusion),
                         review_id: None,
                         undrafted: false,
                         review_requested: false,
@@ -1122,17 +1128,6 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
             }
         })
     }
-}
-
-fn git_commit_exists(mirror_dir: &Path, sha: &str) -> bool {
-    if sha.is_empty() || !mirror_dir.exists() {
-        return false;
-    }
-    Command::new("git")
-        .arg(format!("--git-dir={}", mirror_dir.display()))
-        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 fn inspect_mirror_diff(
@@ -1176,11 +1171,4 @@ fn inspect_mirror_diff(
     };
 
     (changed_paths, tsf_toml_diff)
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

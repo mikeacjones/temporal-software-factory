@@ -154,6 +154,14 @@ pub fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Return current Unix epoch milliseconds from `SystemTime::now()`.
+pub fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Return the current UTC timestamp formatted as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn current_utc_rfc3339() -> String {
     format_unix_secs_rfc3339(current_unix_secs())

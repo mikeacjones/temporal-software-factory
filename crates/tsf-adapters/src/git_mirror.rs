@@ -87,6 +87,20 @@ pub struct MirrorSyncRequest {
     pub target_rev: Option<String>,
 }
 
+/// Return `true` when `sha` resolves to an existing commit object inside bare git mirror `mirror_dir`.
+pub fn git_commit_exists(mirror_dir: &Path, sha: &str) -> bool {
+    if sha.is_empty() || !mirror_dir.exists() {
+        return false;
+    }
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 /// Record of one synced cached submodule bare mirror.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedSubmodule {

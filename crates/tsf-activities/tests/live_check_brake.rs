@@ -15,8 +15,8 @@ use temporalio_sdk::testing::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_activities::check::{
-    LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
-    OrbStackReapOrphanExecutor,
+    LiveCheckEffectsPublisher, RunnerCheckRunConfig, RunnerCheckRunExecutor,
+    RunnerReapOrphanExecutor,
 };
 use tsf_activities::reaper::TemporalWorkflowFence;
 use tsf_activities::{
@@ -320,13 +320,13 @@ flaky_reruns = 0
     let gh_surface = Arc::new(RecordingGitHubSurface::default());
     let ops_sink = Arc::new(RecordingOpsSink::default());
 
-    let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+    let mut check_cfg = RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
     check_cfg.sync_mirror_before_checkout = false; // mirror already synced from isolated temp origin
     check_cfg.heartbeat_interval = Duration::from_secs(1);
 
     let runner_impl = RunnerActivitiesImpl::default()
-        .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(check_cfg)))
-        .with_reap_executor(Arc::new(OrbStackReapOrphanExecutor::new(
+        .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)))
+        .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
             docker.clone(),
             cache_dir.clone(),
         )));
@@ -641,14 +641,14 @@ async fn check_brake_refuses_runs_with_disk_floor_refused_and_alerts_ops_below_s
     let ops_sink = Arc::new(RecordingOpsSink::default());
 
     let docker = DockerRunner::new(DockerRunnerConfig::default());
-    let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker);
+    let mut check_cfg = RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker);
     // Set an impossibly high SSD floor so statvfs deterministically triggers DiskFloorRefused without touching Docker!
     check_cfg.free_ssd_floor_gib = 1_000_000;
     check_cfg.verify_egress_guard = false;
     check_cfg.sync_mirror_before_checkout = false;
 
     let runner_impl = RunnerActivitiesImpl::default()
-        .with_check_executor(Arc::new(OrbStackCheckRunExecutor::new(check_cfg)));
+        .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)));
     let orch_impl = OrchestratorActivitiesImpl::default().with_check_publisher(Arc::new(
         LiveCheckEffectsPublisher::new(
             ledger.clone(),

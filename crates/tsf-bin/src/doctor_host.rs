@@ -9,12 +9,14 @@ use std::time::Duration;
 use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB,
+    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, DEFAULT_TART_BIN,
     DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials, check_free_ssd_floor,
     check_gh_auth_status, check_github_app_health, check_keychain_read, check_softnet_suid,
-    check_swag_webhook_reachability, check_temporal_endpoint, check_temporal_sqlite_wal,
+    check_swag_webhook_reachability, check_tart_base_image, check_temporal_endpoint,
+    check_temporal_sqlite_wal,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
+use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::time::current_unix_secs;
 use tsf_policy::config::{ConfigError, HostConfig};
 
@@ -40,6 +42,8 @@ pub struct HostDoctorOptions {
     pub state_dir: Option<PathBuf>,
     pub softnet_path: Option<PathBuf>,
     pub gh_bin: Option<PathBuf>,
+    pub tart_bin: Option<PathBuf>,
+    pub tart_base_image: Option<String>,
     pub ssd_floor_gib: Option<u64>,
     pub temporal_address: Option<String>,
     pub temporal_config_path: Option<PathBuf>,
@@ -109,6 +113,26 @@ pub async fn collect_host_checks(
         .gh_bin
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_GH_BIN));
+    let tart_bin = args.tart_bin.clone().unwrap_or_else(|| {
+        let brew = PathBuf::from(DEFAULT_TART_BIN);
+        if brew.exists() {
+            brew
+        } else {
+            PathBuf::from("tart")
+        }
+    });
+    let tart_base_image = args
+        .tart_base_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            host_cfg
+                .as_ref()
+                .map(|c| c.capacity.tart_base_image.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_TART_BASE_IMAGE);
     let ssd_probe_path: &Path = if state_dir.exists() {
         &state_dir
     } else {
@@ -128,6 +152,7 @@ pub async fn collect_host_checks(
     let mut results = vec![
         check_keychain_read(&kc, ssh_account),
         check_softnet_suid(&softnet_path),
+        check_tart_base_image(&tart_bin, tart_base_image),
         check_free_ssd_floor(ssd_probe_path, ssd_floor_gib),
         check_agy_credentials(&state_dir),
         check_gh_auth_status(&gh_bin),

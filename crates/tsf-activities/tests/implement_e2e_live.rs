@@ -21,10 +21,10 @@ use temporalio_sdk::testing::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
-use tsf_activities::agent::{OrbStackAgentRunConfig, OrbStackAgentRunExecutor};
+use tsf_activities::agent::{RunnerAgentRunConfig, RunnerAgentRunExecutor};
 use tsf_activities::check::{
-    LiveCheckEffectsPublisher, OrbStackCheckRunConfig, OrbStackCheckRunExecutor,
-    OrbStackReapOrphanExecutor,
+    LiveCheckEffectsPublisher, RunnerCheckRunConfig, RunnerCheckRunExecutor,
+    RunnerReapOrphanExecutor,
 };
 use tsf_activities::implement::{
     ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
@@ -34,8 +34,7 @@ use tsf_activities::review::{
 };
 use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
-use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, ImplementGitHubSurface};
-use tsf_adapters::github_review::ReviewGitHubSurface;
+use tsf_adapters::github::{CheckPublishSurface, GitHubAppClient, HumanSurface};
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::{DiscoveryRow, RunsLedger};
 use tsf_adapters::runner::{
@@ -576,7 +575,7 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
     let publisher = LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
         state_dir,
         ledger: ledger.clone(),
-        github: gh_client as Arc<dyn ImplementGitHubSurface>,
+        github: gh_client as Arc<dyn HumanSurface>,
         secret_store: secrets,
         signing_key_account: "github-ssh-signing-ed25519".into(),
         committer_name: "Michael Jones".into(),
@@ -596,6 +595,8 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
             repo: "e2e-demo".into(),
             issue_number: 7,
             epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            task_role: None,
             harness: None,
             model: None,
             duration_ms: 50,
@@ -957,7 +958,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
 
     let agent_exec_counter = Arc::new(AtomicUsize::new(0));
     let review_exec_counter = Arc::new(AtomicUsize::new(0));
-    let mut agent_cfg = OrbStackAgentRunConfig::new(
+    let mut agent_cfg = RunnerAgentRunConfig::new(
         state_dir.clone(),
         cache_dir.clone(),
         host_home,
@@ -968,12 +969,12 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     agent_cfg.secret_store = Some(secrets.clone());
     agent_cfg.agy_usage_runner = Arc::new(HealthyAgyUsageRunner);
     agent_cfg.override_guest_cli_script = Some(guest_script.to_string());
-    let inner_agent_exec = Arc::new(OrbStackAgentRunExecutor::new(agent_cfg));
+    let inner_agent_exec = Arc::new(RunnerAgentRunExecutor::new(agent_cfg));
 
     // Counting wrapper so we assert ExecuteAgentRun(Implement) ran STRICTLY ONCE despite 503 retry,
     // and ExecuteAgentRun(AutomatedReview) ran STRICTLY ONCE!
     struct CountingAgentExec {
-        inner: Arc<OrbStackAgentRunExecutor>,
+        inner: Arc<RunnerAgentRunExecutor>,
         implement_count: Arc<AtomicUsize>,
         review_count: Arc<AtomicUsize>,
     }
@@ -1003,10 +1004,10 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
         }
     }
 
-    let mut check_cfg = OrbStackCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+    let mut check_cfg = RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
     check_cfg.sync_mirror_before_checkout = false;
-    let check_exec = Arc::new(OrbStackCheckRunExecutor::new(check_cfg));
-    let reap_exec = Arc::new(OrbStackReapOrphanExecutor::new(docker, cache_dir));
+    let check_exec = Arc::new(RunnerCheckRunExecutor::new(check_cfg));
+    let reap_exec = Arc::new(RunnerReapOrphanExecutor::new(docker, cache_dir));
 
     let runner_impl = RunnerActivitiesImpl::default()
         .with_agent_executor(Arc::new(CountingAgentExec {
@@ -1020,12 +1021,12 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     let ctx_fetcher = Arc::new(LiveWorkItemContextFetcher::new(
         state_dir.clone(),
         ledger.clone(),
-        gh_client.clone() as Arc<dyn ImplementGitHubSurface>,
+        gh_client.clone() as Arc<dyn HumanSurface>,
     ));
     let impl_pub = Arc::new(LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
         state_dir: state_dir.clone(),
         ledger: ledger.clone(),
-        github: gh_client.clone() as Arc<dyn ImplementGitHubSurface>,
+        github: gh_client.clone() as Arc<dyn HumanSurface>,
         secret_store: secrets.clone(),
         signing_key_account: "github-ssh-signing-ed25519".into(),
         committer_name: "Michael Jones".into(),
@@ -1034,7 +1035,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
         raw_artifact_url_base: None,
         ops_sink: None,
     }));
-    let review_gh: Arc<dyn ReviewGitHubSurface> = gh_client.clone();
+    let review_gh: Arc<dyn HumanSurface> = gh_client.clone();
     let review_fetcher = Arc::new(
         LiveReviewContextFetcher::new(state_dir.clone(), Arc::clone(&review_gh))
             .with_git_remote_base_url(remote_root.display().to_string()),

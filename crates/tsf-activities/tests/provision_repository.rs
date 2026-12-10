@@ -17,7 +17,7 @@ use tsf_activities::inception::{
 };
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_inception::InceptionGitHubSurface;
+use tsf_adapters::github::HumanSurface;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::signing::generate_ed25519_signing_key;
 use tsf_policy::config::{AutonomyMode, GitHubAppConfig, ProjectsConfig, RepoConfig};
@@ -399,7 +399,7 @@ async fn provision_repository_is_idempotent_across_partial_failures_verifies_ssh
 
     let executor = LiveProvisionRepositoryExecutor::new(LiveProvisionRepositoryConfig {
         state_dir: state_dir.clone(),
-        github: gh_client as Arc<dyn InceptionGitHubSurface>,
+        github: gh_client as Arc<dyn HumanSurface>,
         secret_store: secrets,
         signing_key_account: "github-ssh-signing-ed25519".into(),
         committer_name: "Mike Jones".into(),

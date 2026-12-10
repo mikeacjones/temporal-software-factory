@@ -348,6 +348,8 @@ pub struct RoutedWebhookDispatch {
     pub project_id: String,
     pub owner: String,
     pub repo: String,
+    pub source_owner: String,
+    pub source_repo_name: String,
     pub source_repo: String,
     pub workitem_kind: WorkItemKind,
     pub event_type: String,
@@ -355,6 +357,15 @@ pub struct RoutedWebhookDispatch {
     pub sender: Option<String>,
     pub detail: RoutedWebhookDetail,
     pub payload_summary: String,
+}
+
+impl RoutedWebhookDispatch {
+    /// Return `true` when this webhook originated on a `companion_working` repository
+    /// rather than the Work item's owning (`primary`) repository.
+    pub fn is_companion_source(&self) -> bool {
+        !self.owner.eq_ignore_ascii_case(&self.source_owner)
+            || !self.repo.eq_ignore_ascii_case(&self.source_repo_name)
+    }
 }
 
 /// Outcome of pure deterministic webhook routing.
@@ -429,7 +440,9 @@ pub fn route_github_webhook(
     }
 
     let primary_repo = find_primary_repo(project);
-    let source_repo = format!("{}/{}", enrolled_repo.owner, enrolled_repo.name);
+    let source_owner = enrolled_repo.owner.clone();
+    let source_repo_name = enrolled_repo.name.clone();
+    let source_repo = format!("{source_owner}/{source_repo_name}");
     let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
     let action = str_at(payload, &["action"]).map(str::to_string);
 
@@ -502,6 +515,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner: primary_repo.0,
                 repo: primary_repo.1,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind: WorkItemKind::Delivery,
                 event_type: event_type.into(),
@@ -610,6 +625,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),
@@ -688,6 +705,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),
@@ -826,6 +845,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),
@@ -937,6 +958,8 @@ pub fn route_github_webhook(
                 project_id: project.project_id.clone(),
                 owner,
                 repo,
+                source_owner,
+                source_repo_name,
                 source_repo,
                 workitem_kind,
                 event_type: event_type.into(),

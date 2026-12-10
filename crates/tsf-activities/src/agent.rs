@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tokio::sync::mpsc;
 use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
-use tsf_adapters::github::GitHubAppClient;
-use tsf_adapters::github_inception::{InceptionGitHubSurface, LiveInceptionProposalValidator};
+use tsf_adapters::github::{GitHubAppClient, HumanSurface};
+use tsf_adapters::github_inception::LiveInceptionProposalValidator;
 use tsf_adapters::harness::{
     AgyHarness, ClaudeHarness, Harness, HarnessRunOutput, extract_fallback_proposal,
 };
@@ -27,15 +27,14 @@ use tsf_adapters::ledger::{
 };
 use tsf_adapters::mcp_broker::{
     BrokerContextData, CompanionCheckoutSpec, CompanionRepoBrokerPolicy, ContextItem,
-    DockerGuestFileReader, DockerGuestProposalValidator, GUEST_RELAY_BIN_PATH,
-    GUEST_RELAY_SOCK_PATH, GuestGitValidation, GuestProposalValidator, HostMcpBroker,
-    HostMcpBrokerConfig, locate_or_build_linux_musl_relay_binary,
-    locate_or_build_native_relay_binary,
+    GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH, GuestGitValidation, GuestProposalValidator,
+    HostMcpBroker, HostMcpBrokerConfig, RunnerGuestFileReader, RunnerGuestProposalValidator,
+    locate_or_build_linux_musl_relay_binary, locate_or_build_native_relay_binary,
 };
 use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
-    AgentArchiveInput, DockerContainerSpec, EgressGuardStatus, RunArchiveManifest, Runner,
-    RunnerCliExecRequest, RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
+    AgentArchiveInput, EgressGuardStatus, RunArchiveManifest, Runner, RunnerCliExecRequest,
+    RunnerContainerSpec, RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
 };
 use tsf_adapters::stage_home::{
     AgyUsageRunner, HostAgyUsageRunner, StageRunnerHomeRequest, StagedRunnerHome,
@@ -44,7 +43,7 @@ use tsf_adapters::stage_home::{
     stage_runner_home,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
-use tsf_adapters::time::current_unix_secs;
+use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::config::{RepoConfig, RunnerPool, SimulatorDeviceConfig};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{
@@ -103,9 +102,9 @@ pub trait AgentRunExecutor: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ExecuteAgentRunOutput, ActivityError>> + Send + 'a>>;
 }
 
-/// Configuration for [`OrbStackAgentRunExecutor`].
+/// Configuration for [`RunnerAgentRunExecutor`].
 #[derive(Clone)]
-pub struct OrbStackAgentRunConfig {
+pub struct RunnerAgentRunConfig {
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub host_home_dir: PathBuf,
@@ -119,7 +118,7 @@ pub struct OrbStackAgentRunConfig {
     pub quota_reserves: QuotaReserves,
     pub git_remote_base_url: Option<String>,
     pub github_client: Option<Arc<GitHubAppClient>>,
-    pub inception_github_surface: Option<Arc<dyn InceptionGitHubSurface>>,
+    pub inception_github_surface: Option<Arc<dyn HumanSurface>>,
     pub secret_store: Option<Arc<dyn SecretStore>>,
     pub agy_usage_runner: Arc<dyn AgyUsageRunner>,
     pub verify_egress_guard: bool,
@@ -139,7 +138,7 @@ pub struct OrbStackAgentRunConfig {
     pub deadline_budget_override: Option<Duration>,
 }
 
-impl OrbStackAgentRunConfig {
+impl RunnerAgentRunConfig {
     pub fn new(
         state_dir: PathBuf,
         cache_dir: PathBuf,
@@ -211,13 +210,13 @@ enum CliContainerResult {
     SpawnFailed(String),
 }
 
-/// Production OrbStack Linux `ExecuteAgentRun` executor (Spec §1.5, ADR-0005, ADR-0006, ADR-0011).
-pub struct OrbStackAgentRunExecutor {
-    cfg: OrbStackAgentRunConfig,
+/// Production disposable Runner `ExecuteAgentRun` executor across Linux (`DockerRunner`) and macOS (`TartRunner`) (Spec §1.5, ADR-0005, ADR-0006, ADR-0011).
+pub struct RunnerAgentRunExecutor {
+    cfg: RunnerAgentRunConfig,
 }
 
-impl OrbStackAgentRunExecutor {
-    pub fn new(cfg: OrbStackAgentRunConfig) -> Self {
+impl RunnerAgentRunExecutor {
+    pub fn new(cfg: RunnerAgentRunConfig) -> Self {
         Self { cfg }
     }
 
@@ -326,7 +325,7 @@ impl OrbStackAgentRunExecutor {
         input: ExecuteAgentRunInput,
         ctx_and_drain: Option<(ActivityContext, Arc<AtomicBool>)>,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
-        let started_at_ms = now_unix_ms();
+        let started_at_ms = current_unix_ms();
 
         // 1. Check host free-SSD floor (`80 GiB` default) BEFORE starting any Runner.
         if let Ok(avail_bytes) = free_bytes_at(&self.cfg.state_dir) {
@@ -350,7 +349,7 @@ impl OrbStackAgentRunExecutor {
                         floor_gib: self.cfg.free_ssd_floor_gib,
                     }),
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
         }
@@ -374,7 +373,7 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
             Err(RoutingError::ConcurrencySaturated) => {
@@ -389,7 +388,7 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
         };
@@ -410,7 +409,7 @@ impl OrbStackAgentRunExecutor {
                         runner_failure: None,
                         disk_floor_refused: None,
                         started_at_ms,
-                        finished_at_ms: now_unix_ms(),
+                        finished_at_ms: current_unix_ms(),
                     }));
                 }
                 Ok(EgressGuardStatus::Missing { missing_rules }) => {
@@ -428,7 +427,7 @@ impl OrbStackAgentRunExecutor {
                         runner_failure: None,
                         disk_floor_refused: None,
                         started_at_ms,
-                        finished_at_ms: now_unix_ms(),
+                        finished_at_ms: current_unix_ms(),
                     }));
                 }
                 Err(err) => {
@@ -443,7 +442,7 @@ impl OrbStackAgentRunExecutor {
                         runner_failure: None,
                         disk_floor_refused: None,
                         started_at_ms,
-                        finished_at_ms: now_unix_ms(),
+                        finished_at_ms: current_unix_ms(),
                     }));
                 }
             }
@@ -735,7 +734,7 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
         };
@@ -771,7 +770,7 @@ impl OrbStackAgentRunExecutor {
             }
         }
 
-        let container_spec = DockerContainerSpec {
+        let container_spec = RunnerContainerSpec {
             run_id: input.run_id,
             workitem_id: input.workitem_id.clone(),
             pool: input.pool,
@@ -797,7 +796,7 @@ impl OrbStackAgentRunExecutor {
                 runner_failure: Some(runner_failure),
                 disk_floor_refused: None,
                 started_at_ms,
-                finished_at_ms: now_unix_ms(),
+                finished_at_ms: current_unix_ms(),
             }));
         }
 
@@ -960,7 +959,7 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
             if input.role != AgentTaskRole::AutomatedReview
@@ -985,7 +984,7 @@ impl OrbStackAgentRunExecutor {
                     runner_failure: None,
                     disk_floor_refused: None,
                     started_at_ms,
-                    finished_at_ms: now_unix_ms(),
+                    finished_at_ms: current_unix_ms(),
                 }));
             }
         }
@@ -1147,7 +1146,7 @@ impl OrbStackAgentRunExecutor {
                     self.cfg
                         .github_client
                         .as_ref()
-                        .map(|c| Arc::clone(c) as Arc<dyn InceptionGitHubSurface>)
+                        .map(|c| Arc::clone(c) as Arc<dyn HumanSurface>)
                 });
                 match (input.owner.parse::<InceptionOwner>(), gh_surface) {
                     (Ok(owner), Some(surface)) => Arc::new(LiveInceptionProposalValidator::new(
@@ -1166,7 +1165,7 @@ impl OrbStackAgentRunExecutor {
                 }
             } else {
                 Arc::new(
-                    DockerGuestProposalValidator::new(
+                    RunnerGuestProposalValidator::new(
                         Arc::clone(&self.cfg.runner),
                         container_name,
                         workdir,
@@ -1187,7 +1186,7 @@ impl OrbStackAgentRunExecutor {
             immutable_globs: input.immutable_globs.clone(),
             ledger: Arc::clone(&self.cfg.ledger),
             context_data,
-            guest_files: Arc::new(DockerGuestFileReader::new(
+            guest_files: Arc::new(RunnerGuestFileReader::new(
                 Arc::clone(&self.cfg.runner),
                 container_name,
             )),
@@ -1263,15 +1262,15 @@ impl OrbStackAgentRunExecutor {
             .unwrap_or_else(|| Duration::from_secs(budget_secs));
 
         let cli_exec_res = self
-            .run_cli_in_container(
+            .run_cli_in_container(ContainerCliRunParams {
                 container_name,
                 workdir,
-                &guest_home,
-                &cmd_spec,
+                runner_home: &guest_home,
+                cmd_spec: &cmd_spec,
                 deadline_budget,
                 active_lease,
                 ctx_and_drain,
-            )
+            })
             .await;
 
         let cli_out = match cli_exec_res {
@@ -1310,7 +1309,8 @@ impl OrbStackAgentRunExecutor {
         let bundle_bytes = if input.role.requires_git_commits() {
             let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
             let bundle_script = format!(
-                "if [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                shell_single_quote(checkout_sha),
                 shell_single_quote(&input.base_sha),
                 shell_single_quote(&bundle_guest_path),
                 shell_single_quote(&input.base_sha),
@@ -1334,7 +1334,8 @@ impl OrbStackAgentRunExecutor {
                 let comp_bundle_filename = format!("workspace-{}.bundle", comp.repo);
                 let comp_guest_path = format!("/tmp/{comp_bundle_filename}");
                 let comp_script = format!(
-                    "if [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                    "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                    shell_single_quote(&comp.checkout_sha),
                     shell_single_quote(&comp.base_sha),
                     shell_single_quote(&comp_guest_path),
                     shell_single_quote(&comp.base_sha),
@@ -1435,7 +1436,7 @@ impl OrbStackAgentRunExecutor {
         relay_session.shutdown().await;
 
         // 7. Parse CLI transcript & hooks via `ClaudeHarness` / `AgyHarness` and persist quota snapshots.
-        let finished_at_ms = now_unix_ms();
+        let finished_at_ms = current_unix_ms();
         let duration_ms = finished_at_ms.saturating_sub(started_at_ms) as u64;
 
         let harness_input = HarnessRunOutput {
@@ -1501,6 +1502,21 @@ impl OrbStackAgentRunExecutor {
                             for opt in &slugs.candidates {
                                 if let Err(err) =
                                     proposal_validator.validate_inception_slug(&opt.slug).await
+                                {
+                                    collision_errs.push(err);
+                                }
+                            }
+                        }
+                        if let RunProposal::ReviewVerdict(ref verdict) = prop {
+                            for f in verdict.blocking.iter().chain(verdict.judgement_calls.iter()) {
+                                if let Err(err) = proposal_validator
+                                    .validate_review_anchor(
+                                        &f.repo,
+                                        &f.path,
+                                        f.start_line,
+                                        f.end_line,
+                                    )
+                                    .await
                                 {
                                     collision_errs.push(err);
                                 }
@@ -1635,20 +1651,20 @@ impl OrbStackAgentRunExecutor {
             .or_else(|| Some(selected.model.clone()));
 
         if input.role == AgentTaskRole::Inception {
-            record_inception_stage1_ledger(
-                &self.cfg.ledger,
+            record_inception_stage1_ledger(InceptionStage1LedgerParams {
+                ledger: &self.cfg.ledger,
                 input,
                 selected,
-                resolved_model.as_deref(),
-                accepted_proposal.as_ref(),
+                resolved_model: resolved_model.as_deref(),
+                proposal: accepted_proposal.as_ref(),
                 failure_bucket,
                 fault_code,
-                &harness_result.usage,
-                harness_result.num_turns,
+                usage: &harness_result.usage,
+                num_turns: harness_result.num_turns,
                 duration_ms,
                 started_at_ms,
                 finished_at_ms,
-            );
+            });
         }
 
         Ok(ExecuteAgentRunOutput {
@@ -1690,25 +1706,19 @@ impl OrbStackAgentRunExecutor {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_cli_in_container(
         &self,
-        container_name: &str,
-        workdir: &str,
-        runner_home: &str,
-        cmd_spec: &CommandSpec,
-        deadline_budget: Duration,
-        active_lease: &ActiveRunLease,
-        ctx_and_drain: Option<&(ActivityContext, Arc<AtomicBool>)>,
+        params: ContainerCliRunParams<'_>,
     ) -> Result<CliContainerResult, ActivityError> {
-        let on_spawn = make_lease_pgid_updater(self.cfg.cache_dir.clone(), active_lease.clone());
+        let on_spawn =
+            make_lease_pgid_updater(self.cfg.cache_dir.clone(), params.active_lease.clone());
         let exec_req = RunnerCliExecRequest {
-            container_name,
-            workdir,
-            runner_home,
-            cmd_spec,
+            container_name: params.container_name,
+            workdir: params.workdir,
+            runner_home: params.runner_home,
+            cmd_spec: params.cmd_spec,
             override_guest_cli_script: self.cfg.override_guest_cli_script.as_deref(),
-            deadline_budget,
+            deadline_budget: params.deadline_budget,
             sigint_grace: self.cfg.sigint_grace,
         };
 
@@ -1726,7 +1736,7 @@ impl OrbStackAgentRunExecutor {
             }
         };
 
-        if let Some((ctx, drain_flag)) = ctx_and_drain {
+        if let Some((ctx, drain_flag)) = params.ctx_and_drain {
             tokio::select! {
                 res = run_future => res,
                 _ = ctx.cancelled() => {
@@ -1750,7 +1760,7 @@ impl OrbStackAgentRunExecutor {
     }
 }
 
-impl AgentRunExecutor for OrbStackAgentRunExecutor {
+impl AgentRunExecutor for RunnerAgentRunExecutor {
     fn execute_agent<'a>(
         &'a self,
         ctx: ActivityContext,
@@ -1902,7 +1912,7 @@ fn start_failed_output(
         runner_failure: Some(RunnerFailureKind::StartFailed),
         disk_floor_refused: None,
         started_at_ms,
-        finished_at_ms: now_unix_ms(),
+        finished_at_ms: current_unix_ms(),
     })
 }
 
@@ -1938,11 +1948,14 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+struct ContainerCliRunParams<'a> {
+    container_name: &'a str,
+    workdir: &'a str,
+    runner_home: &'a str,
+    cmd_spec: &'a CommandSpec,
+    deadline_budget: Duration,
+    active_lease: &'a ActiveRunLease,
+    ctx_and_drain: Option<&'a (ActivityContext, Arc<AtomicBool>)>,
 }
 
 struct FailClosedInceptionValidator {
@@ -1983,30 +1996,41 @@ impl GuestProposalValidator for FailClosedInceptionValidator {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_inception_stage1_ledger(
-    ledger: &Arc<Mutex<RunsLedger>>,
-    input: &ExecuteAgentRunInput,
-    selected: &HarnessCandidate,
-    resolved_model: Option<&str>,
-    proposal: Option<&RunProposal>,
+struct InceptionStage1LedgerParams<'a> {
+    ledger: &'a Arc<Mutex<RunsLedger>>,
+    input: &'a ExecuteAgentRunInput,
+    selected: &'a HarnessCandidate,
+    resolved_model: Option<&'a str>,
+    proposal: Option<&'a RunProposal>,
     failure_bucket: Option<FailureBucket>,
     fault_code: Option<FaultCode>,
-    usage: &UsageStats,
+    usage: &'a UsageStats,
     num_turns: u32,
     duration_ms: u64,
     started_at_ms: i64,
     finished_at_ms: i64,
-) {
+}
+
+fn record_inception_stage1_ledger(params: InceptionStage1LedgerParams<'_>) {
+    let InceptionStage1LedgerParams {
+        ledger,
+        input,
+        selected,
+        resolved_model,
+        proposal,
+        failure_bucket,
+        fault_code,
+        usage,
+        num_turns,
+        duration_ms,
+        started_at_ms,
+        finished_at_ms,
+    } = params;
     let workitem_id = input
         .workitem_id
         .clone()
         .unwrap_or_else(|| format!("workitem/inception/{}", input.run_id));
-    let pool_str = match input.pool {
-        RunnerPool::LinuxStandard => "linux-standard",
-        RunnerPool::LinuxHeavy => "linux-heavy",
-        RunnerPool::MacosXcode => "macos-xcode",
-    };
+    let pool_str = input.pool.as_str();
     let record = RunRecord {
         run_ulid: input.run_id.to_string(),
         workitem_id: workitem_id.clone(),

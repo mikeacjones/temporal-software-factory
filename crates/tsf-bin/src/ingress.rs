@@ -338,7 +338,7 @@ pub async fn run_ingress_daemon(
         WebhookProcessor::new(ledger, projects, trigger_client).with_state_dir(state_dir.clone());
     if let Some(gh) = &gh_client {
         let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
-            Arc::clone(gh) as Arc<dyn tsf_adapters::github_rework::ReworkGitHubSurface>,
+            Arc::clone(gh) as Arc<dyn tsf_adapters::github::HumanSurface>,
         ));
         processor_builder = processor_builder.with_dependency_resolver(resolver);
     }
