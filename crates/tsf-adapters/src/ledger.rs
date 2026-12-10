@@ -277,6 +277,8 @@ pub struct ProjectRollupRow {
 /// Schema-owned SQLite WAL + FTS5 handle for `runs-ledger.db`.
 pub struct RunsLedger {
     pub(crate) conn: Connection,
+    pub(crate) ui_notify: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) ui_in_proc_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl RunsLedger {
@@ -316,7 +318,11 @@ impl RunsLedger {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        let ledger = Self { conn };
+        let ledger = Self {
+            conn,
+            ui_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            ui_in_proc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
         ledger.migrate()?;
         Ok(ledger)
     }
@@ -451,6 +457,7 @@ impl RunsLedger {
         }
 
         tx.commit()?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -638,6 +645,7 @@ impl RunsLedger {
                 row.source_run_ulid,
             ],
         )?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -786,7 +794,9 @@ impl RunsLedger {
                 event.created_at_ms,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let cursor_id = self.conn.last_insert_rowid();
+        self.bump_ui_change();
+        Ok(cursor_id)
     }
 
     /// List cursor-ordered event blocks strictly after `after_cursor`.
@@ -822,6 +832,7 @@ impl RunsLedger {
                 row.updated_at_ms,
             ],
         )?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -880,6 +891,7 @@ impl RunsLedger {
                 row.expires_at_ms,
             ],
         )?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -924,6 +936,9 @@ impl RunsLedger {
             "UPDATE discoveries SET status = 'stale' WHERE discovery_id = ?1",
             params![discovery_id],
         )?;
+        if changed > 0 {
+            self.bump_ui_change();
+        }
         Ok(changed)
     }
 
@@ -945,7 +960,9 @@ impl RunsLedger {
                 row.recorded_at_ms,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let sighting_id = self.conn.last_insert_rowid();
+        self.bump_ui_change();
+        Ok(sighting_id)
     }
 
     pub fn list_ci_health(
