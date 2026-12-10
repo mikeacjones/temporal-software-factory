@@ -13,6 +13,7 @@ pub mod implement;
 pub mod inception;
 pub mod macos;
 pub mod mcp;
+pub mod public_release;
 pub mod review;
 pub mod rework;
 pub mod rulesets;

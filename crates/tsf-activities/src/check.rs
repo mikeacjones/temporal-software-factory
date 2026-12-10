@@ -40,7 +40,8 @@ use tsf_workflows::activities::{
 use crate::runner_common::{
     CompanionMirrorState, MirrorRunSyncParams, find_delivery_branch_at_sha,
     load_companion_working_repos, make_lease_pgid_updater, resolve_companion_mirror_state,
-    sync_bare_mirror_for_run, write_initial_active_run_lease,
+    resolve_public_release_project_context, sync_bare_mirror_for_run,
+    write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -220,17 +221,39 @@ impl CheckRunExecutor for RunnerCheckRunExecutor {
                 }
             }
 
-            // 3. Sync bare mirror (when configured) and read/validate `<head_sha>:.tsf.toml`.
+            // 3. Sync bare mirror (when configured) and read/validate `<head_sha>:.tsf.toml`
+            //    (falling back to paired `primary` `.tsf.toml` for zero-bot `public_release` clean-room Checks).
             let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-            if self.cfg.sync_mirror_before_checkout {
+            let public_release_ctx = resolve_public_release_project_context(
+                &self.cfg.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            );
+            let skip_sync = public_release_ctx.is_some()
+                && mirrors
+                    .resolve_commit_sha(&input.owner, &input.repo, &input.head_sha)
+                    .is_ok();
+            let filtered_refspecs: Vec<String> = input
+                .extra_refspecs
+                .iter()
+                .filter(|r| !r.starts_with("tsf-primary-config:"))
+                .cloned()
+                .collect();
+            if self.cfg.sync_mirror_before_checkout && !skip_sync {
+                let gh_for_sync = if public_release_ctx.is_some() {
+                    None
+                } else {
+                    self.cfg.github_client.as_ref()
+                };
                 let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
                     state_dir: &self.cfg.state_dir,
-                    github_client: self.cfg.github_client.as_ref(),
+                    github_client: gh_for_sync,
                     git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
                     owner: &input.owner,
                     repo: &input.repo,
                     target_sha: &input.head_sha,
-                    extra_refspecs: &input.extra_refspecs,
+                    extra_refspecs: &filtered_refspecs,
                 })
                 .await?;
                 if let Err(err) = sync_res {
@@ -245,12 +268,25 @@ impl CheckRunExecutor for RunnerCheckRunExecutor {
                 }
             }
 
-            let raw_tsf_toml = match mirrors.read_blob(
+            let blob_res = match mirrors.read_blob(
                 &input.owner,
                 &input.repo,
                 &input.head_sha,
                 ".tsf.toml",
             ) {
+                Ok(None) if public_release_ctx.is_some() => {
+                    let (primary_entry, _) = public_release_ctx.as_ref().unwrap();
+                    let primary_rev = input
+                        .extra_refspecs
+                        .iter()
+                        .find_map(|r| r.strip_prefix("tsf-primary-config:"))
+                        .unwrap_or("HEAD");
+                    mirrors.read_blob(&primary_entry.owner, &primary_entry.name, primary_rev, ".tsf.toml")
+                }
+                other => other,
+            };
+
+            let raw_tsf_toml = match blob_res {
                 Ok(Some(bytes)) => match String::from_utf8(bytes) {
                     Ok(s) => s,
                     Err(err) => {
@@ -349,12 +385,16 @@ impl CheckRunExecutor for RunnerCheckRunExecutor {
                     &repo_cfg.git.base_branch,
                 )
             };
-            let companion_entries = load_companion_working_repos(
-                &self.cfg.state_dir,
-                &input.project_id,
-                &input.owner,
-                &input.repo,
-            );
+            let companion_entries = if public_release_ctx.is_some() {
+                Vec::new()
+            } else {
+                load_companion_working_repos(
+                    &self.cfg.state_dir,
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                )
+            };
             let mut companion_checkouts: Vec<(String, Vec<u8>, Option<RepoConfig>, bool)> =
                 Vec::new();
             for comp in &companion_entries {

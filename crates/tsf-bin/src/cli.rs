@@ -513,7 +513,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(
                     LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
                         state_dir: state_dir.clone(),
-                        ledger,
+                        ledger: Arc::clone(&ledger),
                         github: Arc::clone(&human_surface),
                         secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                         signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
@@ -528,7 +528,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     tsf_activities::inception::LiveProvisionRepositoryExecutor::new(
                         tsf_activities::inception::LiveProvisionRepositoryConfig {
                             state_dir: state_dir.clone(),
-                            github: human_surface,
+                            github: Arc::clone(&human_surface),
                             secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                             signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
                             committer_name: hc.signing.committer_name.clone(),
@@ -539,6 +539,22 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         },
                     )
                     .with_app_ids_by_owner(app_ids_by_owner),
+                ));
+                orch_impl = orch_impl.with_public_release_executor(Arc::new(
+                    tsf_activities::public_release::LivePublicReleaseExecutor::new(
+                        tsf_activities::public_release::LivePublicReleaseConfig {
+                            state_dir: state_dir.clone(),
+                            ledger,
+                            github: human_surface,
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            gh_bin: None,
+                            git_remote_base_url: None,
+                            forge_override: None,
+                        },
+                    ),
                 ));
             }
         }

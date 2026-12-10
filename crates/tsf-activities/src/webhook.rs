@@ -587,6 +587,53 @@ impl WebhookProcessor {
                         None,
                         None,
                     ),
+                    RoutedWebhookDetail::PublicIssueIntake {
+                        public_issue_number,
+                        latest_comment,
+                        ..
+                    } => (
+                        None,
+                        Some(*public_issue_number),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        latest_comment.clone(),
+                    ),
+                    RoutedWebhookDetail::PublicReleaseTag { target_sha, .. } => (
+                        None,
+                        None,
+                        target_sha.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    RoutedWebhookDetail::PublicReleasePrClosed {
+                        pr_number,
+                        merge_commit_sha,
+                        ..
+                    } => (
+                        Some(*pr_number),
+                        None,
+                        merge_commit_sha.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
                 };
 
                 let by_human = routed
@@ -595,6 +642,7 @@ impl WebhookProcessor {
                     .map(|s| !s.ends_with("[bot]"));
                 let is_issue_closed =
                     routed.event_type == "issues" && routed.action.as_deref() == Some("closed");
+                let is_primary_source = !routed.is_companion_source();
                 let owner_clone = routed.owner.clone();
                 let repo_clone = routed.repo.clone();
                 let project_id_clone = routed.project_id.clone();
@@ -651,7 +699,25 @@ impl WebhookProcessor {
                     review_body: review_body_opt,
                     source_owner: Some(routed.source_owner),
                     source_repo: Some(routed.source_repo_name),
+                    received_at_ms: Some(delivery.received_at_ms),
                 };
+
+                if is_issue_closed
+                    && is_primary_source
+                    && let Some(closed_num) = issue_number
+                {
+                    let dedupe_state = match close_reason_opt {
+                        Some(BlockerCloseReason::NotPlanned) => "not_planned",
+                        Some(BlockerCloseReason::Duplicate) => "duplicate",
+                        _ => "completed",
+                    };
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    let _ = guard.update_ticket_dedupe_issue_state_by_number(
+                        &project_id_clone,
+                        closed_num as i64,
+                        dedupe_state,
+                    );
+                }
 
                 if let Err(message) = self
                     .trigger_client
