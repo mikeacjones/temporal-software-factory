@@ -616,6 +616,9 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
                 task_role: None,
                 pr_number_hint: None,
                 allow_force_with_lease_rebase: false,
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
         },
     )

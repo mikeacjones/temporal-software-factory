@@ -511,6 +511,9 @@ async fn publish_implement_effects_validates_screenshots_before_remote_push_and_
                 task_role: Some(AgentTaskRole::Implement),
                 pr_number_hint: None,
                 allow_force_with_lease_rebase: false,
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
         })
         .await
@@ -893,6 +896,9 @@ async fn publish_implement_effects_preserves_standalone_pr_body_on_screenshot_re
                 task_role: Some(AgentTaskRole::Rework),
                 pr_number_hint: Some(77),
                 allow_force_with_lease_rebase: false,
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
         })
         .await
@@ -995,6 +1001,9 @@ async fn publish_implement_effects_preserves_standalone_pr_body_on_screenshot_re
                 task_role: Some(AgentTaskRole::Rework),
                 pr_number_hint: None,
                 allow_force_with_lease_rebase: false,
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
         })
         .await
@@ -1421,6 +1430,9 @@ async fn execute_agent_run_skips_stale_untouched_repo_bundle_on_rework_and_valid
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: BrokerContextSnapshot::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -1496,6 +1508,9 @@ async fn execute_agent_run_skips_stale_untouched_repo_bundle_on_rework_and_valid
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: BrokerContextSnapshot::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )

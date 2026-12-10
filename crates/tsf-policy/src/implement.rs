@@ -12,9 +12,13 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract::{
+    VerificationContract, render_contract_prompt_section, resolve_workitem_verification_contract,
+};
 use crate::mcp::{CodeChangeProposal, NeedsClarificationProposal};
 use crate::truncate_utf8_bytes;
 use crate::triage::sha256_hex;
+use crate::workitem::DEFAULT_OPERATOR_LOGIN;
 
 /// Hard UTF-8 byte ceiling for `/run/context/workitem.md` (`32 KiB`, Spec §2.1 #1).
 pub const MAX_PROMPT_PACKET_BYTES: usize = 32 * 1024;
@@ -86,6 +90,10 @@ pub struct PromptPacketInput {
 pub struct PromptPacket {
     pub markdown: String,
     pub issue_body_sha256: String,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
     pub included_comments: usize,
     pub stripped_bot_comments: usize,
     pub included_discoveries: usize,
@@ -98,6 +106,15 @@ pub struct PromptPacket {
 /// - Active `<project>/discoveries` capped at `<= 20` entries and `<= 8 KiB`.
 pub fn build_implement_prompt_packet(input: &PromptPacketInput) -> PromptPacket {
     let issue_body_sha256 = compute_issue_body_sha256(&input.body);
+    let parsed_contract = resolve_workitem_verification_contract(
+        &input.body,
+        &input.comments,
+        DEFAULT_OPERATOR_LOGIN,
+    )
+    .ok()
+    .flatten();
+    let contract_sha256 = parsed_contract.as_ref().map(|p| p.contract_sha256.clone());
+    let verification_contract = parsed_contract.map(|p| p.contract);
 
     // 1. Format active discoveries bounded strictly to <= 20 entries and <= 8 KiB.
     let mut discoveries_section = String::new();
@@ -150,7 +167,13 @@ pub fn build_implement_prompt_packet(input: &PromptPacketInput) -> PromptPacket 
         input.title.trim()
     );
     let _ = writeln!(&mut header, "- **Repository**: `{}/{}`", input.owner, input.repo);
-    let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{issue_body_sha256}`\n");
+    if let (Some(contract), Some(c_sha)) = (&verification_contract, &contract_sha256) {
+        let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{issue_body_sha256}`");
+        let _ = writeln!(&mut header, "- **Verification Contract SHA-256**: `{c_sha}`\n");
+        header.push_str(&render_contract_prompt_section(contract, c_sha));
+    } else {
+        let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{issue_body_sha256}`\n");
+    }
     header.push_str("## Ticket Specification\n\n");
 
     let mut comments_section = String::new();
@@ -227,6 +250,8 @@ pub fn build_implement_prompt_packet(input: &PromptPacketInput) -> PromptPacket 
     PromptPacket {
         markdown,
         issue_body_sha256,
+        contract_sha256,
+        verification_contract,
         included_comments,
         stripped_bot_comments,
         included_discoveries,

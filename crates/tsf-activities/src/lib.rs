@@ -1,6 +1,7 @@
 //! Temporal activity implementations bound to `tsf-workflows` activity contracts
 //! via `#[activity(definition = ...)]` (ADR-0010).
 
+pub mod adversarial;
 pub mod agent;
 pub mod check;
 pub mod implement;
@@ -28,20 +29,23 @@ use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
+use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
-    FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    LookupBaseCheckCacheInput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
-    PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
+    ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchReviewContextInput,
+    FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, LookupBaseCheckCacheInput,
+    ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
+    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
 };
 
+use crate::adversarial::{AdversarialEffectsPublisher, AdversarialStage1Executor};
 use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
@@ -128,6 +132,7 @@ pub struct RunnerActivitiesImpl {
     drain_deadline_expired: Arc<AtomicBool>,
     executor: Option<Arc<dyn RunnerStepExecutor>>,
     check_executor: Option<Arc<dyn CheckRunExecutor>>,
+    adversarial_executor: Option<Arc<dyn AdversarialStage1Executor>>,
     agent_executor: Option<Arc<dyn AgentRunExecutor>>,
     reap_executor: Option<Arc<dyn ReapOrphanRunExecutor>>,
 }
@@ -138,6 +143,7 @@ impl Default for RunnerActivitiesImpl {
             drain_deadline_expired: Arc::new(AtomicBool::new(false)),
             executor: None,
             check_executor: None,
+            adversarial_executor: None,
             agent_executor: None,
             reap_executor: None,
         }
@@ -151,6 +157,7 @@ impl RunnerActivitiesImpl {
             drain_deadline_expired,
             executor: None,
             check_executor: None,
+            adversarial_executor: None,
             agent_executor: None,
             reap_executor: None,
         }
@@ -165,6 +172,15 @@ impl RunnerActivitiesImpl {
     /// Attach a concrete `ExecuteCheckRun` executor (`RunnerCheckRunExecutor` in production).
     pub fn with_check_executor(mut self, check_executor: Arc<dyn CheckRunExecutor>) -> Self {
         self.check_executor = Some(check_executor);
+        self
+    }
+
+    /// Attach a concrete `ExecuteAdversarialStage1Run` executor (`RunnerAdversarialStage1Executor` in production).
+    pub fn with_adversarial_executor(
+        mut self,
+        adversarial_executor: Arc<dyn AdversarialStage1Executor>,
+    ) -> Self {
+        self.adversarial_executor = Some(adversarial_executor);
         self
     }
 
@@ -245,6 +261,10 @@ impl RunnerActivitiesImpl {
             archive_path: None,
             started_at_ms: 0,
             finished_at_ms: 0,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
         })
     }
 
@@ -304,6 +324,49 @@ impl RunnerActivitiesImpl {
             detail: input.error_detail,
         })
     }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAdversarialStage1Run)]
+    pub async fn execute_adversarial_stage1_run(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ExecuteAdversarialStage1Input,
+    ) -> Result<ExecuteAdversarialStage1Output, ActivityError> {
+        if let Some(exec) = &self.adversarial_executor {
+            return exec
+                .execute_adversarial_stage1(ctx, input, self.drain_deadline_expired.clone())
+                .await;
+        }
+
+        let msg =
+            "ExecuteAdversarialStage1Run executor not configured on this worker".to_string();
+        Ok(ExecuteAdversarialStage1Output {
+            run_id: input.run_id,
+            passed: false,
+            evaluated_change_kind: ChangeKind::Bugfix,
+            untested_exempt: false,
+            base_executed_tests: None,
+            head_executed_tests: None,
+            red_on_base_exit_code: None,
+            red_on_base_classification: None,
+            deleted_assertions: Vec::new(),
+            newly_added_skips: Vec::new(),
+            transplanted_test_paths: Vec::new(),
+            expect_fail_on_base_results: Vec::new(),
+            summary: msg.clone(),
+            failure_reasons: vec![msg.clone()],
+            raw_excerpt: msg,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            preflight_failure: None,
+            runner_failure: Some(RunnerFailureKind::StartFailed),
+            disk_floor_refused: None,
+            archive_path: None,
+            duration_ms: 0,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+        })
+    }
 }
 
 /// Optional observer invoked whenever `OrchestratorActivitiesImpl::publish_run_effects` executes.
@@ -314,6 +377,7 @@ pub type PublishObserver = Arc<dyn Fn(&PublishRunEffectsInput) + Send + Sync>;
 pub struct OrchestratorActivitiesImpl {
     observer: Option<PublishObserver>,
     check_publisher: Option<Arc<dyn CheckEffectsPublisher>>,
+    adversarial_publisher: Option<Arc<dyn AdversarialEffectsPublisher>>,
     context_fetcher: Option<Arc<dyn WorkItemContextFetcher>>,
     implement_publisher: Option<Arc<dyn ImplementEffectsPublisher>>,
     review_context_fetcher: Option<Arc<dyn ReviewContextFetcher>>,
@@ -344,6 +408,14 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_check_publisher(mut self, publisher: Arc<dyn CheckEffectsPublisher>) -> Self {
         self.check_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_adversarial_publisher(
+        mut self,
+        publisher: Arc<dyn AdversarialEffectsPublisher>,
+    ) -> Self {
+        self.adversarial_publisher = Some(publisher);
         self
     }
 
@@ -585,6 +657,25 @@ impl OrchestratorActivitiesImpl {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    // --- #46: Stage-1 0-token Adversarial verification ---
+    #[activity(definition = tsf_workflows::activities::PublishAdversarialEffects)]
+    pub async fn publish_adversarial_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishAdversarialEffectsInput,
+    ) -> Result<PublishAdversarialEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.adversarial_publisher {
+            return pub_impl.publish_adversarial_effects(input).await;
+        }
+        Ok(PublishAdversarialEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: None,
+            ledger_recorded: false,
+            event_recorded: false,
+            pinned_comment_id: None,
+        })
     }
 }
 

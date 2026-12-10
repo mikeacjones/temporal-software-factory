@@ -4,6 +4,7 @@
 //! deterministic pre-fix failure triage for the `Check` Brake, `8h` human-review
 //! stall timer, and proactive `Continue-As-New` (ADR-0003, Spec §1.2, §2.1, §2.3).
 
+mod adversarial;
 mod agent_lifecycle;
 mod check;
 mod implement;
@@ -21,12 +22,14 @@ use temporalio_workflow::{
     ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
     WorkflowResult,
 };
+use tsf_policy::adversarial::adversarial_idempotency_key;
 use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
-use tsf_policy::mcp::ReviewFinding;
+use tsf_policy::mcp::{ChangeKind, ReviewFinding};
 use tsf_policy::review::review_idempotency_key;
 use tsf_policy::workitem::{
     BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, DEFAULT_STALL_WAKING_HOURS, WorkItemKind,
@@ -39,6 +42,7 @@ use crate::activities::{
 };
 use crate::select::{RaceOutcome, race_biased};
 
+use adversarial::{run_adversarial_stage1_task, run_skip_verify_task};
 use agent_lifecycle::ActiveChildRun;
 use check::run_check_with_six_gate_triage;
 use implement::{publish_implement_effects, run_implement_task};
@@ -256,6 +260,28 @@ pub struct WorkItemCarryOverState {
     pub companion_repos: BTreeMap<String, CompanionWorkItemState>,
     #[serde(default)]
     pub pending_companion_checks: Vec<PendingCheck>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub last_proposed_change_kind: Option<ChangeKind>,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    #[serde(default)]
+    pub adversarial_enabled: bool,
+    #[serde(default)]
+    pub adversarial_verified_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub pending_adversarial: Option<PendingAdversarial>,
+    #[serde(default)]
+    pub pending_skip_verify: Option<PendingSkipVerify>,
+    #[serde(default)]
+    pub last_adversarial_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub completed_adversarial_runs: u64,
+    #[serde(default)]
+    pub cancelled_adversarial_runs: u64,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -397,6 +423,16 @@ pub struct WorkItemWorkflowSnapshot {
     pub cancelled_rework_runs: u64,
     #[serde(default)]
     pub inception: Option<InceptionSnapshot>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    #[serde(default)]
+    pub last_adversarial_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub completed_adversarial_runs: u64,
+    #[serde(default)]
+    pub cancelled_adversarial_runs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +495,67 @@ pub struct PendingSkipReview {
     pub target_owner: Option<String>,
     #[serde(default)]
     pub target_repo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAdversarial {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub target_owner: Option<String>,
+    #[serde(default)]
+    pub target_repo: Option<String>,
+}
+
+impl PendingAdversarial {
+    pub(crate) fn is_companion(&self, primary_owner: &str, primary_repo: &str) -> bool {
+        let owner = self.target_owner.as_deref().unwrap_or(primary_owner);
+        let repo = self.target_repo.as_deref().unwrap_or(primary_repo);
+        !owner.eq_ignore_ascii_case(primary_owner) || !repo.eq_ignore_ascii_case(primary_repo)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSkipVerify {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub reason: String,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub target_owner: Option<String>,
+    #[serde(default)]
+    pub target_repo: Option<String>,
+}
+
+pub(crate) fn scoped_adversarial_idempotency_key(
+    target_owner: Option<&str>,
+    target_repo: Option<&str>,
+    primary_owner: &str,
+    primary_repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> String {
+    let owner = target_owner.unwrap_or(primary_owner);
+    let repo = target_repo.unwrap_or(primary_repo);
+    if owner.eq_ignore_ascii_case(primary_owner) && repo.eq_ignore_ascii_case(primary_repo) {
+        adversarial_idempotency_key(pr_number, head_sha)
+    } else {
+        format!(
+            "{owner}/{repo}:{}",
+            adversarial_idempotency_key(pr_number, head_sha)
+        )
+    }
 }
 
 pub(crate) fn scoped_review_idempotency_key(
@@ -615,6 +712,18 @@ pub struct WorkItemWorkflow {
     pub(crate) companion_repos: BTreeMap<String, CompanionWorkItemState>,
     pub(crate) pending_companion_checks: Vec<PendingCheck>,
     pub(crate) inception_state: Option<InceptionSnapshot>,
+    // VerificationContract & Stage-1 Adversarial verification lifecycle state (#46)
+    pub(crate) verification_contract: Option<VerificationContract>,
+    pub(crate) contract_sha256: Option<String>,
+    pub(crate) last_proposed_change_kind: Option<ChangeKind>,
+    pub(crate) force_human_merge: bool,
+    pub(crate) adversarial_enabled: bool,
+    pub(crate) adversarial_verified_keys: BTreeSet<String>,
+    pub(crate) pending_adversarial: Option<PendingAdversarial>,
+    pub(crate) pending_skip_verify: Option<PendingSkipVerify>,
+    pub(crate) last_adversarial_conclusion: Option<CheckRunConclusion>,
+    pub(crate) completed_adversarial_runs: u64,
+    pub(crate) cancelled_adversarial_runs: u64,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -699,6 +808,17 @@ impl WorkItemWorkflow {
         self.pending_lifecycle_effects = carried.pending_lifecycle_effects;
         self.companion_repos = carried.companion_repos;
         self.pending_companion_checks = carried.pending_companion_checks;
+        self.verification_contract = carried.verification_contract;
+        self.contract_sha256 = carried.contract_sha256;
+        self.last_proposed_change_kind = carried.last_proposed_change_kind;
+        self.force_human_merge = carried.force_human_merge;
+        self.adversarial_enabled = carried.adversarial_enabled;
+        self.adversarial_verified_keys = carried.adversarial_verified_keys;
+        self.pending_adversarial = carried.pending_adversarial;
+        self.pending_skip_verify = carried.pending_skip_verify;
+        self.last_adversarial_conclusion = carried.last_adversarial_conclusion;
+        self.completed_adversarial_runs = carried.completed_adversarial_runs;
+        self.cancelled_adversarial_runs = carried.cancelled_adversarial_runs;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -760,6 +880,17 @@ impl WorkItemWorkflow {
             pending_lifecycle_effects: self.pending_lifecycle_effects.clone(),
             companion_repos: self.companion_repos.clone(),
             pending_companion_checks: self.pending_companion_checks.clone(),
+            verification_contract: self.verification_contract.clone(),
+            contract_sha256: self.contract_sha256.clone(),
+            last_proposed_change_kind: self.last_proposed_change_kind,
+            force_human_merge: self.force_human_merge,
+            adversarial_enabled: self.adversarial_enabled,
+            adversarial_verified_keys: self.adversarial_verified_keys.clone(),
+            pending_adversarial: self.pending_adversarial.clone(),
+            pending_skip_verify: self.pending_skip_verify.clone(),
+            last_adversarial_conclusion: self.last_adversarial_conclusion,
+            completed_adversarial_runs: self.completed_adversarial_runs,
+            cancelled_adversarial_runs: self.cancelled_adversarial_runs,
         }
     }
 
@@ -818,6 +949,11 @@ impl WorkItemWorkflow {
             completed_rework_runs: self.completed_rework_runs,
             cancelled_rework_runs: self.cancelled_rework_runs,
             inception: self.inception_state.clone(),
+            contract_sha256: self.contract_sha256.clone(),
+            force_human_merge: self.force_human_merge,
+            last_adversarial_conclusion: self.last_adversarial_conclusion,
+            completed_adversarial_runs: self.completed_adversarial_runs,
+            cancelled_adversarial_runs: self.cancelled_adversarial_runs,
         }
     }
 }
@@ -884,6 +1020,8 @@ impl WorkItemWorkflow {
                     || !s.pending_lifecycle_effects.is_empty()
                     || s.pending_check.is_some()
                     || !s.pending_companion_checks.is_empty()
+                    || s.pending_adversarial.is_some()
+                    || s.pending_skip_verify.is_some()
                     || s.pending_review.is_some()
                     || s.pending_skip_review.is_some()
                     || s.pending_rework.is_some()
@@ -905,6 +1043,8 @@ impl WorkItemWorkflow {
                             || !s.pending_lifecycle_effects.is_empty()
                             || s.pending_check.is_some()
                             || !s.pending_companion_checks.is_empty()
+                            || s.pending_adversarial.is_some()
+                            || s.pending_skip_verify.is_some()
                             || s.pending_review.is_some()
                             || s.pending_skip_review.is_some()
                             || s.pending_rework.is_some()
@@ -1000,6 +1140,8 @@ impl WorkItemWorkflow {
                             || !s.pending_lifecycle_effects.is_empty()
                             || s.pending_check.is_some()
                             || !s.pending_companion_checks.is_empty()
+                            || s.pending_adversarial.is_some()
+                            || s.pending_skip_verify.is_some()
                             || s.pending_review.is_some()
                             || s.pending_skip_review.is_some()
                             || s.pending_rework.is_some()
@@ -1199,6 +1341,7 @@ impl WorkItemWorkflow {
                     // M5/M6 inserted `AutomatedReview` (`fetch_review_context` -> child `RunWorkflow`
                     // -> `publish_review_effects`) and automated `Rework`.
                     if ctx.patched("m5-post-check-review-and-rework") {
+                        let p2b_adversarial = ctx.patched("p2b-post-check-adversarial-verify");
                         ctx.state_mut(|s| {
                             if s.paused {
                                 return;
@@ -1222,6 +1365,18 @@ impl WorkItemWorkflow {
                                         if implement_enabled
                                             && let (Some(pr), Some(sha)) = (pr_num, head_sha)
                                         {
+                                            let require_adv = p2b_adversarial
+                                                && (s.adversarial_enabled
+                                                    || input.autonomy_mode
+                                                        == AutonomyMode::AutonomousSquash);
+                                            let adv_key = scoped_adversarial_idempotency_key(
+                                                checked_target_owner.as_deref(),
+                                                checked_target_repo.as_deref(),
+                                                &input.owner,
+                                                &input.repo,
+                                                pr,
+                                                &sha,
+                                            );
                                             let key = scoped_review_idempotency_key(
                                                 checked_target_owner.as_deref(),
                                                 checked_target_repo.as_deref(),
@@ -1230,7 +1385,19 @@ impl WorkItemWorkflow {
                                                 pr,
                                                 &sha,
                                             );
-                                            if !s.reviewed_keys.contains(&key) {
+                                            if require_adv
+                                                && !s.adversarial_verified_keys.contains(&adv_key)
+                                            {
+                                                s.pending_adversarial = Some(PendingAdversarial {
+                                                    pr_number: pr,
+                                                    head_sha: sha,
+                                                    base_sha,
+                                                    issue_number: s.resolve_issue_number(None),
+                                                    force: false,
+                                                    target_owner: checked_target_owner,
+                                                    target_repo: checked_target_repo,
+                                                });
+                                            } else if !s.reviewed_keys.contains(&key) {
                                                 s.pending_review = Some(PendingReview {
                                                     pr_number: pr,
                                                     head_sha: sha,
@@ -1246,7 +1413,8 @@ impl WorkItemWorkflow {
                                                     CheckRunConclusion::Success
                                                         | CheckRunConclusion::Neutral
                                                 )
-                                            ) && input.autonomy_mode == AutonomyMode::HumanMerge
+                                            ) && (input.autonomy_mode == AutonomyMode::HumanMerge
+                                                || s.force_human_merge)
                                             {
                                                 s.phase_label = "awaiting_human_review".into();
                                                 s.stall_deadline_ms = compute_review_stall_deadline_ms(
@@ -1263,26 +1431,51 @@ impl WorkItemWorkflow {
                                         if implement_enabled
                                             && should_review
                                             && let (Some(pr), Some(sha)) = (pr_num, head_sha)
-                                            && !s.reviewed_keys.contains(
-                                                &scoped_review_idempotency_key(
-                                                    checked_target_owner.as_deref(),
-                                                    checked_target_repo.as_deref(),
-                                                    &input.owner,
-                                                    &input.repo,
-                                                    pr,
-                                                    &sha,
-                                                ),
-                                            )
                                         {
-                                            s.pending_review = Some(PendingReview {
-                                                pr_number: pr,
-                                                head_sha: sha,
-                                                base_sha,
-                                                issue_number: None,
-                                                force: false,
-                                                target_owner: checked_target_owner,
-                                                target_repo: checked_target_repo,
-                                            });
+                                            let require_adv =
+                                                p2b_adversarial && s.adversarial_enabled;
+                                            let adv_key = scoped_adversarial_idempotency_key(
+                                                checked_target_owner.as_deref(),
+                                                checked_target_repo.as_deref(),
+                                                &input.owner,
+                                                &input.repo,
+                                                pr,
+                                                &sha,
+                                            );
+                                            let rev_key = scoped_review_idempotency_key(
+                                                checked_target_owner.as_deref(),
+                                                checked_target_repo.as_deref(),
+                                                &input.owner,
+                                                &input.repo,
+                                                pr,
+                                                &sha,
+                                            );
+                                            if require_adv
+                                                && !s.adversarial_verified_keys.contains(&adv_key)
+                                            {
+                                                s.pending_adversarial = Some(PendingAdversarial {
+                                                    pr_number: pr,
+                                                    head_sha: sha,
+                                                    base_sha,
+                                                    issue_number: None,
+                                                    force: false,
+                                                    target_owner: checked_target_owner,
+                                                    target_repo: checked_target_repo,
+                                                });
+                                            } else if !s.reviewed_keys.contains(&rev_key) {
+                                                s.pending_review = Some(PendingReview {
+                                                    pr_number: pr,
+                                                    head_sha: sha,
+                                                    base_sha,
+                                                    issue_number: None,
+                                                    force: false,
+                                                    target_owner: checked_target_owner,
+                                                    target_repo: checked_target_repo,
+                                                });
+                                            } else {
+                                                s.phase_label = "report_only_idle".into();
+                                                s.stall_deadline_ms = None;
+                                            }
                                         } else {
                                             s.phase_label = "report_only_idle".into();
                                             s.stall_deadline_ms = None;
@@ -1332,6 +1525,23 @@ impl WorkItemWorkflow {
                             }
                         });
                     }
+                }
+                continue;
+            }
+
+            // 3a. Operator `/tsf skip-verify <reason>` (`human_merge` Projects only, `#46` AC 4)
+            //     and Stage-1 `0`-token `Adversarial verification` Brake (`tsf/adversarial-verify`, P1 lease).
+            if let Some(skip_adv) = ctx.state_mut(|s| s.pending_skip_verify.take()) {
+                run_skip_verify_task(ctx, &input, skip_adv).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+            if let Some(pending_adv) = ctx.state_mut(|s| s.pending_adversarial.take()) {
+                run_adversarial_stage1_task(ctx, &input, pending_adv).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
                 }
                 continue;
             }

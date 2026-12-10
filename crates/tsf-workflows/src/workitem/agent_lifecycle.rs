@@ -42,6 +42,11 @@ pub(crate) enum ActiveChildRun<'a> {
         repo: &'a str,
         head_sha: &'a str,
     },
+    Adversarial {
+        owner: &'a str,
+        repo: &'a str,
+        head_sha: &'a str,
+    },
     Coding,
     Review {
         owner: &'a str,

@@ -327,6 +327,9 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )

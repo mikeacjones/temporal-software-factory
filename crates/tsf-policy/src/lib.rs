@@ -3,8 +3,10 @@
 //! This crate physically excludes `tokio`, `temporalio-*`, and host I/O crates,
 //! and enforces `BTreeMap`/`BTreeSet`-only determinism bans via `clippy.toml`.
 
+pub mod adversarial;
 pub mod capacity;
 pub mod config;
+pub mod contract;
 pub mod fault;
 pub mod harness;
 pub mod id;
