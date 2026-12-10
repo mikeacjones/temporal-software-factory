@@ -1194,23 +1194,76 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     .upsert_run(&record, Some(&fts))
                     .map_err(|e| ledger_activity_err("upsert_run", e))?;
 
-                guard
-                    .record_ci_health(&CiHealthRow {
-                        sighting_id: 0,
-                        project_id: input.project_id.clone(),
-                        repo: repo_slug.clone(),
-                        step_name: input
-                            .failing_step
-                            .clone()
-                            .unwrap_or_else(|| "tsf/check".into()),
-                        event_kind: input.ci_health_kind.as_str().into(),
-                        duration_ms: input.duration_ms as i64,
-                        failure_sig_hash: input.failure_sig_hash.clone(),
-                        fault_code: input.fault_code.map(|c| c.as_str().into()),
-                        run_ulid: input.run_id.to_string(),
-                        recorded_at_ms: now_ms,
-                    })
-                    .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                let default_step_name = input
+                    .failing_step
+                    .clone()
+                    .unwrap_or_else(|| "tsf/check".into());
+
+                if input.step_results.is_empty() {
+                    guard
+                        .record_ci_health(&CiHealthRow {
+                            sighting_id: 0,
+                            project_id: input.project_id.clone(),
+                            repo: repo_slug.clone(),
+                            step_name: default_step_name.clone(),
+                            event_kind: input.ci_health_kind.as_str().into(),
+                            duration_ms: input.duration_ms as i64,
+                            failure_sig_hash: input.failure_sig_hash.clone(),
+                            fault_code: input.fault_code.map(|c| c.as_str().into()),
+                            run_ulid: input.run_id.to_string(),
+                            recorded_at_ms: now_ms,
+                        })
+                        .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                } else {
+                    let mut recorded_non_pass = false;
+                    for step in &input.step_results {
+                        let (step_kind, sig_hash, fault_str) = if step.passed {
+                            ("pass", None, None)
+                        } else {
+                            recorded_non_pass = true;
+                            let kind = match input.ci_health_kind {
+                                CiHealthKind::Flake => "flake",
+                                CiHealthKind::Refused => "refused",
+                                CiHealthKind::Fail | CiHealthKind::Pass => "fail",
+                            };
+                            (
+                                kind,
+                                input.failure_sig_hash.clone(),
+                                input.fault_code.map(|c| c.as_str().to_string()),
+                            )
+                        };
+                        guard
+                            .record_ci_health(&CiHealthRow {
+                                sighting_id: 0,
+                                project_id: input.project_id.clone(),
+                                repo: repo_slug.clone(),
+                                step_name: step.name.clone(),
+                                event_kind: step_kind.into(),
+                                duration_ms: step.duration_ms as i64,
+                                failure_sig_hash: sig_hash,
+                                fault_code: fault_str,
+                                run_ulid: input.run_id.to_string(),
+                                recorded_at_ms: now_ms,
+                            })
+                            .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                    }
+                    if input.ci_health_kind != CiHealthKind::Pass && !recorded_non_pass {
+                        guard
+                            .record_ci_health(&CiHealthRow {
+                                sighting_id: 0,
+                                project_id: input.project_id.clone(),
+                                repo: repo_slug.clone(),
+                                step_name: default_step_name.clone(),
+                                event_kind: input.ci_health_kind.as_str().into(),
+                                duration_ms: input.duration_ms as i64,
+                                failure_sig_hash: input.failure_sig_hash.clone(),
+                                fault_code: input.fault_code.map(|c| c.as_str().into()),
+                                run_ulid: input.run_id.to_string(),
+                                recorded_at_ms: now_ms,
+                            })
+                            .map_err(|e| ledger_activity_err("record_ci_health", e))?;
+                    }
+                }
 
                 let wrote_base = if input.is_base_check {
                     guard
@@ -1245,6 +1298,7 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         "head_sha": input.head_sha,
                         "conclusion": input.conclusion.as_str(),
                         "fault_code": input.fault_code.map(|c| c.as_str()),
+                        "step_name": default_step_name,
                         "failing_step": input.failing_step,
                         "failure_sig_hash": input.failure_sig_hash,
                         "summary": input.summary,

@@ -221,9 +221,17 @@ struct AppResponse {
     slug: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InstallationAccountApi {
+    #[serde(default)]
+    login: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct InstallationResponse {
     id: u64,
+    #[serde(default)]
+    account: Option<InstallationAccountApi>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,6 +605,15 @@ impl GitHubAppClient {
             .await?;
         let app_resp = check_github_response(app_resp, now_secs).await?;
         let app_info: AppResponse = app_resp.json().await?;
+        if app_info.id != app_cfg.app_id {
+            return Err(GitHubError::Api {
+                status: 422,
+                message: format!(
+                    "JWT authenticated GitHub App id={} (slug='{}'), expected configured app_id={} for owner '{owner}'",
+                    app_info.id, app_info.slug, app_cfg.app_id
+                ),
+            });
+        }
 
         let inst_resp = self
             .http
@@ -611,6 +628,27 @@ impl GitHubAppClient {
             .await?;
         let inst_resp = check_github_response(inst_resp, now_secs).await?;
         let inst_info: InstallationResponse = inst_resp.json().await?;
+        if inst_info.id != app_cfg.installation_id {
+            return Err(GitHubError::Api {
+                status: 422,
+                message: format!(
+                    "GitHub returned installation id={}, expected configured installation_id={} for owner '{owner}'",
+                    inst_info.id, app_cfg.installation_id
+                ),
+            });
+        }
+        if let Some(acct) = &inst_info.account {
+            let acct_login = acct.login.trim();
+            if !acct_login.is_empty() && !acct_login.eq_ignore_ascii_case(owner.trim()) {
+                return Err(GitHubError::Api {
+                    status: 422,
+                    message: format!(
+                        "installation {} belongs to GitHub account '{acct_login}', expected configured owner '{owner}'",
+                        inst_info.id
+                    ),
+                });
+            }
+        }
 
         let (_tok, expires_at_secs) = self
             .installation_token_with_expiry(owner, &TokenScope::installation_wide(), now_secs)

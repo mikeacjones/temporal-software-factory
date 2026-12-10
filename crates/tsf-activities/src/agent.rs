@@ -1219,6 +1219,7 @@ impl RunnerAgentRunExecutor {
                 let _ = hb_tx.send(detail.to_string());
             })),
         })
+        .with_workitem_id(input.workitem_id.clone())
         .with_allowed_write_globs(public_allowed_globs.clone())
         .with_require_pr_screenshots_on_globs(require_pr_screenshots_on_globs.to_vec())
         .with_companion_repo_policies(companion_policies);
@@ -1478,6 +1479,7 @@ impl RunnerAgentRunExecutor {
             HarnessKind::Claude => ClaudeHarness.parse_run(&harness_input),
             HarnessKind::Agy => AgyHarness.parse_run(&harness_input),
         };
+        crate::telemetry::record_current_run_tool_calls(harness_result.tool_calls.len() as u64);
 
         // Record any quota snapshots observed in stream (e.g., Claude `rate_limit_event`) to ledger.
         if !harness_result.quota_snapshots.is_empty() {

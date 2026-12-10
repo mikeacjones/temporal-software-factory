@@ -11,6 +11,7 @@ pub mod reaper;
 pub mod review;
 pub mod rework;
 pub mod runner_common;
+pub mod telemetry;
 pub mod webhook;
 
 use std::future::Future;
@@ -26,6 +27,7 @@ use tsf_adapters::github::{
     GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
 };
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
+use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
@@ -136,6 +138,7 @@ pub struct RunnerActivitiesImpl {
     check_executor: Option<Arc<dyn CheckRunExecutor>>,
     agent_executor: Option<Arc<dyn AgentRunExecutor>>,
     reap_executor: Option<Arc<dyn ReapOrphanRunExecutor>>,
+    telemetry: Option<Arc<OtlpExporter>>,
 }
 
 impl Default for RunnerActivitiesImpl {
@@ -146,6 +149,7 @@ impl Default for RunnerActivitiesImpl {
             check_executor: None,
             agent_executor: None,
             reap_executor: None,
+            telemetry: None,
         }
     }
 }
@@ -159,6 +163,7 @@ impl RunnerActivitiesImpl {
             check_executor: None,
             agent_executor: None,
             reap_executor: None,
+            telemetry: None,
         }
     }
 
@@ -183,6 +188,18 @@ impl RunnerActivitiesImpl {
     /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`RunnerReapOrphanExecutor` in production).
     pub fn with_reap_executor(mut self, reap_executor: Arc<dyn ReapOrphanRunExecutor>) -> Self {
         self.reap_executor = Some(reap_executor);
+        self
+    }
+
+    /// Attach an opt-in host-side OTLP span exporter (`TSF_OTLP_ENDPOINT`, `#53`).
+    pub fn with_telemetry(mut self, exporter: Arc<OtlpExporter>) -> Self {
+        self.telemetry = Some(exporter);
+        self
+    }
+
+    /// Conditionally attach an opt-in host-side OTLP span exporter (`None` = zero-overhead no-op).
+    pub fn with_optional_telemetry(mut self, exporter: Option<Arc<OtlpExporter>>) -> Self {
+        self.telemetry = exporter;
         self
     }
 
@@ -229,29 +246,44 @@ impl RunnerActivitiesImpl {
         ctx: ActivityContext,
         input: ExecuteCheckRunInput,
     ) -> Result<ExecuteCheckRunOutput, ActivityError> {
-        if let Some(exec) = &self.check_executor {
-            return exec
-                .execute_check(ctx, input, self.drain_deadline_expired.clone())
-                .await;
-        }
+        let inbound_headers = self.telemetry.as_ref().map(|_| ctx.headers().clone());
+        let started_ms = current_unix_ms();
 
-        Ok(ExecuteCheckRunOutput {
-            run_id: input.run_id,
-            passed: false,
-            check_config_sha: String::new(),
-            flaky_reruns_allowed: 0,
-            failing_step: None,
-            exit_code: None,
-            raw_excerpt: "ExecuteCheckRun executor not configured on this worker".into(),
-            preflight_failure: None,
-            runner_failure: Some(RunnerFailureKind::StartFailed),
-            disk_floor_refused: None,
-            duration_ms: 0,
-            step_results: Vec::new(),
-            archive_path: None,
-            started_at_ms: 0,
-            finished_at_ms: 0,
-        })
+        let result = if let Some(exec) = &self.check_executor {
+            exec.execute_check(ctx, input.clone(), self.drain_deadline_expired.clone())
+                .await
+        } else {
+            Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: false,
+                check_config_sha: String::new(),
+                flaky_reruns_allowed: 0,
+                failing_step: None,
+                exit_code: None,
+                raw_excerpt: "ExecuteCheckRun executor not configured on this worker".into(),
+                preflight_failure: None,
+                runner_failure: Some(RunnerFailureKind::StartFailed),
+                disk_floor_refused: None,
+                duration_ms: 0,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 0,
+                finished_at_ms: 0,
+            })
+        };
+
+        if let (Some(exporter), Some(headers)) = (&self.telemetry, &inbound_headers) {
+            let finished_ms = current_unix_ms();
+            crate::telemetry::export_check_run_span(
+                exporter,
+                headers,
+                &input,
+                &result,
+                started_ms,
+                finished_ms,
+            );
+        }
+        result
     }
 
     #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
@@ -260,37 +292,63 @@ impl RunnerActivitiesImpl {
         ctx: ActivityContext,
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
-        if let Some(exec) = &self.agent_executor {
-            return exec
-                .execute_agent(ctx, input, self.drain_deadline_expired.clone())
-                .await;
-        }
+        let inbound_headers = self.telemetry.as_ref().map(|_| ctx.headers().clone());
+        let started_ms = current_unix_ms();
 
-        Ok(ExecuteAgentRunOutput {
-            run_id: input.run_id,
-            succeeded: false,
-            harness: None,
-            model: None,
-            proposal: None,
-            failure_bucket: Some(FailureBucket::RunnerFault),
-            fault_code: Some(FaultCode::StartFailed),
-            error_detail: Some("ExecuteAgentRun executor not configured on this worker".into()),
-            quota_exhausted_reset_ms: None,
-            runner_failure: Some(RunnerFailureKind::StartFailed),
-            disk_floor_refused: None,
-            bundle_path: None,
-            proposal_path: None,
-            transcript_path: None,
-            hooks_path: None,
-            manifest_path: None,
-            staged_artifact_ids: Vec::new(),
-            discoveries_recorded: 0,
-            num_turns: 0,
-            usage: UsageStats::default(),
-            duration_ms: 0,
-            started_at_ms: 0,
-            finished_at_ms: 0,
-        })
+        let (result, recorded_tool_calls) = if let Some(exec) = &self.agent_executor {
+            let exec_cl = Arc::clone(exec);
+            let drain = self.drain_deadline_expired.clone();
+            let inp_cl = input.clone();
+            crate::telemetry::with_run_tool_call_tracker(async move {
+                exec_cl.execute_agent(ctx, inp_cl, drain).await
+            })
+            .await
+        } else {
+            (
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: false,
+                    harness: None,
+                    model: None,
+                    proposal: None,
+                    failure_bucket: Some(FailureBucket::RunnerFault),
+                    fault_code: Some(FaultCode::StartFailed),
+                    error_detail: Some(
+                        "ExecuteAgentRun executor not configured on this worker".into(),
+                    ),
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: Some(RunnerFailureKind::StartFailed),
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: Vec::new(),
+                    discoveries_recorded: 0,
+                    num_turns: 0,
+                    usage: UsageStats::default(),
+                    duration_ms: 0,
+                    started_at_ms: 0,
+                    finished_at_ms: 0,
+                }),
+                Some(0),
+            )
+        };
+
+        if let (Some(exporter), Some(headers)) = (&self.telemetry, &inbound_headers) {
+            let finished_ms = current_unix_ms();
+            crate::telemetry::export_agent_run_span(
+                exporter,
+                headers,
+                &input,
+                &result,
+                recorded_tool_calls,
+                started_ms,
+                finished_ms,
+            );
+        }
+        result
     }
 
     #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]

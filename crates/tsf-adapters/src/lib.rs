@@ -16,6 +16,7 @@ pub mod host_checks;
 pub mod keychain;
 pub mod launchd;
 pub mod ledger;
+pub mod ledger_evidence;
 pub mod mcp_broker;
 pub mod process;
 pub mod prune;
@@ -24,6 +25,7 @@ pub mod runner;
 pub mod signing;
 pub mod stage_home;
 pub mod tart_runner;
+pub mod telemetry;
 pub mod time;
 
 // Re-export policy config error/types seam for downstream adapters.
