@@ -499,6 +499,7 @@ fn delivery_input(issue_number: u64, timing: WorkflowTimingConfig) -> WorkItemWo
         branch_prefix: "tsf/".into(),
         continue_as_new_event_threshold: None,
         carried_state: None,
+        inception: None,
     }
 }
 
