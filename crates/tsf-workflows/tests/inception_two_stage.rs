@@ -167,6 +167,7 @@ fn build_inception_workflow_input(
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
         enable_check_execution: false,
         enable_implement_execution: false,
+        enable_rework_execution: false,
         autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
         default_pool: tsf_policy::config::RunnerPool::LinuxStandard,
         max_project_workitems: 2,

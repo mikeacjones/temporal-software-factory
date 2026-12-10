@@ -612,6 +612,9 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
                 proposal_path: None,
                 staged_artifact_ids: vec![],
                 immutable_globs: vec![],
+                task_role: None,
+                pr_number_hint: None,
+                allow_force_with_lease_rebase: false,
             },
         },
     )
@@ -1126,6 +1129,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         enable_check_execution: true,
                         enable_implement_execution: true,
+                        enable_rework_execution: false,
                         autonomy_mode: AutonomyMode::HumanMerge,
                         default_pool: RunnerPool::LinuxStandard,
                         max_project_workitems: 2,
@@ -1155,6 +1159,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         has_tsf_ready_label: Some(true),
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
                 )

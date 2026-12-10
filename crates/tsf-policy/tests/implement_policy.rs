@@ -234,6 +234,7 @@ role = "primary"
                 label,
                 has_tsf_ready_label,
                 issue_body_sha256,
+                ..
             } => {
                 assert_eq!(issue_number, 17);
                 assert_eq!(label.as_deref(), Some("tsf:ready"));

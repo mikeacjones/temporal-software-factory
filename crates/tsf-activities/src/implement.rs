@@ -12,7 +12,7 @@ use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
-    ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
+    ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError, ls_remote_branch_sha,
     publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
 };
 use tsf_adapters::github::{
@@ -29,7 +29,7 @@ use tsf_policy::implement::{
     build_delivery_branch_name, build_implement_prompt_packet, is_bot_status_comment,
     render_clarification_comment, render_draft_pr_body,
 };
-use tsf_policy::mcp::{NeedsClarificationProposal, RunProposal};
+use tsf_policy::mcp::{AgentTaskRole, NeedsClarificationProposal, RunProposal};
 use tsf_workflows::activities::{
     BrokerContextItemDto, BrokerContextSnapshot, FetchWorkItemContextInput,
     FetchWorkItemContextOutput, ImplementEffectKind, PublishImplementEffectsInput,
@@ -348,7 +348,7 @@ impl LiveImplementEffectsPublisher {
             workitem_id: input.workitem_id.clone(),
             project_id: input.project_id.clone(),
             repo: repo_slug,
-            task: "implement".into(),
+            task: entry.task_name.into(),
             tier: "standard".into(),
             runner_pool: "linux-standard".into(),
             harness: input.harness.map(|h| h.as_str().to_string()),
@@ -404,6 +404,7 @@ impl LiveImplementEffectsPublisher {
 }
 
 struct ImplementLedgerEntry<'a> {
+    task_name: &'a str,
     base_sha: Option<String>,
     head_sha: Option<String>,
     fault_code: Option<FaultCode>,
@@ -453,6 +454,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(cid),
                         fault_code: None,
                         fault_detail: None,
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -466,7 +468,13 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     proposal_path,
                     staged_artifact_ids,
                     immutable_globs,
+                    task_role,
+                    pr_number_hint,
+                    allow_force_with_lease_rebase,
                 } => {
+                    let is_rework = matches!(task_role, Some(AgentTaskRole::Rework));
+                    let task_name = if is_rework { "rework" } else { "implement" };
+                    let task_display = if is_rework { "Rework" } else { "Implement" };
                     // 1. Load host-persisted artifacts from `runs/<ulid>/` so retries NEVER re-spend LLM tokens.
                     let run_dir = self
                         .cfg
@@ -543,6 +551,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         base_sha: base_sha.clone(),
                         branch_name: branch_name.clone(),
                         expected_remote_tip: expected_remote_tip.clone(),
+                        allow_force_with_lease_rebase: *allow_force_with_lease_rebase,
                         remote_url: remote_url.clone(),
                         auth: git_auth.clone(),
                         committer_name: self.cfg.committer_name.clone(),
@@ -555,11 +564,15 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         Ok(res) => res,
                         Err(
                             err @ (GitPublishError::ForbiddenPath(_)
-                            | GitPublishError::InvalidTsfToml(_)),
+                            | GitPublishError::InvalidTsfToml(_)
+                            | GitPublishError::NonAppendOnlyRework { .. }),
                         ) => {
                             let fault_code = match &err {
                                 GitPublishError::ForbiddenPath(_) => FaultCode::ForbiddenPath,
                                 GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
+                                GitPublishError::NonAppendOnlyRework { .. } => {
+                                    FaultCode::SchemaProposalInvalid
+                                }
                                 _ => FaultCode::ForbiddenPath,
                             };
                             let detail = err.to_string();
@@ -578,7 +591,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     input.issue_number,
                                     &input.workitem_id,
                                     &format!(
-                                        "`Implement` refused on host validation (`{}`): {detail}\n\nNo branch was pushed and no PR was opened.",
+                                        "`{task_display}` refused on host validation (`{}`): {detail}\n\nNo branch was pushed.",
                                         fault_code.as_str()
                                     ),
                                 )
@@ -592,7 +605,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     &input.repo,
                                     input.issue_number,
                                     &format!(
-                                        "@mikeacjones `Implement` failed closed (`{}`): {detail}",
+                                        "@mikeacjones `{task_display}` failed closed (`{}`): {detail}",
                                         fault_code.as_str()
                                     ),
                                 )
@@ -600,6 +613,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             self.record_ledger_run(
                                 &input,
                                 ImplementLedgerEntry {
+                                    task_name,
                                     base_sha: Some(base_sha.clone()),
                                     head_sha: None,
                                     fault_code: Some(fault_code),
@@ -617,7 +631,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             return Ok(PublishImplementEffectsOutput {
                                 run_id: input.run_id,
                                 published_pr: false,
-                                pr_number: None,
+                                pr_number: *pr_number_hint,
                                 pr_url: None,
                                 head_sha: None,
                                 base_sha: Some(base_sha.clone()),
@@ -625,10 +639,38 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 pinned_comment_id: pinned_id,
                                 fault_code: Some(fault_code),
                                 fault_detail: Some(detail),
+                                observed_remote_head_sha: None,
                             });
                         }
                         Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
                             let detail = err.to_string();
+                            let observed_remote = match self
+                                .cfg
+                                .github
+                                .get_branch_sha(&input.owner, &input.repo, branch_name)
+                                .await
+                                .ok()
+                                .flatten()
+                            {
+                                Some(sha) => Some(sha),
+                                None => ls_remote_branch_sha(
+                                    &mirror_path,
+                                    &remote_url,
+                                    branch_name,
+                                    &git_auth,
+                                )
+                                .ok()
+                                .flatten(),
+                            };
+                            let status_msg = match &observed_remote {
+                                Some(remote_sha) => format!(
+                                    "`{task_display}` push aborted safely by parent-tip guard (`{}` landed on `{branch_name}`); resetting epoch and re-entering at `tsf/check`.",
+                                    &remote_sha[..remote_sha.len().min(12)]
+                                ),
+                                None => format!(
+                                    "`{task_display}` push aborted by parent-tip guard (`NeedsClarification`): {detail}"
+                                ),
+                            };
                             let pinned_id = self
                                 .cfg
                                 .github
@@ -637,30 +679,32 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     &input.repo,
                                     input.issue_number,
                                     &input.workitem_id,
-                                    &format!(
-                                        "`Implement` push aborted by parent-tip guard (`NeedsClarification`): {detail}"
-                                    ),
+                                    &status_msg,
                                 )
                                 .await
                                 .ok();
                             self.record_ledger_run(
                                 &input,
                                 ImplementLedgerEntry {
+                                    task_name,
                                     base_sha: Some(base_sha.clone()),
                                     head_sha: None,
                                     fault_code: Some(FaultCode::NeedsClarification),
                                     summary: &detail,
                                     block_schema: "implement-push-rejected@1",
-                                    actionable: true,
+                                    actionable: observed_remote.is_none(),
                                     prompt_rev: None,
                                     issue_body_sha256: None,
-                                    event_payload: serde_json::json!({ "detail": detail }),
+                                    event_payload: serde_json::json!({
+                                        "detail": detail,
+                                        "observed_remote_head_sha": observed_remote,
+                                    }),
                                 },
                             )?;
                             return Ok(PublishImplementEffectsOutput {
                                 run_id: input.run_id,
                                 published_pr: false,
-                                pr_number: None,
+                                pr_number: *pr_number_hint,
                                 pr_url: None,
                                 head_sha: None,
                                 base_sha: Some(base_sha.clone()),
@@ -668,6 +712,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 pinned_comment_id: pinned_id,
                                 fault_code: Some(FaultCode::NeedsClarification),
                                 fault_detail: Some(detail),
+                                observed_remote_head_sha: observed_remote,
                             });
                         }
                         Err(err) => {
@@ -775,12 +820,69 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         }
                     }
 
+                    // 5b. Post inline review thread replies authored by `Rework` (`#33` AC 1).
+                    for reply in &effective_proposal.review_replies {
+                        let body = reply.body_md.trim();
+                        if body.is_empty() {
+                            continue;
+                        }
+                        let raw_tid = reply
+                            .thread_id
+                            .trim()
+                            .trim_start_matches("comment-")
+                            .trim_start_matches("thread-");
+                        if let Ok(comment_id) = raw_tid.parse::<u64>() {
+                            if self
+                                .cfg
+                                .github
+                                .reply_to_review_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    pr.number,
+                                    comment_id,
+                                    body,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .create_comment(
+                                        &input.owner,
+                                        &input.repo,
+                                        pr.number,
+                                        &format!("Re thread `{}`: {body}", reply.thread_id),
+                                    )
+                                    .await;
+                            }
+                        } else {
+                            let _ = self
+                                .cfg
+                                .github
+                                .create_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    pr.number,
+                                    &format!("Re `{}`: {body}", reply.thread_id),
+                                )
+                                .await;
+                        }
+                    }
+
                     // 6. Update ONE quiet pinned status comment in place (zero @mention spam).
                     let short = &push_result.head_sha[..push_result.head_sha.len().min(12)];
-                    let pinned_msg = format!(
-                        "Draft PR #{} opened on `{}` (`{short}`, {} signed commit(s)); starting fresh-Runner `tsf/check`.",
-                        pr.number, branch_name, push_result.signed_commit_count
-                    );
+                    let pinned_msg = if is_rework {
+                        format!(
+                            "`Rework` pushed {} signed commit(s) to PR #{} (`{}` at `{short}`, epoch {}); starting fresh-Runner `tsf/check`.",
+                            push_result.signed_commit_count, pr.number, branch_name, input.epoch_id
+                        )
+                    } else {
+                        format!(
+                            "Draft PR #{} opened on `{}` (`{short}`, {} signed commit(s)); starting fresh-Runner `tsf/check`.",
+                            pr.number, branch_name, push_result.signed_commit_count
+                        )
+                    };
                     let pinned_id = self
                         .cfg
                         .github
@@ -797,18 +899,31 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         })?;
 
                     // 7. Record `runs`, `runs_fts`, and `events` in `RunsLedger`.
-                    let summary = format!(
-                        "Opened silent Draft PR #{} ({}) at {}",
-                        pr.number, branch_name, push_result.head_sha
-                    );
+                    let summary = if is_rework {
+                        format!(
+                            "Rework updated PR #{} ({}) to {}",
+                            pr.number, branch_name, push_result.head_sha
+                        )
+                    } else {
+                        format!(
+                            "Opened silent Draft PR #{} ({}) at {}",
+                            pr.number, branch_name, push_result.head_sha
+                        )
+                    };
+                    let block_schema = if is_rework {
+                        "rework-landed@1"
+                    } else {
+                        "implement-landed@1"
+                    };
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
+                            task_name,
                             base_sha: Some(push_result.base_sha.clone()),
                             head_sha: Some(push_result.head_sha.clone()),
                             fault_code: None,
                             summary: &summary,
-                            block_schema: "implement-landed@1",
+                            block_schema,
                             actionable: false,
                             prompt_rev: None,
                             issue_body_sha256: None,
@@ -833,6 +948,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: None,
                         fault_detail: None,
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -894,6 +1010,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
+                            task_name: "implement",
                             base_sha: None,
                             head_sha: None,
                             fault_code: Some(FaultCode::NeedsClarification),
@@ -920,6 +1037,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: Some(FaultCode::NeedsClarification),
                         fault_detail: Some(question_md.clone()),
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -955,6 +1073,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: None,
                         fault_detail: None,
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -989,6 +1108,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: None,
                         fault_detail: None,
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -1054,6 +1174,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
+                            task_name: "implement",
                             base_sha: None,
                             head_sha: None,
                             fault_code: Some(FaultCode::QuotaExhausted),
@@ -1080,6 +1201,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: Some(FaultCode::QuotaExhausted),
                         fault_detail: Some(reason.clone()),
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -1119,6 +1241,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: None,
                         fault_detail: None,
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -1159,6 +1282,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: None,
                         fault_detail: None,
+                        observed_remote_head_sha: None,
                     })
                 }
 
@@ -1227,6 +1351,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     self.record_ledger_run(
                         &input,
                         ImplementLedgerEntry {
+                            task_name: "implement",
                             base_sha: None,
                             head_sha: None,
                             fault_code: Some(*fault_code),
@@ -1252,6 +1377,230 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         pinned_comment_id: Some(pinned_id),
                         fault_code: Some(*fault_code),
                         fault_detail: Some(message.clone()),
+                        observed_remote_head_sha: None,
+                    })
+                }
+
+                ImplementEffectKind::ReworkCapReached {
+                    pr_number,
+                    triggering_fault,
+                    attempts,
+                    max_attempts,
+                    operator_login,
+                } => {
+                    self.cfg
+                        .github
+                        .add_labels(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &["needs-human".into(), "tsf:fault".into()],
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    let msg = format!(
+                        "Halted at `PolicyStop:ReworkCapReached` (`{attempts}/{max_attempts}` automated Rework attempts exhausted in epoch `{}` after `{}`).",
+                        input.epoch_id,
+                        triggering_fault.as_str()
+                    );
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &msg,
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    self.cfg
+                        .github
+                        .create_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &format!(
+                                "@{operator_login} {msg} Push a fix commit, request changes, re-apply `tsf:ready`, or comment `/tsf rework [instructions]` / `/tsf retry` to start a new epoch."
+                            ),
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                    self.record_ledger_run(
+                        &input,
+                        ImplementLedgerEntry {
+                            task_name: "rework",
+                            base_sha: None,
+                            head_sha: None,
+                            fault_code: Some(FaultCode::ReworkCapReached),
+                            summary: &msg,
+                            block_schema: "rework-cap-reached@1",
+                            actionable: true,
+                            prompt_rev: None,
+                            issue_body_sha256: None,
+                            event_payload: serde_json::json!({
+                                "pr_number": pr_number,
+                                "attempts": attempts,
+                                "max_attempts": max_attempts,
+                                "triggering_fault": triggering_fault.as_str(),
+                            }),
+                        },
+                    )?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: *pr_number,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: Some(FaultCode::ReworkCapReached),
+                        fault_detail: Some(msg),
+                        observed_remote_head_sha: None,
+                    })
+                }
+
+                ImplementEffectKind::OperatorPaused { pr_number } => {
+                    self.cfg
+                        .github
+                        .add_labels(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &["tsf:paused".into()],
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            "Paused by operator (`/tsf pause`). Automated Runs are suppressed until resumed.",
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: *pr_number,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: None,
+                        fault_detail: None,
+                        observed_remote_head_sha: None,
+                    })
+                }
+
+                ImplementEffectKind::ClearLabels {
+                    labels,
+                    status_message,
+                } => {
+                    for label in labels {
+                        let _ = self
+                            .cfg
+                            .github
+                            .remove_label(&input.owner, &input.repo, input.issue_number, label)
+                            .await;
+                    }
+                    let pinned_id = if let Some(msg) = status_message {
+                        self.cfg
+                            .github
+                            .upsert_pinned_status_comment(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &input.workitem_id,
+                                msg,
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: pinned_id,
+                        fault_code: None,
+                        fault_detail: None,
+                        observed_remote_head_sha: None,
+                    })
+                }
+
+                ImplementEffectKind::BlockerClosedEscalation {
+                    blocker_issue_number,
+                    reason,
+                    operator_login,
+                } => {
+                    self.cfg
+                        .github
+                        .add_labels(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &["needs-human".into()],
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                    let msg = format!(
+                        "Halted on dependency closure: blocking issue #{blocker_issue_number} closed as `{reason:?}`."
+                    );
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &input.workitem_id,
+                            &msg,
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+                    self.cfg
+                        .github
+                        .create_comment(
+                            &input.owner,
+                            &input.repo,
+                            input.issue_number,
+                            &format!(
+                                "@{operator_login} Blocking dependency #{blocker_issue_number} closed as `{reason:?}` instead of `completed`; re-apply `tsf:ready` or `/tsf retry` if work should proceed."
+                            ),
+                        )
+                        .await
+                        .map_err(|err| github_error_to_activity_error("create_comment", err))?;
+                    Ok(PublishImplementEffectsOutput {
+                        run_id: input.run_id,
+                        published_pr: false,
+                        pr_number: None,
+                        pr_url: None,
+                        head_sha: None,
+                        base_sha: None,
+                        branch_name: None,
+                        pinned_comment_id: Some(pinned_id),
+                        fault_code: Some(FaultCode::NeedsClarification),
+                        fault_detail: Some(msg),
+                        observed_remote_head_sha: None,
                     })
                 }
             }

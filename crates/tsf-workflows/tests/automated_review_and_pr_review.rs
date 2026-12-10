@@ -281,6 +281,7 @@ impl ScriptedReviewWorkflowActivities {
                     pinned_comment_id: Some(77),
                     fault_code: None,
                     fault_detail: None,
+                    observed_remote_head_sha: None,
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -294,6 +295,7 @@ impl ScriptedReviewWorkflowActivities {
                 pinned_comment_id: Some(77),
                 fault_code: None,
                 fault_detail: None,
+                observed_remote_head_sha: None,
             }),
         }
     }
@@ -478,6 +480,7 @@ fn make_workitem_input(
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
         enable_check_execution: true,
         enable_implement_execution: true,
+        enable_rework_execution: false,
         autonomy_mode: AutonomyMode::HumanMerge,
         default_pool: RunnerPool::LinuxStandard,
         max_project_workitems: 2,
@@ -633,6 +636,7 @@ async fn delivery_runs_cross_family_cold_review_deduplicates_sha_and_arms_quiet_
                         has_tsf_ready_label: Some(true),
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
                 )
@@ -704,6 +708,7 @@ async fn delivery_runs_cross_family_cold_review_deduplicates_sha_and_arms_quiet_
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -741,6 +746,7 @@ async fn delivery_runs_cross_family_cold_review_deduplicates_sha_and_arms_quiet_
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: Some("/tsf review".into()),
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -786,6 +792,7 @@ async fn delivery_runs_cross_family_cold_review_deduplicates_sha_and_arms_quiet_
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: Some("/tsf rework Fix frame length".into()),
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -995,6 +1002,7 @@ async fn standalone_pr_review_runs_check_on_push_defers_draft_review_stops_repor
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
                 )
@@ -1047,6 +1055,7 @@ async fn standalone_pr_review_runs_check_on_push_defers_draft_review_stops_repor
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -1107,6 +1116,7 @@ async fn standalone_pr_review_runs_check_on_push_defers_draft_review_stops_repor
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: None,
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
@@ -1142,6 +1152,7 @@ async fn standalone_pr_review_runs_check_on_push_defers_draft_review_stops_repor
                         has_tsf_ready_label: None,
                         issue_body_sha256: None,
                         comment_body: Some("/tsf rework Fix both bugs".into()),
+                        ..Default::default()
                     },
                     WorkflowSignalOptions::default(),
                 )
