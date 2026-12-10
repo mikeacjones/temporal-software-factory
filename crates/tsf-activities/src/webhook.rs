@@ -22,6 +22,7 @@ use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
+use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
     RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
     route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
@@ -400,22 +401,66 @@ impl WebhookProcessor {
             WebhookRouteDecision::BaseBranchPush(push) => (push.source_repo.clone(), None),
         };
 
-        // Atomically claim the delivery GUID and prune rows older than the 7d TTL.
-        let claimed = {
+        // Atomically claim the delivery GUID, reconcile against `:7334` `tsf ui` write-through
+        // echo keys (`#44`, Spec §1.6), and prune rows older than the 7d TTL.
+        let ui_echo_key = if matches!(decision, WebhookRouteDecision::Dispatch(_)) {
+            extract_ui_echo_key_from_webhook(&delivery.event_type, &delivery.payload)
+        } else {
+            None
+        };
+
+        let (claimed, matched_ui_echo, newly_claimed_immutable_echo) = {
             let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
             let cutoff_ms = delivery.received_at_ms.saturating_sub(WEBHOOK_DELIVERY_TTL_MS);
             let _ = guard.prune_webhook_deliveries(cutoff_ms);
-            guard.record_webhook_delivery(&WebhookDeliveryRow {
+            let claimed = guard.record_webhook_delivery(&WebhookDeliveryRow {
                 delivery_guid: delivery.delivery_guid.clone(),
                 owner_app: delivery.owner_app.clone(),
                 event_type: delivery.event_type.clone(),
-                repo: repo_label,
+                repo: repo_label.clone(),
                 received_at_ms: delivery.received_at_ms,
-                dispatched_workflow_id,
-            })?
+                dispatched_workflow_id: dispatched_workflow_id.clone(),
+            })?;
+            if !claimed {
+                (false, false, None)
+            } else {
+                match ui_echo_key {
+                    Some(UiWebhookEchoKey::Immutable(echo_guid)) => {
+                        if delivery.delivery_guid == echo_guid {
+                            (true, false, None)
+                        } else {
+                            let echo_inserted =
+                                guard.record_webhook_delivery(&WebhookDeliveryRow {
+                                    delivery_guid: echo_guid.clone(),
+                                    owner_app: delivery.owner_app.clone(),
+                                    event_type: delivery.event_type.clone(),
+                                    repo: repo_label,
+                                    received_at_ms: delivery.received_at_ms,
+                                    dispatched_workflow_id,
+                                })?;
+                            if echo_inserted {
+                                (true, false, Some(echo_guid))
+                            } else {
+                                (true, true, None)
+                            }
+                        }
+                    }
+                    Some(UiWebhookEchoKey::Consumable(echo_guid)) => {
+                        if delivery.delivery_guid == echo_guid {
+                            (true, false, None)
+                        } else if guard.has_webhook_delivery(&echo_guid)? {
+                            let _ = guard.delete_webhook_delivery(&echo_guid);
+                            (true, true, None)
+                        } else {
+                            (true, false, None)
+                        }
+                    }
+                    None => (true, false, None),
+                }
+            }
         };
 
-        if !claimed {
+        if !claimed || matched_ui_echo {
             return Ok(WebhookProcessOutcome::Duplicate);
         }
 
@@ -727,6 +772,9 @@ impl WebhookProcessor {
                     // Release deduplication claim on dispatch failure so retry or 3-minute replay recovers it.
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                     let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                    if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                        let _ = guard.delete_webhook_delivery(echo_guid);
+                    }
                     return Err(WebhookProcessError::Dispatch {
                         workflow_id,
                         message,

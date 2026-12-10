@@ -523,3 +523,138 @@ async fn rate_limited_replay_maps_retry_after_to_application_failure_next_retry_
         other => panic!("expected ActivityError::Application, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn processor_deduplicates_tsf_ui_write_through_echoes_and_consumes_one_shot_label_claims() {
+    use tsf_policy::ui::{
+        ui_echo_delivery_key_for_comment, ui_echo_delivery_key_for_issue_label,
+        ui_echo_delivery_key_for_pr_review,
+    };
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let trigger_client = Arc::new(RecordingTriggerClient::default());
+    let processor = WebhookProcessor::new(
+        ledger.clone(),
+        Arc::new(StaticProjectsProvider::new(sample_projects())),
+        trigger_client.clone(),
+    );
+    let now_ms = 1_800_000_000_000_i64;
+
+    // Seed UI write-through echo claims in `webhook_deliveries` for:
+    // - comment #551 (`/tsf retry`)
+    // - PR review #882 (`changes_requested`)
+    // - issue #7 label promotion (`tsf:ready`)
+    {
+        let g = ledger.lock().unwrap();
+        for (key, ev_type) in [
+            (
+                ui_echo_delivery_key_for_comment("mikeacjones", "demo-repo", 551),
+                "issue_comment",
+            ),
+            (
+                ui_echo_delivery_key_for_pr_review("mikeacjones", "demo-repo", 882),
+                "pull_request_review",
+            ),
+            (
+                ui_echo_delivery_key_for_issue_label("mikeacjones", "demo-repo", 7, "tsf:ready"),
+                "issues",
+            ),
+        ] {
+            assert!(
+                g.record_webhook_delivery(&WebhookDeliveryRow {
+                    delivery_guid: key,
+                    owner_app: "mikeacjones".into(),
+                    event_type: ev_type.into(),
+                    repo: "mikeacjones/demo-repo".into(),
+                    received_at_ms: now_ms,
+                    dispatched_workflow_id: Some(
+                        "workitem/mikeacjones/demo-repo/issue/7".into()
+                    ),
+                })
+                .unwrap()
+            );
+        }
+    }
+
+    // 1. Inbound GitHub webhook echo for comment #551 arrives with a fresh X-GitHub-Delivery UUID -> Duplicate!
+    let comment_echo = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "gh-uuid-comment-551".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 7, "body": "Spec" },
+                "comment": { "id": 551, "body": "/tsf retry" },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 300,
+        })
+        .await
+        .unwrap();
+    assert_eq!(comment_echo, WebhookProcessOutcome::Duplicate);
+    assert!(processor.has_delivery("gh-uuid-comment-551").unwrap());
+
+    // 2. Inbound GitHub webhook echo for PR review #882 -> Duplicate!
+    let review_echo = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "gh-uuid-review-882".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request_review".into(),
+            payload: json!({
+                "action": "submitted",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "pull_request": {
+                    "number": 19,
+                    "body": "<!-- tsf-workitem: issue/7 -->\nCloses #7",
+                    "head": { "ref": "tsf/issue-7-demo", "sha": "sha19" },
+                    "base": { "ref": "main", "sha": "base1" }
+                },
+                "review": { "id": 882, "state": "changes_requested", "body": "Fix edge case" },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 400,
+        })
+        .await
+        .unwrap();
+    assert_eq!(review_echo, WebhookProcessOutcome::Duplicate);
+
+    // 3. Inbound GitHub webhook echo for `tsf:ready` label on issue #7 -> Duplicate AND consumes one-shot label echo!
+    let label_payload = json!({
+        "action": "labeled",
+        "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+        "issue": { "number": 7, "body": "Spec", "labels": [{ "name": "tsf:ready" }] },
+        "label": { "name": "tsf:ready" },
+        "sender": { "login": "mikeacjones" }
+    });
+    let label_echo = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "gh-uuid-label-1".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issues".into(),
+            payload: label_payload.clone(),
+            received_at_ms: now_ms + 500,
+        })
+        .await
+        .unwrap();
+    assert_eq!(label_echo, WebhookProcessOutcome::Duplicate);
+    assert_eq!(trigger_client.calls.lock().unwrap().len(), 0);
+
+    // 4. Subsequent re-application of `tsf:ready` on a later epoch (`gh-uuid-label-2`) dispatches normally!
+    let later_relabel = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "gh-uuid-label-2".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issues".into(),
+            payload: label_payload,
+            received_at_ms: now_ms + 60_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        later_relabel,
+        WebhookProcessOutcome::Dispatched { .. }
+    ));
+    assert_eq!(trigger_client.calls.lock().unwrap().len(), 1);
+}
