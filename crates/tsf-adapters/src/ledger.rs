@@ -1096,6 +1096,23 @@ impl RunsLedger {
             .map_err(LedgerError::from)
     }
 
+    /// Update `issue_state` for any `ticket_dedupe` row matching `(project_id, issue_number)`,
+    /// permanently preserving tombstoned `not_planned` closes (`#45` AC 1).
+    pub fn update_ticket_dedupe_issue_state_by_number(
+        &self,
+        project_id: &str,
+        issue_number: i64,
+        issue_state: &str,
+    ) -> Result<usize, LedgerError> {
+        let updated = self.conn.execute(
+            "UPDATE ticket_dedupe
+             SET issue_state = ?3
+             WHERE project_id = ?1 AND issue_number = ?2 AND LOWER(issue_state) != 'not_planned'",
+            params![project_id, issue_number, issue_state],
+        )?;
+        Ok(updated)
+    }
+
     /// Record a webhook `delivery_guid`. Returns `Ok(true)` if newly inserted, or `Ok(false)` if already seen.
     pub fn record_webhook_delivery(&self, row: &WebhookDeliveryRow) -> Result<bool, LedgerError> {
         let inserted = self.conn.execute(

@@ -9,6 +9,7 @@ mod check;
 mod implement;
 pub mod inception;
 mod mailbox;
+pub mod public_release;
 mod review;
 mod rework;
 
@@ -333,6 +334,9 @@ pub struct WorkItemSignal {
     /// into the project's primary `workitem/<owner>/<primary>/issue/<n>` workflow (`#34`).
     #[serde(default)]
     pub source_repo: Option<String>,
+    /// Optional delivery receipt timestamp (`ms` since Unix epoch) forwarded by `WebhookProcessor`.
+    #[serde(default)]
+    pub received_at_ms: Option<i64>,
 }
 
 /// Queryable snapshot of a `WorkItemWorkflow`'s mailbox, active Check Brake state, and lifecycle status.
@@ -832,6 +836,9 @@ impl WorkItemWorkflow {
         if input.kind == WorkItemKind::Inception {
             return inception::run_inception(ctx, input).await;
         }
+        if input.kind == WorkItemKind::PublicRelease {
+            return public_release::run_public_release_workitem(ctx, input).await;
+        }
 
         let initial_kind = input.kind;
         let checks_enabled =
@@ -1288,7 +1295,7 @@ impl WorkItemWorkflow {
                                             s.stall_deadline_ms = None;
                                         }
                                     }
-                                    WorkItemKind::Inception => {}
+                                    WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
                                 }
                             } else if rework_enabled
                                 && initial_kind == WorkItemKind::Delivery

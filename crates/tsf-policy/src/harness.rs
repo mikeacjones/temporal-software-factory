@@ -32,6 +32,7 @@ pub const FORBIDDEN_RUNNER_ENV_VARS: &[&str] = &[
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "TSF_OTLP_ENDPOINT",
 ];
 
 /// Supported headless subscription CLI harnesses.

@@ -26,6 +26,7 @@ pub mod runner;
 pub mod signing;
 pub mod stage_home;
 pub mod tart_runner;
+pub mod telemetry;
 pub mod time;
 
 // Re-export policy config error/types seam for downstream adapters.

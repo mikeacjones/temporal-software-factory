@@ -579,3 +579,193 @@ fn terminal_notifier_invokes_configured_executable() {
     assert!(logged.contains("-message"));
     assert!(logged.contains("Free SSD below 80 GiB"));
 }
+
+#[tokio::test]
+async fn verify_app_health_and_webhook_secret_matching_enforce_per_owner_isolation() {
+    use tsf_adapters::crypto::{
+        compute_github_webhook_signature, matching_webhook_secret_owners,
+    };
+    use zeroize::Zeroizing;
+
+    let (priv_personal, pub_personal) = generate_test_rsa_keypair();
+    let (priv_org, pub_org) = generate_test_rsa_keypair();
+
+    let app = Router::new()
+        .route(
+            "/app",
+            get({
+                let pub_p = pub_personal.clone();
+                let pub_o = pub_org.clone();
+                move |headers: HeaderMap| {
+                    let pub_p = pub_p.clone();
+                    let pub_o = pub_o.clone();
+                    async move {
+                        let bearer = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.strip_prefix("Bearer "))
+                            .unwrap_or("");
+                        let mut val = Validation::new(Algorithm::RS256);
+                        val.validate_exp = false;
+                        if let Ok(tok) =
+                            decode::<TestClaims>(bearer, &DecodingKey::from_rsa_pem(&pub_p).unwrap(), &val)
+                        {
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": 1001,
+                                    "slug": "tsf-factory",
+                                    "iss_seen": tok.claims.iss,
+                                })),
+                            );
+                        }
+                        if let Ok(tok) =
+                            decode::<TestClaims>(bearer, &DecodingKey::from_rsa_pem(&pub_o).unwrap(), &val)
+                        {
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": 2002,
+                                    "slug": "tsf-factory-temporal-sa",
+                                    "iss_seen": tok.claims.iss,
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"message": "bad JWT signature"})),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/app/installations/{installation_id}",
+            get(|AxumPath(installation_id): AxumPath<u64>| async move {
+                let login = match installation_id {
+                    5001 => "mikeacjones",
+                    6002 => "temporal-sa",
+                    _ => "wrong-account",
+                };
+                (
+                    StatusCode::OK,
+                    Json(json!({"id": installation_id, "account": {"login": login}})),
+                )
+            }),
+        )
+        .route(
+            "/app/installations/{installation_id}/access_tokens",
+            post(|AxumPath(installation_id): AxumPath<u64>| async move {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": format!("ghs_{installation_id}"),
+                        "expires_at": "2026-12-09T19:00:00Z"
+                    })),
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let t0 = parse_rfc3339_utc_secs("2026-12-09T18:00:00Z").unwrap();
+    let store = Arc::new(InMemorySecretStore::new());
+    store.set_secret("pem-personal", &priv_personal).unwrap();
+    store.set_secret("pem-org", &priv_org).unwrap();
+
+    // 1. Both properly configured owners pass JWT + installation account check
+    let mut good_apps = BTreeMap::new();
+    good_apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 1001,
+            installation_id: 5001,
+            private_key_keychain_account: "pem-personal".into(),
+            webhook_secret_keychain_account: "wh-personal".into(),
+        },
+    );
+    good_apps.insert(
+        "temporal-sa".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory-temporal-sa".into(),
+            app_id: 2002,
+            installation_id: 6002,
+            private_key_keychain_account: "pem-org".into(),
+            webhook_secret_keychain_account: "wh-org".into(),
+        },
+    );
+    let good_client = GitHubAppClient::new(good_apps, store.clone())
+        .unwrap()
+        .with_api_base_url(&base_url);
+    let h_p = good_client.verify_app_health("mikeacjones", t0).await.unwrap();
+    assert_eq!(h_p.app_id, 1001);
+    assert_eq!(h_p.installation_id, 5001);
+    let h_o = good_client.verify_app_health("temporal-sa", t0).await.unwrap();
+    assert_eq!(h_o.app_id, 2002);
+    assert_eq!(h_o.installation_id, 6002);
+
+    // 2. Cross-wired installation_id (temporal-sa pointing at mikeacjones's installation 5001) MUST fail!
+    let mut wrong_inst_apps = BTreeMap::new();
+    wrong_inst_apps.insert(
+        "temporal-sa".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory-temporal-sa".into(),
+            app_id: 2002,
+            installation_id: 5001,
+            private_key_keychain_account: "pem-org".into(),
+            webhook_secret_keychain_account: "wh-org".into(),
+        },
+    );
+    let wrong_inst_client = GitHubAppClient::new(wrong_inst_apps, store.clone())
+        .unwrap()
+        .with_api_base_url(&base_url);
+    let err = wrong_inst_client
+        .verify_app_health("temporal-sa", t0)
+        .await
+        .expect_err("installation belonging to mikeacjones must fail temporal-sa health check");
+    assert!(err.to_string().contains("mikeacjones"));
+
+    // 3. Cross-wired PEM / app_id (temporal-sa using personal PEM whose /app id=1001 != 2002) MUST fail!
+    let mut wrong_pem_apps = BTreeMap::new();
+    wrong_pem_apps.insert(
+        "temporal-sa".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory-temporal-sa".into(),
+            app_id: 2002,
+            installation_id: 6002,
+            private_key_keychain_account: "pem-personal".into(),
+            webhook_secret_keychain_account: "wh-org".into(),
+        },
+    );
+    let wrong_pem_client = GitHubAppClient::new(wrong_pem_apps, store)
+        .unwrap()
+        .with_api_base_url(&base_url);
+    let pem_err = wrong_pem_client
+        .verify_app_health("temporal-sa", t0)
+        .await
+        .expect_err("mismatched PEM / app_id must fail health check");
+    assert!(pem_err.to_string().contains("1001"));
+
+    // 4. Multi-owner webhook HMAC matching identifies exact signing owner(s)
+    let secrets = vec![
+        ("mikeacjones".to_string(), Zeroizing::new(b"sec-personal".to_vec())),
+        ("temporal-sa".to_string(), Zeroizing::new(b"sec-org".to_vec())),
+    ];
+    let payload = br#"{"repository":{"owner":{"login":"temporal-sa"}}}"#;
+    let org_sig = compute_github_webhook_signature(b"sec-org", payload);
+    assert_eq!(
+        matching_webhook_secret_owners(&secrets, payload, &org_sig),
+        vec!["temporal-sa".to_string()]
+    );
+    let personal_sig = compute_github_webhook_signature(b"sec-personal", payload);
+    assert_eq!(
+        matching_webhook_secret_owners(&secrets, payload, &personal_sig),
+        vec!["mikeacjones".to_string()]
+    );
+}
+
