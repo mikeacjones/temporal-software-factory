@@ -23,6 +23,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
+use tsf_policy::evidence::{
+    DISCOVERY_TTL_MS, compute_discovery_anchor_hash, discovery_id_from_anchor_hash,
+    normalize_discovery_paths,
+};
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{
     AgentTaskRole, ContextFilter, ContextStreamKind, GetCheckLogParams, GetContextParams,
@@ -48,9 +52,6 @@ pub const GUEST_RELAY_BIN_PATH: &str = "/usr/local/bin/tsf-mcp-relay";
 
 /// Default guest Unix socket path inside `--tmpfs /tmp`.
 pub const GUEST_RELAY_SOCK_PATH: &str = "/tmp/tsf-mcp.sock";
-
-/// Discovery TTL in milliseconds (`30 days`, Spec §1.6).
-const DISCOVERY_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Environment variable overriding the static `aarch64-unknown-linux-musl` relay binary path.
 pub const RELAY_LINUX_BIN_ENV: &str = "TSF_MCP_RELAY_LINUX_BIN";
@@ -580,6 +581,7 @@ struct BrokerMutableState {
 struct BrokerInner {
     run_id: RunId,
     project_id: String,
+    workitem_id: Mutex<Option<String>>,
     role: AgentTaskRole,
     state_dir: PathBuf,
     max_screenshots: usize,
@@ -608,6 +610,7 @@ impl HostMcpBroker {
             inner: Arc::new(BrokerInner {
                 run_id: cfg.run_id,
                 project_id: cfg.project_id,
+                workitem_id: Mutex::new(None),
                 role: cfg.role,
                 state_dir: cfg.state_dir,
                 max_screenshots: cfg.max_screenshots,
@@ -623,6 +626,16 @@ impl HostMcpBroker {
             }),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Attach the owning `workitem_id` so `discovery@1` ledger events link back to the Work item (`#42`).
+    pub fn with_workitem_id(self, workitem_id: Option<String>) -> Self {
+        *self
+            .inner
+            .workitem_id
+            .lock()
+            .expect("poisoned workitem_id lock") = workitem_id;
+        self
     }
 
     /// Enforce `.tsf.toml` `[evidence].require_pr_screenshots_on_globs` synchronously inside
@@ -745,7 +758,7 @@ impl HostMcpBroker {
                 let now_ms = now_unix_ms();
                 let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
                 let rows = guard
-                    .list_active_discoveries(&self.inner.project_id, now_ms, 100)
+                    .list_active_discoveries(&self.inner.project_id, now_ms, 500)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 rows.into_iter()
                     .map(|r| ContextItem {
@@ -756,14 +769,11 @@ impl HostMcpBroker {
                     .collect()
             }
             ContextStreamKind::CiHealth => {
+                let now_ms = now_unix_ms();
                 let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
-                // Fetch across all repos of project by listing runs/ci_health; if context_data has repo hints use them, else query directly.
-                let mut rows = Vec::new();
-                for repo in discover_project_repos(&guard, &self.inner.project_id) {
-                    if let Ok(mut list) = guard.list_ci_health(&self.inner.project_id, &repo, 50) {
-                        rows.append(&mut list);
-                    }
-                }
+                let rows = guard
+                    .list_rolling_ci_health(&self.inner.project_id, None, now_ms, 500)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 rows.into_iter()
                     .map(|r| ContextItem {
                         id: format!("ci-{}", r.sighting_id),
@@ -909,18 +919,29 @@ impl HostMcpBroker {
             ))]));
         }
 
+        let normalized_paths = normalize_discovery_paths(&params.paths);
+        if normalized_paths.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "record_discovery.paths must contain at least one repository-relative path",
+            )]));
+        }
+
         let now_ms = now_unix_ms();
-        let paths_json = serde_json::to_string(&params.paths).unwrap_or_else(|_| "[]".into());
-        let anchor_seed = format!(
-            "{}|{}|{}|{}|{}",
-            self.inner.project_id,
+        let clean_symbol = params
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let paths_json = serde_json::to_string(&normalized_paths).unwrap_or_else(|_| "[]".into());
+        let anchor_hash = compute_discovery_anchor_hash(
+            &self.inner.project_id,
             params.repo.trim(),
-            params.kind.as_str(),
-            paths_json,
-            params.symbol.as_deref().unwrap_or("")
+            params.kind,
+            &normalized_paths,
+            clean_symbol.as_deref(),
         );
-        let anchor_hash = sha256_hex(anchor_seed.as_bytes());
-        let discovery_id = format!("disc-{}", &anchor_hash[..16]);
+        let discovery_id = discovery_id_from_anchor_hash(&anchor_hash);
 
         let row = DiscoveryRow {
             discovery_id: discovery_id.clone(),
@@ -929,7 +950,7 @@ impl HostMcpBroker {
             kind: params.kind.as_str().to_string(),
             anchor_hash,
             paths_json,
-            symbol: params.symbol.clone(),
+            symbol: clean_symbol,
             summary: summary.to_string(),
             status: "active".into(),
             source_run_ulid: self.inner.run_id.to_string(),
@@ -937,10 +958,16 @@ impl HostMcpBroker {
             expires_at_ms: now_ms.saturating_add(DISCOVERY_TTL_MS),
         };
 
+        let workitem_id = self
+            .inner
+            .workitem_id
+            .lock()
+            .expect("poisoned workitem_id lock")
+            .clone();
         {
             let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
             guard
-                .upsert_discovery(&row)
+                .record_discovery_with_event(&row, workitem_id.as_deref())
                 .map_err(|e| McpError::internal_error(format!("ledger write failed: {e}"), None))?;
         }
         {
@@ -1736,25 +1763,6 @@ fn matches_log_filter(line: &str, pattern: &str) -> bool {
         let p = part.trim();
         !p.is_empty() && line.contains(p)
     })
-}
-
-fn discover_project_repos(ledger: &RunsLedger, project_id: &str) -> Vec<String> {
-    let mut repos = BTreeSet::new();
-    if let Ok(runs) = ledger.list_runs(&crate::ledger::RunListFilter {
-        project_id: Some(project_id.to_string()),
-        limit: Some(100),
-        ..Default::default()
-    }) {
-        for r in runs {
-            repos.insert(r.repo);
-        }
-    }
-    if repos.is_empty() {
-        // Fallback: check common slug `mikeacjones/<project_id>` and `<project_id>`
-        repos.insert(format!("mikeacjones/{project_id}"));
-        repos.insert(project_id.to_string());
-    }
-    repos.into_iter().collect()
 }
 
 fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) -> bool {
