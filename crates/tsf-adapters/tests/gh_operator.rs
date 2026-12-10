@@ -1,0 +1,186 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+use tsf_adapters::gh_operator::{
+    GhCliOperatorClient, GhOperatorError, OperatorGitHubClient, OperatorPrMergeMethod,
+    OperatorPrMergeRequest, OperatorPrReviewDecision, OperatorPrReviewRequest,
+};
+use tsf_policy::implement::compute_issue_body_sha256;
+
+fn write_fake_gh_script(dir: &Path, login: &str, log_file: &Path) -> PathBuf {
+    let script_path = dir.join("fake-gh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOG_FILE="{log}"
+LOGIN="{login}"
+
+ARGS="$*"
+BODY=""
+case "$ARGS" in
+  *"--input -"*)
+    BODY="$(cat)"
+    ;;
+esac
+printf '%s | %s\n' "$ARGS" "$BODY" >> "$LOG_FILE"
+
+case "$ARGS" in
+  "api --method GET user"|"api user")
+    printf '{{"login":"%s"}}\n' "$LOGIN"
+    ;;
+  "api --method GET repos/mikeacjones/demo/issues/44")
+    printf '{{"number":44,"state":"open","title":"Add UI HITL","body":"Spec body v1","labels":[{{"name":"tsf:intake"}},{{"name":"needs-human"}}]}}\n'
+    ;;
+  "api --method GET repos/mikeacjones/demo/issues/44/comments?per_page=100")
+    printf '[{{"id":10,"user":{{"login":"tsf-factory[bot]"}},"body":"<!-- tsf-clarification: prompt_rev=2 issue_body_sha256=deadbeef -->\\n@mikeacjones Question?"}}]\n'
+    ;;
+  "api --method GET repos/mikeacjones/demo/pulls/12")
+    printf '{{"number":12,"state":"open","draft":false,"merged":false,"body":"<!-- tsf-workitem: issue/44 -->\\nCloses #44","head":{{"sha":"head-sha-12","ref":"tsf/issue-44-ui"}},"base":{{"sha":"base-sha-12"}}}}\n'
+    ;;
+  "api --method POST repos/mikeacjones/demo/issues/44/comments --input -")
+    printf '{{"id":99001,"html_url":"https://github.com/mikeacjones/demo/issues/44#issuecomment-99001","user":{{"login":"%s"}}}}\n' "$LOGIN"
+    ;;
+  "api --method POST repos/mikeacjones/demo/issues/44/labels --input -")
+    printf '[{{"name":"tsf:ready"}}]\n'
+    ;;
+  "api --method DELETE repos/mikeacjones/demo/issues/44/labels/tsf%3Aintake")
+    printf '[]\n'
+    ;;
+  "api --method POST repos/mikeacjones/demo/pulls/12/reviews --input -")
+    printf '{{"id":77002,"state":"APPROVED","html_url":"https://github.com/mikeacjones/demo/pull/12#pullrequestreview-77002","user":{{"login":"%s"}}}}\n' "$LOGIN"
+    ;;
+  "api --method PUT repos/mikeacjones/demo/pulls/12/merge --input -")
+    case "$BODY" in
+      *"stale-sha"*)
+        printf '409 Conflict: Head branch was modified\n' >&2
+        exit 1
+        ;;
+      *)
+        printf '{{"sha":"merged-sha-999","merged":true,"message":"Pull Request successfully merged"}}\n'
+        ;;
+    esac
+    ;;
+  *)
+    printf 'unexpected gh invocation: %s\n' "$ARGS" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log = log_file.display(),
+        login = login,
+    );
+    fs::write(&script_path, script).unwrap();
+    let mut perms = fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).unwrap();
+    script_path
+}
+
+#[test]
+fn gh_cli_operator_client_rejects_bot_identity_and_executes_all_hitl_mutations_as_mikeacjones() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Strictly reject bot or non-operator identities before mutating GitHub!
+    let bot_log = dir.path().join("bot.log");
+    let bot_gh = write_fake_gh_script(dir.path(), "tsf-factory[bot]", &bot_log);
+    let bot_client = GhCliOperatorClient::new(&bot_gh, "mikeacjones");
+    let err = bot_client
+        .post_issue_comment("mikeacjones", "demo", 44, "/tsf retry")
+        .unwrap_err();
+    assert!(
+        matches!(err, GhOperatorError::UnauthorizedIdentity { .. }),
+        "expected UnauthorizedIdentity for tsf-factory[bot], got {err:?}"
+    );
+    let bot_calls = fs::read_to_string(&bot_log).unwrap();
+    assert!(
+        !bot_calls.contains("/comments"),
+        "must never post comment when gh identity is tsf-factory[bot]: {bot_calls}"
+    );
+
+    // 2. Execute all write-through operations as `mikeacjones`
+    let op_log = dir.path().join("operator.log");
+    let op_gh = write_fake_gh_script(dir.path(), "mikeacjones", &op_log);
+    let client = GhCliOperatorClient::new(&op_gh, "mikeacjones");
+
+    assert_eq!(client.verify_operator_identity().unwrap(), "mikeacjones");
+
+    let issue = client.fetch_issue_state("mikeacjones", "demo", 44).unwrap();
+    assert_eq!(issue.number, 44);
+    assert_eq!(issue.body_sha256, compute_issue_body_sha256("Spec body v1"));
+    assert_eq!(
+        issue.latest_clarification_marker,
+        Some((2, "deadbeef".to_string()))
+    );
+
+    let pr = client
+        .fetch_pull_request_state("mikeacjones", "demo", 12)
+        .unwrap();
+    assert_eq!(pr.head_sha, "head-sha-12");
+    assert_eq!(pr.linked_issue, Some(44));
+
+    let comment = client
+        .post_issue_comment("mikeacjones", "demo", 44, "/tsf retry")
+        .unwrap();
+    assert_eq!(comment.comment_id, 99_001);
+    assert_eq!(comment.author, "mikeacjones");
+
+    let promo = client
+        .promote_intake_to_ready("mikeacjones", "demo", 44)
+        .unwrap();
+    assert_eq!(promo.added_label, "tsf:ready");
+    assert!(promo.removed_intake);
+    assert_eq!(promo.actor, "mikeacjones");
+
+    // RequestChanges without a body is rejected before spawning gh
+    let empty_rc = client.submit_pull_request_review(&OperatorPrReviewRequest {
+        owner: "mikeacjones".into(),
+        repo: "demo".into(),
+        pr_number: 12,
+        decision: OperatorPrReviewDecision::RequestChanges,
+        body: Some("   ".into()),
+        expected_head_sha: None,
+    });
+    assert!(matches!(empty_rc, Err(GhOperatorError::Validation(_))));
+
+    let review = client
+        .submit_pull_request_review(&OperatorPrReviewRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            pr_number: 12,
+            decision: OperatorPrReviewDecision::Approve,
+            body: Some("LGTM from tsf ui".into()),
+            expected_head_sha: Some("head-sha-12".into()),
+        })
+        .unwrap();
+    assert_eq!(review.review_id, 77_002);
+    assert_eq!(review.author, "mikeacjones");
+
+    // Merge with stale expected_head_sha surfaces GhOperatorError::Conflict
+    let stale_merge = client.merge_pull_request(&OperatorPrMergeRequest {
+        owner: "mikeacjones".into(),
+        repo: "demo".into(),
+        pr_number: 12,
+        merge_method: OperatorPrMergeMethod::Squash,
+        expected_head_sha: Some("stale-sha".into()),
+        commit_title: None,
+        commit_message: None,
+    });
+    assert!(matches!(stale_merge, Err(GhOperatorError::Conflict(_))));
+
+    let merged = client
+        .merge_pull_request(&OperatorPrMergeRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            pr_number: 12,
+            merge_method: OperatorPrMergeMethod::Squash,
+            expected_head_sha: Some("head-sha-12".into()),
+            commit_title: None,
+            commit_message: None,
+        })
+        .unwrap();
+    assert!(merged.merged);
+    assert_eq!(merged.merge_commit_sha, "merged-sha-999");
+    assert_eq!(merged.actor, "mikeacjones");
+}

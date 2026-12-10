@@ -16,13 +16,13 @@ use tsf_policy::config::ProjectsConfig;
 use tsf_policy::evidence::{CI_HEALTH_ROLLING_WINDOW_MS, CiHealthStepSummary};
 use tsf_policy::harness::{QuotaPool, QuotaReserves};
 use tsf_policy::ui::{
-    UiBlockSchema, UiChannelMetric, UiCompactedChannelTree, build_compacted_channel_tree,
-    canonical_ui_channel_path,
+    PromptConcurrencyToken, UiBlockSchema, UiChannelMetric, UiCompactedChannelTree,
+    build_compacted_channel_tree, canonical_ui_channel_path,
 };
 
 use crate::ledger::{
     CiHealthRow, DiscoveryRow, EventRow, LedgerError, QuotaSnapshotRow, RunsLedger,
-    row_to_event_row,
+    UiInboxStateRow, row_to_event_row,
 };
 
 /// Default cap on recent events included in `/ui/api/snapshot`.
@@ -100,7 +100,11 @@ pub struct UiAttentionItem {
     pub is_unread: bool,
     pub unread_from_cursor: i64,
     pub snoozed_until_ms: Option<i64>,
+    #[serde(default)]
+    pub is_snoozed: bool,
     pub early_woken_from_snooze: bool,
+    #[serde(default)]
+    pub last_reply_cursor: Option<i64>,
     pub latest_event: UiEventBlock,
 }
 
@@ -292,6 +296,17 @@ impl RunsLedger {
         now_ms: i64,
         limit: usize,
     ) -> Result<Vec<UiAttentionItem>, LedgerError> {
+        self.list_attention_inbox_items_filtered(now_ms, false, limit)
+    }
+
+    /// Query Attention Inbox items, optionally including read and currently snoozed threads
+    /// (`include_read_and_snoozed = true`) for operator history/triage inspection (`#44`).
+    pub fn list_attention_inbox_items_filtered(
+        &self,
+        now_ms: i64,
+        include_read_and_snoozed: bool,
+        limit: usize,
+    ) -> Result<Vec<UiAttentionItem>, LedgerError> {
         let mut stmt = self.conn.prepare(
             "WITH actionable_threads AS (
                 SELECT thread_id,
@@ -352,19 +367,23 @@ impl RunsLedger {
                 .max(st_unread_from.unwrap_or(0));
             let has_newer_event = evt.cursor_id > baseline_cursor;
 
-            // If operator already marked read/resolved at or after latest actionable cursor, omit from inbox.
-            if st_is_unread == Some(0) && !has_newer_event {
+            // If operator already marked read/resolved at or after latest actionable cursor, omit from active inbox.
+            if st_is_unread == Some(0) && !has_newer_event && !include_read_and_snoozed {
                 continue;
             }
 
             let mut early_woken_from_snooze = false;
+            let mut is_snoozed = false;
             if let Some(snoozed_until) = st_snoozed_until
                 && snoozed_until > now_ms
             {
                 if has_newer_event {
                     early_woken_from_snooze = true;
                 } else {
-                    continue;
+                    is_snoozed = true;
+                    if !include_read_and_snoozed {
+                        continue;
+                    }
                 }
             }
 
@@ -372,7 +391,12 @@ impl RunsLedger {
                 Some(flag) => flag != 0 || has_newer_event,
                 None => true,
             };
-            let unread_from_cursor = st_unread_from.unwrap_or(first_cursor);
+            let unread_from_cursor = if st_is_unread == Some(0) && has_newer_event {
+                self.first_actionable_cursor_after(&evt.thread_id, baseline_cursor)?
+                    .unwrap_or(evt.cursor_id)
+            } else {
+                st_unread_from.unwrap_or(first_cursor)
+            };
             let latest_event = UiEventBlock::from(evt);
 
             items.push(UiAttentionItem {
@@ -384,7 +408,9 @@ impl RunsLedger {
                 is_unread,
                 unread_from_cursor,
                 snoozed_until_ms: st_snoozed_until,
+                is_snoozed,
                 early_woken_from_snooze,
+                last_reply_cursor: st_last_reply,
                 latest_event,
             });
             if items.len() >= limit {
@@ -393,6 +419,208 @@ impl RunsLedger {
         }
 
         Ok(items)
+    }
+
+    fn first_actionable_cursor_after(
+        &self,
+        thread_id: &str,
+        after_cursor: i64,
+    ) -> Result<Option<i64>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT MIN(cursor_id)
+                 FROM events
+                 WHERE thread_id = ?1 AND actionable = 1 AND cursor_id > ?2",
+                params![thread_id, after_cursor],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(LedgerError::from)
+    }
+
+    fn latest_thread_cursor(&self, thread_id: &str) -> Result<i64, LedgerError> {
+        let cur: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(cursor_id), 0) FROM events WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        if cur > 0 {
+            Ok(cur)
+        } else {
+            self.latest_event_cursor()
+        }
+    }
+
+    fn first_thread_actionable_cursor(&self, thread_id: &str) -> Result<i64, LedgerError> {
+        let cur: i64 = self.conn.query_row(
+            "SELECT COALESCE(MIN(cursor_id), 0) FROM events WHERE thread_id = ?1 AND actionable = 1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        if cur > 0 {
+            Ok(cur)
+        } else {
+            self.latest_thread_cursor(thread_id)
+        }
+    }
+
+    /// Mark an Attention Inbox thread read up to `cursor_id` (defaulting to the thread's latest cursor),
+    /// clearing any active snooze and waking connected `:7334` long-pollers (`#44` AC 1).
+    pub fn mark_ui_inbox_thread_read(
+        &self,
+        thread_id: &str,
+        cursor_id: Option<i64>,
+        now_ms: i64,
+    ) -> Result<UiInboxStateRow, LedgerError> {
+        let existing = self.get_ui_inbox_state(thread_id)?;
+        let resolved_cursor = match cursor_id {
+            Some(c) if c > 0 => c,
+            _ => self.latest_thread_cursor(thread_id)?,
+        };
+        let row = UiInboxStateRow {
+            thread_id: thread_id.to_string(),
+            unread_from_cursor: resolved_cursor,
+            is_unread: false,
+            snoozed_until_ms: None,
+            last_reply_cursor: existing.and_then(|s| s.last_reply_cursor),
+            updated_at_ms: now_ms,
+        };
+        self.upsert_ui_inbox_state(&row)?;
+        Ok(row)
+    }
+
+    /// Mark an Attention Inbox thread unread starting from `unread_from_cursor` (defaulting to the
+    /// thread's earliest actionable cursor), clearing any active snooze (`#44` AC 1).
+    pub fn mark_ui_inbox_thread_unread(
+        &self,
+        thread_id: &str,
+        unread_from_cursor: Option<i64>,
+        now_ms: i64,
+    ) -> Result<UiInboxStateRow, LedgerError> {
+        let existing = self.get_ui_inbox_state(thread_id)?;
+        let resolved_cursor = match unread_from_cursor {
+            Some(c) if c > 0 => c,
+            _ => self.first_thread_actionable_cursor(thread_id)?,
+        };
+        let row = UiInboxStateRow {
+            thread_id: thread_id.to_string(),
+            unread_from_cursor: resolved_cursor,
+            is_unread: true,
+            snoozed_until_ms: None,
+            last_reply_cursor: existing.and_then(|s| s.last_reply_cursor),
+            updated_at_ms: now_ms,
+        };
+        self.upsert_ui_inbox_state(&row)?;
+        Ok(row)
+    }
+
+    /// Snooze an Attention Inbox thread until `snoozed_until_ms`, anchoring `unread_from_cursor`
+    /// to `cursor_id` (or the thread's current latest cursor) so the thread stays snoozed across
+    /// multi-event histories while waking early if a newer actionable `cursor_id` arrives (`#44` AC 1).
+    pub fn snooze_ui_inbox_thread(
+        &self,
+        thread_id: &str,
+        snoozed_until_ms: i64,
+        cursor_id: Option<i64>,
+        now_ms: i64,
+    ) -> Result<UiInboxStateRow, LedgerError> {
+        let existing = self.get_ui_inbox_state(thread_id)?;
+        let latest = self.latest_thread_cursor(thread_id)?;
+        let anchor_cursor = match cursor_id {
+            Some(c) if c > 0 => c.max(latest),
+            _ => latest,
+        };
+        let row = UiInboxStateRow {
+            thread_id: thread_id.to_string(),
+            unread_from_cursor: anchor_cursor,
+            is_unread: true,
+            snoozed_until_ms: Some(snoozed_until_ms),
+            last_reply_cursor: existing.and_then(|s| s.last_reply_cursor),
+            updated_at_ms: now_ms,
+        };
+        self.upsert_ui_inbox_state(&row)?;
+        Ok(row)
+    }
+
+    /// Clear any active snooze timer on `thread_id` while keeping its read/unread state intact.
+    pub fn unsnooze_ui_inbox_thread(
+        &self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<UiInboxStateRow, LedgerError> {
+        let existing = self.get_ui_inbox_state(thread_id)?;
+        let fallback_cursor = self.first_thread_actionable_cursor(thread_id)?;
+        let row = match existing {
+            Some(mut st) => {
+                st.snoozed_until_ms = None;
+                st.updated_at_ms = now_ms;
+                st
+            }
+            None => UiInboxStateRow {
+                thread_id: thread_id.to_string(),
+                unread_from_cursor: fallback_cursor,
+                is_unread: true,
+                snoozed_until_ms: None,
+                last_reply_cursor: None,
+                updated_at_ms: now_ms,
+            },
+        };
+        self.upsert_ui_inbox_state(&row)?;
+        Ok(row)
+    }
+
+    /// Record an operator HITL write-through mutation on `thread_id`, updating `last_reply_cursor`,
+    /// clearing `is_unread` and `snoozed_until_ms`, and waking connected `:7334` sessions (`#44` AC 1 & 3).
+    pub fn record_ui_inbox_thread_reply(
+        &self,
+        thread_id: &str,
+        reply_cursor: Option<i64>,
+        now_ms: i64,
+    ) -> Result<UiInboxStateRow, LedgerError> {
+        let existing = self.get_ui_inbox_state(thread_id)?;
+        let latest = self.latest_thread_cursor(thread_id)?;
+        let resolved_reply = match reply_cursor {
+            Some(c) if c > 0 => c.max(latest),
+            _ => latest,
+        };
+        let prev_reply = existing.and_then(|s| s.last_reply_cursor).unwrap_or(0);
+        let final_reply = resolved_reply.max(prev_reply);
+        let row = UiInboxStateRow {
+            thread_id: thread_id.to_string(),
+            unread_from_cursor: final_reply,
+            is_unread: false,
+            snoozed_until_ms: None,
+            last_reply_cursor: Some(final_reply),
+            updated_at_ms: now_ms,
+        };
+        self.upsert_ui_inbox_state(&row)?;
+        Ok(row)
+    }
+
+    /// Look up the latest `(prompt_rev, issue_body_sha256)` concurrency token recorded in `events`
+    /// for `workitem_id` (or `thread_id`).
+    pub fn latest_ui_prompt_concurrency_token(
+        &self,
+        workitem_or_thread_id: &str,
+    ) -> Result<Option<PromptConcurrencyToken>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT prompt_rev, issue_body_sha256
+                 FROM events
+                 WHERE (workitem_id = ?1 OR thread_id = ?1)
+                   AND prompt_rev IS NOT NULL
+                   AND issue_body_sha256 IS NOT NULL
+                 ORDER BY cursor_id DESC
+                 LIMIT 1",
+                params![workitem_or_thread_id],
+                |r| {
+                    Ok(PromptConcurrencyToken {
+                        prompt_rev: r.get(0)?,
+                        issue_body_sha256: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(LedgerError::from)
     }
 
     /// Aggregate per-channel event metrics (normalized to canonical channel paths) and collect

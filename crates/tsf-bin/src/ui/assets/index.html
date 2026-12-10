@@ -25,6 +25,7 @@
       <div id="quota-gauges" class="quota-strip" aria-label="Subscription CLI Quota Pools"></div>
 
       <div class="topbar-right">
+        <button id="new-project-btn" class="ghost-btn hidden" type="button" title="Launch greenfield Project inception">+ New Project</button>
         <button id="cmdk-trigger" class="cmdk-btn" type="button" aria-label="Quick Switcher (Cmd+K)">
           <span>Jump to…</span>
           <kbd class="kbd-hint">⌘K</kbd>
@@ -75,8 +76,49 @@
           <p id="auth-error" class="auth-error hidden" role="alert"></p>
         </section>
 
+        <div id="action-banner" class="action-banner hidden" role="status" aria-live="polite"></div>
+
         <div id="feed-container" class="feed-container"></div>
       </main>
+    </div>
+  </div>
+
+  <div id="new-project-backdrop" class="cmdk-backdrop hidden" role="dialog" aria-modal="true" aria-label="New Project Greenfield Inception">
+    <div class="cmdk-modal composer-modal">
+      <div class="composer-header">
+        <h2>New Project (Greenfield Inception)</h2>
+        <button id="new-project-close" class="tiny-btn" type="button">ESC</button>
+      </div>
+      <form id="new-project-form" class="composer-form">
+        <label class="composer-field">
+          <span>Project Idea &amp; Goals</span>
+          <textarea id="new-project-idea" class="text-input composer-textarea" rows="4" required placeholder="Describe the software project to bootstrap…"></textarea>
+        </label>
+        <div class="composer-row">
+          <label class="composer-field">
+            <span>GitHub Owner</span>
+            <select id="new-project-owner" class="text-input">
+              <option value="mikeacjones">mikeacjones</option>
+              <option value="temporal-sa">temporal-sa</option>
+            </select>
+          </label>
+          <label class="composer-field">
+            <span>Visibility</span>
+            <select id="new-project-visibility" class="text-input">
+              <option value="private">private</option>
+              <option value="public">public</option>
+            </select>
+          </label>
+        </div>
+        <label class="composer-check">
+          <input id="new-project-auto" type="checkbox">
+          <span>Auto-pick candidate #1 without pausing at Stage-1 slug gate</span>
+        </label>
+        <div class="composer-actions">
+          <button id="new-project-cancel" class="ghost-btn" type="button">Cancel</button>
+          <button class="primary-btn" type="submit">Launch Inception</button>
+        </div>
+      </form>
     </div>
   </div>
 
