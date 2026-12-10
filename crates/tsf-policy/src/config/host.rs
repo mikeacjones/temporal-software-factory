@@ -224,6 +224,30 @@ impl SigningHostConfig {
 }
 
 impl GitHubHostConfig {
+    /// Look up `[github.apps.<owner>]` case-insensitively (`mikeacjones`, `temporal-sa`).
+    pub fn app_for_owner(&self, owner: &str) -> Option<&GitHubAppConfig> {
+        let needle = owner.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self.apps.get(needle) {
+            return Some(exact);
+        }
+        self.apps
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(needle))
+            .map(|(_, v)| v)
+    }
+
+    /// Return lowercase `owner -> app_id` mappings for all configured Apps with `app_id > 0`.
+    pub fn app_ids_by_owner(&self) -> BTreeMap<String, u64> {
+        self.apps
+            .iter()
+            .filter(|(_, app)| app.app_id > 0)
+            .map(|(owner, app)| (owner.trim().to_ascii_lowercase(), app.app_id))
+            .collect()
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         for (owner, app) in &self.apps {
             if owner.trim().is_empty() {
@@ -256,6 +280,17 @@ impl ObservabilityHostConfig {
                 "observability.ops_repo '{}' must be in '<owner>/<repo>' format",
                 self.ops_repo
             )));
+        }
+        if let Some(ep) = &self.otlp_endpoint {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty()
+                && !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            {
+                return Err(ConfigError::validation(format!(
+                    "observability.otlp_endpoint '{}' must start with 'http://' or 'https://'",
+                    ep
+                )));
+            }
         }
         Ok(())
     }

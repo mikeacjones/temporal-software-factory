@@ -696,7 +696,9 @@ pub fn onboard_project(
     let mut repo_reports = Vec::with_capacity(prepared_repos.len());
     for (repo, remote_url, mirror_report, repo_config) in prepared_repos {
         let slug = repo.full_name();
-        let app_integration_id = host_app_ids.get(&repo.owner).copied();
+        let app_integration_id = host_app_ids
+            .get(&repo.owner.trim().to_ascii_lowercase())
+            .copied();
         let protections = gh_client
             .reconcile_repo_protections(&ReconcileRepoProtectionsRequest {
                 owner: repo.owner.clone(),
@@ -922,13 +924,11 @@ pub fn resolve_onboard_git_auth(
 fn try_mint_app_read_token(state_dir: &Path, owner: &str, repo: &str) -> Option<GitAuth> {
     let raw = fs::read_to_string(state_dir.join("host.toml")).ok()?;
     let cfg = HostConfig::from_toml_str(&raw).ok()?;
-    if !cfg.github.apps.contains_key(owner) {
-        return None;
-    }
+    cfg.github.app_for_owner(owner)?;
     let kc = Arc::new(FactoryKeychain::in_dir(state_dir));
     let gh = GitHubAppClient::new(cfg.github.apps, kc).ok()?;
     let scope = TokenScope::for_repo(repo).with_permission("contents", "read");
-    let owner_owned = owner.to_string();
+    let owner_owned = owner.trim().to_ascii_lowercase();
 
     // Execute async token minting safely whether or not a Tokio runtime is active on this thread.
     let tok = if tokio::runtime::Handle::try_current().is_ok() {
@@ -994,12 +994,7 @@ fn load_optional_host_app_ids(state_dir: &Path) -> BTreeMap<String, u64> {
     let Ok(cfg) = HostConfig::from_toml_str(&raw) else {
         return BTreeMap::new();
     };
-    cfg.github
-        .apps
-        .into_iter()
-        .filter(|(_, app)| app.app_id > 0)
-        .map(|(owner, app)| (owner, app.app_id))
-        .collect()
+    cfg.github.app_ids_by_owner()
 }
 
 fn format_role(role: RepoRole) -> &'static str {

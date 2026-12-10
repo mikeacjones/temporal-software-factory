@@ -112,3 +112,42 @@ fn host_config_rejects_invalid_codesign_sha1() {
     let err = HostConfig::from_toml_str(&bad_sha).expect_err("invalid SHA-1 must fail");
     assert!(matches!(err, ConfigError::Validation(_)));
 }
+
+#[test]
+fn host_config_multi_owner_lookup_resolves_mikeacjones_and_temporal_sa_case_insensitively() {
+    let multi_owner = format!(
+        r#"{VALID_HOST_TOML}
+[github.apps.temporal-sa]
+app_slug = "tsf-factory-temporal-sa"
+app_id = 54321
+installation_id = 98765
+private_key_keychain_account = "github-app-pem-temporal-sa"
+webhook_secret_keychain_account = "github-webhook-secret-temporal-sa"
+"#
+    );
+    let mut cfg = HostConfig::from_toml_str(&multi_owner).expect("multi-owner host.toml parses");
+    cfg.observability.otlp_endpoint = Some("http://127.0.0.1:4318".into());
+    cfg.validate().expect("valid otlp_endpoint passes");
+
+    let personal = cfg
+        .github
+        .app_for_owner("MikeACJones")
+        .expect("case-insensitive mikeacjones lookup");
+    assert_eq!(personal.app_id, 12345);
+    assert_eq!(personal.app_slug, "tsf-factory");
+
+    let org = cfg
+        .github
+        .app_for_owner("Temporal-SA")
+        .expect("case-insensitive temporal-sa lookup");
+    assert_eq!(org.app_id, 54321);
+    assert_eq!(org.installation_id, 98765);
+    assert_eq!(org.app_slug, "tsf-factory-temporal-sa");
+
+    assert!(cfg.github.app_for_owner("unknown-org").is_none());
+
+    let ids = cfg.github.app_ids_by_owner();
+    assert_eq!(ids.get("mikeacjones"), Some(&12345));
+    assert_eq!(ids.get("temporal-sa"), Some(&54321));
+}
+

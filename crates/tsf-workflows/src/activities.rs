@@ -322,6 +322,9 @@ pub struct PublishCheckEffectsInput {
     /// Whether to also raise a deduplicated global `tsf:ops` alert + `terminal-notifier`.
     #[serde(default)]
     pub trigger_global_ops: bool,
+    /// Executed `[[checks]]` step results so `<project>/ci-health` records per-step outcomes (`#42`).
+    #[serde(default)]
+    pub step_results: Vec<CheckStepResult>,
 }
 
 /// Output from `OrchestratorActivities::publish_check_effects`.

@@ -24,7 +24,7 @@ use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::webhook::{
     RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
-    route_github_webhook, workitem_issue_workflow_id,
+    route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
 };
 use tsf_policy::workitem::{BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput};
@@ -179,6 +179,11 @@ pub enum WebhookProcessOutcome {
     Dispatched {
         workflow_id: String,
         workitem_kind: WorkItemKind,
+    },
+    BaseBranchSwept {
+        project_id: String,
+        repo: String,
+        stale_discoveries: Vec<String>,
     },
 }
 
@@ -340,6 +345,24 @@ impl WebhookProcessor {
         (RunnerPool::LinuxStandard, "main".into(), "tsf/".into())
     }
 
+    fn lookup_mirror_base_branch(&self, payload: &Value) -> Option<String> {
+        let sd = self.state_dir.as_ref()?;
+        let owner = payload
+            .get("repository")
+            .and_then(|r| r.get("owner"))
+            .and_then(|o| o.get("login"))
+            .and_then(Value::as_str)?;
+        let repo = payload
+            .get("repository")
+            .and_then(|r| r.get("name"))
+            .and_then(Value::as_str)?;
+        let mirrors = BareMirrorStore::in_state_dir(sd);
+        let bytes = mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml").ok()??;
+        let raw = String::from_utf8(bytes).ok()?;
+        let cfg = RepoConfig::from_toml_str(&raw).ok()?;
+        Some(cfg.git.base_branch)
+    }
+
     /// Check whether `delivery_guid` has already been recorded in `webhook_deliveries`.
     pub fn has_delivery(&self, delivery_guid: &str) -> Result<bool, LedgerError> {
         let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
@@ -356,11 +379,13 @@ impl WebhookProcessor {
             .load_projects()
             .map_err(WebhookProcessError::Projects)?;
 
-        let decision = route_github_webhook(
+        let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
+        let decision = route_github_webhook_with_base_branch_override(
             &delivery.event_type,
             &delivery.payload,
             &projects,
             &self.operator_login,
+            base_branch_override.as_deref(),
         )?;
 
         let (repo_label, dispatched_workflow_id) = match &decision {
@@ -372,6 +397,7 @@ impl WebhookProcessor {
                 routed.source_repo.clone(),
                 Some(routed.workflow_id.clone()),
             ),
+            WebhookRouteDecision::BaseBranchPush(push) => (push.source_repo.clone(), None),
         };
 
         // Atomically claim the delivery GUID and prune rows older than the 7d TTL.
@@ -398,6 +424,22 @@ impl WebhookProcessor {
                 Ok(WebhookProcessOutcome::AcknowledgePing)
             }
             WebhookRouteDecision::Drop { reason } => Ok(WebhookProcessOutcome::Dropped { reason }),
+            WebhookRouteDecision::BaseBranchPush(push) => {
+                let stale_discoveries = {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    guard.sweep_stale_discoveries_for_push(
+                        &push.project_id,
+                        &push.source_owner,
+                        &push.source_repo_name,
+                        &push.modified_paths,
+                    )?
+                };
+                Ok(WebhookProcessOutcome::BaseBranchSwept {
+                    project_id: push.project_id,
+                    repo: push.source_repo,
+                    stale_discoveries,
+                })
+            }
             WebhookRouteDecision::Dispatch(routed) => {
                 let workflow_id = routed.workflow_id.clone();
                 let workitem_kind = routed.workitem_kind;
@@ -928,7 +970,10 @@ impl GitHubWebhookReplayer {
                     .await;
 
                 match outcome {
-                    Ok(WebhookProcessOutcome::Dispatched { .. }) => {
+                    Ok(
+                        WebhookProcessOutcome::Dispatched { .. }
+                        | WebhookProcessOutcome::BaseBranchSwept { .. },
+                    ) => {
                         replayed = replayed.saturating_add(1);
                     }
                     Ok(WebhookProcessOutcome::Duplicate) => {
