@@ -252,6 +252,43 @@ impl ProjectsConfig {
 }
 
 impl ProjectEntry {
+    /// Return the single `primary` repository of this Project.
+    pub fn primary_repo(&self) -> Option<&ProjectRepoEntry> {
+        self.repos.iter().find(|r| r.role == RepoRole::Primary)
+    }
+
+    /// Return all working repositories (`primary` first, followed by `companion_working` repos in
+    /// declaration order), strictly excluding `RepoRole::PublicRelease` (`#34` AC 3, ADR-0011).
+    pub fn working_repos(&self) -> Vec<&ProjectRepoEntry> {
+        let mut out = Vec::new();
+        for repo in &self.repos {
+            if repo.role == RepoRole::Primary {
+                out.push(repo);
+            }
+        }
+        for repo in &self.repos {
+            if repo.role == RepoRole::CompanionWorking {
+                out.push(repo);
+            }
+        }
+        out
+    }
+
+    /// Return all `companion_working` repositories attached to this Project.
+    pub fn companion_working_repos(&self) -> Vec<&ProjectRepoEntry> {
+        self.repos
+            .iter()
+            .filter(|r| r.role == RepoRole::CompanionWorking)
+            .collect()
+    }
+
+    /// Return the passive `public_release` repository attached to this Project, if any.
+    pub fn public_release_repo(&self) -> Option<&ProjectRepoEntry> {
+        self.repos
+            .iter()
+            .find(|r| r.role == RepoRole::PublicRelease)
+    }
+
     fn validate(&self, seen_repos: &mut BTreeSet<(String, String)>) -> Result<(), ConfigError> {
         if self.max_timeout_minutes == 0 || self.max_timeout_minutes > HOST_MAX_TIMEOUT_MINUTES {
             return Err(ConfigError::validation(format!(

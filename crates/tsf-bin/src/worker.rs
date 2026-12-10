@@ -142,6 +142,9 @@ pub struct WorkerSupervisorConfig {
     pub coordinator_timing: WorkflowTimingConfig,
     pub coordinator_budget: CapacityBudget,
     pub enable_runner_macos: bool,
+    /// Optional dedicated `TartRunner`-backed activity set registered on `"runner-macos"` (`#34` AC 1).
+    /// Falls back to `runner_activities` when `None` (e.g., in supervisor drain unit tests).
+    pub macos_runner_activities: Option<RunnerActivitiesImpl>,
     pub reconcile_egress_guard_on_startup: bool,
     pub reconcile_orphans_on_startup: bool,
     pub reconcile_hot_backups_schedule: bool,
@@ -168,6 +171,7 @@ impl WorkerSupervisorConfig {
             coordinator_timing: WorkflowTimingConfig::production(),
             coordinator_budget: CapacityBudget::default(),
             enable_runner_macos: true,
+            macos_runner_activities: None,
             reconcile_egress_guard_on_startup: true,
             reconcile_orphans_on_startup: true,
             reconcile_hot_backups_schedule: true,
@@ -665,6 +669,7 @@ pub async fn run_worker_supervisor(
     let linux_shutdown = linux_worker.shutdown_handle();
 
     let macos_worker_pair = if cfg.enable_runner_macos {
+        let macos_activities = cfg.macos_runner_activities.unwrap_or(runner_activities);
         let macos_opts = WorkerOptions::new(RUNNER_MACOS_TASK_QUEUE)
             .deployment_options(
                 WorkerDeploymentOptions::new(deployment_version)
@@ -673,7 +678,7 @@ pub async fn run_worker_supervisor(
             )
             .max_heartbeat_throttle_interval(Duration::from_millis(500))
             .graceful_shutdown_period(sdk_runner_graceful)
-            .register_activities(runner_activities)
+            .register_activities(macos_activities)
             .build();
         let w = Worker::new(&runtime, client.clone(), macos_opts)
             .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;

@@ -62,11 +62,21 @@ ip6tables -A DOCKER-USER -j RETURN
 
 #[derive(Debug, Error)]
 pub enum RunnerError {
-    #[error("unsupported pool '{0:?}' for DockerRunner (expected linux-standard or linux-heavy)")]
+    #[error("unsupported pool '{0:?}' for Runner adapter")]
     UnsupportedPool(RunnerPool),
 
     #[error("docker command failed (`docker {args}`): {stderr}")]
     DockerCommandFailed { args: String, stderr: String },
+
+    #[error("tart command failed (`tart {args}`): {stderr}")]
+    TartCommandFailed { args: String, stderr: String },
+
+    #[error("tart exec readiness timed out after {timeout:?} on VM '{vm_name}': {detail}")]
+    ExecReadinessTimeout {
+        vm_name: String,
+        timeout: Duration,
+        detail: String,
+    },
 
     #[error("runner I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -107,11 +117,13 @@ pub struct DockerContainerSpec {
     pub env: Vec<(String, String)>,
 }
 
-/// Result of verifying the OrbStack `DOCKER-USER` `tsf-egress-guard` sentinel rules.
+/// Result of verifying Gate-0 Runner egress isolation (`DOCKER-USER` `tsf-egress-guard` on
+/// OrbStack Linux or `04755` `root:wheel` SUID `softnet` on macOS Tart).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgressGuardStatus {
     Verified,
     Missing { missing_rules: Vec<String> },
+    SoftnetPermissionsInvalid { detail: String },
 }
 
 /// Result of executing a command inside a running disposable container.
@@ -322,6 +334,36 @@ pub struct RunnerCliExecRequest<'a> {
 pub trait Runner: Send + Sync {
     /// Default image / base VM identifier configured on this Runner adapter.
     fn image(&self) -> &str;
+
+    /// Canonical Runner backend identifier (`"docker"` or `"tart"`).
+    fn runner_kind(&self) -> &'static str {
+        "docker"
+    }
+
+    /// Writable guest `$HOME` path (`"/home/runner"` on Linux Docker, `"/Users/admin"` on macOS Tart).
+    fn guest_home(&self) -> &str {
+        "/home/runner"
+    }
+
+    /// Writable guest workspace root (`"/workspace"` on Linux Docker, `"/Users/admin/workspace"` on macOS Tart).
+    fn guest_workspace_root(&self) -> &str {
+        "/workspace"
+    }
+
+    /// Writable guest ephemeral Run config/telemetry directory (`"/run"` on Linux Docker, `"/Users/admin/.tsf-run"` on macOS Tart).
+    fn guest_run_dir(&self) -> &str {
+        "/run"
+    }
+
+    /// Optional non-root guest user name passed when launching CLI commands or `tsf-mcp-relay`.
+    fn guest_user(&self) -> Option<&str> {
+        Some("runner")
+    }
+
+    /// Optional `owner:group` applied when streaming files into guest `$HOME` / workspace.
+    fn guest_chown(&self) -> Option<&str> {
+        Some("runner:runner")
+    }
 
     /// Reconcile host/VM egress isolation rules idempotently (Gate-0).
     fn reconcile_egress_guard<'a>(

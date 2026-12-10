@@ -10,6 +10,7 @@ pub mod harness;
 pub mod id;
 pub mod implement;
 pub mod inception;
+pub mod macos;
 pub mod mcp;
 pub mod review;
 pub mod rework;
