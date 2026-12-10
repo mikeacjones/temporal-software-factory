@@ -18,6 +18,10 @@ _Avoid_: job, workflow, action (as names for a factory **Task**)
 A single tracked unit of work within a **Project**—such as a ticket together with its resulting pull request, a standalone pull request, a planning ticket, or a greenfield **Project** inception—whose active lifecycle is serialized by the **Orchestrator**.
 _Avoid_: issue, story, case
 
+**Verification contract**:
+The immutable, **Work item**-scoped criteria—expected change kind, verifiable outcome checks, and invariance boundaries—fixed before coding begins and evaluated by clean-room **Brakes** rather than by the coding **Run**.
+_Avoid_: acceptance checklist, definition of done, self-check
+
 **Trigger**:
 The event that starts a **Run**: a change in the **Ticket tracker** or **Git host**, a clock in the **Orchestrator**, or the completion of another **Run**.
 
@@ -30,7 +34,7 @@ The disposable execution environment on which a **Run** executes, leaving no dur
 _Avoid_: server, host, box, compute, sandbox
 
 **Brake**:
-A quality gate—an automated deterministic check **Run**, an adversarial verification **Run**, a monotonic hill-climbing objective gate, a cold automated review **Run**, or human PR review—that bounds the throughput and quality of automated **Triggers**.
+A quality gate—an automated deterministic check **Run**, an adversarial verification **Run**, a monotonic hill-climbing objective gate, a cold automated review **Run**, or human PR review—that enforces **Project**-wide checks and the **Work item**'s **Verification contract** to bound the throughput and quality of automated **Triggers**.
 
 **Evidence blackboard**:
 Bounded, role-gated notes and check-health facts recorded in the **Orchestrator** across **Runs** of a **Project**, hidden from cold automated review and adversarial verification **Brakes**.
