@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod check;
 pub mod implement;
+pub mod inception;
 pub mod reaper;
 pub mod runner_common;
 pub mod webhook;
@@ -27,16 +28,17 @@ use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
     FetchWorkItemContextInput, FetchWorkItemContextOutput, LookupBaseCheckCacheInput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
-    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
-    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
-    RunHotBackupsInput, RunHotBackupsOutput,
+    ProvisionRepositoryInput, ProvisionRepositoryOutput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
+    ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
 
 use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
+use crate::inception::ProvisionRepositoryExecutor;
 use crate::reaper::OrphanReconcileExecutor;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
@@ -304,6 +306,7 @@ pub struct OrchestratorActivitiesImpl {
     check_publisher: Option<Arc<dyn CheckEffectsPublisher>>,
     context_fetcher: Option<Arc<dyn WorkItemContextFetcher>>,
     implement_publisher: Option<Arc<dyn ImplementEffectsPublisher>>,
+    provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
 }
 
 impl OrchestratorActivitiesImpl {
@@ -313,6 +316,7 @@ impl OrchestratorActivitiesImpl {
             check_publisher: None,
             context_fetcher: None,
             implement_publisher: None,
+            provision_repository: None,
         }
     }
 
@@ -331,6 +335,14 @@ impl OrchestratorActivitiesImpl {
         publisher: Arc<dyn ImplementEffectsPublisher>,
     ) -> Self {
         self.implement_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_provision_repository(
+        mut self,
+        executor: Arc<dyn ProvisionRepositoryExecutor>,
+    ) -> Self {
+        self.provision_repository = Some(executor);
         self
     }
 }
@@ -418,6 +430,23 @@ impl OrchestratorActivitiesImpl {
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
                 "PublishImplementEffects publisher not configured on this worker",
+            ),
+        )))
+    }
+
+    // --- #35: Greenfield Project Inception ---
+    #[activity(definition = tsf_workflows::activities::ProvisionRepository)]
+    pub async fn provision_repository(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ProvisionRepositoryInput,
+    ) -> Result<ProvisionRepositoryOutput, ActivityError> {
+        if let Some(exec) = &self.provision_repository {
+            return exec.provision_repository(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ProvisionRepository executor not configured on this worker",
             ),
         )))
     }

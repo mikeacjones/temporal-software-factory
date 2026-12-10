@@ -16,16 +16,19 @@ use temporalio_sdk::error::ApplicationFailure;
 use tokio::sync::mpsc;
 use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
 use tsf_adapters::github::GitHubAppClient;
+use tsf_adapters::github_inception::{InceptionGitHubSurface, LiveInceptionProposalValidator};
 use tsf_adapters::harness::{
     AgyHarness, ClaudeHarness, Harness, HarnessRunOutput, extract_fallback_proposal,
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::keychain::SecretStore;
-use tsf_adapters::ledger::{QuotaSnapshotRow, RunListFilter, RunsLedger};
+use tsf_adapters::ledger::{
+    EventInsert, QuotaSnapshotRow, RunFtsEntry, RunListFilter, RunRecord, RunsLedger,
+};
 use tsf_adapters::mcp_broker::{
     BrokerContextData, ContextItem, DockerGuestFileReader, DockerGuestProposalValidator,
-    GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH, HostMcpBroker, HostMcpBrokerConfig,
-    locate_or_build_linux_musl_relay_binary,
+    GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH, GuestGitValidation, GuestProposalValidator,
+    HostMcpBroker, HostMcpBrokerConfig, locate_or_build_linux_musl_relay_binary,
 };
 use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
@@ -40,7 +43,7 @@ use tsf_adapters::stage_home::{
     preflight_agy_quota, stage_runner_home,
 };
 use tsf_adapters::time::current_unix_secs;
-use tsf_policy::config::RepoConfig;
+use tsf_policy::config::{RepoConfig, RunnerPool};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{
     AgyInvocationSpec, ClaudeInvocationSpec, CommandSpec, HarnessAvailability, HarnessCandidate,
@@ -48,8 +51,10 @@ use tsf_policy::harness::{
     build_agy_command, build_claude_command, select_harness,
 };
 use tsf_policy::id::RunId;
+use tsf_policy::inception::InceptionOwner;
 use tsf_policy::mcp::{
-    DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams, validate_proposal_structure,
+    AgentTaskRole, DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams,
+    validate_proposal_structure,
 };
 use tsf_policy::triage::RunnerFailureKind;
 use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteAgentRunOutput};
@@ -109,6 +114,7 @@ pub struct OrbStackAgentRunConfig {
     pub quota_reserves: QuotaReserves,
     pub git_remote_base_url: Option<String>,
     pub github_client: Option<Arc<GitHubAppClient>>,
+    pub inception_github_surface: Option<Arc<dyn InceptionGitHubSurface>>,
     pub secret_store: Option<Arc<dyn SecretStore>>,
     pub agy_usage_runner: Arc<dyn AgyUsageRunner>,
     pub verify_egress_guard: bool,
@@ -145,6 +151,7 @@ impl OrbStackAgentRunConfig {
             quota_reserves: QuotaReserves::default(),
             git_remote_base_url: None,
             github_client: None,
+            inception_github_surface: None,
             secret_store: None,
             agy_usage_runner: Arc::new(HostAgyUsageRunner::default()),
             verify_egress_guard: true,
@@ -377,89 +384,95 @@ impl OrbStackAgentRunExecutor {
         }
 
         // 4. Sync bare mirror (when enabled), parse `.tsf.toml`, and stream checkout tar.
-        let checkout_sha = input
-            .head_sha
-            .clone()
-            .unwrap_or_else(|| input.base_sha.clone());
-        let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
-        if self.cfg.sync_mirror_before_checkout {
-            let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
-                state_dir: &self.cfg.state_dir,
-                github_client: self.cfg.github_client.as_ref(),
-                git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
-                owner: &input.owner,
-                repo: &input.repo,
-                target_sha: &checkout_sha,
-                extra_refspecs: &input.extra_refspecs,
-            })
-            .await?;
-            if let Err(err) = sync_res {
-                return Ok(start_failed_output(
-                    input.run_id,
-                    &selected,
-                    format!("bare mirror sync failed: {err}"),
-                    started_at_ms,
-                ));
+        //    Stage 1 `Inception` runs against zero existing repository, so it initializes an empty `/workspace`.
+        let (caches, max_screenshots, tar_bytes) = if input.role == AgentTaskRole::Inception {
+            (Vec::new(), 0usize, Vec::new())
+        } else {
+            let checkout_sha = input
+                .head_sha
+                .clone()
+                .unwrap_or_else(|| input.base_sha.clone());
+            let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+            if self.cfg.sync_mirror_before_checkout {
+                let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                    state_dir: &self.cfg.state_dir,
+                    github_client: self.cfg.github_client.as_ref(),
+                    git_remote_base_url: self.cfg.git_remote_base_url.as_deref(),
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    target_sha: &checkout_sha,
+                    extra_refspecs: &input.extra_refspecs,
+                })
+                .await?;
+                if let Err(err) = sync_res {
+                    return Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        format!("bare mirror sync failed: {err}"),
+                        started_at_ms,
+                    ));
+                }
             }
-        }
 
-        let repo_cfg = mirrors
-            .read_blob(&input.owner, &input.repo, &checkout_sha, ".tsf.toml")
-            .ok()
-            .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| RepoConfig::from_toml_str(&s).ok());
+            let repo_cfg = mirrors
+                .read_blob(&input.owner, &input.repo, &checkout_sha, ".tsf.toml")
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| RepoConfig::from_toml_str(&s).ok());
 
-        let caches = repo_cfg
-            .as_ref()
-            .map(|c| c.runner.caches.clone())
-            .unwrap_or_default();
-        let max_screenshots = input
-            .max_screenshots
-            .map(|v| v as usize)
-            .or_else(|| {
-                repo_cfg
-                    .as_ref()
-                    .and_then(|c| c.evidence.as_ref())
-                    .map(|e| e.max_screenshots as usize)
+            let caches = repo_cfg
+                .as_ref()
+                .map(|c| c.runner.caches.clone())
+                .unwrap_or_default();
+            let max_screenshots = input
+                .max_screenshots
+                .map(|v| v as usize)
+                .or_else(|| {
+                    repo_cfg
+                        .as_ref()
+                        .and_then(|c| c.evidence.as_ref())
+                        .map(|e| e.max_screenshots as usize)
+                })
+                .unwrap_or(DEFAULT_MAX_SCREENSHOTS);
+
+            let checkout_req = CheckoutStreamRequest {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                commit_sha: checkout_sha.clone(),
+                extra_shas: if checkout_sha != input.base_sha {
+                    vec![input.base_sha.clone()]
+                } else {
+                    vec![]
+                },
+                workspace_dir_name: Some(input.repo.clone()),
+                remote_url: None,
+            };
+            let mirrors_clone = mirrors.clone();
+            let tar_bytes = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                mirrors_clone
+                    .stream_checkout_tar(&checkout_req, &mut buf)
+                    .map(|_| buf)
             })
-            .unwrap_or(DEFAULT_MAX_SCREENSHOTS);
-
-        let checkout_req = CheckoutStreamRequest {
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
-            commit_sha: checkout_sha.clone(),
-            extra_shas: if checkout_sha != input.base_sha {
-                vec![input.base_sha.clone()]
-            } else {
-                vec![]
-            },
-            workspace_dir_name: Some(input.repo.clone()),
-            remote_url: None,
-        };
-        let mirrors_clone = mirrors.clone();
-        let tar_bytes = tokio::task::spawn_blocking(move || {
-            let mut buf = Vec::new();
-            mirrors_clone
-                .stream_checkout_tar(&checkout_req, &mut buf)
-                .map(|_| buf)
-        })
-        .await
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                "checkout tar panicked: {e}"
-            ))))
-        })?;
-        let tar_bytes = match tar_bytes {
-            Ok(b) => b,
-            Err(err) => {
-                return Ok(start_failed_output(
-                    input.run_id,
-                    &selected,
-                    format!("checkout tar streaming failed: {err}"),
-                    started_at_ms,
-                ));
-            }
+            .await
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "checkout tar panicked: {e}"
+                ))))
+            })?;
+            let tar_bytes = match tar_bytes {
+                Ok(b) => b,
+                Err(err) => {
+                    return Ok(start_failed_output(
+                        input.run_id,
+                        &selected,
+                        format!("checkout tar streaming failed: {err}"),
+                        started_at_ms,
+                    ));
+                }
+            };
+            (caches, max_screenshots, tar_bytes)
         };
 
         // 5. Resolve embedded or cross-compiled static `aarch64-unknown-linux-musl` `tsf-mcp-relay`.
@@ -571,7 +584,11 @@ impl OrbStackAgentRunExecutor {
             })
         });
 
-        let workdir = format!("/workspace/{}", input.repo);
+        let workdir = if input.role == AgentTaskRole::Inception {
+            "/workspace".to_string()
+        } else {
+            format!("/workspace/{}", input.repo)
+        };
         let run_result = self
             .execute_inside_container(ContainerRunContext {
                 input: &input,
@@ -631,8 +648,22 @@ impl OrbStackAgentRunExecutor {
             ))
         };
 
-        // 1. Stream workspace checkout tar, static musl `tsf-mcp-relay`, and dereferenced `/home/runner` via `exec -i`.
-        if let Err(err) = self
+        // 1. Stream workspace checkout tar (or initialize empty `/workspace` for zero-repo Inception),
+        //    static musl `tsf-mcp-relay`, and dereferenced `/home/runner` via `exec -i`.
+        if workspace_tar.is_empty() && input.role == AgentTaskRole::Inception {
+            if let Err(err) = self
+                .cfg
+                .runner
+                .exec_shell(
+                    container_name,
+                    None,
+                    "mkdir -p /workspace && (chown runner:runner /workspace 2>/dev/null || true)",
+                )
+                .await
+            {
+                return start_fail(format!("initialize empty /workspace failed: {err}"));
+            }
+        } else if let Err(err) = self
             .cfg
             .runner
             .stream_tar_to_workspace(container_name, workspace_tar)
@@ -741,22 +772,56 @@ impl OrbStackAgentRunExecutor {
                     Some("runner:runner"),
                 )
                 .await;
-            // Ensure `.agents/` is excluded from `git status` and never staged.
-            let _ = self
-                .cfg
-                .runner
-                .exec_shell(
-                    container_name,
-                    Some(workdir),
-                    "mkdir -p .git/info && (grep -qxF '.agents/' .git/info/exclude 2>/dev/null || echo '.agents/' >> .git/info/exclude)",
-                )
-                .await;
+            if input.role != AgentTaskRole::Inception {
+                // Ensure `.agents/` is excluded from `git status` and never staged.
+                let _ = self
+                    .cfg
+                    .runner
+                    .exec_shell(
+                        container_name,
+                        Some(workdir),
+                        "mkdir -p .git/info && (grep -qxF '.agents/' .git/info/exclude 2>/dev/null || echo '.agents/' >> .git/info/exclude)",
+                    )
+                    .await;
+            }
         }
 
         // 3. Populate `BrokerContextData` from `ExecuteAgentRunInput` + `RunsLedger` + archived check logs
         //    and start zero-port `McpRelaySession` (`TSFMCP01`).
         let context_data =
             build_broker_context_data(input, &self.cfg.ledger, &self.cfg.state_dir);
+
+        let proposal_validator: Arc<dyn GuestProposalValidator> =
+            if input.role == AgentTaskRole::Inception {
+                let gh_surface = self.cfg.inception_github_surface.clone().or_else(|| {
+                    self.cfg
+                        .github_client
+                        .as_ref()
+                        .map(|c| Arc::clone(c) as Arc<dyn InceptionGitHubSurface>)
+                });
+                match (input.owner.parse::<InceptionOwner>(), gh_surface) {
+                    (Ok(owner), Some(surface)) => Arc::new(LiveInceptionProposalValidator::new(
+                        owner,
+                        self.cfg.state_dir.clone(),
+                        surface,
+                    )),
+                    (Err(owner_err), _) => Arc::new(FailClosedInceptionValidator {
+                        reason: owner_err,
+                    }),
+                    (Ok(_), None) => Arc::new(FailClosedInceptionValidator {
+                        reason:
+                            "GitHub App client is not configured for live inception slug availability probes"
+                                .into(),
+                    }),
+                }
+            } else {
+                Arc::new(DockerGuestProposalValidator::new(
+                    Arc::clone(&self.cfg.runner),
+                    container_name,
+                    workdir,
+                    &input.base_sha,
+                ))
+            };
 
         let broker = HostMcpBroker::new(HostMcpBrokerConfig {
             run_id: input.run_id,
@@ -771,12 +836,7 @@ impl OrbStackAgentRunExecutor {
                 Arc::clone(&self.cfg.runner),
                 container_name,
             )),
-            proposal_validator: Arc::new(DockerGuestProposalValidator::new(
-                Arc::clone(&self.cfg.runner),
-                container_name,
-                workdir,
-                &input.base_sha,
-            )),
+            proposal_validator: Arc::clone(&proposal_validator),
             on_heartbeat: Some(Arc::new(move |detail| {
                 let _ = hb_tx.send(detail.to_string());
             })),
@@ -880,26 +940,29 @@ impl OrbStackAgentRunExecutor {
             .exec_shell(container_name, Some(workdir), "rm -rf .agents")
             .await;
 
-        let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
-        let bundle_script = format!(
-            "if [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
-            shell_single_quote(&input.base_sha),
-            shell_single_quote(&bundle_guest_path),
-            shell_single_quote(&input.base_sha),
-        );
-        let _ = self
-            .cfg
-            .runner
-            .exec_shell(container_name, Some(workdir), &bundle_script)
-            .await;
+        let bundle_bytes = if input.role != AgentTaskRole::Inception {
+            let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
+            let bundle_script = format!(
+                "if [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                shell_single_quote(&input.base_sha),
+                shell_single_quote(&bundle_guest_path),
+                shell_single_quote(&input.base_sha),
+            );
+            let _ = self
+                .cfg
+                .runner
+                .exec_shell(container_name, Some(workdir), &bundle_script)
+                .await;
 
-        let bundle_bytes = self
-            .cfg
-            .runner
-            .read_file_from_guest(container_name, &bundle_guest_path, MAX_BUNDLE_STREAM_BYTES)
-            .await
-            .ok()
-            .filter(|b| !b.is_empty());
+            self.cfg
+                .runner
+                .read_file_from_guest(container_name, &bundle_guest_path, MAX_BUNDLE_STREAM_BYTES)
+                .await
+                .ok()
+                .filter(|b| !b.is_empty())
+        } else {
+            None
+        };
 
         let hooks_bytes = self
             .cfg
@@ -983,7 +1046,26 @@ impl OrbStackAgentRunExecutor {
                     .or_else(|_| extract_fallback_proposal::<RunProposal>(&harness_result));
             match parsed_fallback {
                 Ok(prop) => match validate_proposal_structure(input.role, &prop, &staged_ids_set) {
-                    Ok(()) => accepted_proposal = Some(prop),
+                    Ok(()) => {
+                        let mut collision_errs = Vec::new();
+                        if let RunProposal::InceptionSlugs(ref slugs) = prop {
+                            for opt in &slugs.candidates {
+                                if let Err(err) =
+                                    proposal_validator.validate_inception_slug(&opt.slug).await
+                                {
+                                    collision_errs.push(err);
+                                }
+                            }
+                        }
+                        if collision_errs.is_empty() {
+                            accepted_proposal = Some(prop);
+                        } else {
+                            fallback_error = Some(format!(
+                                "fallback inception proposal failed live collision check: {}",
+                                collision_errs.join("; ")
+                            ));
+                        }
+                    }
                     Err(errs) => {
                         fallback_error = Some(format!(
                             "fallback proposal failed validation: {}",
@@ -1068,13 +1150,32 @@ impl OrbStackAgentRunExecutor {
         )
         .ok();
 
+        let resolved_model = harness_result
+            .model
+            .or_else(|| Some(selected.model.clone()));
+
+        if input.role == AgentTaskRole::Inception {
+            record_inception_stage1_ledger(
+                &self.cfg.ledger,
+                input,
+                selected,
+                resolved_model.as_deref(),
+                accepted_proposal.as_ref(),
+                failure_bucket,
+                fault_code,
+                &harness_result.usage,
+                harness_result.num_turns,
+                duration_ms,
+                started_at_ms,
+                finished_at_ms,
+            );
+        }
+
         Ok(ExecuteAgentRunOutput {
             run_id: input.run_id,
             succeeded,
             harness: Some(selected.harness),
-            model: harness_result
-                .model
-                .or_else(|| Some(selected.model.clone())),
+            model: resolved_model,
             proposal: accepted_proposal,
             failure_bucket,
             fault_code,
@@ -1339,4 +1440,135 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+struct FailClosedInceptionValidator {
+    reason: String,
+}
+
+impl GuestProposalValidator for FailClosedInceptionValidator {
+    fn validate_git_state<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<GuestGitValidation, String>> + Send + 'a>> {
+        Box::pin(async {
+            Ok(GuestGitValidation {
+                working_tree_clean: true,
+                dirty_files: Vec::new(),
+                has_commits_ahead_of_base: false,
+                changed_paths: Vec::new(),
+                modified_tsf_toml: None,
+            })
+        })
+    }
+
+    fn validate_review_anchor<'a>(
+        &'a self,
+        _repo: &'a str,
+        _path: &'a str,
+        _start_line: i64,
+        _end_line: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn validate_inception_slug<'a>(
+        &'a self,
+        _slug: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        let msg = self.reason.clone();
+        Box::pin(async move { Err(msg) })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_inception_stage1_ledger(
+    ledger: &Arc<Mutex<RunsLedger>>,
+    input: &ExecuteAgentRunInput,
+    selected: &HarnessCandidate,
+    resolved_model: Option<&str>,
+    proposal: Option<&RunProposal>,
+    failure_bucket: Option<FailureBucket>,
+    fault_code: Option<FaultCode>,
+    usage: &UsageStats,
+    num_turns: u32,
+    duration_ms: u64,
+    started_at_ms: i64,
+    finished_at_ms: i64,
+) {
+    let workitem_id = input
+        .workitem_id
+        .clone()
+        .unwrap_or_else(|| format!("workitem/inception/{}", input.run_id));
+    let pool_str = match input.pool {
+        RunnerPool::LinuxStandard => "linux-standard",
+        RunnerPool::LinuxHeavy => "linux-heavy",
+        RunnerPool::MacosXcode => "macos-xcode",
+    };
+    let record = RunRecord {
+        run_ulid: input.run_id.to_string(),
+        workitem_id: workitem_id.clone(),
+        project_id: input.project_id.clone(),
+        repo: format!("{}/{}", input.owner, input.repo),
+        task: "inception".into(),
+        tier: "standard".into(),
+        runner_pool: pool_str.into(),
+        harness: Some(selected.harness.as_str().to_string()),
+        model: resolved_model.map(str::to_string),
+        effort: Some("high".into()),
+        epoch_id: 1,
+        base_sha: None,
+        head_sha: None,
+        failure_bucket: failure_bucket.map(|b| b.as_str().to_string()),
+        fault_code: fault_code.map(|c| c.as_str().to_string()),
+        failure_sig_hash: None,
+        duration_ms: Some(duration_ms as i64),
+        turns: Some(i64::from(num_turns)),
+        input_tokens: Some(usage.input_tokens as i64),
+        output_tokens: Some(usage.output_tokens as i64),
+        cache_read_tokens: Some(usage.cache_read_tokens as i64),
+        thinking_tokens: Some(usage.thinking_tokens as i64),
+        landed_at_ms: None,
+        archive_pruned_stage: 0,
+        started_at_ms,
+        finished_at_ms: Some(finished_at_ms),
+    };
+
+    let fts = match proposal {
+        Some(RunProposal::InceptionSlugs(slugs)) => {
+            let candidates_text = slugs
+                .candidates
+                .iter()
+                .map(|c| format!("{}: {}", c.slug, c.rationale))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(RunFtsEntry {
+                summary_text: slugs.summary_md.clone(),
+                findings_text: candidates_text,
+                check_excerpt: String::new(),
+                tool_signatures: "submit_proposal(inception_slugs)".into(),
+            })
+        }
+        _ => None,
+    };
+
+    if let Ok(guard) = ledger.lock() {
+        let _ = guard.upsert_run(&record, fts.as_ref());
+        if let Some(RunProposal::InceptionSlugs(slugs)) = proposal
+            && let Ok(payload_json) = serde_json::to_string(slugs)
+        {
+            let _ = guard.append_event(&EventInsert {
+                project_id: input.project_id.clone(),
+                channel_path: "inception/".into(),
+                thread_id: workitem_id.clone(),
+                workitem_id: Some(workitem_id),
+                run_ulid: Some(input.run_id.to_string()),
+                block_schema: "inception-options@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json,
+                created_at_ms: finished_at_ms,
+            });
+        }
+    }
 }
