@@ -286,6 +286,9 @@ async fn deploy_runs_real_tsf_verify_replay_against_golden_and_live_running_work
 
             // Execute deploy with real `<tmp-bin> worker --verify-replay --live` against our local server
             let addr = format!("http://127.0.0.1:{port}");
+            let golden_count = tsf_bin::replay::collect_history_files(&histories_dir)
+                .expect("collect golden histories")
+                .len();
             let opts = DeployOptions {
                 workspace_root: repo_root.clone(),
                 prebuilt_bin: Some(real_tsf_bin.clone()),
@@ -312,11 +315,12 @@ async fn deploy_runs_real_tsf_verify_replay_against_golden_and_live_running_work
             .unwrap()
             .expect("deploy with real golden + live Running replay gate must succeed");
 
+            let expected_total = golden_count + 1;
             assert!(
                 deploy_report
                     .replay_stdout
-                    .contains("replay verified: 2 workflow history(ies) passed"),
-                "expected 1 golden + 1 live Running workflow verified, got: {}",
+                    .contains(&format!("replay verified: {expected_total} workflow history(ies) passed")),
+                "expected {golden_count} golden + 1 live Running workflow verified, got: {}",
                 deploy_report.replay_stdout
             );
 

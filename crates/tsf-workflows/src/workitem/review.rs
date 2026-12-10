@@ -1,15 +1,10 @@
 //! Cross-family cold `Automated review` Brake (`tsf/automated-review`), Draft-to-Ready
-//! human review handoff, `/tsf skip-review` neutral override, and opt-in standalone
-//! `pr-review` `/tsf rework` execution for [`WorkItemWorkflow`] (`#32`, Spec §2.1 #3, §2.3).
+//! human review handoff, and `/tsf skip-review` neutral override for [`WorkItemWorkflow`]
+//! (`#32`, Spec §2.1 #3, §2.3).
 
-use std::fmt::Write as _;
-use std::pin::pin;
 use std::time::Duration;
 
-use temporalio_workflow::{
-    ActivityOptions, ChildWorkflowCancellationType, ChildWorkflowOptions,
-    WorkflowCancellationToken, WorkflowContext, WorkflowResult,
-};
+use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::AutonomyMode;
 use tsf_policy::fault::{
@@ -19,24 +14,22 @@ use tsf_policy::fault::{
 use tsf_policy::harness::{ModelFamily, RoutingTier, UsageStats, preferred_cli_slot};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{AgentTaskRole, RunProposal};
-use tsf_policy::review::{infer_coding_model_family, review_idempotency_key};
 use tsf_policy::workitem::{
     QuietHoursConfig, WorkItemKind, compute_waking_deadline_for_budget_ms,
 };
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    ExecuteAgentRunOutput, FetchReviewContextInput, FetchReviewContextOutput, ImplementEffectKind,
-    OrchestratorActivities, PublishImplementEffectsInput, PublishReviewEffectsInput,
-    PublishReviewEffectsOutput, ReviewEffectKind, ReworkTriggerSpec,
+    FetchReviewContextInput, FetchReviewContextOutput, OrchestratorActivities,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, ReviewEffectKind, ReworkTriggerSpec,
 };
-use crate::run::{RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
-use crate::select::{RaceOutcome, race_biased};
+use crate::run::RunAgentTaskInput;
 
-use super::implement::publish_implement_effects;
+use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::{
-    PendingCheck, PendingPrRework, PendingReview, PendingSkipReview, WorkItemWorkflow,
-    WorkItemWorkflowInput, allocate_deterministic_run_id, deterministic_workflow_time_ms,
+    CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingLifecycleEffect, PendingReview,
+    PendingSkipReview, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
+    deterministic_workflow_time_ms, scoped_review_idempotency_key,
 };
 
 /// Compute the quiet-hours-aware review stall deadline (`8` waking hours skipping
@@ -85,161 +78,29 @@ pub(crate) async fn publish_review_effects(
     Ok(res)
 }
 
-enum ChildReviewAgentResult {
-    Completed(Box<ExecuteAgentRunOutput>),
-    Cancelled,
-}
-
-async fn execute_child_review_run(
-    ctx: &mut WorkflowContext<WorkItemWorkflow>,
-    input: &WorkItemWorkflowInput,
-    context: &FetchReviewContextOutput,
-) -> WorkflowResult<ChildReviewAgentResult> {
-    let run_id = allocate_deterministic_run_id(ctx);
-    let child_wf_id = run_id.workflow_id();
-    let child_token = WorkflowCancellationToken::new();
-
-    let coded_by = ctx
-        .state(|s| s.last_coding_family)
-        .unwrap_or(ModelFamily::Gemini);
-    let tier = RoutingTier::CrossFamilyBrake {
-        coded_by,
-        heavy_origin: false,
-    };
-
-    let system_prompt = format!(
-        "You are executing the stateless cold Automated review Brake (`tsf/automated-review`) \
-for {}/{} PR #{} (`{}`...`{}`). Evaluate the clean-room checkout and `git diff --merge-base {} {}` \
-against the specification, human clarifications, and repository standards (`AGENTS.md`, `GLOSSARY.md`, `docs/adr/`, `.tsf.toml`). \
-Scrutinize any `.tsf.toml` changes for weakened gates. Do not commit or rely on dirty working-tree edits. \
-Finish by calling `submit_proposal(ReviewVerdict)` separating `blocking` defects from non-blocking `judgement_calls`, \
-anchoring every finding `(repo, path, start_line, end_line)` to changed lines in `git diff --merge-base`.",
-        input.owner,
-        input.repo,
-        context.pr_number,
-        context.base_sha,
-        context.head_sha,
-        context.base_sha,
-        context.head_sha
-    );
-    let user_prompt = format!(
-        "Cold Automated Review for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
-        context.pr_number, context.pr_title, context.prompt_packet_md
-    );
-
-    let extra_refspecs = vec![format!(
-        "+refs/pull/{}/head:refs/pull/{}/head",
-        context.pr_number, context.pr_number
-    )];
-
-    let child_input = RunWorkflowInput {
-        run_id,
-        workitem_id: Some(input.workitem_id.clone()),
-        project_id: input.project_id.clone(),
-        task_kind: RunTaskKind::Agent(RunAgentTaskInput {
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
-            role: AgentTaskRole::AutomatedReview,
-            tier,
-            base_sha: context.base_sha.clone(),
-            head_sha: Some(context.head_sha.clone()),
-            system_prompt,
-            prompt: user_prompt,
-            context_markdown: Some(context.prompt_packet_md.clone()),
-            pool: input.default_pool,
-            timeout_minutes: None,
-            extra_refspecs,
-            immutable_globs: Vec::new(),
-            max_screenshots: None,
-            agy_in_flight: 0,
-            claude_in_flight: 0,
-            cli_slot: Some(preferred_cli_slot(tier)),
-            broker_context: Box::new(context.broker_context.clone()),
-            priority: LeasePriority::P2,
-            max_project_workitems: input.max_project_workitems,
-        }),
-        coordinator_workflow_id: input.coordinator_workflow_id.clone(),
-        timing: input.timing,
-    };
-
-    let started = ctx
-        .start_child_workflow(
-            RunWorkflow::run,
-            child_input,
-            ChildWorkflowOptions::builder()
-                .workflow_id(child_wf_id)
-                .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
-                .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
-                .cancellation_token(child_token.clone())
-                .build(),
-        )
-        .await?;
-
-    let mut result_fut = pin!(started.result());
-    let mut cancelled_by_parent = false;
-
-    loop {
-        if cancelled_by_parent {
-            let _ = (&mut result_fut).await;
-            ctx.state_mut(|s| {
-                s.cancelled_review_runs = s.cancelled_review_runs.saturating_add(1);
-            });
-            return Ok(ChildReviewAgentResult::Cancelled);
-        }
-
-        match race_biased(
-            &mut result_fut,
-            ctx.wait_condition(|s| !s.mailbox.is_empty() || s.closed),
-        )
-        .await
-        {
-            RaceOutcome::First(child_res) => {
-                return match child_res {
-                    Ok(run_out) => {
-                        if run_out.cancelled {
-                            ctx.state_mut(|s| {
-                                s.cancelled_review_runs =
-                                    s.cancelled_review_runs.saturating_add(1);
-                            });
-                            Ok(ChildReviewAgentResult::Cancelled)
-                        } else if let Some(agent_out) = run_out.agent_outcome {
-                            Ok(ChildReviewAgentResult::Completed(Box::new(agent_out)))
-                        } else {
-                            Ok(ChildReviewAgentResult::Cancelled)
-                        }
-                    }
-                    Err(_) => Ok(ChildReviewAgentResult::Cancelled),
-                };
-            }
-            RaceOutcome::Second(_) => {
-                let checks_enabled =
-                    input.enable_check_execution || input.coordinator_workflow_id.is_some();
-                let should_cancel = ctx.state_mut(|s| {
-                    s.process_mailbox_with_rework(
-                        checks_enabled,
-                        input.enable_implement_execution,
-                        input.enable_rework_execution,
-                        Some(&context.head_sha),
-                        false,
-                    )
-                });
-                if should_cancel {
-                    child_token.cancel_with_reason(
-                        "AutomatedReview superseded by newer head_sha or workitem closed",
-                    );
-                    cancelled_by_parent = true;
-                }
-            }
-        }
-    }
-}
-
 pub(crate) async fn run_automated_review_task(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
     pending: PendingReview,
 ) -> WorkflowResult<()> {
-    let idem_key = review_idempotency_key(pending.pr_number, &pending.head_sha);
+    let eff_owner = pending
+        .target_owner
+        .clone()
+        .unwrap_or_else(|| input.owner.clone());
+    let eff_repo = pending
+        .target_repo
+        .clone()
+        .unwrap_or_else(|| input.repo.clone());
+    let is_companion = pending.is_companion(&input.owner, &input.repo);
+
+    let idem_key = scoped_review_idempotency_key(
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        pending.pr_number,
+        &pending.head_sha,
+    );
     if !pending.force && ctx.state(|s| s.reviewed_keys.contains(&idem_key)) {
         return Ok(());
     }
@@ -252,8 +113,8 @@ pub(crate) async fn run_automated_review_task(
         FetchReviewContextInput {
             workitem_id: input.workitem_id.clone(),
             project_id: input.project_id.clone(),
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
+            owner: eff_owner.clone(),
+            repo: eff_repo.clone(),
             kind: input.kind,
             pr_number: pending.pr_number,
             issue_number: pending.issue_number,
@@ -263,19 +124,41 @@ pub(crate) async fn run_automated_review_task(
     )
     .await?;
 
-    let live_idem_key = review_idempotency_key(context.pr_number, &context.head_sha);
+    let live_idem_key = scoped_review_idempotency_key(
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        context.pr_number,
+        &context.head_sha,
+    );
     let skip_draft_standalone = {
         let mut skip = false;
         ctx.state_mut(|s| {
-            s.last_pr_number = Some(context.pr_number);
-            s.active_head_sha = Some(context.head_sha.clone());
-            s.last_base_sha = Some(context.base_sha.clone());
-            s.pr_is_draft = context.pr_is_draft;
+            if is_companion {
+                let comp_key = format!("{eff_owner}/{eff_repo}");
+                let entry = s.companion_repos.entry(comp_key).or_insert_with(|| {
+                    CompanionWorkItemState {
+                        owner: eff_owner.clone(),
+                        repo: eff_repo.clone(),
+                        ..Default::default()
+                    }
+                });
+                entry.pr_number = Some(context.pr_number);
+                entry.active_head_sha = Some(context.head_sha.clone());
+                entry.base_sha = Some(context.base_sha.clone());
+                entry.pr_is_draft = context.pr_is_draft;
+            } else {
+                s.last_pr_number = Some(context.pr_number);
+                s.active_head_sha = Some(context.head_sha.clone());
+                s.last_base_sha = Some(context.base_sha.clone());
+                s.pr_is_draft = context.pr_is_draft;
+                if !context.head_branch.is_empty() {
+                    s.branch_name = Some(context.head_branch.clone());
+                }
+            }
             if context.has_tsf_review_label {
                 s.has_tsf_review_label = true;
-            }
-            if !context.head_branch.is_empty() {
-                s.branch_name = Some(context.head_branch.clone());
             }
             if !pending.force && s.reviewed_keys.contains(&live_idem_key) {
                 skip = true;
@@ -300,9 +183,72 @@ pub(crate) async fn run_automated_review_task(
         s.stall_deadline_ms = None;
     });
 
-    let agent_out = match execute_child_review_run(ctx, input, &context).await? {
-        ChildReviewAgentResult::Completed(out) => *out,
-        ChildReviewAgentResult::Cancelled => return Ok(()),
+    let coded_by = ctx
+        .state(|s| s.last_coding_family)
+        .unwrap_or(ModelFamily::Gemini);
+    let tier = RoutingTier::CrossFamilyBrake {
+        coded_by,
+        heavy_origin: false,
+    };
+    let system_prompt = format!(
+        "You are executing the stateless cold Automated review Brake (`tsf/automated-review`) \
+for {eff_owner}/{eff_repo} PR #{} (`{}`...`{}`). Evaluate the clean-room checkout and `git diff --merge-base {} {}` \
+against the specification, human clarifications, and repository standards (`AGENTS.md`, `GLOSSARY.md`, `docs/adr/`, `.tsf.toml`). \
+Scrutinize any `.tsf.toml` changes for weakened gates. Do not commit or rely on dirty working-tree edits. \
+Finish by calling `submit_proposal(ReviewVerdict)` separating `blocking` defects from non-blocking `judgement_calls`, \
+anchoring every finding `(repo, path, start_line, end_line)` to changed lines in `git diff --merge-base`.",
+        context.pr_number,
+        context.base_sha,
+        context.head_sha,
+        context.base_sha,
+        context.head_sha
+    );
+    let user_prompt = format!(
+        "Cold Automated Review for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
+        context.pr_number, context.pr_title, context.prompt_packet_md
+    );
+    let extra_refspecs = vec![format!(
+        "+refs/pull/{}/head:refs/pull/{}/head",
+        context.pr_number, context.pr_number
+    )];
+    let agent_task = RunAgentTaskInput {
+        owner: eff_owner.clone(),
+        repo: eff_repo.clone(),
+        role: AgentTaskRole::AutomatedReview,
+        tier,
+        base_sha: context.base_sha.clone(),
+        head_sha: Some(context.head_sha.clone()),
+        system_prompt,
+        prompt: user_prompt,
+        context_markdown: Some(context.prompt_packet_md.clone()),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs,
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot(tier)),
+        broker_context: Box::new(context.broker_context.clone()),
+        priority: LeasePriority::P2,
+        max_project_workitems: input.max_project_workitems,
+    };
+
+    let mut agent_out = match execute_child_agent_run(
+        ctx,
+        input,
+        agent_task,
+        ActiveChildRun::Review {
+            owner: &eff_owner,
+            repo: &eff_repo,
+            head_sha: &context.head_sha,
+        },
+        "AutomatedReview superseded by newer head_sha, /tsf pause, or workitem closed",
+    )
+    .await?
+    {
+        ChildAgentResult::Completed(out) => *out,
+        ChildAgentResult::Cancelled => return Ok(()),
     };
 
     if agent_out.succeeded
@@ -311,9 +257,11 @@ pub(crate) async fn run_automated_review_task(
         match proposal {
             RunProposal::ReviewVerdict(verdict) => {
                 let is_clean = verdict.blocking.is_empty();
+                let is_paused = ctx.state(|s| s.paused);
                 let handoff_to_human_review = input.kind == WorkItemKind::Delivery
                     && input.autonomy_mode == AutonomyMode::HumanMerge
-                    && is_clean;
+                    && is_clean
+                    && !is_paused;
 
                 let pub_out = publish_review_effects(
                     ctx,
@@ -321,8 +269,8 @@ pub(crate) async fn run_automated_review_task(
                         run_id: agent_out.run_id,
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
-                        owner: input.owner.clone(),
-                        repo: input.repo.clone(),
+                        owner: eff_owner.clone(),
+                        repo: eff_repo.clone(),
                         kind: input.kind,
                         pr_number: context.pr_number,
                         issue_number: pending.issue_number,
@@ -361,6 +309,12 @@ pub(crate) async fn run_automated_review_task(
                     let blocking_findings = verdict.blocking.clone();
                     s.last_review_findings = verdict.blocking;
 
+                    if s.paused {
+                        s.phase_label = "paused_by_operator".into();
+                        s.stall_deadline_ms = None;
+                        return;
+                    }
+
                     match input.kind {
                         WorkItemKind::PrReview => {
                             // Standalone ticketless human PRs are strictly report-only after cold review!
@@ -373,7 +327,16 @@ pub(crate) async fn run_automated_review_task(
                                 s.last_fault_code = None;
                                 s.last_halted_rework = None;
                                 if handoff_to_human_review {
-                                    s.pr_is_draft = false;
+                                    if is_companion {
+                                        if let Some(c) = s
+                                            .companion_repos
+                                            .get_mut(&format!("{eff_owner}/{eff_repo}"))
+                                        {
+                                            c.pr_is_draft = false;
+                                        }
+                                    } else {
+                                        s.pr_is_draft = false;
+                                    }
                                     s.phase_label = "awaiting_human_review".into();
                                     s.stall_deadline_ms = compute_review_stall_deadline_ms(
                                         now_ms,
@@ -381,7 +344,9 @@ pub(crate) async fn run_automated_review_task(
                                     );
                                     s.stall_reminded = false;
                                 } else {
-                                    s.pr_is_draft = false;
+                                    if !is_companion {
+                                        s.pr_is_draft = false;
+                                    }
                                     s.phase_label = "ready_to_autonomous_merge".into();
                                     s.stall_deadline_ms = None;
                                 }
@@ -407,48 +372,13 @@ pub(crate) async fn run_automated_review_task(
             }
 
             other => {
-                let msg = format!(
+                // Route disallowed proposal variant through unified SchemaProposalInvalid classification!
+                agent_out.succeeded = false;
+                agent_out.fault_code = Some(FaultCode::SchemaProposalInvalid);
+                agent_out.error_detail = Some(format!(
                     "AutomatedReview received disallowed proposal variant '{}'",
                     other.variant_name()
-                );
-                publish_review_effects(
-                    ctx,
-                    PublishReviewEffectsInput {
-                        run_id: agent_out.run_id,
-                        workitem_id: input.workitem_id.clone(),
-                        project_id: input.project_id.clone(),
-                        owner: input.owner.clone(),
-                        repo: input.repo.clone(),
-                        kind: input.kind,
-                        pr_number: context.pr_number,
-                        issue_number: pending.issue_number,
-                        head_sha: context.head_sha,
-                        base_sha: context.base_sha,
-                        epoch_id,
-                        pool: input.default_pool,
-                        harness: agent_out.harness,
-                        model: agent_out.model,
-                        duration_ms: agent_out.duration_ms,
-                        started_at_ms: agent_out.started_at_ms,
-                        finished_at_ms: agent_out.finished_at_ms,
-                        usage: agent_out.usage,
-                        effect: ReviewEffectKind::Fault {
-                            fault_code: FaultCode::SchemaProposalInvalid,
-                            message: msg,
-                            loud_escalation: true,
-                            operator_login,
-                            add_labels: vec!["needs-human".into(), "tsf:fault".into()],
-                            trigger_global_ops: false,
-                        },
-                    },
-                )
-                .await?;
-                ctx.state_mut(|s| {
-                    s.halted = true;
-                    s.phase_label = "halted".into();
-                    s.last_fault_code = Some(FaultCode::SchemaProposalInvalid);
-                });
-                return Ok(());
+                ));
             }
         }
     }
@@ -468,8 +398,8 @@ pub(crate) async fn run_automated_review_task(
                         run_id: agent_out.run_id,
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
-                        owner: input.owner.clone(),
-                        repo: input.repo.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
                         kind: input.kind,
                         pr_number: context.pr_number,
                         issue_number: pending.issue_number,
@@ -508,8 +438,8 @@ pub(crate) async fn run_automated_review_task(
                         run_id: agent_out.run_id,
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
-                        owner: input.owner.clone(),
-                        repo: input.repo.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
                         kind: input.kind,
                         pr_number: context.pr_number,
                         issue_number: pending.issue_number,
@@ -543,7 +473,11 @@ pub(crate) async fn run_automated_review_task(
         return Ok(());
     }
 
-    // Classify remaining faults (RunnerFault quiet 1x fresh-Runner retry vs loud escalation).
+    // Classify remaining faults:
+    // - `RunnerFault`: quiet 1x fresh-Runner retry (`0` strikes)
+    // - `TaskFailure` (`WakeRework`: `TimeoutExceeded` / `SchemaProposalInvalid`, Spec §2.3 L566):
+    //   post `CheckRunConclusion::Failure`, retry within epoch (`+1` strike up to `3`), and halt
+    //   loudly with `PolicyStop:ReworkCapReached` when `rework_attempts_in_epoch >= 3`!
     let consec = ctx.state(|s| s.consecutive_runner_faults);
     let policy = classify_fault(
         fault_code,
@@ -559,7 +493,97 @@ pub(crate) async fn run_automated_review_task(
     {
         ctx.state_mut(|s| {
             s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
-            s.pending_review = Some(pending);
+            if !s.paused {
+                s.pending_review = Some(pending);
+            }
+        });
+        return Ok(());
+    }
+
+    let message = agent_out
+        .error_detail
+        .unwrap_or_else(|| format!("AutomatedReview failed with {}", fault_code.as_str()));
+
+    if matches!(policy.retry_action, RetryAction::WakeRework) {
+        let is_standalone_pr = input.kind == WorkItemKind::PrReview;
+        publish_review_effects(
+            ctx,
+            PublishReviewEffectsInput {
+                run_id: agent_out.run_id,
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                owner: eff_owner,
+                repo: eff_repo,
+                kind: input.kind,
+                pr_number: context.pr_number,
+                issue_number: pending.issue_number,
+                head_sha: context.head_sha,
+                base_sha: context.base_sha,
+                epoch_id,
+                pool: input.default_pool,
+                harness: agent_out.harness,
+                model: agent_out.model,
+                duration_ms: agent_out.duration_ms,
+                started_at_ms: agent_out.started_at_ms,
+                finished_at_ms: agent_out.finished_at_ms,
+                usage: agent_out.usage,
+                effect: ReviewEffectKind::Fault {
+                    fault_code,
+                    message,
+                    loud_escalation: is_standalone_pr,
+                    operator_login,
+                    add_labels: if is_standalone_pr {
+                        vec!["needs-human".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    trigger_global_ops: false,
+                },
+            },
+        )
+        .await?;
+
+        ctx.state_mut(|s| {
+            s.last_review_conclusion = Some(CheckRunConclusion::Failure);
+            s.last_fault_code = Some(fault_code);
+            if s.paused {
+                s.phase_label = "paused_by_operator".into();
+                s.stall_deadline_ms = None;
+                return;
+            }
+            match input.kind {
+                WorkItemKind::PrReview => {
+                    s.phase_label = "report_only_idle".into();
+                    s.stall_deadline_ms = None;
+                }
+                WorkItemKind::Delivery => {
+                    if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
+                        s.halted = true;
+                        s.phase_label = "halted".into();
+                        s.last_fault_code = Some(FaultCode::ReworkCapReached);
+                        let target_issue = pending
+                            .issue_number
+                            .or_else(|| s.resolve_issue_number(None))
+                            .unwrap_or(context.pr_number);
+                        s.pending_lifecycle_effects
+                            .push(PendingLifecycleEffect::ReworkCapReached {
+                                issue_number: target_issue,
+                                pr_number: Some(context.pr_number),
+                                triggering_fault: fault_code,
+                                attempts: s.rework_attempts_in_epoch,
+                                max_attempts: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                            });
+                    } else {
+                        s.rework_attempts_in_epoch = s.rework_attempts_in_epoch.saturating_add(1);
+                        s.phase_label = "retrying_automated_review".into();
+                        s.pending_review = Some(PendingReview {
+                            force: true,
+                            ..pending
+                        });
+                    }
+                }
+                WorkItemKind::Inception => {}
+            }
         });
         return Ok(());
     }
@@ -571,9 +595,6 @@ pub(crate) async fn run_automated_review_task(
         .map(|l| l.as_str().to_string())
         .collect();
     let loud = policy.surfacing.mode == SurfacingMode::LoudEscalation;
-    let message = agent_out
-        .error_detail
-        .unwrap_or_else(|| format!("AutomatedReview failed with {}", fault_code.as_str()));
 
     publish_review_effects(
         ctx,
@@ -581,8 +602,8 @@ pub(crate) async fn run_automated_review_task(
             run_id: agent_out.run_id,
             workitem_id: input.workitem_id.clone(),
             project_id: input.project_id.clone(),
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
+            owner: eff_owner,
+            repo: eff_repo,
             kind: input.kind,
             pr_number: context.pr_number,
             issue_number: pending.issue_number,
@@ -624,11 +645,24 @@ pub(crate) async fn run_skip_review_task(
     if input.autonomy_mode != AutonomyMode::HumanMerge {
         return Ok(());
     }
+    let eff_owner = skip
+        .target_owner
+        .clone()
+        .unwrap_or_else(|| input.owner.clone());
+    let eff_repo = skip
+        .target_repo
+        .clone()
+        .unwrap_or_else(|| input.repo.clone());
     let run_id = allocate_deterministic_run_id(ctx);
-    let operator_login = ctx.state(|s| s.operator_login.clone());
-    let epoch_id = ctx.state(|s| s.epoch_id);
-    let check_passed = ctx.state(|s| s.last_check_conclusion == Some(CheckRunConclusion::Success));
-    let handoff = input.kind == WorkItemKind::Delivery && check_passed;
+    let (operator_login, epoch_id, check_passed, is_paused) = ctx.state(|s| {
+        (
+            s.operator_login.clone(),
+            s.epoch_id,
+            s.last_check_conclusion == Some(CheckRunConclusion::Success),
+            s.paused,
+        )
+    });
+    let handoff = input.kind == WorkItemKind::Delivery && check_passed && !is_paused;
 
     publish_review_effects(
         ctx,
@@ -636,8 +670,8 @@ pub(crate) async fn run_skip_review_task(
             run_id,
             workitem_id: input.workitem_id.clone(),
             project_id: input.project_id.clone(),
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
+            owner: eff_owner,
+            repo: eff_repo,
             kind: input.kind,
             pr_number: skip.pr_number,
             issue_number: skip.issue_number,
@@ -661,7 +695,14 @@ pub(crate) async fn run_skip_review_task(
     .await?;
 
     let now_ms = deterministic_workflow_time_ms(ctx);
-    let idem_key = review_idempotency_key(skip.pr_number, &skip.head_sha);
+    let idem_key = scoped_review_idempotency_key(
+        skip.target_owner.as_deref(),
+        skip.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        skip.pr_number,
+        &skip.head_sha,
+    );
     ctx.state_mut(|s| {
         s.reviewed_keys.insert(idem_key);
         s.last_review_conclusion = Some(CheckRunConclusion::Neutral);
@@ -673,182 +714,9 @@ pub(crate) async fn run_skip_review_task(
             s.stall_deadline_ms =
                 compute_review_stall_deadline_ms(now_ms, input.timing.stall_deadline_secs);
             s.stall_reminded = false;
-        } else if input.kind == WorkItemKind::PrReview {
+        } else if input.kind == WorkItemKind::PrReview && !s.paused {
             s.phase_label = "report_only_idle".into();
         }
     });
-    Ok(())
-}
-
-/// Execute opt-in `/tsf rework [instructions]` on a standalone `PrReview` Work item (`#32` AC 4).
-pub(crate) async fn run_pr_rework_task(
-    ctx: &mut WorkflowContext<WorkItemWorkflow>,
-    input: &WorkItemWorkflowInput,
-    rework: PendingPrRework,
-) -> WorkflowResult<()> {
-    let context = fetch_review_context(
-        ctx,
-        FetchReviewContextInput {
-            workitem_id: input.workitem_id.clone(),
-            project_id: input.project_id.clone(),
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
-            kind: input.kind,
-            pr_number: rework.pr_number,
-            issue_number: None,
-            head_sha_hint: ctx.state(|s| s.active_head_sha.clone()),
-            base_sha_hint: ctx.state(|s| s.last_base_sha.clone()),
-        },
-    )
-    .await?;
-
-    let findings = ctx.state(|s| s.last_review_findings.clone());
-    let epoch_id = ctx.state(|s| s.epoch_id);
-    let run_id = allocate_deterministic_run_id(ctx);
-    let child_wf_id = run_id.workflow_id();
-    let child_token = WorkflowCancellationToken::new();
-
-    let mut prompt = format!(
-        "Execute operator-requested `/tsf rework` on standalone PR #{}: {}\n",
-        context.pr_number, context.pr_title
-    );
-    if let Some(instr) = &rework.instructions
-        && !instr.trim().is_empty()
-    {
-        let _ = writeln!(&mut prompt, "\n## Operator Instructions\n\n{}", instr.trim());
-    }
-    if !findings.is_empty() {
-        prompt.push_str("\n## Active Blocking Review Findings\n\n");
-        for f in &findings {
-            let _ = writeln!(
-                &mut prompt,
-                "- `{}:{}-{}`: {}",
-                f.path, f.start_line, f.end_line, f.message
-            );
-        }
-    }
-
-    let tier = RoutingTier::Standard;
-    let extra_refspecs = vec![format!(
-        "+refs/pull/{}/head:refs/pull/{}/head",
-        context.pr_number, context.pr_number
-    )];
-    let child_input = RunWorkflowInput {
-        run_id,
-        workitem_id: Some(input.workitem_id.clone()),
-        project_id: input.project_id.clone(),
-        task_kind: RunTaskKind::Agent(RunAgentTaskInput {
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
-            role: AgentTaskRole::Rework,
-            tier,
-            base_sha: context.base_sha.clone(),
-            head_sha: Some(context.head_sha.clone()),
-            system_prompt: format!(
-                "You are executing opt-in Rework on {}/{} standalone PR #{}. Fix the requested items on top of {} and call submit_proposal(CodeChange).",
-                input.owner, input.repo, context.pr_number, context.head_sha
-            ),
-            prompt: prompt.clone(),
-            context_markdown: Some(prompt),
-            pool: input.default_pool,
-            timeout_minutes: None,
-            extra_refspecs,
-            immutable_globs: Vec::new(),
-            max_screenshots: None,
-            agy_in_flight: 0,
-            claude_in_flight: 0,
-            cli_slot: Some(preferred_cli_slot(tier)),
-            broker_context: Default::default(),
-            priority: LeasePriority::P2,
-            max_project_workitems: input.max_project_workitems,
-        }),
-        coordinator_workflow_id: input.coordinator_workflow_id.clone(),
-        timing: input.timing,
-    };
-
-    ctx.state_mut(|s| {
-        s.phase_label = "running_rework".into();
-    });
-
-    let started = ctx
-        .start_child_workflow(
-            RunWorkflow::run,
-            child_input,
-            ChildWorkflowOptions::builder()
-                .workflow_id(child_wf_id)
-                .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
-                .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
-                .cancellation_token(child_token)
-                .build(),
-        )
-        .await?;
-
-    let Ok(run_out) = started.result().await else {
-        return Ok(());
-    };
-    let Some(agent_out) = run_out.agent_outcome else {
-        return Ok(());
-    };
-
-    if agent_out.succeeded
-        && let Some(RunProposal::CodeChange(cc)) = agent_out.proposal
-    {
-        let coding_family =
-            infer_coding_model_family(agent_out.harness, agent_out.model.as_deref());
-        let pub_out = publish_implement_effects(
-            ctx,
-            PublishImplementEffectsInput {
-                run_id: agent_out.run_id,
-                workitem_id: input.workitem_id.clone(),
-                project_id: input.project_id.clone(),
-                owner: input.owner.clone(),
-                repo: input.repo.clone(),
-                issue_number: context.pr_number,
-                epoch_id,
-                harness: agent_out.harness,
-                model: agent_out.model,
-                duration_ms: agent_out.duration_ms,
-                started_at_ms: agent_out.started_at_ms,
-                finished_at_ms: agent_out.finished_at_ms,
-                usage: agent_out.usage,
-                effect: ImplementEffectKind::CodeChange {
-                    proposal: Box::new(cc),
-                    base_branch: context.base_branch,
-                    base_sha: context.base_sha.clone(),
-                    branch_name: context.head_branch,
-                    expected_remote_tip: Some(context.head_sha),
-                    bundle_path: agent_out.bundle_path,
-                    proposal_path: agent_out.proposal_path,
-                    staged_artifact_ids: agent_out.staged_artifact_ids,
-                    immutable_globs: Vec::new(),
-                    task_role: Some(AgentTaskRole::Rework),
-                    pr_number_hint: Some(context.pr_number),
-                    allow_force_with_lease_rebase: false,
-                },
-            },
-        )
-        .await?;
-
-        if pub_out.published_pr
-            && let Some(new_sha) = pub_out.head_sha
-        {
-            let base_sha = pub_out.base_sha.unwrap_or(context.base_sha);
-            ctx.state_mut(|s| {
-                s.last_coding_family = Some(coding_family);
-                s.active_head_sha = Some(new_sha.clone());
-                s.last_auto_checked_sha = Some(new_sha.clone());
-                s.last_base_sha = Some(base_sha.clone());
-                s.last_pr_number = Some(context.pr_number);
-                s.completed_implement_runs = s.completed_implement_runs.saturating_add(1);
-                s.completed_rework_runs = s.completed_rework_runs.saturating_add(1);
-                s.pending_check = Some(PendingCheck {
-                    head_sha: new_sha,
-                    base_sha: Some(base_sha),
-                    pr_number: Some(context.pr_number),
-                    issue_number: None,
-                });
-            });
-        }
-    }
     Ok(())
 }

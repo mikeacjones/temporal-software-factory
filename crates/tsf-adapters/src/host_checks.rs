@@ -18,6 +18,7 @@ use crate::github::GitHubAppClient;
 use crate::keychain::FactoryKeychain;
 
 pub const DEFAULT_SOFTNET_PATH: &str = "/opt/homebrew/opt/softnet/bin/softnet";
+pub const DEFAULT_TART_BIN: &str = "/opt/homebrew/bin/tart";
 pub const DEFAULT_GH_BIN: &str = "/opt/homebrew/bin/gh";
 pub const DEFAULT_SSD_FLOOR_GIB: u64 = 80;
 pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "https://tsf-hooks.cruzjones.tv/webhooks/github";
@@ -91,6 +92,67 @@ pub fn check_softnet_suid(path: &Path) -> HostCheckResult {
             detail: format!("failed to stat '{}': {err}", resolved.display()),
         },
     }
+}
+
+/// Pure evaluation of `tart list -q` (or `tart list`) output checking for `expected_image`
+/// (`tsf-macos-xcode-27.2` by default, Spec §3.1).
+pub fn evaluate_tart_image_list(list_stdout: &str, expected_image: &str) -> HostCheckResult {
+    let target = expected_image.trim();
+    let found = !target.is_empty()
+        && list_stdout.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed == target
+                || trimmed
+                    .split_whitespace()
+                    .nth(1)
+                    .is_some_and(|col| col == target)
+        });
+
+    if found {
+        HostCheckResult {
+            name: "tart_base_image".into(),
+            status: CheckStatus::Pass,
+            detail: format!("Tart base VM image '{target}' is present locally"),
+        }
+    } else {
+        HostCheckResult {
+            name: "tart_base_image".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "Tart base VM image '{target}' not found in `tart list` (expected local VM '{target}')"
+            ),
+        }
+    }
+}
+
+/// Probe `tart list -q` to verify the configured macOS base VM image (`tsf-macos-xcode-27.2`) exists locally.
+pub fn check_tart_base_image(tart_bin: &Path, expected_image: &str) -> HostCheckResult {
+    let output = match Command::new(tart_bin).args(["list", "-q"]).output() {
+        Ok(o) => o,
+        Err(err) => {
+            return HostCheckResult {
+                name: "tart_base_image".into(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to execute '{} list -q': {err}", tart_bin.display()),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return HostCheckResult {
+            name: "tart_base_image".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "'{} list -q' exited with {}: {stderr}",
+                tart_bin.display(),
+                output.status
+            ),
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    evaluate_tart_image_list(&stdout, expected_image)
 }
 
 /// Query available unprivileged disk space in bytes at `path` via `libc::statvfs`.

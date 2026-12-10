@@ -108,7 +108,7 @@ impl Default for DockerRunnerConfig {
 
 /// Specification for launching one disposable OrbStack Linux Runner container.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DockerContainerSpec {
+pub struct RunnerContainerSpec {
     pub run_id: RunId,
     pub workitem_id: Option<String>,
     pub pool: RunnerPool,
@@ -182,7 +182,7 @@ pub fn linux_cache_volume_mounts(cache: RunnerCache) -> &'static [(&'static str,
 ///
 /// Enforces ULID naming/labels, hard cgroup v2 memory/swap/CPU/PIDs caps, `--tmpfs /tmp:rw,size=2g`,
 /// and strictly concurrency-safe named package caches (ADR-0005, ADR-0008).
-pub fn build_docker_run_args(spec: &DockerContainerSpec) -> Result<Vec<String>, RunnerError> {
+pub fn build_docker_run_args(spec: &RunnerContainerSpec) -> Result<Vec<String>, RunnerError> {
     let (memory_flag, cpus_flag) = match spec.pool {
         RunnerPool::LinuxStandard => ("8g", "4"),
         RunnerPool::LinuxHeavy => ("16g", "8"),
@@ -378,7 +378,7 @@ pub trait Runner: Send + Sync {
     /// Start a detached disposable Runner matching `spec` and return its canonical `tsf-run-<ulid>` ID.
     fn start_container<'a>(
         &'a self,
-        spec: &'a DockerContainerSpec,
+        spec: &'a RunnerContainerSpec,
     ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>>;
 
     /// Stream a bare-mirror checkout tar archive directly into `/workspace`.
@@ -560,7 +560,7 @@ impl DockerRunner {
     }
 
     /// Start a detached disposable container matching `spec` and return its canonical `tsf-run-<ulid>` name.
-    pub async fn start_container(&self, spec: &DockerContainerSpec) -> Result<String, RunnerError> {
+    pub async fn start_container(&self, spec: &RunnerContainerSpec) -> Result<String, RunnerError> {
         let args = build_docker_run_args(spec)?;
         let output = TokioCommand::new(&self.config.docker_bin)
             .args(&args)
@@ -947,7 +947,7 @@ impl Runner for DockerRunner {
 
     fn start_container<'a>(
         &'a self,
-        spec: &'a DockerContainerSpec,
+        spec: &'a RunnerContainerSpec,
     ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
         Box::pin(async move { DockerRunner::start_container(self, spec).await })
     }

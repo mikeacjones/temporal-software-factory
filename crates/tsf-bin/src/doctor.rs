@@ -78,6 +78,14 @@ pub struct DoctorArgs {
     #[arg(long)]
     pub gh_bin: Option<PathBuf>,
 
+    /// Path to `tart` CLI executable (defaults to `/opt/homebrew/bin/tart`).
+    #[arg(long)]
+    pub tart_bin: Option<PathBuf>,
+
+    /// Expected macOS Tart base VM image name (defaults to `host.toml` or `tsf-macos-xcode-27.2`).
+    #[arg(long)]
+    pub tart_base_image: Option<String>,
+
     /// Override minimum free SSD floor in GiB (defaults to `host.toml` or `80`).
     #[arg(long)]
     pub ssd_floor_gib: Option<u64>,
@@ -125,6 +133,8 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
         state_dir: args.state_dir.clone(),
         softnet_path: args.softnet_path.clone(),
         gh_bin: args.gh_bin.clone(),
+        tart_bin: args.tart_bin.clone(),
+        tart_base_image: args.tart_base_image.clone(),
         ssd_floor_gib: args.ssd_floor_gib,
         temporal_address: args.temporal_address.clone(),
         temporal_config_path: args.temporal_config_path.clone(),

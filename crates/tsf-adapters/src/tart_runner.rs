@@ -4,9 +4,12 @@
 //! ad-hoc code signing, zero-Apple-Developer-certificate check, and `[[simulator.devices]]`
 //! provisioning (`#34`, Spec §1.4, §1.5, §2.1, ADR-0005, ADR-0008).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::Mutex as AsyncMutex;
-use tsf_policy::config::{RunnerPool, SimulatorDeviceConfig};
+use tsf_policy::config::{RunnerCache, RunnerPool, SimulatorDeviceConfig};
 use tsf_policy::macos::{
     SIMCTL_BOOTSTATUS_TIMEOUT_SECS, SimulatorDeviceSource, TART_EXEC_READY_TIMEOUT_SECS,
     TART_MACOS_CPUS, TART_MACOS_MEMORY_MIB, mobilebuildmcp_telemetry_disabled_env,
@@ -31,7 +34,7 @@ use crate::process::{
     run_child_with_deadline_yield_opts,
 };
 use crate::runner::{
-    ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+    ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
     RunnerCliExecRequest, RunnerError,
 };
 
@@ -54,12 +57,35 @@ pub const TART_GUEST_RUN_DIR: &str = "/Users/admin/.tsf-run";
 pub const TART_GUEST_PATH_EXPORT: &str =
     "export PATH=\"/Users/admin/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"";
 
+/// Map a whitelisted `.tsf.toml` `[runner].caches` entry to concurrency-safe macOS guest
+/// package/compiler cache paths under `/Users/admin` (Spec §1.4, ADR-0005 — never shares mutable
+/// Cargo `target/` or Xcode `DerivedData`).
+pub fn macos_cache_guest_paths(cache: RunnerCache) -> &'static [(&'static str, &'static str)] {
+    match cache {
+        RunnerCache::Cargo => &[
+            ("registry", "/Users/admin/.cargo/registry"),
+            ("git", "/Users/admin/.cargo/git"),
+        ],
+        RunnerCache::Sccache => &[("sccache", "/Users/admin/.cache/sccache")],
+        RunnerCache::Zig => &[("zig", "/Users/admin/.cache/zig")],
+        RunnerCache::Gomod => &[("gomod", "/Users/admin/go/pkg/mod")],
+        RunnerCache::Pnpm => &[("pnpm", "/Users/admin/Library/pnpm/store")],
+        RunnerCache::Npm => &[("npm", "/Users/admin/.npm")],
+        RunnerCache::Uv => &[("uv", "/Users/admin/.cache/uv")],
+        RunnerCache::Swiftpm => &[("swiftpm", "/Users/admin/Library/Caches/org.swift.swiftpm")],
+        RunnerCache::Bundler => &[("bundler", "/Users/admin/.bundle/cache")],
+    }
+}
+
 /// Configuration for [`TartRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TartRunnerConfig {
     pub tart_bin: PathBuf,
     pub base_image: String,
     pub softnet_bin: PathBuf,
+    /// Optional host `runner-caches` directory (`~/Library/Caches/tsf/runner-caches`) for
+    /// hydrating and persisting `.tsf.toml` `[runner].caches` across cold-cloned macOS Runs.
+    pub runner_caches_dir: Option<PathBuf>,
     pub cpus: u32,
     pub memory_mib: u32,
     pub exec_ready_timeout: Duration,
@@ -78,6 +104,7 @@ impl Default for TartRunnerConfig {
             tart_bin: PathBuf::from("tart"),
             base_image,
             softnet_bin: PathBuf::from(DEFAULT_SOFTNET_PATH),
+            runner_caches_dir: None,
             cpus: TART_MACOS_CPUS,
             memory_mib: TART_MACOS_MEMORY_MIB,
             exec_ready_timeout: Duration::from_secs(TART_EXEC_READY_TIMEOUT_SECS),
@@ -93,6 +120,7 @@ struct RunningTartVm {
 }
 
 type VmEnvMap = BTreeMap<String, Vec<(String, String)>>;
+type VmCacheMap = BTreeMap<String, Vec<RunnerCache>>;
 
 /// Disposable macOS/Xcode/Simulator Tart VM Runner adapter (`macos-xcode`, ADR-0005, ADR-0008).
 #[derive(Clone)]
@@ -100,6 +128,7 @@ pub struct TartRunner {
     config: TartRunnerConfig,
     running_vms: Arc<AsyncMutex<BTreeMap<String, RunningTartVm>>>,
     vm_envs: Arc<Mutex<VmEnvMap>>,
+    vm_caches: Arc<Mutex<VmCacheMap>>,
 }
 
 impl std::fmt::Debug for TartRunner {
@@ -116,6 +145,7 @@ impl TartRunner {
             config,
             running_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             vm_envs: Arc::new(Mutex::new(BTreeMap::new())),
+            vm_caches: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -161,7 +191,7 @@ impl TartRunner {
     /// Clone `<base_image>` -> `tsf-run-<ulid>`, configure `6 vCPU` / `24576 MiB` RAM, launch
     /// `tart run --no-graphics --net-softnet --root-disk-opts=caching=cached,sync=none`, and wait
     /// up to `60s` for `tart exec <vm> true` over `vsock`.
-    pub async fn start_container(&self, spec: &DockerContainerSpec) -> Result<String, RunnerError> {
+    pub async fn start_container(&self, spec: &RunnerContainerSpec) -> Result<String, RunnerError> {
         if spec.pool != RunnerPool::MacosXcode {
             return Err(RunnerError::UnsupportedPool(spec.pool));
         }
@@ -334,14 +364,121 @@ impl TartRunner {
             });
         }
 
-        if !spec.env.is_empty() {
+        let mut vm_env = spec.env.clone();
+        if spec.caches.contains(&RunnerCache::Sccache)
+            && !vm_env.iter().any(|(k, _)| k == "SCCACHE_DIR")
+        {
+            vm_env.push((
+                "SCCACHE_DIR".into(),
+                "/Users/admin/.cache/sccache".into(),
+            ));
+        }
+        if !vm_env.is_empty() {
             self.vm_envs
                 .lock()
                 .expect("poisoned vm_envs lock")
-                .insert(vm_name.clone(), spec.env.clone());
+                .insert(vm_name.clone(), vm_env);
+        }
+
+        if !spec.caches.is_empty() {
+            let mut deduped = Vec::new();
+            let mut seen = BTreeSet::new();
+            for &cache in &spec.caches {
+                if seen.insert(cache) {
+                    deduped.push(cache);
+                }
+            }
+            self.vm_caches
+                .lock()
+                .expect("poisoned vm_caches lock")
+                .insert(vm_name.clone(), deduped.clone());
+            self.hydrate_vm_caches(&vm_name, &deduped).await;
         }
 
         Ok(vm_name)
+    }
+
+    async fn hydrate_vm_caches(&self, vm_name: &str, caches: &[RunnerCache]) {
+        let Some(cache_root) = &self.config.runner_caches_dir else {
+            return;
+        };
+        if fs::create_dir_all(cache_root).is_ok() {
+            let _ = fs::set_permissions(cache_root, fs::Permissions::from_mode(0o700));
+        }
+
+        for &cache in caches {
+            let host_cache_dir = cache_root.join(cache.as_str());
+            if fs::create_dir_all(&host_cache_dir).is_ok() {
+                let _ = fs::set_permissions(&host_cache_dir, fs::Permissions::from_mode(0o700));
+            }
+            for &(slot, guest_path) in macos_cache_guest_paths(cache) {
+                let archive_path = host_cache_dir.join(format!("{slot}.tar"));
+                let Ok(tar_bytes) = fs::read(&archive_path) else {
+                    continue;
+                };
+                if tar_bytes.is_empty() {
+                    continue;
+                }
+                let script = format!(
+                    "target=\"${{TSF_FAKE_GUEST_ROOT:-}}{guest_path}\" && mkdir -p \"$target\" && tar -xf - -C \"$target\""
+                );
+                if let Ok(mut child) = TokioCommand::new(&self.config.tart_bin)
+                    .args(["exec", "-i", vm_name, "sh", "-ec", &script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&tar_bytes).await;
+                        let _ = stdin.shutdown().await;
+                    }
+                    let _ = child.wait().await;
+                }
+            }
+        }
+    }
+
+    async fn persist_vm_caches(&self, vm_name: &str, caches: &[RunnerCache]) {
+        let Some(cache_root) = &self.config.runner_caches_dir else {
+            return;
+        };
+        for &cache in caches {
+            let host_cache_dir = cache_root.join(cache.as_str());
+            if fs::create_dir_all(&host_cache_dir).is_err() {
+                continue;
+            }
+            let _ = fs::set_permissions(&host_cache_dir, fs::Permissions::from_mode(0o700));
+            for &(slot, guest_path) in macos_cache_guest_paths(cache) {
+                let script = format!(
+                    "target=\"${{TSF_FAKE_GUEST_ROOT:-}}{guest_path}\" && test -d \"$target\" && tar -cf - -C \"$target\" ."
+                );
+                let Ok(out) = TokioCommand::new(&self.config.tart_bin)
+                    .args(["exec", vm_name, "sh", "-ec", &script])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output()
+                    .await
+                else {
+                    continue;
+                };
+                if !out.status.success() || out.stdout.is_empty() {
+                    continue;
+                }
+                let archive_path = host_cache_dir.join(format!("{slot}.tar"));
+                let tmp_path = host_cache_dir.join(format!(".{slot}.tar.tmp.{vm_name}"));
+                if let Ok(mut f) = fs::File::create(&tmp_path) {
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                    if f.write_all(&out.stdout).is_ok() && f.sync_all().is_ok() {
+                        drop(f);
+                        let _ = fs::rename(&tmp_path, &archive_path);
+                    } else {
+                        let _ = fs::remove_file(&tmp_path);
+                    }
+                }
+            }
+        }
     }
 
     fn build_guest_env_preamble(
@@ -648,6 +785,15 @@ impl TartRunner {
 
     /// Strict two-step Tart VM teardown (`tart stop --timeout 1 <vm>` -> `tart delete <vm>`, ADR-0008).
     pub async fn remove_container(&self, container_name: &str) -> Result<(), RunnerError> {
+        let caches = self
+            .vm_caches
+            .lock()
+            .expect("poisoned vm_caches lock")
+            .remove(container_name);
+        if let Some(ref vm_caches) = caches {
+            self.persist_vm_caches(container_name, vm_caches).await;
+        }
+
         let _ = TokioCommand::new(&self.config.tart_bin)
             .args(["stop", "--timeout", "1", container_name])
             .stdin(Stdio::null())
@@ -741,7 +887,7 @@ impl Runner for TartRunner {
 
     fn start_container<'a>(
         &'a self,
-        spec: &'a DockerContainerSpec,
+        spec: &'a RunnerContainerSpec,
     ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
         Box::pin(async move { TartRunner::start_container(self, spec).await })
     }
@@ -1105,9 +1251,4 @@ fn is_valid_env_key(key: &str) -> bool {
 
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
-}
-
-#[allow(dead_code)]
-fn _assert_tart_path_is_send_sync(p: &Path) -> &Path {
-    p
 }

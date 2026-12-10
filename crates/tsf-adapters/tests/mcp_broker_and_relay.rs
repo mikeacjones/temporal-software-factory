@@ -658,11 +658,11 @@ async fn docker_guest_proposal_validator_verifies_repo_name_and_pins_diff_to_hea
     use std::path::PathBuf;
     use std::process::Command;
     use tsf_adapters::mcp_broker::{
-        DockerGuestProposalValidator, RelayError, locate_or_build_native_relay_binary,
+        RunnerGuestProposalValidator, RelayError, locate_or_build_native_relay_binary,
     };
     use tsf_adapters::process::{DeadlineYieldOutcome, OnSpawnCallback};
     use tsf_adapters::runner::{
-        ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
         RunnerCliExecRequest, RunnerError,
     };
 
@@ -686,7 +686,7 @@ async fn docker_guest_proposal_validator_verifies_repo_name_and_pins_diff_to_hea
         }
         fn start_container<'a>(
             &'a self,
-            spec: &'a DockerContainerSpec,
+            spec: &'a RunnerContainerSpec,
         ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
             let name = spec.run_id.runner_name();
             Box::pin(async move { Ok(name) })
@@ -825,14 +825,24 @@ async fn docker_guest_proposal_validator_verifies_repo_name_and_pins_diff_to_hea
         "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
     )
     .unwrap();
+    std::fs::write(
+        repo_dir.join("pure_delete.rs"),
+        "keep1\nkeep2\nkeep3\ndel4\ndel5\nkeep6\n",
+    )
+    .unwrap();
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "base"]);
     let base_sha = run_git(&["rev-parse", "HEAD"]);
 
-    // Modify line 9 in PR head_sha
+    // Modify line 9 in lib.rs and delete del4..del5 in pure_delete.rs (`@@ -4,2 +3,0 @@` under --unified=0)
     std::fs::write(
         repo_dir.join("lib.rs"),
         "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9_changed\nline10\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join("pure_delete.rs"),
+        "keep1\nkeep2\nkeep3\nkeep6\n",
     )
     .unwrap();
     run_git(&["add", "."]);
@@ -852,7 +862,7 @@ async fn docker_guest_proposal_validator_verifies_repo_name_and_pins_diff_to_hea
     let runner: Arc<dyn Runner> = Arc::new(LocalDirRunner {
         root: tmp.path().to_path_buf(),
     });
-    let validator = DockerGuestProposalValidator::new(runner, "c1", "/workspace/demo", &base_sha)
+    let validator = RunnerGuestProposalValidator::new(runner, "c1", "/workspace/demo", &base_sha)
         .with_expected_repo("mikeacjones", "demo")
         .with_head_sha(&head_sha);
 
@@ -888,17 +898,41 @@ async fn docker_guest_proposal_validator_verifies_repo_name_and_pins_diff_to_hea
             .is_err(),
         "rogue guest commit file stray.rs must NOT validate against pinned head_sha"
     );
+
+    // 4. Partial-overlap ranges on `--unified=0` hunks (e.g. 8..=10 when only line 9 changed)
+    //    and pure-deletion `+c,0` hunks MUST be rejected (preventing GitHub 422 on RIGHT-side reviews)!
+    assert!(
+        validator
+            .validate_review_anchor("demo", "lib.rs", 8, 10)
+            .await
+            .is_err(),
+        "partial overlap 8..=10 around single-line hunk 9..=9 must be rejected"
+    );
+    assert!(
+        validator
+            .validate_review_anchor("demo", "lib.rs", 9, 10)
+            .await
+            .is_err(),
+        "partial overlap 9..=10 extending past hunk 9..=9 must be rejected"
+    );
+    assert!(
+        validator
+            .validate_review_anchor("demo", "pure_delete.rs", 3, 3)
+            .await
+            .is_err(),
+        "pure deletion `+3,0` hunk has zero RIGHT-side added lines and must be rejected"
+    );
 }
 
 #[tokio::test]
 async fn macos_stage_artifact_paths_caps_and_live_require_pr_screenshots_on_globs_self_correction() {
     use tsf_adapters::mcp_broker::{
-        CompanionCheckoutSpec, CompanionRepoBrokerPolicy, DockerGuestFileReader,
-        DockerGuestProposalValidator, RelayError,
+        CompanionCheckoutSpec, CompanionRepoBrokerPolicy, RunnerGuestFileReader,
+        RunnerGuestProposalValidator, RelayError,
     };
     use tsf_adapters::process::{DeadlineYieldOutcome, OnSpawnCallback};
     use tsf_adapters::runner::{
-        ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
         RunnerCliExecRequest, RunnerError,
     };
 
@@ -927,7 +961,7 @@ async fn macos_stage_artifact_paths_caps_and_live_require_pr_screenshots_on_glob
         }
         fn start_container<'a>(
             &'a self,
-            spec: &'a DockerContainerSpec,
+            spec: &'a RunnerContainerSpec,
         ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
             let name = spec.run_id.runner_name();
             Box::pin(async move { Ok(name) })
@@ -1157,7 +1191,7 @@ async fn macos_stage_artifact_paths_caps_and_live_require_pr_screenshots_on_glob
         root: tmp.path().to_path_buf(),
     });
 
-    let reader = DockerGuestFileReader::new(Arc::clone(&runner), "tsf-run-macos");
+    let reader = RunnerGuestFileReader::new(Arc::clone(&runner), "tsf-run-macos");
     // macOS paths allowed, /etc/passwd and .. denied
     assert!(
         reader
@@ -1193,7 +1227,7 @@ async fn macos_stage_artifact_paths_caps_and_live_require_pr_screenshots_on_glob
     );
 
     let validator = Arc::new(
-        DockerGuestProposalValidator::new(
+        RunnerGuestProposalValidator::new(
             Arc::clone(&runner),
             "tsf-run-macos",
             "/Users/admin/workspace/audiobookshelf-ios",

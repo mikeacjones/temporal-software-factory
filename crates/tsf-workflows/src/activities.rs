@@ -484,6 +484,10 @@ pub struct PublishImplementEffectsInput {
     pub repo: String,
     pub issue_number: u64,
     pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub task_role: Option<AgentTaskRole>,
     #[serde(default)]
     pub harness: Option<HarnessKind>,
     #[serde(default)]
@@ -497,6 +501,21 @@ pub struct PublishImplementEffectsInput {
     #[serde(default)]
     pub usage: UsageStats,
     pub effect: ImplementEffectKind,
+}
+
+/// Per-repository push & PR metadata produced by `PublishImplementEffects` across
+/// `primary` and any modified `companion_working` repositories (`#34`, Spec §2.1 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedRepoEffect {
+    pub owner: String,
+    pub repo: String,
+    pub is_primary: bool,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub branch_name: String,
 }
 
 /// Output from `OrchestratorActivities::publish_implement_effects`.
@@ -524,6 +543,9 @@ pub struct PublishImplementEffectsOutput {
     /// advanced the factory branch while an `Implement` or `Rework` Run was in flight (`#33`).
     #[serde(default)]
     pub observed_remote_head_sha: Option<String>,
+    /// Per-repository `(owner, repo, pr_number, head_sha, base_sha)` across all modified working repos.
+    #[serde(default)]
+    pub published_repos: Vec<PublishedRepoEffect>,
 }
 
 /// Input to `MaintenanceActivities::run_hot_backups` (`sched/_factory/hot-backups`).
@@ -587,6 +609,8 @@ pub struct ReconcileOrphanResourcesOutput {
     pub reaped_active_dirs: u64,
     pub killed_process_groups: u64,
     pub released_leases: u64,
+    #[serde(default)]
+    pub reaped_inception_reservations: u64,
     pub skipped_grace_window: u64,
     pub skipped_running: u64,
 }
@@ -942,6 +966,13 @@ impl OrchestratorActivities {
     pub fn provision_repository(input: ProvisionRepositoryInput) -> ProvisionRepositoryOutput {
         unimplemented!()
     }
+
+    /// Surface a global operational fault (`tsf:ops` GitHub ticket + macOS `terminal-notifier` +
+    /// `ops-fault@1` ledger event) from issue-less workflows such as `Inception` (ADR-0007).
+    #[activity(name = "report_ops_fault")]
+    pub fn report_ops_fault(input: ReportOpsFaultInput) -> bool {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -1013,4 +1044,16 @@ pub struct ProvisionRepositoryOutput {
     pub repo_created: bool,
     pub seed_pushed: bool,
     pub issue_created: bool,
+}
+
+/// Input to retryable `OrchestratorActivities::report_ops_fault` (ADR-0007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportOpsFaultInput {
+    pub fault_code: FaultCode,
+    pub summary: String,
+    pub detail: String,
+    #[serde(default)]
+    pub workitem_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<RunId>,
 }

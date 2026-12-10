@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::Command as TokioCommand;
 use tsf_policy::id::RunId;
+use tsf_policy::inception::workitem_inception_workflow_id;
 
 /// Grace window (`2 minutes = 120,000 ms`) during which freshly spawned resources are never reaped (ADR-0008).
 pub const ORPHAN_GRACE_WINDOW_MS: u64 = 2 * 60 * 1000;
@@ -101,6 +102,16 @@ pub struct ActiveRunDirEntry {
     pub mtime_ms: u64,
 }
 
+/// One discovered `<state_dir>/inception-reservations/<owner>__<slug>.json` lock file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InceptionReservationEntry {
+    pub path: PathBuf,
+    pub inception_id: String,
+    pub owner: String,
+    pub slug: String,
+    pub reserved_at_ms: u64,
+}
+
 /// Outcome of recycled-PID / boot-session verified `killpg` check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PidKillDecision {
@@ -120,6 +131,8 @@ pub struct OrphanReconcileReport {
     pub reaped_active_dirs: u64,
     pub killed_process_groups: Vec<i32>,
     pub released_leases: Vec<RunId>,
+    #[serde(default)]
+    pub reaped_inception_reservations: Vec<String>,
     pub skipped_grace_window: u64,
     pub skipped_running: u64,
 }
@@ -169,6 +182,20 @@ pub trait OrphanResourceBackend: Send + Sync {
         &'a self,
         run_id: RunId,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn list_inception_reservations<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<InceptionReservationEntry>, String>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn remove_inception_reservation<'a>(
+        &'a self,
+        _entry: &'a InceptionReservationEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Fail-closed Temporal-fenced orphan resource sweeper (ADR-0008).
@@ -228,6 +255,11 @@ impl OrphanReaper {
             .list_coordinator_leases()
             .await
             .unwrap_or_default();
+        let inception_reservations = self
+            .backend
+            .list_inception_reservations()
+            .await
+            .map_err(ReaperError::Backend)?;
 
         // 2. Collect unique RunIds whose age >= grace_window_ms and fence EVERY one BEFORE reaping anything!
         let mut candidates: BTreeMap<RunId, ()> = BTreeMap::new();
@@ -269,6 +301,14 @@ impl OrphanReaper {
                 candidates.insert(*run_id, ());
             }
         }
+        let mut inception_candidates: BTreeMap<String, ()> = BTreeMap::new();
+        for res in &inception_reservations {
+            if is_within_grace(res.reserved_at_ms, now_ms, self.grace_window_ms) {
+                report.skipped_grace_window += 1;
+            } else if !res.inception_id.trim().is_empty() {
+                inception_candidates.insert(res.inception_id.clone(), ());
+            }
+        }
 
         // Fail-closed fencing phase: abort sweep on ANY Temporal gRPC transport failure.
         let mut reapable: BTreeMap<RunId, bool> = BTreeMap::new();
@@ -286,6 +326,24 @@ impl OrphanReaper {
                 }
                 RunWorkflowFenceStatus::Terminal | RunWorkflowFenceStatus::NotFound => {
                     reapable.insert(run_id, true);
+                }
+            }
+        }
+        let mut reapable_inceptions: BTreeMap<String, bool> = BTreeMap::new();
+        for inception_id in inception_candidates.keys() {
+            let wf_id = workitem_inception_workflow_id(inception_id);
+            let status = self
+                .fence
+                .describe_run_workflow(&wf_id)
+                .await
+                .map_err(|e| ReaperError::FailClosed(e.to_string()))?;
+            match status {
+                RunWorkflowFenceStatus::Running => {
+                    report.skipped_running += 1;
+                    reapable_inceptions.insert(inception_id.clone(), false);
+                }
+                RunWorkflowFenceStatus::Terminal | RunWorkflowFenceStatus::NotFound => {
+                    reapable_inceptions.insert(inception_id.clone(), true);
                 }
             }
         }
@@ -344,6 +402,23 @@ impl OrphanReaper {
             if is_reapable(run_id) && self.backend.release_coordinator_lease(run_id).await.is_ok()
             {
                 report.released_leases.push(run_id);
+            }
+        }
+
+        for entry in inception_reservations {
+            if reapable_inceptions
+                .get(&entry.inception_id)
+                .copied()
+                .unwrap_or(false)
+                && self
+                    .backend
+                    .remove_inception_reservation(&entry)
+                    .await
+                    .is_ok()
+            {
+                report
+                    .reaped_inception_reservations
+                    .push(format!("{}/{}", entry.owner, entry.slug));
             }
         }
 

@@ -167,6 +167,14 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
     fs::write(&fake_softnet, b"fake").unwrap();
     fs::set_permissions(&fake_softnet, fs::Permissions::from_mode(0o755)).unwrap();
 
+    let fake_tart_ok = dir.path().join("tart-ok");
+    fs::write(
+        &fake_tart_ok,
+        "#!/bin/sh\nif [ \"$1\" = \"list\" ] && [ \"$2\" = \"-q\" ]; then\n  echo 'tsf-macos-xcode-27.2'\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_tart_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
     let doctor_out = Command::new(tsf_bin())
         .args([
             "doctor",
@@ -174,6 +182,8 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
             state_dir.to_str().unwrap(),
             "--softnet-path",
             fake_softnet.to_str().unwrap(),
+            "--tart-bin",
+            fake_tart_ok.to_str().unwrap(),
             "--gh-bin",
             fake_gh.to_str().unwrap(),
             "--ssd-floor-gib",
@@ -185,7 +195,7 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
         .output()
         .unwrap();
 
-    // softnet is non-root in tempdir so doctor exits non-zero, while keychain/ssd/gh/agy/temporal pass!
+    // softnet is non-root in tempdir so doctor exits non-zero, while keychain/ssd/gh/agy/temporal/tart pass!
     assert!(!doctor_out.status.success());
     let checks: Vec<Value> =
         serde_json::from_slice(&doctor_out.stdout).expect("doctor --json must output JSON array");
@@ -202,7 +212,46 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
     assert_eq!(status_of("gh_auth_status"), "pass");
     assert_eq!(status_of("temporal_db_wal"), "pass");
     assert_eq!(status_of("temporal_grpc_endpoint"), "pass");
+    assert_eq!(status_of("tart_base_image"), "pass");
     assert_eq!(status_of("softnet_suid"), "fail");
+
+    // Verify missing `tsf-macos-xcode-27.2` image fails `tart_base_image` in `tsf doctor`!
+    let fake_tart_missing = dir.path().join("tart-missing");
+    fs::write(
+        &fake_tart_missing,
+        "#!/bin/sh\necho 'other-vm-image'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_tart_missing, fs::Permissions::from_mode(0o755)).unwrap();
+    let doctor_missing_tart = Command::new(tsf_bin())
+        .args([
+            "doctor",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--softnet-path",
+            fake_softnet.to_str().unwrap(),
+            "--tart-bin",
+            fake_tart_missing.to_str().unwrap(),
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--ssd-floor-gib",
+            "1",
+            "--temporal-address",
+            &temporal_addr,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let missing_checks: Vec<Value> =
+        serde_json::from_slice(&doctor_missing_tart.stdout).expect("doctor --json array");
+    assert_eq!(
+        missing_checks
+            .iter()
+            .find(|c| c["name"] == "tart_base_image")
+            .and_then(|c| c["status"].as_str()),
+        Some("fail"),
+        "Spec P2: tsf doctor MUST fail tart_base_image when tsf-macos-xcode-27.2 is absent!"
+    );
     drop(temporal_listener);
 
     // 5. Verify `agy usage --json` probe unsets DBUS_SESSION_BUS_ADDRESS
