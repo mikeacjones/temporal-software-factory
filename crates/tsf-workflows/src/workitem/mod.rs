@@ -7,6 +7,7 @@
 mod adversarial;
 mod agent_lifecycle;
 mod check;
+mod decompose;
 mod implement;
 pub mod inception;
 mod mailbox;
@@ -46,6 +47,7 @@ use crate::select::{RaceOutcome, race_biased};
 use adversarial::{run_adversarial_stage1_task, run_skip_verify_task};
 use agent_lifecycle::ActiveChildRun;
 use check::run_check_with_six_gate_triage;
+use decompose::{run_approve_plan_task, run_decompose_task};
 use implement::{publish_implement_effects, run_implement_task};
 pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
 use review::{
@@ -283,6 +285,18 @@ pub struct WorkItemCarryOverState {
     pub completed_adversarial_runs: u64,
     #[serde(default)]
     pub cancelled_adversarial_runs: u64,
+    #[serde(default)]
+    pub pending_decompose: Option<u64>,
+    #[serde(default)]
+    pub pending_approve_plan: Option<u64>,
+    #[serde(default)]
+    pub quota_resume_decompose: Option<u64>,
+    #[serde(default)]
+    pub last_halted_decompose: bool,
+    #[serde(default)]
+    pub completed_decompose_runs: u64,
+    #[serde(default)]
+    pub decomposed_child_issues: Vec<u64>,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -363,6 +377,9 @@ pub struct WorkItemSignal {
     /// Optional delivery receipt timestamp (`ms` since Unix epoch) forwarded by `WebhookProcessor`.
     #[serde(default)]
     pub received_at_ms: Option<i64>,
+    /// True when the issue carries `tsf:decompose` (`issues.{opened,reopened,labeled}`, `#49`).
+    #[serde(default)]
+    pub has_tsf_decompose_label: Option<bool>,
 }
 
 /// Queryable snapshot of a `WorkItemWorkflow`'s mailbox, active Check Brake state, and lifecycle status.
@@ -437,6 +454,10 @@ pub struct WorkItemWorkflowSnapshot {
     pub completed_adversarial_runs: u64,
     #[serde(default)]
     pub cancelled_adversarial_runs: u64,
+    #[serde(default)]
+    pub completed_decompose_runs: u64,
+    #[serde(default)]
+    pub decomposed_child_issues: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -728,6 +749,13 @@ pub struct WorkItemWorkflow {
     pub(crate) last_adversarial_conclusion: Option<CheckRunConclusion>,
     pub(crate) completed_adversarial_runs: u64,
     pub(crate) cancelled_adversarial_runs: u64,
+    // Decompose DAG planner & `/tsf approve-plan` lifecycle state (#49)
+    pub(crate) pending_decompose: Option<u64>,
+    pub(crate) pending_approve_plan: Option<u64>,
+    pub(crate) quota_resume_decompose: Option<u64>,
+    pub(crate) last_halted_decompose: bool,
+    pub(crate) completed_decompose_runs: u64,
+    pub(crate) decomposed_child_issues: Vec<u64>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -823,6 +851,12 @@ impl WorkItemWorkflow {
         self.last_adversarial_conclusion = carried.last_adversarial_conclusion;
         self.completed_adversarial_runs = carried.completed_adversarial_runs;
         self.cancelled_adversarial_runs = carried.cancelled_adversarial_runs;
+        self.pending_decompose = carried.pending_decompose;
+        self.pending_approve_plan = carried.pending_approve_plan;
+        self.quota_resume_decompose = carried.quota_resume_decompose;
+        self.last_halted_decompose = carried.last_halted_decompose;
+        self.completed_decompose_runs = carried.completed_decompose_runs;
+        self.decomposed_child_issues = carried.decomposed_child_issues;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -895,6 +929,12 @@ impl WorkItemWorkflow {
             last_adversarial_conclusion: self.last_adversarial_conclusion,
             completed_adversarial_runs: self.completed_adversarial_runs,
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            pending_decompose: self.pending_decompose,
+            pending_approve_plan: self.pending_approve_plan,
+            quota_resume_decompose: self.quota_resume_decompose,
+            last_halted_decompose: self.last_halted_decompose,
+            completed_decompose_runs: self.completed_decompose_runs,
+            decomposed_child_issues: self.decomposed_child_issues.clone(),
         }
     }
 
@@ -958,6 +998,8 @@ impl WorkItemWorkflow {
             last_adversarial_conclusion: self.last_adversarial_conclusion,
             completed_adversarial_runs: self.completed_adversarial_runs,
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            completed_decompose_runs: self.completed_decompose_runs,
+            decomposed_child_issues: self.decomposed_child_issues.clone(),
         }
     }
 }
@@ -1034,6 +1076,8 @@ impl WorkItemWorkflow {
                     || s.pending_rework.is_some()
                     || s.pending_pr_rework.is_some()
                     || s.pending_implement.is_some()
+                    || s.pending_decompose.is_some()
+                    || s.pending_approve_plan.is_some()
                     || s.pending_clarification_resumed.is_some()
                     || s.pending_rejected_clarification.is_some()
                     || s.quota_resume_at_ms.is_some()
@@ -1057,6 +1101,8 @@ impl WorkItemWorkflow {
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
                             || s.pending_implement.is_some()
+                            || s.pending_decompose.is_some()
+                            || s.pending_approve_plan.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
                             || s.quota_resume_at_ms.is_some()
@@ -1154,6 +1200,8 @@ impl WorkItemWorkflow {
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
                             || s.pending_implement.is_some()
+                            || s.pending_decompose.is_some()
+                            || s.pending_approve_plan.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
                             || s.quota_resume_at_ms.is_some()
@@ -1575,6 +1623,8 @@ impl WorkItemWorkflow {
             if let Some(resume_at_ms) = ctx.state(|s| s.quota_resume_at_ms)
                 && ctx.state(|s| {
                     s.pending_implement.is_none()
+                        && s.pending_decompose.is_none()
+                        && s.pending_approve_plan.is_none()
                         && s.pending_review.is_none()
                         && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
@@ -1591,11 +1641,14 @@ impl WorkItemWorkflow {
                             s.quota_resume_at_ms = None;
                             let rev = s.quota_resume_review.take();
                             let rw = s.quota_resume_rework.take();
+                            let dec = s.quota_resume_decompose.take();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
                             if let Some(r) = rev.clone() {
                                 s.pending_review = Some(r);
                             } else if let Some(rework_task) = rw {
                                 s.pending_rework = Some(rework_task);
+                            } else if let Some(decompose_iss) = dec {
+                                s.pending_decompose = Some(decompose_iss);
                             } else if iss > 0 {
                                 s.pending_implement = Some(iss);
                             }
@@ -1642,17 +1695,24 @@ impl WorkItemWorkflow {
                         }
                         if ctx.state(|s| {
                             s.pending_implement.is_some()
+                                || s.pending_decompose.is_some()
+                                || s.pending_approve_plan.is_some()
                                 || s.pending_review.is_some()
                                 || s.pending_rework.is_some()
                                 || s.pending_pr_rework.is_some()
                         }) {
                             let issue_num = ctx
-                                .state(|s| s.resolve_issue_number(s.pending_implement))
+                                .state(|s| {
+                                    s.resolve_issue_number(
+                                        s.pending_implement.or(s.pending_decompose),
+                                    )
+                                })
                                 .unwrap_or(0);
                             ctx.state_mut(|s| {
                                 s.quota_resume_at_ms = None;
                                 s.quota_resume_review = None;
                                 s.quota_resume_rework = None;
+                                s.quota_resume_decompose = None;
                             });
                             if issue_num > 0 {
                                 let run_id = allocate_deterministic_run_id(ctx);
@@ -1711,6 +1771,30 @@ impl WorkItemWorkflow {
                     });
                     ctx.state_mut(|s| s.stall_deadline_ms = None);
                     run_rework_task(ctx, &input, unified).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5b. Execute `/tsf approve-plan` frontier batch-promotion (`#49` AC 3).
+            if let Some(parent_issue_num) = ctx.state_mut(|s| s.pending_approve_plan.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_approve_plan_task(ctx, &input, parent_issue_num).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5c. Execute serialized `Decompose` Task (`heavy` `--effort high`, P3 lease, `#49` AC 1–3).
+            if let Some(parent_issue_num) = ctx.state_mut(|s| s.pending_decompose.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_decompose_task(ctx, &input, parent_issue_num).await?;
                     if ctx.state(|s| s.closed) {
                         break;
                     }
