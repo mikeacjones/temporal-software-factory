@@ -584,6 +584,7 @@ struct BrokerInner {
     state_dir: PathBuf,
     max_screenshots: usize,
     immutable_globs: Vec<String>,
+    allowed_write_globs: Mutex<Vec<String>>,
     require_pr_screenshots_on_globs: Mutex<Vec<String>>,
     companion_policies: Mutex<BTreeMap<String, CompanionRepoBrokerPolicy>>,
     ledger: Arc<Mutex<RunsLedger>>,
@@ -612,6 +613,7 @@ impl HostMcpBroker {
                 state_dir: cfg.state_dir,
                 max_screenshots: cfg.max_screenshots,
                 immutable_globs: cfg.immutable_globs,
+                allowed_write_globs: Mutex::new(Vec::new()),
                 require_pr_screenshots_on_globs: Mutex::new(Vec::new()),
                 companion_policies: Mutex::new(BTreeMap::new()),
                 ledger: cfg.ledger,
@@ -623,6 +625,17 @@ impl HostMcpBroker {
             }),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Restrict `submit_proposal` git commits strictly to `globs` (used by
+    /// `AgentTaskRole::PublicRelease` to confine doc updates to `public_owned_paths`, `#45` AC 2).
+    pub fn with_allowed_write_globs(self, globs: Vec<String>) -> Self {
+        *self
+            .inner
+            .allowed_write_globs
+            .lock()
+            .expect("poisoned allowed write globs lock") = globs;
+        self
     }
 
     /// Enforce `.tsf.toml` `[evidence].require_pr_screenshots_on_globs` synchronously inside
@@ -1150,6 +1163,20 @@ impl HostMcpBroker {
                     validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
                 {
                     git_errors.extend(path_errs);
+                }
+                let allowed_globs = self
+                    .inner
+                    .allowed_write_globs
+                    .lock()
+                    .expect("poisoned allowed write globs lock")
+                    .clone();
+                if !allowed_globs.is_empty()
+                    && let Err(write_errs) = tsf_policy::public_release::validate_allowed_write_paths(
+                        &git_state.changed_paths,
+                        &allowed_globs,
+                    )
+                {
+                    git_errors.extend(write_errs);
                 }
                 if let Some(raw_toml) = &git_state.modified_tsf_toml
                     && let Err(toml_err) = validate_tsf_toml_update(raw_toml)
