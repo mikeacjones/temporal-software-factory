@@ -364,4 +364,12 @@ fn generated_mcp_tool_schemas_contain_zero_uint64_formats() {
         "claude --json-schema requires Draft-07 $schema, never Draft 2020-12"
     );
     assert!(!has_uint64_format(&draft07_val));
+    let suggestion_desc = draft07_val
+        .pointer("/definitions/ReviewFinding/properties/suggestion/description")
+        .and_then(|v| v.as_str())
+        .expect("ReviewFinding.suggestion must carry a JSON Schema description");
+    assert!(
+        suggestion_desc.contains("never English prose"),
+        "ReviewFinding.suggestion description must forbid prose in GitHub suggestion blocks: {suggestion_desc}"
+    );
 }

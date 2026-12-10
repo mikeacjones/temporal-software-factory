@@ -316,11 +316,20 @@ pub struct NeedsClarificationProposal {
 /// Diff-anchored code review finding emitted by cold `AutomatedReview` (`i64` line numbers!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReviewFinding {
+    /// Repository slug or name owning `path`.
     pub repo: String,
+    /// Repository-relative path of the changed file in `git diff --merge-base`.
     pub path: String,
+    /// 1-based inclusive start line on the RIGHT (new) side of the diff (`start_line <= end_line`).
     pub start_line: i64,
+    /// 1-based inclusive end line on the RIGHT (new) side of the diff.
     pub end_line: i64,
+    /// Markdown explanation of the defect (`blocking`) or trade-off (`judgement_calls`).
     pub message: String,
+    /// Optional exact drop-in replacement source code lines for `start_line..=end_line`, rendered
+    /// verbatim inside a GitHub committable `suggestion` fenced block. Must ONLY contain valid
+    /// replacement source code (never English prose, commentary, or multiple alternatives); set to
+    /// `null` whenever no single exact replacement snippet applies and explain in `message` instead.
     #[serde(default)]
     pub suggestion: Option<String>,
 }
