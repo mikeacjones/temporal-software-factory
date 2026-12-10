@@ -16,6 +16,9 @@ use tsf_activities::implement::{
     ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
 };
 use tsf_activities::reaper::LiveOrphanReconcileExecutor;
+use tsf_activities::review::{
+    LiveReviewContextFetcher, LiveReviewEffectsPublisher, ReviewPublisherConfig,
+};
 use tsf_activities::webhook::{
     FileProjectsProvider, GitHubWebhookReplayer, TemporalTriggerClient, WebhookProcessor,
 };
@@ -27,6 +30,7 @@ use tsf_adapters::github::{
     CheckPublishSurface, GitHubAppClient, ImplementGitHubSurface, NoopNotifier, OpsFaultReporter,
     TerminalNotifier,
 };
+use tsf_adapters::github_review::ReviewGitHubSurface;
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
@@ -406,6 +410,21 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         )));
 
         if let Some(gh) = gh_client {
+            let review_gh: Arc<dyn ReviewGitHubSurface> = Arc::clone(&gh) as Arc<dyn ReviewGitHubSurface>;
+            orch_impl = orch_impl
+                .with_review_context_fetcher(Arc::new(
+                    LiveReviewContextFetcher::new(state_dir.clone(), Arc::clone(&review_gh))
+                        .with_github_app_client(Arc::clone(&gh)),
+                ))
+                .with_review_publisher(Arc::new(LiveReviewEffectsPublisher::new(
+                    ReviewPublisherConfig {
+                        state_dir: state_dir.clone(),
+                        ledger: Arc::clone(&ledger),
+                        github: review_gh,
+                        ops_sink: ops_sink.clone(),
+                    },
+                )));
+
             let impl_gh: Arc<dyn ImplementGitHubSurface> = gh;
             orch_impl = orch_impl.with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
                 state_dir.clone(),

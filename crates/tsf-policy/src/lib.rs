@@ -10,6 +10,7 @@ pub mod harness;
 pub mod id;
 pub mod implement;
 pub mod mcp;
+pub mod review;
 pub mod rulesets;
 pub mod triage;
 pub mod webhook;

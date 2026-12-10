@@ -26,13 +26,15 @@ fn role_read_write_grant_matrix_enforces_cold_brake_isolation() {
         ));
         assert!(can_read_context_stream(
             cold_role,
-            ContextStreamKind::PrThreads
-        ));
-        assert!(can_read_context_stream(
-            cold_role,
             ContextStreamKind::Commits
         ));
 
+        // Prior review rounds (`PrThreads`), Evidence blackboard (`Discoveries`, `CiHealth`),
+        // agent PR prose (`PrProse`), and `PriorAttempts` MUST all return `false` (`PermissionDenied`).
+        assert!(!can_read_context_stream(
+            cold_role,
+            ContextStreamKind::PrThreads
+        ));
         assert!(!can_read_context_stream(
             cold_role,
             ContextStreamKind::Discoveries

@@ -533,10 +533,10 @@ struct CachedInstallationToken {
 
 /// Per-owner GitHub App REST client using direct `reqwest 0.13` (`rustls`) + `jsonwebtoken 12` (`aws_lc_rs`).
 pub struct GitHubAppClient {
-    api_base_url: String,
+    pub(crate) api_base_url: String,
     apps: HashMap<String, GitHubAppConfig>,
     secret_store: Arc<dyn SecretStore>,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     token_cache: RwLock<HashMap<(String, TokenScope), CachedInstallationToken>>,
 }
 
@@ -1722,7 +1722,7 @@ fn split_repo_slug(slug: &str) -> Result<(&str, &str), GitHubError> {
     }
 }
 
-async fn check_github_response(
+pub(crate) async fn check_github_response(
     resp: reqwest::Response,
     now_secs: u64,
 ) -> Result<reqwest::Response, GitHubError> {

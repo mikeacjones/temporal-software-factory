@@ -15,6 +15,7 @@ use tsf_policy::fault::{
 use tsf_policy::harness::{RoutingTier, UsageStats, preferred_cli_slot};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::review::infer_coding_model_family;
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
@@ -298,6 +299,8 @@ pub(crate) async fn run_implement_task(
                 if pub_out.published_pr
                     && let Some(head_sha) = pub_out.head_sha
                 {
+                    let coding_family =
+                        infer_coding_model_family(agent_out.harness, agent_out.model.as_deref());
                     let base_sha = pub_out
                         .base_sha
                         .unwrap_or_else(|| context.base_sha.clone());
@@ -306,6 +309,8 @@ pub(crate) async fn run_implement_task(
                         s.consecutive_runner_faults = 0;
                         s.halted = false;
                         s.last_fault_code = None;
+                        s.last_coding_family = Some(coding_family);
+                        s.pr_is_draft = true;
                         s.active_head_sha = Some(head_sha.clone());
                         s.last_auto_checked_sha = Some(head_sha.clone());
                         s.last_base_sha = Some(base_sha.clone());

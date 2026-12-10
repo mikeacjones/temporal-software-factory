@@ -22,16 +22,18 @@ use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, UsageStats};
 use tsf_policy::implement::{clarification_marker, compute_issue_body_sha256};
 use tsf_policy::mcp::{
-    ChangeKind, CodeChangeProposal, NeedsClarificationProposal, RunProposal,
+    AgentTaskRole, ChangeKind, CodeChangeProposal, NeedsClarificationProposal,
+    ReviewVerdictProposal, RunProposal,
 };
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
     ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
-    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, ImplementEffectKind, LookupBaseCheckCacheInput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
@@ -60,6 +62,7 @@ struct ScriptedImplState {
     issue_body: String,
     agent_script: Vec<ScriptedAgentBehavior>,
     agent_calls: usize,
+    review_calls: usize,
     active_agent_runs: usize,
     max_concurrent_agent_runs: usize,
     publish_implement_calls: usize,
@@ -125,6 +128,38 @@ impl ScriptedImplementActivities {
         _ctx: ActivityContext,
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        if input.role == AgentTaskRole::AutomatedReview {
+            self.state.lock().unwrap().review_calls += 1;
+            return Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: true,
+                harness: Some(HarnessKind::Claude),
+                model: Some("opus".into()),
+                proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
+                    blocking: vec![],
+                    judgement_calls: vec![],
+                })),
+                failure_bucket: None,
+                fault_code: None,
+                error_detail: None,
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: vec![],
+                discoveries_recorded: 0,
+                num_turns: 1,
+                usage: UsageStats::default(),
+                duration_ms: 15,
+                started_at_ms: 2000,
+                finished_at_ms: 2015,
+            });
+        }
+
         let (behavior, should_gate) = {
             let mut st = self.state.lock().unwrap();
             st.agent_calls += 1;
@@ -430,6 +465,51 @@ impl ScriptedImplementActivities {
         })
     }
 
+    #[activity(definition = tsf_workflows::activities::FetchReviewContext)]
+    async fn fetch_review_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchReviewContextInput,
+    ) -> Result<FetchReviewContextOutput, ActivityError> {
+        Ok(FetchReviewContextOutput {
+            pr_number: input.pr_number,
+            pr_node_id: "PR_node_101".into(),
+            pr_title: "feat: widget".into(),
+            pr_state: "open".into(),
+            pr_is_draft: true,
+            has_tsf_review_label: false,
+            head_branch: "tsf/issue-42-add-widget-validator".into(),
+            head_sha: input
+                .head_sha_hint
+                .unwrap_or_else(|| "head222222222222222222222222222222222222".into()),
+            base_branch: "main".into(),
+            base_sha: input
+                .base_sha_hint
+                .unwrap_or_else(|| "base111111111111111111111111111111111111".into()),
+            changed_paths: vec!["src/lib.rs".into()],
+            has_tsf_toml_diff: false,
+            prompt_packet_md: "# Cold Automated Review".into(),
+            broker_context: Default::default(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishReviewEffects)]
+    async fn publish_review_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishReviewEffectsInput,
+    ) -> Result<PublishReviewEffectsOutput, ActivityError> {
+        Ok(PublishReviewEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(6001),
+            conclusion: Some(CheckRunConclusion::Success),
+            review_id: None,
+            undrafted: true,
+            review_requested: true,
+            pinned_comment_id: Some(77),
+        })
+    }
+
     #[activity(definition = tsf_workflows::activities::RunHotBackups)]
     async fn run_hot_backups(
         self: Arc<Self>,
@@ -633,7 +713,7 @@ async fn implement_blocked_parks_quietly_then_unblocked_retries_publish_503_zero
                     .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                     .await
                     .unwrap();
-                if snap.completed_check_runs >= 1 {
+                if snap.completed_review_runs >= 1 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -857,7 +937,7 @@ async fn needs_clarification_enforces_prompt_rev_body_sha_and_resumes_on_valid_r
                     .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                     .await
                     .unwrap();
-                if snap.completed_check_runs >= 1 {
+                if snap.completed_review_runs >= 1 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -983,7 +1063,7 @@ async fn quota_exhausted_sleeps_on_zero_slot_timer_under_ceiling_and_escalates_a
                     .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                     .await
                     .unwrap();
-                if snap.completed_check_runs >= 1 {
+                if snap.completed_review_runs >= 1 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;

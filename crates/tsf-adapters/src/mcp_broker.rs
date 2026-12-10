@@ -224,6 +224,9 @@ pub struct DockerGuestProposalValidator {
     container_name: String,
     repo_workdir: String,
     base_sha: String,
+    head_sha: Option<String>,
+    expected_owner: Option<String>,
+    expected_repo: Option<String>,
 }
 
 impl DockerGuestProposalValidator {
@@ -238,7 +241,28 @@ impl DockerGuestProposalValidator {
             container_name: container_name.into(),
             repo_workdir: repo_workdir.into(),
             base_sha: base_sha.into(),
+            head_sha: None,
+            expected_owner: None,
+            expected_repo: None,
         }
+    }
+
+    /// Pin `validate_review_anchor` diff checks to `head_sha` rather than mutable guest `HEAD`,
+    /// preventing stray guest commits from spoofing review line anchors.
+    pub fn with_head_sha(mut self, head_sha: impl Into<String>) -> Self {
+        self.head_sha = Some(head_sha.into());
+        self
+    }
+
+    /// Enforce that `finding.repo` matches the staged working checkout (`<repo>` or `<owner>/<repo>`).
+    pub fn with_expected_repo(
+        mut self,
+        owner: impl Into<String>,
+        repo: impl Into<String>,
+    ) -> Self {
+        self.expected_owner = Some(owner.into());
+        self.expected_repo = Some(repo.into());
+        self
     }
 }
 
@@ -333,20 +357,40 @@ impl GuestProposalValidator for DockerGuestProposalValidator {
 
     fn validate_review_anchor<'a>(
         &'a self,
-        _repo: &'a str,
+        repo: &'a str,
         path: &'a str,
         start_line: i64,
         end_line: i64,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
+            let trimmed_repo = repo.trim();
+            let target_workdir = if let Some(expected_repo) = &self.expected_repo {
+                let full_slug = match &self.expected_owner {
+                    Some(owner) if !owner.is_empty() => format!("{owner}/{expected_repo}"),
+                    _ => expected_repo.clone(),
+                };
+                let matches_expected = trimmed_repo.eq_ignore_ascii_case(expected_repo)
+                    || trimmed_repo.eq_ignore_ascii_case(&full_slug);
+                if !matches_expected {
+                    return Err(format!(
+                        "unknown repository '{trimmed_repo}' in review finding (expected '{expected_repo}' or '{full_slug}')"
+                    ));
+                }
+                self.repo_workdir.clone()
+            } else {
+                self.repo_workdir.clone()
+            };
+
+            let target_ref = self.head_sha.as_deref().unwrap_or("HEAD");
             let script = format!(
-                "git diff --unified=0 {}...HEAD -- {}",
+                "git diff --unified=0 {}...{} -- {}",
                 shell_single_quote(&self.base_sha),
+                shell_single_quote(target_ref),
                 shell_single_quote(path),
             );
             let out = self
                 .runner
-                .exec_shell(&self.container_name, Some(&self.repo_workdir), &script)
+                .exec_shell(&self.container_name, Some(&target_workdir), &script)
                 .await
                 .map_err(|e| format!("failed to inspect git diff for '{path}': {e}"))?;
             if out.exit_code != Some(0) || out.combined_output.trim().is_empty() {
