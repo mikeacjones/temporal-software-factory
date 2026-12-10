@@ -9,6 +9,7 @@ pub mod git_mirror;
 pub mod git_publish;
 pub mod github;
 pub mod github_inception;
+pub mod github_review;
 pub mod harness;
 pub mod host_checks;
 pub mod keychain;

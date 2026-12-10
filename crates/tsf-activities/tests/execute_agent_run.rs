@@ -1245,3 +1245,434 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
     assert_eq!(lease.pgid, 0, "initial lease.json must have pgid == 0 (never worker PID)");
     assert_ne!(lease.pgid, std::process::id() as i32);
 }
+
+
+#[tokio::test]
+async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbidden_broker_context() {
+    use std::path::PathBuf;
+    use tsf_activities::agent::build_broker_context_data;
+    use tsf_adapters::keychain::SecretStore;
+    use tsf_adapters::ledger::{RunFtsEntry, RunRecord};
+    use tsf_adapters::mcp_broker::{
+        HostMcpBroker, McpRelaySession, RelayError, locate_or_build_native_relay_binary,
+    };
+    use tsf_adapters::process::OnSpawnCallback;
+    use tsf_adapters::runner::{
+        ContainerExecOutput, DockerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
+        RunnerCliExecRequest, RunnerError,
+    };
+    use tsf_policy::harness::ModelFamily;
+    use tsf_workflows::activities::{BrokerContextItemDto, BrokerContextSnapshot};
+
+    struct DirtyReviewMockRunner {
+        guest_root: PathBuf,
+        cache_dir: PathBuf,
+    }
+
+    impl Runner for DirtyReviewMockRunner {
+        fn image(&self) -> &str {
+            "mock-cold-review"
+        }
+        fn reconcile_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn verify_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(EgressGuardStatus::Verified) })
+        }
+        fn start_container<'a>(
+            &'a self,
+            spec: &'a DockerContainerSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+            let name = spec.run_id.runner_name();
+            Box::pin(async move { Ok(name) })
+        }
+        fn stream_tar_to_workspace<'a>(
+            &'a self,
+            _container_name: &'a str,
+            tar_bytes: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            let ws = self.guest_root.join("workspace");
+            let data = tar_bytes.to_vec();
+            Box::pin(async move {
+                std::fs::create_dir_all(&ws).map_err(RunnerError::Io)?;
+                let mut child = std::process::Command::new("tar")
+                    .args(["-xf", "-", "-C", ws.to_str().unwrap()])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(RunnerError::Io)?;
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(&data)
+                    .map_err(RunnerError::Io)?;
+                let st = child.wait().map_err(RunnerError::Io)?;
+                assert!(st.success());
+                Ok(())
+            })
+        }
+        fn stream_file_to_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            guest_path: &'a str,
+            bytes: &'a [u8],
+            _mode: &'a str,
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            let mapped = self
+                .guest_root
+                .join(guest_path.trim_start_matches('/'));
+            let content = bytes.to_vec();
+            Box::pin(async move {
+                if let Some(parent) = mapped.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&mapped, &content).map_err(RunnerError::Io)?;
+                Ok(())
+            })
+        }
+        fn stream_tar_to_path<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _target_dir: &'a str,
+            _tar_bytes: &'a [u8],
+            _owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn read_file_from_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            guest_path: &'a str,
+            _max_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+            let mapped = self
+                .guest_root
+                .join(guest_path.trim_start_matches('/'));
+            Box::pin(async move { std::fs::read(&mapped).map_err(RunnerError::Io) })
+        }
+        fn exec_shell<'a>(
+            &'a self,
+            _container_name: &'a str,
+            workdir: Option<&'a str>,
+            script: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            let cwd = workdir
+                .map(|w| self.guest_root.join(w.trim_start_matches('/')))
+                .unwrap_or_else(|| self.guest_root.clone());
+            let script_owned = script.to_string();
+            Box::pin(async move {
+                let out = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&script_owned)
+                    .current_dir(&cwd)
+                    .output()
+                    .map_err(RunnerError::Io)?;
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                Ok(ContainerExecOutput {
+                    exit_code: out.status.code(),
+                    combined_output: combined,
+                })
+            })
+        }
+        fn exec_shell_isolated<'a>(
+            &'a self,
+            container_name: &'a str,
+            workdir: Option<&'a str>,
+            script: &'a str,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+            self.exec_shell(container_name, workdir, script)
+        }
+        fn exec_cli_with_deadline<'a>(
+            &'a self,
+            req: RunnerCliExecRequest<'a>,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
+            let cwd = self.guest_root.join(req.workdir.trim_start_matches('/'));
+            Box::pin(async move {
+                // Simulate cold reviewer dirtying tracked files, adding untracked files, AND making a stray commit!
+                std::fs::write(cwd.join("a.txt"), "DIRTY_UNCOMMITTED_EDIT\n").unwrap();
+                std::fs::write(cwd.join("scratch.tmp"), "UNTRACKED_SCRATCH\n").unwrap();
+                let _ = Command::new("git")
+                    .args(["add", "scratch.tmp"])
+                    .current_dir(&cwd)
+                    .env("GIT_AUTHOR_NAME", "T")
+                    .env("GIT_AUTHOR_EMAIL", "t@e.com")
+                    .env("GIT_COMMITTER_NAME", "T")
+                    .env("GIT_COMMITTER_EMAIL", "t@e.com")
+                    .output();
+                let _ = Command::new("git")
+                    .args(["commit", "-m", "stray-cold-review-commit"])
+                    .current_dir(&cwd)
+                    .env("GIT_AUTHOR_NAME", "T")
+                    .env("GIT_AUTHOR_EMAIL", "t@e.com")
+                    .env("GIT_COMMITTER_NAME", "T")
+                    .env("GIT_COMMITTER_EMAIL", "t@e.com")
+                    .output();
+
+                // Emit valid Claude NDJSON stream with StructuredOutput ReviewVerdict
+                let stdout = concat!(
+                    r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-opus-4-6","tools":[]}"#,
+                    "\n",
+                    r#"{"type":"assistant","message":{"id":"m1","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"tool_use","id":"t1","name":"StructuredOutput","input":{"proposal":{"kind":"review_verdict","blocking":[],"judgement_calls":[]}}}],"stop_reason":"tool_use","usage":{"input_tokens":100,"output_tokens":30}}}"#,
+                    "\n",
+                    r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":20,"num_turns":1,"result":"ok","session_id":"s1","structured_output":{"proposal":{"kind":"review_verdict","blocking":[],"judgement_calls":[]}},"usage":{"input_tokens":100,"output_tokens":30}}"#,
+                    "\n"
+                )
+                .to_string();
+
+                Ok(DeadlineYieldOutcome {
+                    exit_code: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    deadline_exceeded: false,
+                    sent_sigint: false,
+                    sent_sigterm: false,
+                    spawned_pgid: None,
+                })
+            })
+        }
+        fn spawn_mcp_relay<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _user: Option<&'a str>,
+            _relay_guest_path: &'a str,
+            _sock_path: &'a str,
+            broker: HostMcpBroker,
+        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+            let sock = self.cache_dir.join("cold-review-relay.sock");
+            Box::pin(async move {
+                let relay_bin = locate_or_build_native_relay_binary()?;
+                let mut cmd = tokio::process::Command::new(relay_bin);
+                cmd.arg("serve").arg(&sock);
+                McpRelaySession::spawn_command(cmd, broker).await
+            })
+        }
+        fn inspect_oom<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(DockerOomInspect {
+                    oom_killed: false,
+                    exit_code: Some(0),
+                })
+            })
+        }
+        fn remove_container<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let host_home = tmp.path().join("home");
+    let guest_root = tmp.path().join("guest");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&host_home).unwrap();
+    std::fs::create_dir_all(&guest_root).unwrap();
+
+    // Seed bare mirror with base_sha and head_sha
+    let origin_dir = tmp.path().join("origin.git");
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&work_dir, &["init", "--initial-branch=main"]);
+    std::fs::write(work_dir.join("a.txt"), "base\n").unwrap();
+    run_git(&work_dir, &["add", "."]);
+    run_git(&work_dir, &["commit", "-m", "base"]);
+    let base_sha = run_git(&work_dir, &["rev-parse", "HEAD"]);
+    std::fs::write(work_dir.join("a.txt"), "pr-head\n").unwrap();
+    run_git(&work_dir, &["add", "."]);
+    run_git(&work_dir, &["commit", "-m", "pr"]);
+    let head_sha = run_git(&work_dir, &["rev-parse", "HEAD"]);
+
+    std::fs::create_dir_all(&origin_dir).unwrap();
+    run_git(&origin_dir, &["init", "--bare"]);
+    run_git(&work_dir, &["push", origin_dir.to_str().unwrap(), "main"]);
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "cold-repo".into(),
+            remote_url: origin_dir.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    // Seed a prior run in ledger to prove cold review omits prior_attempts and pr_threads/pr_prose!
+    {
+        let g = ledger.lock().unwrap();
+        g.upsert_run(
+            &RunRecord {
+                run_ulid: RunId::from_parts(1_765_000_000_000, 1).to_string(),
+                workitem_id: "workitem/mikeacjones/cold-repo/issue/7".into(),
+                project_id: "cold-repo".into(),
+                repo: "mikeacjones/cold-repo".into(),
+                task: "implement".into(),
+                tier: "standard".into(),
+                runner_pool: "linux-standard".into(),
+                harness: Some("agy".into()),
+                model: Some("gemini-4-neon-high".into()),
+                effort: Some("high".into()),
+                epoch_id: 1,
+                base_sha: Some(base_sha.clone()),
+                head_sha: Some(head_sha.clone()),
+                failure_bucket: None,
+                fault_code: None,
+                failure_sig_hash: None,
+                duration_ms: Some(100),
+                turns: Some(2),
+                input_tokens: Some(10),
+                output_tokens: Some(10),
+                cache_read_tokens: Some(0),
+                thinking_tokens: Some(0),
+                landed_at_ms: None,
+                archive_pruned_stage: 0,
+                started_at_ms: 1_765_000_000_000,
+                finished_at_ms: Some(1_765_000_000_100),
+            },
+            Some(&RunFtsEntry::default()),
+        )
+        .unwrap();
+    }
+
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_secret(CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, b"sk-ant-oat01-test-token")
+        .unwrap();
+
+    let mock_runner: Arc<dyn Runner> = Arc::new(DirtyReviewMockRunner {
+        guest_root: guest_root.clone(),
+        cache_dir: cache_dir.clone(),
+    });
+    let mut cfg = OrbStackAgentRunConfig::new(
+        state_dir.clone(),
+        cache_dir,
+        host_home,
+        mock_runner,
+        Arc::clone(&ledger),
+    );
+    cfg.free_ssd_floor_gib = 0;
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    cfg.embedded_linux_musl_relay = Some(Arc::from(&b"\x7fELFmock"[..]));
+    cfg.secret_store = Some(secret_store);
+    cfg.agy_usage_runner = Arc::new(HealthyAgyUsageRunner);
+
+    let run_id = RunId::from_parts(1_765_400_999_000, 77);
+    let input = ExecuteAgentRunInput {
+        run_id,
+        workitem_id: Some("workitem/mikeacjones/cold-repo/issue/7".into()),
+        project_id: "cold-repo".into(),
+        owner: "mikeacjones".into(),
+        repo: "cold-repo".into(),
+        role: AgentTaskRole::AutomatedReview,
+        tier: RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: false,
+        },
+        base_sha: base_sha.clone(),
+        head_sha: Some(head_sha.clone()),
+        system_prompt: "cold review".into(),
+        prompt: "evaluate cold".into(),
+        context_markdown: None,
+        pool: RunnerPool::LinuxStandard,
+        timeout_minutes: Some(5),
+        extra_refspecs: vec![],
+        immutable_globs: vec![],
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        granted_cli_slot: None,
+        broker_context: BrokerContextSnapshot {
+            issue_comments: vec![BrokerContextItemDto {
+                id: "c1".into(),
+                summary: "Human clarification".into(),
+                unresolved: false,
+            }],
+            pr_threads: vec![BrokerContextItemDto {
+                id: "t1".into(),
+                summary: "Prior review thread leak".into(),
+                unresolved: true,
+            }],
+            commits: vec![],
+            pr_prose: vec![BrokerContextItemDto {
+                id: "pr".into(),
+                summary: "Agent PR prose leak".into(),
+                unresolved: false,
+            }],
+            check_logs: BTreeMap::from([("check".into(), "log leak".into())]),
+        },
+    };
+
+    // 1. Defense-in-depth check on `build_broker_context_data`: cold roles scrub forbidden streams!
+    let cold_ctx = build_broker_context_data(&input, &ledger, &state_dir);
+    assert_eq!(cold_ctx.issue_comments.len(), 1);
+    assert!(cold_ctx.pr_threads.is_empty());
+    assert!(cold_ctx.pr_prose.is_empty());
+    assert!(cold_ctx.prior_attempts.is_empty());
+    assert!(cold_ctx.check_logs.is_empty());
+
+    // 2. Run cold AutomatedReview: must route to Claude, discard dirty edits & stray commits, and skip git bundle!
+    let executor = OrbStackAgentRunExecutor::new(cfg);
+    let out = executor
+        .run_without_temporal_ctx(input, None)
+        .await
+        .expect("cold review execution");
+    assert!(out.succeeded, "expected success, got: {out:?}");
+    assert_eq!(out.harness, Some(HarnessKind::Claude));
+    assert!(
+        out.bundle_path.is_none(),
+        "cold AutomatedReview MUST NOT extract a workspace bundle: {:?}",
+        out.bundle_path
+    );
+    let run_archive_dir = state_dir.join("runs").join(run_id.to_string());
+    assert!(
+        !run_archive_dir.join("workspace-cold-repo.bundle").exists(),
+        "no workspace-*.bundle file may exist on disk after cold review"
+    );
+
+    // 3. Guest working tree had dirty edits & stray commit discarded back to exact `head_sha`!
+    let guest_repo = guest_root.join("workspace").join("cold-repo");
+    let final_sha = run_git(&guest_repo, &["rev-parse", "HEAD"]);
+    assert_eq!(final_sha, head_sha, "stray commit must be reset to head_sha");
+    assert_eq!(
+        std::fs::read_to_string(guest_repo.join("a.txt")).unwrap(),
+        "pr-head\n",
+        "dirty working-tree edit must be discarded"
+    );
+    assert!(
+        !guest_repo.join("scratch.tmp").exists(),
+        "untracked scratch file must be cleaned"
+    );
+}

@@ -336,6 +336,8 @@ impl WebhookProcessor {
                         head_sha,
                         base_sha,
                         is_draft,
+                        label,
+                        has_tsf_review_label,
                     } => (
                         Some(*pr_number),
                         *linked_issue,
@@ -344,7 +346,9 @@ impl WebhookProcessor {
                         head_branch.clone(),
                         Some(*is_draft),
                         None,
-                        None,
+                        label
+                            .clone()
+                            .or_else(|| has_tsf_review_label.then(|| "tsf:review".to_string())),
                         None,
                         None,
                         None,
