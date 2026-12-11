@@ -24,6 +24,7 @@ pub mod rework;
 pub mod rulesets;
 pub mod triage;
 pub mod ui;
+pub mod wayfinder;
 pub mod webhook;
 pub mod workitem;
 

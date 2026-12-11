@@ -564,6 +564,7 @@ impl WebhookProcessor {
 
                 let mut close_reason_opt: Option<BlockerCloseReason> = None;
                 let mut has_tsf_decompose_opt: Option<bool> = None;
+                let mut wayfinder_mode_opt = None;
                 let mut mergeable_opt: Option<bool> = None;
                 let mut review_id_opt: Option<u64> = None;
                 let mut review_state_opt: Option<String> = None;
@@ -592,6 +593,7 @@ impl WebhookProcessor {
                         has_tsf_explore_label,
                         has_tsf_intake_label,
                         has_tsf_decompose_label,
+                        wayfinder_mode,
                         issue_body_sha256,
                         contract_sha256,
                         close_reason,
@@ -601,6 +603,7 @@ impl WebhookProcessor {
                         has_tsf_intake_label_opt = Some(*has_tsf_intake_label);
                         contract_sha256_opt = contract_sha256.clone();
                         has_tsf_decompose_opt = Some(*has_tsf_decompose_label);
+                        wayfinder_mode_opt = *wayfinder_mode;
                         (
                             None,
                             Some(*issue_number),
@@ -671,6 +674,7 @@ impl WebhookProcessor {
                         issue_number,
                         is_pr_comment,
                         linked_issue,
+                        wayfinder_mode,
                         issue_body_sha256,
                         contract_sha256,
                         has_tsf_ready_label,
@@ -682,6 +686,7 @@ impl WebhookProcessor {
                         has_tsf_explore_label_opt = Some(*has_tsf_explore_label);
                         has_tsf_intake_label_opt = Some(*has_tsf_intake_label);
                         contract_sha256_opt = contract_sha256.clone();
+                        wayfinder_mode_opt = *wayfinder_mode;
                         (
                             is_pr_comment.then_some(*issue_number),
                             linked_issue.or((!is_pr_comment).then_some(*issue_number)),
@@ -835,6 +840,7 @@ impl WebhookProcessor {
                     has_tsf_intake_label: has_tsf_intake_label_opt,
                     contract_sha256: contract_sha256_opt,
                     has_tsf_decompose_label: has_tsf_decompose_opt,
+                    wayfinder_mode: wayfinder_mode_opt,
                 };
 
                 if is_issue_closed

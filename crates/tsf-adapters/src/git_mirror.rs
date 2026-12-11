@@ -256,6 +256,44 @@ impl BareMirrorStore {
         read_blob_from_git_dir(&mirror_path, rev, file_path)
     }
 
+    /// List tracked file paths beneath `path_prefix` directly from a bare mirror at `rev`
+    /// without creating any host worktree (`git ls-tree -r --name-only <rev> -- <path_prefix>`).
+    pub fn list_tree_paths(
+        &self,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+        path_prefix: &str,
+    ) -> Result<Vec<String>, GitMirrorError> {
+        let mirror_path = self.repo_mirror_path(owner, repo)?;
+        if !mirror_path.exists() {
+            return Err(GitMirrorError::MirrorNotFound(mirror_path));
+        }
+        let mut cmd = Command::new("git");
+        cmd.arg("--git-dir")
+            .arg(&mirror_path)
+            .args(["ls-tree", "-r", "--name-only", rev]);
+        if !path_prefix.trim().is_empty() {
+            cmd.arg("--").arg(path_prefix.trim());
+        }
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(GitMirrorError::GitCommandFailed {
+                args: format!("ls-tree -r --name-only {rev} -- {path_prefix}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let mut paths: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+
     /// Stream a clean, self-contained git checkout tar archive rooted at `<workspace_dir_name>/`
     /// at the exact target `commit_sha` (including recursively populated `.gitmodules` submodules),
     /// with zero host `git worktree` state and zero host filesystem path leakage.
