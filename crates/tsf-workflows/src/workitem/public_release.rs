@@ -250,6 +250,7 @@ async fn run_public_clean_room_check_child(
             max_project_workitems: input.max_project_workitems,
             verification_contract: None,
             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+            climb_name: None,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,

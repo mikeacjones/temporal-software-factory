@@ -1221,6 +1221,12 @@ impl HostMcpBroker {
                 );
             }
 
+            let code_change_opt = match &proposal {
+                RunProposal::CodeChange(cc) => Some(cc),
+                RunProposal::ClimbOutcome(climb) => climb.code_change.as_ref(),
+                _ => None,
+            };
+
             if !git_state.changed_paths.is_empty() {
                 if let Err(path_errs) =
                     validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
@@ -1264,7 +1270,7 @@ impl HostMcpBroker {
                         }
                     }
                 }
-                if let RunProposal::CodeChange(cc) = &proposal {
+                if let Some(cc) = code_change_opt {
                     let primary_screen_globs = self
                         .inner
                         .require_pr_screenshots_on_globs
@@ -1315,7 +1321,7 @@ impl HostMcpBroker {
                         comp.repo
                     ));
                 }
-                if let RunProposal::CodeChange(cc) = &proposal
+                if let Some(cc) = code_change_opt
                     && let Err(screen_errs) = validate_required_screenshots(
                         &comp.git.changed_paths,
                         &pol.require_pr_screenshots_on_globs,
@@ -1331,7 +1337,7 @@ impl HostMcpBroker {
                 }
             }
 
-            if let RunProposal::CodeChange(cc) = &proposal {
+            if let Some(cc) = code_change_opt {
                 let contract_opt = self
                     .inner
                     .verification_contract

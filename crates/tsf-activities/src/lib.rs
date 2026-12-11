@@ -4,6 +4,7 @@
 pub mod adversarial;
 pub mod agent;
 pub mod check;
+pub mod climb;
 pub mod decompose;
 pub mod implement;
 pub mod inception;
@@ -37,31 +38,34 @@ use tsf_policy::harness::UsageStats;
 use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ExecuteAdversarialStage1Input,
-    ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
-    ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchDecomposeContextInput,
-    FetchDecomposeContextOutput, FetchRetroContextInput, FetchRetroContextOutput,
-    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
-    FetchReworkContextOutput, FetchScoutContextInput, FetchScoutContextOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizePublicReleaseInput,
-    FinalizePublicReleaseOutput, IngestPublicIssueInput, IngestPublicIssueOutput,
-    LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
-    ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
-    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishDecomposeEffectsInput,
-    PublishDecomposeEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishPublicReleasePrInput, PublishPublicReleasePrOutput, PublishRetroEffectsInput,
-    PublishRetroEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
-    PublishRunEffectsInput, PublishRunEffectsOutput, PublishScoutEffectsInput,
-    PublishScoutEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
-    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
+    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ClimbBaseScoreSnapshot,
+    ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
+    ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchClimbContextInput,
+    FetchClimbContextOutput, FetchDecomposeContextInput, FetchDecomposeContextOutput,
+    FetchRetroContextInput, FetchRetroContextOutput, FetchReviewContextInput,
+    FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
+    FetchScoutContextInput, FetchScoutContextOutput, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput, FinalizeClimbCheckOutcomeOutput,
+    FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
+    IngestPublicIssueOutput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
+    PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput, ProvisionRepositoryInput,
+    ProvisionRepositoryOutput, PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput,
+    PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, PublishClimbEffectsInput, PublishClimbEffectsOutput,
+    PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput, PublishPublicReleasePrInput, PublishPublicReleasePrOutput,
+    PublishRetroEffectsInput, PublishRetroEffectsOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
+    PublishScoutEffectsInput, PublishScoutEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, RecordClimbBaseScoreInput,
+    ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput,
+    RunHotBackupsOutput, StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
 };
 
 use crate::adversarial::{AdversarialEffectsPublisher, AdversarialStage1Executor};
 use crate::agent::AgentRunExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
+use crate::climb::ClimbExecutor;
 use crate::decompose::DecomposeExecutor;
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
@@ -298,6 +302,7 @@ impl RunnerActivitiesImpl {
                 force_human_merge: false,
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
+                climb_measurement: None,
             })
         };
 
@@ -460,6 +465,7 @@ pub struct OrchestratorActivitiesImpl {
     public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
     decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
     scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
+    climb_executor: Option<Arc<dyn ClimbExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -546,6 +552,11 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_scout_retro_executor(mut self, executor: Arc<dyn ScoutRetroExecutor>) -> Self {
         self.scout_retro_executor = Some(executor);
+        self
+    }
+
+    pub fn with_climb_executor(mut self, executor: Arc<dyn ClimbExecutor>) -> Self {
+        self.climb_executor = Some(executor);
         self
     }
 }
@@ -958,6 +969,73 @@ impl OrchestratorActivitiesImpl {
             ApplicationFailure::non_retryable(
                 "ScoutRetroExecutor not configured on this worker",
             ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchClimbContext)]
+    pub async fn fetch_climb_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchClimbContextInput,
+    ) -> Result<FetchClimbContextOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.fetch_climb_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishClimbEffects)]
+    pub async fn publish_climb_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishClimbEffectsInput,
+    ) -> Result<PublishClimbEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.publish_climb_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupClimbBaseScore)]
+    pub async fn lookup_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: LookupClimbBaseScoreInput,
+    ) -> Result<Option<ClimbBaseScoreSnapshot>, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.lookup_climb_base_score(input).await;
+        }
+        Ok(None)
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordClimbBaseScore)]
+    pub async fn record_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RecordClimbBaseScoreInput,
+    ) -> Result<bool, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            exec.record_climb_base_score(input).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[activity(definition = tsf_workflows::activities::FinalizeClimbCheckOutcome)]
+    pub async fn finalize_climb_check_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FinalizeClimbCheckOutcomeInput,
+    ) -> Result<FinalizeClimbCheckOutcomeOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.finalize_climb_check_outcome(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
         )))
     }
 }

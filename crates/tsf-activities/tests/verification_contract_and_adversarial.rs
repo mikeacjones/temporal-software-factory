@@ -978,6 +978,7 @@ cmd = "echo extra-ok"
                 extra_refspecs: Vec::new(),
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::AutonomousSquash,
+                climb_name: None,
             },
             None,
         )
@@ -1011,6 +1012,7 @@ cmd = "echo extra-ok"
                 extra_refspecs: Vec::new(),
                 verification_contract: None,
                 autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
             },
             None,
         )
@@ -1056,6 +1058,7 @@ cmd = "echo extra-ok"
                 extra_refspecs: Vec::new(),
                 verification_contract: Some(bad_ui_contract),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
             },
             None,
         )
@@ -1104,6 +1107,7 @@ cmd = "echo extra-ok"
                 extra_refspecs: Vec::new(),
                 verification_contract: Some(failing_contract),
                 autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
             },
             None,
         )
