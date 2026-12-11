@@ -470,6 +470,8 @@ mod main_v1_workitem_fixture {
                 cancelled_adversarial_runs: 0,
                 completed_explore_runs: 0,
                 cancelled_explore_runs: 0,
+                completed_decompose_runs: 0,
+                decomposed_child_issues: Vec::new(),
             })
         }
 

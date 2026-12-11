@@ -27,6 +27,7 @@ use crate::github_review::{
 use crate::github_rework::{
     BlockedDependentIssue, PullRequestReviewDetail, PullRequestReviewInlineComment,
 };
+use crate::github_subissues::SubIssueSummary;
 use crate::keychain::{KeychainError, SecretStore};
 use crate::time::current_unix_secs;
 
@@ -1184,6 +1185,85 @@ pub trait HumanSurface: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
         self.mint_contents_write_token(owner, repo)
     }
+
+    fn list_open_prs_matching_branch_prefix<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _branch_prefix: &'a str,
+    ) -> BoxGitHubFuture<'a, Vec<PullRequestInfo>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    // --- #49: Native GitHub Sub-issues & `blocked_by` dependency DAG ---
+
+    fn list_sub_issues<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _parent_issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("list_sub_issues")
+    }
+
+    fn list_repo_issues_detailed<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn create_sub_issue_ticket<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _title: &'a str,
+        _body: &'a str,
+        _labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("create_sub_issue_ticket")
+    }
+
+    fn update_issue_ticket<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _title: &'a str,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("update_issue_ticket")
+    }
+
+    fn add_sub_issue_link<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _parent_issue_number: u64,
+        _sub_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("add_sub_issue_link")
+    }
+
+    fn list_blocked_by_dependencies<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("list_blocked_by_dependencies")
+    }
+
+    fn add_blocked_by_dependency<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _blocking_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("add_blocked_by_dependency")
+    }
 }
 
 impl HumanSurface for GitHubAppClient {
@@ -1802,6 +1882,104 @@ impl HumanSurface for GitHubAppClient {
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
         Box::pin(self.mint_git_write_token_wide_fallback(owner, repo))
+    }
+
+    fn list_open_prs_matching_branch_prefix<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        branch_prefix: &'a str,
+    ) -> BoxGitHubFuture<'a, Vec<PullRequestInfo>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+            let resp = self
+                .http
+                .get(format!("{}/repos/{owner}/{repo}/pulls", self.api_base_url))
+                .query(&[("state", "open"), ("per_page", "100")])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let items: Vec<PullRequestResponseApi> = resp.json().await?;
+            let prefix = branch_prefix.trim().strip_prefix("refs/heads/").unwrap_or(branch_prefix.trim());
+            Ok(items
+                .into_iter()
+                .map(pr_api_to_info)
+                .filter(|pr| pr.head_ref.starts_with(prefix))
+                .collect())
+        })
+    }
+
+    fn list_sub_issues<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        parent_issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(self.fetch_sub_issues(owner, repo, parent_issue_number))
+    }
+
+    fn list_repo_issues_detailed<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(self.fetch_repo_issues_with_ids(owner, repo))
+    }
+
+    fn create_sub_issue_ticket<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        Box::pin(self.post_sub_issue_ticket(owner, repo, title, body, labels))
+    }
+
+    fn update_issue_ticket<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        title: &'a str,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        Box::pin(self.patch_issue_ticket(owner, repo, issue_number, title, body))
+    }
+
+    fn add_sub_issue_link<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        parent_issue_number: u64,
+        sub_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(self.post_sub_issue_link(owner, repo, parent_issue_number, sub_issue_id))
+    }
+
+    fn list_blocked_by_dependencies<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(self.fetch_blocked_by_dependencies(owner, repo, issue_number))
+    }
+
+    fn add_blocked_by_dependency<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        blocking_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(self.post_blocked_by_dependency(owner, repo, issue_number, blocking_issue_id))
     }
 }
 
