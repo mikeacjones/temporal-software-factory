@@ -506,6 +506,8 @@ pub async fn publish_public_project(
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: None,
+        enable_explore_execution: false,
+        explore_auto_ready: project.explore_auto_ready,
     };
 
     let signal = WorkItemSignal {

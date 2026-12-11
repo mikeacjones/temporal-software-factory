@@ -380,6 +380,8 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {

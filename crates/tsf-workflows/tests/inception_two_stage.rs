@@ -183,6 +183,8 @@ fn build_inception_workflow_input(
             visibility: InceptionVisibility::Private,
             auto_accept_first,
         }),
+        enable_explore_execution: false,
+        explore_auto_ready: false,
     }
 }
 

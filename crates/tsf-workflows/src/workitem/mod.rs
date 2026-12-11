@@ -10,6 +10,7 @@ mod automerge;
 mod check;
 pub mod climb;
 mod decompose;
+mod explore;
 mod implement;
 pub mod inception;
 mod mailbox;
@@ -32,6 +33,7 @@ use tsf_policy::adversarial::adversarial_idempotency_key;
 use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
+use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
@@ -55,6 +57,7 @@ use automerge::run_autonomous_merge_task;
 use check::run_check_with_six_gate_triage;
 use climb::run_climb_issue_task;
 use decompose::{run_approve_plan_task, run_decompose_task};
+use explore::run_explore_task;
 use implement::{publish_implement_effects, run_implement_task};
 pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
 use review::{
@@ -129,6 +132,16 @@ pub struct WorkItemWorkflowInput {
     /// Optional greenfield Project inception specification (`WorkItemKind::Inception`, #35).
     #[serde(default)]
     pub inception: Option<InceptionWorkflowSpec>,
+    /// When `true` (set by production `TemporalTriggerClient` and `#47` tests), `tsf:explore`,
+    /// `/tsf explore`, `tsf:intake` triage, and pre-code `VerificationContract` synthesis on
+    /// prose `tsf:ready` tickets actively run `FetchExploreContext` -> `ExecuteAgentRun(Explore)`
+    /// -> `PublishExploreEffects`.
+    #[serde(default)]
+    pub enable_explore_execution: bool,
+    /// Mirrors `ProjectEntry::explore_auto_ready` (default `false`): only when `true` may
+    /// automatic `Explore` on `tsf:intake` promote `tsf:intake` -> `tsf:ready`.
+    #[serde(default)]
+    pub explore_auto_ready: bool,
 }
 
 const fn default_autonomy_mode() -> AutonomyMode {
@@ -295,6 +308,18 @@ pub struct WorkItemCarryOverState {
     #[serde(default)]
     pub cancelled_adversarial_runs: u64,
     #[serde(default)]
+    pub has_tsf_ready_label: bool,
+    #[serde(default)]
+    pub pending_explore: Option<PendingExplore>,
+    #[serde(default)]
+    pub quota_resume_explore: Option<PendingExplore>,
+    #[serde(default)]
+    pub last_explored_body_sha256: Option<String>,
+    #[serde(default)]
+    pub completed_explore_runs: u64,
+    #[serde(default)]
+    pub cancelled_explore_runs: u64,
+    #[serde(default)]
     pub pending_decompose: Option<u64>,
     #[serde(default)]
     pub pending_approve_plan: Option<u64>,
@@ -422,6 +447,12 @@ pub struct WorkItemSignal {
     /// Optional delivery receipt timestamp (`ms` since Unix epoch) forwarded by `WebhookProcessor`.
     #[serde(default)]
     pub received_at_ms: Option<i64>,
+    #[serde(default)]
+    pub has_tsf_explore_label: Option<bool>,
+    #[serde(default)]
+    pub has_tsf_intake_label: Option<bool>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
     /// True when the issue carries `tsf:decompose` (`issues.{opened,reopened,labeled}`, `#49`).
     #[serde(default)]
     pub has_tsf_decompose_label: Option<bool>,
@@ -511,6 +542,10 @@ pub struct WorkItemWorkflowSnapshot {
     pub completed_adversarial_runs: u64,
     #[serde(default)]
     pub cancelled_adversarial_runs: u64,
+    #[serde(default)]
+    pub completed_explore_runs: u64,
+    #[serde(default)]
+    pub cancelled_explore_runs: u64,
     #[serde(default)]
     pub completed_decompose_runs: u64,
     #[serde(default)]
@@ -615,6 +650,14 @@ impl PendingAdversarial {
         let repo = self.target_repo.as_deref().unwrap_or(primary_repo);
         !owner.eq_ignore_ascii_case(primary_owner) || !repo.eq_ignore_ascii_case(primary_repo)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExplore {
+    pub issue_number: u64,
+    pub mode: ExploreTriggerMode,
+    #[serde(default)]
+    pub proceed_to_implement_if_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -839,6 +882,14 @@ pub struct WorkItemWorkflow {
     pub(crate) last_adversarial_conclusion: Option<CheckRunConclusion>,
     pub(crate) completed_adversarial_runs: u64,
     pub(crate) cancelled_adversarial_runs: u64,
+    // Read-only Explore & pre-code VerificationContract synthesis lifecycle state (#47)
+    pub(crate) explore_enabled: bool,
+    pub(crate) has_tsf_ready_label: bool,
+    pub(crate) pending_explore: Option<PendingExplore>,
+    pub(crate) quota_resume_explore: Option<PendingExplore>,
+    pub(crate) last_explored_body_sha256: Option<String>,
+    pub(crate) completed_explore_runs: u64,
+    pub(crate) cancelled_explore_runs: u64,
     // Decompose DAG planner & `/tsf approve-plan` lifecycle state (#49)
     pub(crate) pending_decompose: Option<u64>,
     pub(crate) pending_approve_plan: Option<u64>,
@@ -964,6 +1015,12 @@ impl WorkItemWorkflow {
         self.last_adversarial_conclusion = carried.last_adversarial_conclusion;
         self.completed_adversarial_runs = carried.completed_adversarial_runs;
         self.cancelled_adversarial_runs = carried.cancelled_adversarial_runs;
+        self.has_tsf_ready_label = carried.has_tsf_ready_label;
+        self.pending_explore = carried.pending_explore;
+        self.quota_resume_explore = carried.quota_resume_explore;
+        self.last_explored_body_sha256 = carried.last_explored_body_sha256;
+        self.completed_explore_runs = carried.completed_explore_runs;
+        self.cancelled_explore_runs = carried.cancelled_explore_runs;
         self.pending_decompose = carried.pending_decompose;
         self.pending_approve_plan = carried.pending_approve_plan;
         self.quota_resume_decompose = carried.quota_resume_decompose;
@@ -1060,6 +1117,12 @@ impl WorkItemWorkflow {
             last_adversarial_conclusion: self.last_adversarial_conclusion,
             completed_adversarial_runs: self.completed_adversarial_runs,
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            has_tsf_ready_label: self.has_tsf_ready_label,
+            pending_explore: self.pending_explore.clone(),
+            quota_resume_explore: self.quota_resume_explore.clone(),
+            last_explored_body_sha256: self.last_explored_body_sha256.clone(),
+            completed_explore_runs: self.completed_explore_runs,
+            cancelled_explore_runs: self.cancelled_explore_runs,
             pending_decompose: self.pending_decompose,
             pending_approve_plan: self.pending_approve_plan,
             quota_resume_decompose: self.quota_resume_decompose,
@@ -1149,6 +1212,8 @@ impl WorkItemWorkflow {
             last_adversarial_conclusion: self.last_adversarial_conclusion,
             completed_adversarial_runs: self.completed_adversarial_runs,
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            completed_explore_runs: self.completed_explore_runs,
+            cancelled_explore_runs: self.cancelled_explore_runs,
             completed_decompose_runs: self.completed_decompose_runs,
             decomposed_child_issues: self.decomposed_child_issues.clone(),
             merged_commit_sha: self.merged_commit_sha.clone(),
@@ -1191,6 +1256,7 @@ impl WorkItemWorkflow {
             s.primary_owner = input.owner.clone();
             s.primary_repo = input.repo.clone();
             s.kind = Some(initial_kind);
+            s.explore_enabled = input.enable_explore_execution;
             s.pr_is_draft = initial_kind == WorkItemKind::Delivery;
             s.operator_login = if input.operator_login.is_empty() {
                 DEFAULT_OPERATOR_LOGIN.into()
@@ -1235,6 +1301,7 @@ impl WorkItemWorkflow {
                     || s.pending_automerge.is_some()
                     || s.pending_rework.is_some()
                     || s.pending_pr_rework.is_some()
+                    || s.pending_explore.is_some()
                     || s.pending_implement.is_some()
                     || s.pending_decompose.is_some()
                     || s.pending_approve_plan.is_some()
@@ -1264,6 +1331,7 @@ impl WorkItemWorkflow {
                             || s.pending_automerge.is_some()
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
+                            || s.pending_explore.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_decompose.is_some()
                             || s.pending_approve_plan.is_some()
@@ -1370,6 +1438,7 @@ impl WorkItemWorkflow {
                             || s.pending_automerge.is_some()
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
+                            || s.pending_explore.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_decompose.is_some()
                             || s.pending_approve_plan.is_some()
@@ -1816,6 +1885,7 @@ impl WorkItemWorkflow {
             if let Some(resume_at_ms) = ctx.state(|s| s.quota_resume_at_ms)
                 && ctx.state(|s| {
                     s.pending_implement.is_none()
+                        && s.pending_explore.is_none()
                         && s.pending_decompose.is_none()
                         && s.pending_approve_plan.is_none()
                         && s.pending_adversarial_stage2.is_none()
@@ -1838,16 +1908,23 @@ impl WorkItemWorkflow {
                             let adv_s2 = s.quota_resume_adversarial_stage2.take();
                             let rev = s.quota_resume_review.take();
                             let rw = s.quota_resume_rework.take();
+                            let exp = s.quota_resume_explore.take();
                             let dec = s.quota_resume_decompose.take();
                             let wf = s.quota_resume_wayfinder.take();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
-                            let non_impl = adv_s2.is_some() || rev.is_some();
+                            let non_impl = adv_s2.is_some()
+                                || rev.is_some()
+                                || exp.is_some()
+                                || dec.is_some()
+                                || wf.is_some();
                             if let Some(a2) = adv_s2 {
                                 s.pending_adversarial_stage2 = Some(a2);
                             } else if let Some(r) = rev {
                                 s.pending_review = Some(r);
                             } else if let Some(rework_task) = rw {
                                 s.pending_rework = Some(rework_task);
+                            } else if let Some(explore_task) = exp {
+                                s.pending_explore = Some(explore_task);
                             } else if let Some(wayfinder_task) = wf {
                                 s.pending_wayfinder = Some(wayfinder_task);
                             } else if let Some(decompose_iss) = dec {
@@ -1898,6 +1975,7 @@ impl WorkItemWorkflow {
                         }
                         if ctx.state(|s| {
                             s.pending_implement.is_some()
+                                || s.pending_explore.is_some()
                                 || s.pending_decompose.is_some()
                                 || s.pending_approve_plan.is_some()
                                 || s.pending_adversarial_stage2.is_some()
@@ -1909,7 +1987,9 @@ impl WorkItemWorkflow {
                             let issue_num = ctx
                                 .state(|s| {
                                     s.resolve_issue_number(
-                                        s.pending_implement.or(s.pending_decompose),
+                                        s.pending_implement
+                                            .or(s.pending_decompose)
+                                            .or(s.pending_explore.as_ref().map(|e| e.issue_number)),
                                     )
                                 })
                                 .unwrap_or(0);
@@ -1918,6 +1998,7 @@ impl WorkItemWorkflow {
                                 s.quota_resume_adversarial_stage2 = None;
                                 s.quota_resume_review = None;
                                 s.quota_resume_rework = None;
+                                s.quota_resume_explore = None;
                                 s.quota_resume_decompose = None;
                                 s.quota_resume_wayfinder = None;
                             });
@@ -1949,6 +2030,16 @@ impl WorkItemWorkflow {
                             }
                         }
                     }
+                }
+                continue;
+            }
+
+            // 4a. Execute serialized read-only `Explore` Task (`tsf:explore`, `/tsf explore`, `tsf:intake`).
+            if let Some(pending_exp) = ctx.state_mut(|s| s.pending_explore.take()) {
+                ctx.state_mut(|s| s.stall_deadline_ms = None);
+                run_explore_task(ctx, &input, pending_exp).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
                 }
                 continue;
             }

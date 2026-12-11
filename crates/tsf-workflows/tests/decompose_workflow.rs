@@ -539,6 +539,8 @@ async fn workitem_workflow_runs_heavy_decompose_and_operator_approve_plan() {
                 continue_as_new_event_threshold: None,
                 carried_state: None,
                 inception: None,
+                enable_explore_execution: false,
+                explore_auto_ready: false,
             };
 
             // 1. Trigger `tsf:decompose` label on parent #49.
@@ -751,6 +753,8 @@ async fn frontier_execution_enforces_max_concurrent_workitems_2_on_coordinator_a
                             continue_as_new_event_threshold: None,
                             carried_state: None,
                             inception: None,
+                            enable_explore_execution: false,
+                            explore_auto_ready: false,
                         },
                         WorkItemWorkflow::on_trigger,
                         WorkItemSignal {

@@ -191,6 +191,8 @@ pub async fn run_project_new_with_io<R: BufRead, W: Write>(
             visibility: args.visibility,
             auto_accept_first: args.yes,
         }),
+        enable_explore_execution: false,
+        explore_auto_ready: false,
     };
 
     let handle = client

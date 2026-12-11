@@ -251,6 +251,8 @@ impl LiveDecomposeExecutor {
                 continue_as_new_event_threshold: None,
                 carried_state: None,
                 inception: None,
+                enable_explore_execution: true,
+                explore_auto_ready: false,
             };
             let child_sig = WorkItemSignal {
                 delivery_id: format!("{delivery_prefix}:child-{}", child.issue_number),

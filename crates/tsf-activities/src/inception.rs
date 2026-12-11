@@ -567,6 +567,8 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     continue_as_new_event_threshold: None,
                     carried_state: None,
                     inception: None,
+                    enable_explore_execution: true,
+                    explore_auto_ready: false,
                 };
                 let wf_sig = WorkItemSignal {
                     delivery_id: format!(
