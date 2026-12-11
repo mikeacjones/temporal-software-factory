@@ -596,6 +596,7 @@ struct BrokerInner {
     companion_policies: Mutex<BTreeMap<String, CompanionRepoBrokerPolicy>>,
     verification_contract: Mutex<Option<VerificationContract>>,
     base_repo_policy: Mutex<(Option<RepoConfig>, AutonomyMode)>,
+    wayfinder_mode: Mutex<Option<tsf_policy::wayfinder::WayfinderTicketMode>>,
     ledger: Arc<Mutex<RunsLedger>>,
     context_data: BrokerContextData,
     guest_files: Arc<dyn GuestFileReader>,
@@ -628,6 +629,7 @@ impl HostMcpBroker {
                 companion_policies: Mutex::new(BTreeMap::new()),
                 verification_contract: Mutex::new(None),
                 base_repo_policy: Mutex::new((None, AutonomyMode::HumanMerge)),
+                wayfinder_mode: Mutex::new(None),
                 ledger: cfg.ledger,
                 context_data: cfg.context_data,
                 guest_files: cfg.guest_files,
@@ -709,6 +711,21 @@ impl HostMcpBroker {
             .base_repo_policy
             .lock()
             .expect("poisoned base repo policy lock") = (base_repo_cfg, autonomy_mode);
+        self
+    }
+
+    /// Bind the active [`WayfinderTicketMode`] (`wayfinder:{map,grilling,research}`) so
+    /// `submit_proposal(WayfinderTurn)` synchronously enforces AFK research constraints and
+    /// domain-doc / ADR / research commit path boundaries in-turn (`#48` AC 2 & AC 3).
+    pub fn with_wayfinder_mode(
+        self,
+        mode: Option<tsf_policy::wayfinder::WayfinderTicketMode>,
+    ) -> Self {
+        *self
+            .inner
+            .wayfinder_mode
+            .lock()
+            .expect("poisoned wayfinder mode lock") = mode;
         self
     }
 
@@ -1403,6 +1420,59 @@ impl HostMcpBroker {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "inception slug availability check failed — replace colliding slugs and call submit_proposal again: {}",
                     slug_errors.join("; ")
+                ))]));
+            }
+        }
+
+        if let RunProposal::WayfinderTurn(turn) = &proposal {
+            let mut wf_errors = Vec::new();
+            let active_mode = *self
+                .inner
+                .wayfinder_mode
+                .lock()
+                .expect("poisoned wayfinder mode lock");
+            if let Some(mode) = active_mode
+                && let Err(mode_errs) =
+                    tsf_policy::wayfinder::validate_wayfinder_turn_for_mode(mode, turn)
+            {
+                wf_errors.extend(mode_errs);
+            }
+
+            if let Ok(git_state) = self.inner.proposal_validator.validate_git_state().await {
+                if !git_state.working_tree_clean {
+                    wf_errors.push(format!(
+                        "working tree is not clean (commit or discard changes before submit_proposal): {}",
+                        git_state.dirty_files.join(", ")
+                    ));
+                }
+                if turn.action == tsf_policy::mcp::WayfinderAction::AskRound {
+                    if git_state.has_commits_ahead_of_base {
+                        wf_errors.push(
+                            "Wayfinder ask_round turns must not create git commits; reset to base_sha or submit action=resolve_ticket"
+                                .into(),
+                        );
+                    }
+                } else if git_state.has_commits_ahead_of_base
+                    && !git_state.changed_paths.is_empty()
+                {
+                    let mode_for_paths =
+                        active_mode.unwrap_or(tsf_policy::wayfinder::WayfinderTicketMode::Map);
+                    if let Err(path_errs) =
+                        tsf_policy::wayfinder::validate_wayfinder_committed_paths(
+                            mode_for_paths,
+                            &git_state.changed_paths,
+                            &self.inner.immutable_globs,
+                        )
+                    {
+                        wf_errors.extend(path_errs);
+                    }
+                }
+            }
+
+            if !wf_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "wayfinder proposal validation failed — fix and call submit_proposal again: {}",
+                    wf_errors.join("; ")
                 ))]));
             }
         }

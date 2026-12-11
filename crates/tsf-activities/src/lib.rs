@@ -14,6 +14,7 @@ pub mod review;
 pub mod rework;
 pub mod runner_common;
 pub mod telemetry;
+pub mod wayfinder;
 pub mod webhook;
 
 use std::future::Future;
@@ -40,19 +41,21 @@ use tsf_workflows::activities::{
     ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
     ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchDecomposeContextInput,
     FetchDecomposeContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
-    FetchReworkContextInput, FetchReworkContextOutput, FetchWorkItemContextInput,
-    FetchWorkItemContextOutput, FinalizePublicReleaseInput, FinalizePublicReleaseOutput,
-    IngestPublicIssueInput, IngestPublicIssueOutput, LookupBaseCheckCacheInput,
-    PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput, ProvisionRepositoryInput,
-    ProvisionRepositoryOutput, PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput,
-    PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
-    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
-    PublishPublicReleasePrOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
-    PublishRunEffectsInput, PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
-    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
+    FetchReworkContextInput, FetchReworkContextOutput, FetchWayfinderContextInput,
+    FetchWayfinderContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
+    FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
+    IngestPublicIssueOutput, LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput,
+    PreparePublicReleaseTreeOutput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
+    PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput,
+    PublishAdversarialEffectsOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput, PublishImplementEffectsInput,
+    PublishImplementEffectsOutput, PublishPublicReleasePrInput, PublishPublicReleasePrOutput,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
+    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
+    ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
+    StageAndScanPublicReleaseOutput,
 };
 
 use crate::adversarial::{AdversarialEffectsPublisher, AdversarialStage1Executor};
@@ -66,6 +69,7 @@ use crate::public_release::PublicReleaseExecutor;
 use crate::reaper::OrphanReconcileExecutor;
 use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 use crate::rework::ReworkContextFetcher;
+use crate::wayfinder::WayfinderExecutor;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
 /// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
@@ -454,6 +458,7 @@ pub struct OrchestratorActivitiesImpl {
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
     public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
     decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
+    wayfinder_executor: Option<Arc<dyn WayfinderExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -535,6 +540,11 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_decompose_executor(mut self, executor: Arc<dyn DecomposeExecutor>) -> Self {
         self.decompose_executor = Some(executor);
+        self
+    }
+
+    pub fn with_wayfinder_executor(mut self, executor: Arc<dyn WayfinderExecutor>) -> Self {
+        self.wayfinder_executor = Some(executor);
         self
     }
 }
@@ -882,6 +892,35 @@ impl OrchestratorActivitiesImpl {
         }
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    // --- #48: Stateless per-turn Wayfinder planning & parallel AFK research ---
+    #[activity(definition = tsf_workflows::activities::FetchWayfinderContext)]
+    pub async fn fetch_wayfinder_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchWayfinderContextInput,
+    ) -> Result<FetchWayfinderContextOutput, ActivityError> {
+        if let Some(exec) = &self.wayfinder_executor {
+            return exec.fetch_wayfinder_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("WayfinderExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishWayfinderEffects)]
+    pub async fn publish_wayfinder_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishWayfinderEffectsInput,
+    ) -> Result<PublishWayfinderEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.wayfinder_executor {
+            return exec.publish_wayfinder_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("WayfinderExecutor not configured on this worker"),
         )))
     }
 }
