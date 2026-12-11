@@ -1,5 +1,6 @@
 //! Read-only snapshot, channel/thread/blackboard views, and monotonic cursor long-polling
-//! (`GET /ui/api/events?after=<cursor>`) for `:7334` **`tsf ui`** (`#43`, Spec §1.2, §1.6).
+//! (`GET /api/v1/events?after=<cursor>`) for the headless `:7334` Operator console API
+//! (`#56`, Spec §1.2, §1.6, ADR-0014).
 //!
 //! Never blocks on `tsf worker` and never holds `Mutex<RunsLedger>` across `.await`.
 
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -27,9 +28,9 @@ use crate::ui::auth::current_unix_ms;
 
 /// Hard ceiling on long-poll wait duration (`30s`).
 pub const MAX_LONG_POLL_TIMEOUT_MS: u64 = 30_000;
-/// Default batch size for `GET /ui/api/events`.
+/// Default batch size for `GET /api/v1/events`.
 pub const DEFAULT_EVENTS_POLL_LIMIT: usize = 100;
-/// Maximum batch size for `GET /ui/api/events`.
+/// Maximum batch size for `GET /api/v1/events`.
 pub const MAX_EVENTS_POLL_LIMIT: usize = 500;
 
 #[derive(Debug, Default, Deserialize)]
@@ -56,7 +57,7 @@ pub struct BlackboardQuery {
     pub project: String,
 }
 
-/// Response returned by `GET /ui/api/events?after=<cursor>`.
+/// Response returned by `GET /api/v1/events?after=<cursor>`.
 #[derive(Debug, Clone, Serialize)]
 pub struct UiEventsPollResponse {
     pub cursor: i64,
@@ -69,17 +70,9 @@ pub struct UiEventsPollResponse {
     pub blackboards: BTreeMap<String, UiProjectBlackboardView>,
 }
 
-/// `GET /ui/api/snapshot` — returns the complete initial read-only Board snapshot.
-pub async fn handle_get_snapshot(
-    State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
-) -> Response {
+/// `GET /api/v1/snapshot` — returns the complete initial read-only Operator console snapshot.
+pub async fn handle_get_snapshot(State(state): State<Arc<UiConsoleState>>) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-
     let projects_cfg = load_projects_or_empty(&state);
     let snap_res: Result<UiConsoleSnapshot, LedgerError> = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -87,24 +80,17 @@ pub async fn handle_get_snapshot(
     };
 
     match snap_res {
-        Ok(snap) => json_no_store_with_csrf(StatusCode::OK, &snap, Some(&session.csrf_token)),
+        Ok(snap) => json_no_store(StatusCode::OK, &snap),
         Err(err) => ledger_err_response(err),
     }
 }
 
-/// `GET /ui/api/events?after=<cursor>[&timeout_ms=<ms>][&limit=<n>]` — monotonic cursor
+/// `GET /api/v1/events?after=<cursor>[&timeout_ms=<ms>][&limit=<n>]` — monotonic cursor
 /// long-polling directly over `runs-ledger.db` WAL without blocking on `tsf worker`.
 pub async fn handle_poll_events(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Query(query): Query<EventsPollQuery>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-    let session = match state.require_valid_session(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-
     let after_cursor = query.after.unwrap_or(0).max(0);
     let timeout_ms = query
         .timeout_ms
@@ -121,13 +107,11 @@ pub async fn handle_poll_events(
         Err(err) => return ledger_err_response(err),
     };
     if let Some(payload) = immediate {
-        return json_no_store_with_csrf(StatusCode::OK, &payload, Some(&session.csrf_token));
+        return json_no_store(StatusCode::OK, &payload);
     }
     if timeout_ms == 0 {
         return match build_poll_response(&state, after_cursor, Vec::new(), baseline_ver) {
-            Ok(payload) => {
-                json_no_store_with_csrf(StatusCode::OK, &payload, Some(&session.csrf_token))
-            }
+            Ok(payload) => json_no_store(StatusCode::OK, &payload),
             Err(err) => ledger_err_response(err),
         };
     }
@@ -143,11 +127,7 @@ pub async fn handle_poll_events(
 
         match poll_once(&state, after_cursor, limit, Some(baseline_ver)) {
             Ok((_, _, Some(payload))) => {
-                return json_no_store_with_csrf(
-                    StatusCode::OK,
-                    &payload,
-                    Some(&session.csrf_token),
-                );
+                return json_no_store(StatusCode::OK, &payload);
             }
             Ok(_) => {}
             Err(err) => return ledger_err_response(err),
@@ -191,85 +171,69 @@ pub async fn handle_poll_events(
                 quota_gauges: snap.quota_gauges,
                 blackboards: snap.blackboards,
             };
-            json_no_store_with_csrf(StatusCode::OK, &payload, Some(&session.csrf_token))
+            json_no_store(StatusCode::OK, &payload)
         }
         Err(err) => ledger_err_response(err),
     }
 }
 
-/// `GET /ui/api/channel?path=<channel_path>[&limit=<n>]` — fetches typed event blocks for a specific channel.
+/// `GET /api/v1/channel?path=<channel_path>[&limit=<n>]` — fetches typed event blocks for a specific channel.
 pub async fn handle_get_channel_events(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Query(query): Query<ChannelEventsQuery>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-    if let Err(resp) = state.require_valid_session(&headers, now_ms) {
-        return resp;
-    }
     let limit = query.limit.unwrap_or(100).clamp(1, MAX_EVENTS_POLL_LIMIT);
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.list_ui_channel_events(&query.path, limit)
     };
     match res {
-        Ok(events) => json_no_store_with_csrf(
+        Ok(events) => json_no_store(
             StatusCode::OK,
             &json!({
                 "channel_path": tsf_policy::ui::canonical_ui_channel_path(&query.path),
                 "events": events,
             }),
-            None,
         ),
         Err(err) => ledger_err_response(err),
     }
 }
 
-/// `GET /ui/api/thread?id=<thread_id>[&limit=<n>]` — fetches typed event blocks for a specific thread.
+/// `GET /api/v1/thread?id=<thread_id>[&limit=<n>]` — fetches typed event blocks for a specific thread.
 pub async fn handle_get_thread_events(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Query(query): Query<ThreadEventsQuery>,
 ) -> Response {
-    let now_ms = current_unix_ms();
-    if let Err(resp) = state.require_valid_session(&headers, now_ms) {
-        return resp;
-    }
     let limit = query.limit.unwrap_or(100).clamp(1, MAX_EVENTS_POLL_LIMIT);
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.list_ui_thread_events(&query.id, limit)
     };
     match res {
-        Ok(events) => json_no_store_with_csrf(
+        Ok(events) => json_no_store(
             StatusCode::OK,
             &json!({
                 "thread_id": query.id,
                 "events": events,
             }),
-            None,
         ),
         Err(err) => ledger_err_response(err),
     }
 }
 
-/// `GET /ui/api/blackboard?project=<project_id>` — fetches the two-stream Evidence blackboard view
+/// `GET /api/v1/blackboard?project=<project_id>` — fetches the two-stream Evidence blackboard view
 /// (`<project>/discoveries` + rolling `30d` `<project>/ci-health`) for a Project.
 pub async fn handle_get_blackboard(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Query(query): Query<BlackboardQuery>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    if let Err(resp) = state.require_valid_session(&headers, now_ms) {
-        return resp;
-    }
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.build_project_blackboard_view(query.project.trim(), now_ms)
     };
     match res {
-        Ok(view) => json_no_store_with_csrf(StatusCode::OK, &view, None),
+        Ok(view) => json_no_store(StatusCode::OK, &view),
         Err(err) => ledger_err_response(err),
     }
 }
@@ -341,25 +305,15 @@ fn load_projects_or_empty(state: &UiConsoleState) -> ProjectsConfig {
     })
 }
 
-fn json_no_store_with_csrf<T: Serialize>(
-    status: StatusCode,
-    payload: &T,
-    csrf_token: Option<&str>,
-) -> Response {
+fn json_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     let mut resp = (status, Json(payload)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Some(csrf) = csrf_token
-        && let Ok(hv) = HeaderValue::from_str(csrf)
-    {
-        resp.headers_mut()
-            .insert(crate::ui::auth::UI_CSRF_HEADER_NAME, hv);
-    }
     resp
 }
 
 fn ledger_err_response(err: LedgerError) -> Response {
-    tracing::error!(error = %err, "tsf ui ledger query failed");
+    tracing::error!(error = %err, "operator console ledger query failed");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({ "error": "runs-ledger query error" })),

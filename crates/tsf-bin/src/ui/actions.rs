@@ -1,11 +1,11 @@
-//! Interactive Attention Inbox triage (`/ui/api/inbox`) and host-`gh` (`mikeacjones`)
-//! HITL write-through endpoints (`/ui/api/actions/*`) for `:7334` **`tsf ui`**
-//! (`#44`, Spec §1.1, §1.2, §1.6, §2.1, §2.3, ADR-0004, ADR-0012).
+//! Interactive Attention Inbox triage (`/api/v1/inbox`) and host-`gh` (`mikeacjones`)
+//! HITL write-through endpoints (`/api/v1/actions/*`) for the headless `:7334`
+//! Operator console API (`#56`, Spec §1.1, §1.2, §1.6, §2.1, §2.3, ADR-0004, ADR-0014).
 //!
 //! All state-changing endpoints enforce:
 //! 1. `ConnectInfo` subnet allowlisting (`127.0.0.0/8`, WireGuard `192.168.3.0/24`, LAN `192.168.1.0/24`),
-//! 2. `Host` + `Origin` verification (`enforce_ui_host_and_origin`),
-//! 3. `HttpOnly; SameSite=Strict` session cookie + constant-time `x-tsf-csrf` verification,
+//! 2. Anti-browser (`Origin` / `Sec-Fetch-*` -> `403`) + DNS-rebinding `Host` verification,
+//! 3. Constant-time Keychain `Authorization: Bearer <secret>` verification (`enforce_console_api_auth`),
 //! 4. `(prompt_rev, issue_body_sha256)` optimistic concurrency checks (`409 Conflict` on drift),
 //! 5. Execution strictly as `mikeacjones` via host `gh` CLI (never `tsf-factory[bot]`), and
 //! 6. Atomic `webhook_deliveries` echo deduplication (`ui-echo:*`) via [`WebhookProcessor`] without
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use aws_lc_rs::rand::fill as random_fill;
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,7 +52,7 @@ use tsf_workflows::workitem::{
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
 use crate::ui::UiConsoleState;
-use crate::ui::auth::{UI_CSRF_HEADER_NAME, current_unix_ms};
+use crate::ui::auth::current_unix_ms;
 
 /// Orchestrator signal/start boundary for greenfield `Inception` write-through actions on `:7334`.
 ///
@@ -283,6 +283,8 @@ pub struct NewProjectComposerRequest {
     #[serde(default)]
     pub auto_accept_first: bool,
     #[serde(default)]
+    pub pool: RunnerPool,
+    #[serde(default)]
     pub inception_id: Option<String>,
 }
 
@@ -296,18 +298,12 @@ pub struct PickInceptionSlugActionRequest {
     pub cursor_id: Option<i64>,
 }
 
-/// `GET /ui/api/inbox[?include_all=true&limit=<n>]` — fetches Attention Inbox items.
+/// `GET /api/v1/inbox[?include_all=true&limit=<n>]` — fetches Attention Inbox items.
 pub async fn handle_get_inbox(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Query(query): Query<InboxListQuery>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
-
     let include_all = query.include_all.unwrap_or(false);
     let limit = query.limit.unwrap_or(DEFAULT_UI_INBOX_LIMIT).clamp(1, 200);
 
@@ -330,24 +326,18 @@ pub async fn handle_get_inbox(
                 "server_time_ms": now_ms,
                 "attention_inbox": items,
             }),
-            Some(&session.csrf_token),
         ),
         Err(err) => ledger_err_response(err),
     }
 }
 
-/// `POST /ui/api/inbox` — mutates `ui_inbox_state` (`mark_read`, `mark_unread`, `snooze`, `unsnooze`)
-/// and immediately wakes all desktop and mobile long-poll sessions (`#44` AC 1 & 2).
+/// `POST /api/v1/inbox` — mutates `ui_inbox_state` (`mark_read`, `mark_unread`, `snooze`, `unsnooze`)
+/// and immediately wakes all desktop and mobile long-poll clients.
 pub async fn handle_triage_inbox(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<UiInboxTriageRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -413,24 +403,18 @@ pub async fn handle_triage_inbox(
                 "inbox_state": inbox_state,
                 "attention_inbox": attention_inbox,
             }),
-            Some(&session.csrf_token),
         ),
         Err(err) => ledger_err_response(err),
     }
 }
 
-/// `POST /ui/api/actions/clarification` — answers a `NeedsClarification` prompt as `mikeacjones`
-/// via host `gh` CLI after verifying `(prompt_rev, issue_body_sha256)` optimistic concurrency (`#44` AC 2 & 3).
+/// `POST /api/v1/actions/clarification` — answers a `NeedsClarification` prompt as `mikeacjones`
+/// via host `gh` CLI after verifying `(prompt_rev, issue_body_sha256)` optimistic concurrency.
 pub async fn handle_answer_clarification(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<ClarificationReplyRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let answer = req.answer.trim().to_string();
     if answer.is_empty() {
@@ -532,22 +516,16 @@ pub async fn handle_answer_clarification(
             "comment_url": receipt.html_url,
             "actor": receipt.author,
         }),
-        Some(&session.csrf_token),
     )
 }
 
-/// `POST /ui/api/actions/promote-intake` — promotes an issue from `tsf:intake` to `tsf:ready`
-/// strictly as `mikeacjones` via host `gh` CLI (`#44` AC 2 & 3).
+/// `POST /api/v1/actions/promote-intake` — promotes an issue from `tsf:intake` to `tsf:ready`
+/// strictly as `mikeacjones` via host `gh` CLI.
 pub async fn handle_promote_intake(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<PromoteIntakeRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let gh = match require_gh_operator(&state) {
         Ok(g) => g,
@@ -633,22 +611,16 @@ pub async fn handle_promote_intake(
             "removed_intake": receipt.removed_intake,
             "actor": receipt.actor,
         }),
-        Some(&session.csrf_token),
     )
 }
 
-/// `POST /ui/api/actions/slash-command` — validates and posts `/tsf {retry,rework,review,verify,pause,...}`
-/// strictly as `mikeacjones` via host `gh` CLI (`#44` AC 2 & 3).
+/// `POST /api/v1/actions/slash-command` — validates and posts `/tsf {retry,rework,review,verify,pause,...}`
+/// strictly as `mikeacjones` via host `gh` CLI.
 pub async fn handle_post_slash_command(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<SlashCommandActionRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let (_parsed_cmd, rendered_cmd) = match normalize_ui_slash_command(&req.command) {
         Ok(pair) => pair,
@@ -775,22 +747,16 @@ pub async fn handle_post_slash_command(
             "comment_url": receipt.html_url,
             "actor": receipt.author,
         }),
-        Some(&session.csrf_token),
     )
 }
 
-/// `POST /ui/api/actions/pr/review` — approves, requests changes on, or comments on a PR
-/// strictly as `mikeacjones` via host `gh` CLI (`#44` AC 3).
+/// `POST /api/v1/actions/pr/review` — approves, requests changes on, or comments on a PR
+/// strictly as `mikeacjones` via host `gh` CLI.
 pub async fn handle_submit_pr_review(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<PrReviewActionRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let gh = match require_gh_operator(&state) {
         Ok(g) => g,
@@ -899,22 +865,16 @@ pub async fn handle_submit_pr_review(
             "review_url": receipt.html_url,
             "actor": receipt.author,
         }),
-        Some(&session.csrf_token),
     )
 }
 
-/// `POST /ui/api/actions/pr/merge` — merges a PR strictly as `mikeacjones` via host `gh` CLI,
-/// enforcing `expected_head_sha` optimistic concurrency (`#44` AC 2 & 3).
+/// `POST /api/v1/actions/pr/merge` — merges a PR strictly as `mikeacjones` via host `gh` CLI,
+/// enforcing `expected_head_sha` optimistic concurrency.
 pub async fn handle_merge_pr(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<PrMergeActionRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let gh = match require_gh_operator(&state) {
         Ok(g) => g,
@@ -1022,23 +982,17 @@ pub async fn handle_merge_pr(
             "merge_method": req.merge_method.as_str(),
             "actor": receipt.actor,
         }),
-        Some(&session.csrf_token),
     )
 }
 
-/// `POST /ui/api/actions/inception/new` — launches a zero-repo greenfield `Project` inception
-/// (`workitem/inception/<ulid>`) from the `tsf ui` `New Project` composer without blocking on
-/// `tsf worker` (`#44` AC 3 & 4).
+/// `POST /api/v1/actions/inception/new` — launches a zero-repo greenfield `Project` inception
+/// (`workitem/inception/<ulid>`) from the Operator console `New Project` composer without blocking on
+/// `tsf worker`.
 pub async fn handle_start_inception(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<NewProjectComposerRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let idea = req.idea.trim().to_string();
     if idea.is_empty() {
@@ -1086,7 +1040,7 @@ pub async fn handle_start_inception(
         enable_implement_execution: false,
         enable_rework_execution: false,
         autonomy_mode: AutonomyMode::HumanMerge,
-        default_pool: RunnerPool::LinuxStandard,
+        default_pool: req.pool,
         max_project_workitems: 2,
         operator_login: actor.clone(),
         base_branch: "main".into(),
@@ -1099,6 +1053,7 @@ pub async fn handle_start_inception(
             owner: req.owner,
             visibility: req.visibility,
             auto_accept_first: req.auto_accept_first,
+            pool: req.pool,
         }),
         enable_explore_execution: false,
         explore_auto_ready: false,
@@ -1114,9 +1069,9 @@ pub async fn handle_start_inception(
                 "owner": req.owner,
                 "visibility": req.visibility,
                 "auto_accept_first": req.auto_accept_first,
+                "pool": req.pool,
                 "actor": actor,
             }),
-            Some(&session.csrf_token),
         ),
         Err(err) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1126,19 +1081,14 @@ pub async fn handle_start_inception(
     }
 }
 
-/// `POST /ui/api/actions/inception/pick` — selects one of the 3 Stage-1 greenfield inception
+/// `POST /api/v1/actions/inception/pick` — selects one of the 3 Stage-1 greenfield inception
 /// repository slugs (`"1"`, `"2"`, `"3"`, or exact slug) and signals `WorkItemWorkflow::pick_inception_slug`
-/// immediately without blocking on `tsf worker` (`#44` AC 3 & 4).
+/// immediately without blocking on `tsf worker`.
 pub async fn handle_pick_inception_slug(
     State(state): State<Arc<UiConsoleState>>,
-    headers: HeaderMap,
     Json(req): Json<PickInceptionSlugActionRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
-    let session = match state.require_valid_session_and_csrf(&headers, now_ms) {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
 
     let workflow_id = req.workflow_id.trim().to_string();
     let raw_choice = req.choice.trim().to_string();
@@ -1233,7 +1183,6 @@ pub async fn handle_pick_inception_slug(
             "selected_slug": selected_slug,
             "actor": actor,
         }),
-        Some(&session.csrf_token),
     )
 }
 
@@ -1522,18 +1471,9 @@ fn ledger_err_response(err: LedgerError) -> Response {
         .into_response()
 }
 
-fn json_response<T: Serialize>(
-    status: StatusCode,
-    payload: &T,
-    csrf_token: Option<&str>,
-) -> Response {
+fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     let mut resp = (status, Json(payload)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Some(csrf) = csrf_token
-        && let Ok(hv) = HeaderValue::from_str(csrf)
-    {
-        resp.headers_mut().insert(UI_CSRF_HEADER_NAME, hv);
-    }
     resp
 }

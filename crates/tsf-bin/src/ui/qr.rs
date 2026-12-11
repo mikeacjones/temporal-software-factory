@@ -1,6 +1,6 @@
 //! Zero-dependency pure-Rust ISO/IEC 18004 QR Code encoder (Byte mode, EC Level L,
 //! Versions 1..=10 up to 271 UTF-8/ASCII bytes) and Unicode half-block terminal renderer
-//! for `tsf ui open --qr` WireGuard mobile pairing (`#43`).
+//! for `tsf console pair --qr` Operator console pairing (`#56`, ADR-0014).
 
 use thiserror::Error;
 

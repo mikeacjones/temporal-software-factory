@@ -8,7 +8,8 @@ use tsf_policy::ui::{
     INCEPTION_OPTIONS_BLOCK_SCHEMA, OPS_FAULT_BLOCK_SCHEMA, ProjectChannelKind,
     PromptConcurrencyToken, RELEASE_GATE_BLOCK_SCHEMA, REVIEW_FINDING_BLOCK_SCHEMA, UiBlockSchema,
     UiChannelMetric, UiSecurityError, build_compacted_channel_tree, canonical_ui_channel_path,
-    validate_ui_host_header, validate_ui_origin_header, verify_prompt_concurrency,
+    extract_bearer_token, is_forbidden_browser_header_name, validate_anti_browser_headers,
+    validate_headless_api_request_headers, validate_ui_host_header, verify_prompt_concurrency,
 };
 use tsf_policy::webhook::CidrAllowlist;
 
@@ -62,7 +63,7 @@ fn parses_all_core_and_phase2_ui_block_schemas_with_forward_compatible_unknown_f
 }
 
 #[test]
-fn host_and_origin_validation_allows_loopback_wireguard_and_lan_while_blocking_dns_rebinding_and_csrf() {
+fn host_anti_browser_and_bearer_policy_enforces_subnet_hosts_rejects_origin_and_sec_fetch_and_parses_bearer() {
     let allowlist = default_ui_allowlist();
 
     // Allowed Host authorities across loopback, WireGuard (192.168.3.0/24), and home LAN (192.168.1.0/24)
@@ -78,6 +79,15 @@ fn host_and_origin_validation_allows_loopback_wireguard_and_lan_while_blocking_d
         assert!(
             validate_ui_host_header(Some(valid_host), &allowlist).is_ok(),
             "expected valid Host '{valid_host}'"
+        );
+        assert!(
+            validate_headless_api_request_headers(
+                Some(valid_host),
+                ["host", "authorization", "accept", "user-agent"],
+                &allowlist,
+            )
+            .is_ok(),
+            "expected native URLSession request to pass for '{valid_host}'"
         );
     }
 
@@ -111,48 +121,65 @@ fn host_and_origin_validation_allows_loopback_wireguard_and_lan_while_blocking_d
         );
     }
 
-    // Read-only GET without Origin passes when Host is valid, but cross-origin GET is rejected!
-    assert_eq!(
-        validate_ui_origin_header(None, Some("127.0.0.1:7334"), false, &allowlist),
-        Ok(())
-    );
-    assert!(matches!(
-        validate_ui_origin_header(
-            Some("https://evil.example"),
-            Some("127.0.0.1:7334"),
-            false,
-            &allowlist
-        ),
-        Err(UiSecurityError::DisallowedOrigin { .. })
-    ));
+    // Anti-browser guard: ANY Origin or Sec-Fetch-* header (case-insensitive) is rejected!
+    for origin_name in ["origin", "Origin", "ORIGIN"] {
+        assert!(is_forbidden_browser_header_name(origin_name));
+        assert_eq!(
+            validate_anti_browser_headers(["host", origin_name]),
+            Err(UiSecurityError::BrowserOriginRejected)
+        );
+        assert_eq!(
+            validate_headless_api_request_headers(
+                Some("127.0.0.1:7334"),
+                ["host", origin_name],
+                &allowlist,
+            ),
+            Err(UiSecurityError::BrowserOriginRejected)
+        );
+    }
 
-    // State-changing POST requires matching Origin == Host within allowlist
-    assert_eq!(
-        validate_ui_origin_header(None, Some("127.0.0.1:7334"), true, &allowlist),
-        Err(UiSecurityError::MissingOrigin)
-    );
-    assert!(matches!(
-        validate_ui_origin_header(Some("null"), Some("127.0.0.1:7334"), true, &allowlist),
-        Err(UiSecurityError::MalformedOrigin { .. })
-    ));
-    assert!(matches!(
-        validate_ui_origin_header(
-            Some("http://192.168.3.1:7334"),
-            Some("127.0.0.1:7334"),
-            true,
-            &allowlist
-        ),
-        Err(UiSecurityError::OriginHostMismatch { .. })
-    ));
-    assert_eq!(
-        validate_ui_origin_header(
-            Some("http://192.168.3.1:7334"),
-            Some("192.168.3.1:7334"),
-            true,
-            &allowlist
-        ),
-        Ok(())
-    );
+    for sec_fetch_name in [
+        "sec-fetch-mode",
+        "Sec-Fetch-Mode",
+        "SEC-FETCH-SITE",
+        "Sec-Fetch-Dest",
+        "Sec-Fetch-User",
+        "sec-fetch-storage-access",
+    ] {
+        assert!(
+            is_forbidden_browser_header_name(sec_fetch_name),
+            "expected '{sec_fetch_name}' to be classified as forbidden browser header"
+        );
+        assert!(matches!(
+            validate_anti_browser_headers(["host", "authorization", sec_fetch_name]),
+            Err(UiSecurityError::BrowserSecFetchRejected { .. })
+        ));
+        assert!(matches!(
+            validate_headless_api_request_headers(
+                Some("192.168.1.201:7334"),
+                ["host", sec_fetch_name],
+                &allowlist,
+            ),
+            Err(UiSecurityError::BrowserSecFetchRejected { .. })
+        ));
+    }
+
+    // Non-browser headers beginning with "sec-" (e.g., non-fetch headers) or standard native headers pass
+    for allowed_name in ["authorization", "accept", "content-type", "user-agent", "sec-ch-ua-custom-none"] {
+        if !allowed_name.to_ascii_lowercase().starts_with("sec-fetch-") {
+            assert!(!is_forbidden_browser_header_name(allowed_name));
+        }
+    }
+
+    // Stateless Authorization: Bearer <token> parser
+    assert_eq!(extract_bearer_token("Bearer secret-token-123"), Some("secret-token-123"));
+    assert_eq!(extract_bearer_token("bearer   secret-token-123  "), Some("secret-token-123"));
+    assert_eq!(extract_bearer_token("BEARER\tdeadbeef01"), Some("deadbeef01"));
+    assert_eq!(extract_bearer_token(""), None);
+    assert_eq!(extract_bearer_token("Bearer"), None);
+    assert_eq!(extract_bearer_token("Bearer    "), None);
+    assert_eq!(extract_bearer_token("Basic dXNlcjpwYXNz"), None);
+    assert_eq!(extract_bearer_token("Bearer two tokens"), None);
 }
 
 #[test]

@@ -1,16 +1,16 @@
-//! Pure-Rust zero-Node Board-inspired **`tsf ui`** operator console (`:7334` inside `tsf ingress`)
-//! and `tsf ui open [--qr]` CLI (`#43`, `#44`, Spec §1.2, §1.6, §3.1, ADR-0012).
+//! Headless `:7334` `/api/v1/*` Keychain-Bearer JSON API for the **`TSFConsole`**
+//! **Operator console** and `tsf console pair [--qr]` CLI (`#56`, Spec §1.1, §1.2, §1.6, §3.1, ADR-0014).
 
 pub mod actions;
 pub mod auth;
 pub mod cli;
 pub mod qr;
-pub mod render;
 pub mod routes;
 
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
 use tsf_activities::webhook::{ProjectsProvider, WebhookProcessor};
@@ -21,10 +21,6 @@ use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::CidrAllowlist;
 
 pub use actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
-pub use auth::{
-    UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME, UI_SESSION_TTL_SECS, UiSessionEntry,
-    UiSessionStore,
-};
 
 /// Configuration inputs for [`UiConsoleState`].
 pub struct UiConsoleConfig {
@@ -37,14 +33,13 @@ pub struct UiConsoleConfig {
     pub default_long_poll_timeout_ms: u64,
 }
 
-/// Shared state backing the `:7334` **`tsf ui`** Board console routes.
+/// Shared state backing the headless `:7334` `/api/v1/*` Operator console routes.
 pub struct UiConsoleState {
     pub ledger: Arc<Mutex<RunsLedger>>,
     pub projects: Arc<dyn ProjectsProvider>,
     pub secret_store: Arc<dyn SecretStore>,
     pub ui_allowed_cidrs: CidrAllowlist,
     pub quota_reserves: QuotaReserves,
-    pub sessions: UiSessionStore,
     pub poll_interval_ms: u64,
     pub default_long_poll_timeout_ms: u64,
     pub gh_operator: Option<Arc<dyn OperatorGitHubClient>>,
@@ -60,7 +55,6 @@ impl UiConsoleState {
             secret_store: cfg.secret_store,
             ui_allowed_cidrs: cfg.ui_allowed_cidrs,
             quota_reserves: cfg.quota_reserves,
-            sessions: UiSessionStore::new(),
             poll_interval_ms: cfg.poll_interval_ms,
             default_long_poll_timeout_ms: cfg.default_long_poll_timeout_ms,
             gh_operator: None,
@@ -89,55 +83,55 @@ impl UiConsoleState {
     }
 }
 
-/// Build the `:7334` Board UI router (protected by `Host`/`Origin` validation; outer CIDR
-/// allowlisting and `/webhooks/*` `404` fallback are wrapped by `ingress::build_ui_router_with_console`).
+async fn api_not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+/// Build the headless `:7334` `/api/v1/*` Operator console router (protected by anti-browser
+/// `Origin` / `Sec-Fetch-*` `403` guard, `Host` allowlist validation, and constant-time
+/// `Authorization: Bearer <secret>` verification; outer CIDR allowlisting, `GET /ui/health`, and
+/// `404` fallback on `/`, `/ui/app.*`, `/ui/api/*`, and `/webhooks/*` are wrapped by
+/// `ingress::build_ui_router_with_console`).
 pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
-    Router::new()
-        .route("/", get(render::handle_index_html))
-        .route("/ui/app.css", get(render::handle_app_css))
-        .route("/ui/app.js", get(render::handle_app_js))
+    let api_v1 = Router::new()
+        .route("/snapshot", get(routes::handle_get_snapshot))
+        .route("/events", get(routes::handle_poll_events))
+        .route("/channel", get(routes::handle_get_channel_events))
+        .route("/thread", get(routes::handle_get_thread_events))
+        .route("/blackboard", get(routes::handle_get_blackboard))
         .route(
-            "/ui/api/session",
-            get(auth::handle_get_session).post(auth::handle_create_session),
-        )
-        .route("/ui/api/logout", post(auth::handle_logout))
-        .route("/ui/api/snapshot", get(routes::handle_get_snapshot))
-        .route("/ui/api/events", get(routes::handle_poll_events))
-        .route("/ui/api/channel", get(routes::handle_get_channel_events))
-        .route("/ui/api/thread", get(routes::handle_get_thread_events))
-        .route("/ui/api/blackboard", get(routes::handle_get_blackboard))
-        .route(
-            "/ui/api/inbox",
+            "/inbox",
             get(actions::handle_get_inbox).post(actions::handle_triage_inbox),
         )
         .route(
-            "/ui/api/actions/clarification",
+            "/actions/clarification",
             post(actions::handle_answer_clarification),
         )
         .route(
-            "/ui/api/actions/promote-intake",
+            "/actions/promote-intake",
             post(actions::handle_promote_intake),
         )
         .route(
-            "/ui/api/actions/slash-command",
+            "/actions/slash-command",
             post(actions::handle_post_slash_command),
         )
+        .route("/actions/pr/review", post(actions::handle_submit_pr_review))
+        .route("/actions/pr/merge", post(actions::handle_merge_pr))
         .route(
-            "/ui/api/actions/pr/review",
-            post(actions::handle_submit_pr_review),
-        )
-        .route("/ui/api/actions/pr/merge", post(actions::handle_merge_pr))
-        .route(
-            "/ui/api/actions/inception/new",
+            "/actions/inception/new",
             post(actions::handle_start_inception),
         )
         .route(
-            "/ui/api/actions/inception/pick",
+            "/actions/inception/pick",
             post(actions::handle_pick_inception_slug),
         )
+        .method_not_allowed_fallback(api_not_found)
+        .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
-            auth::enforce_ui_host_and_origin,
+            auth::enforce_console_api_auth,
         ))
-        .with_state(state)
+        .with_state(state);
+
+    Router::new().nest("/api/v1", api_v1)
 }
