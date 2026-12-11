@@ -4,13 +4,13 @@
 //! `BareMirrorStore` unified diffs (with GitHub API fallback and a 512 KiB cap),
 //! and `tsf-artifact://` / `_tsf-artifacts/pr-<n>` image loading for the **Operator console**.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -515,9 +515,30 @@ impl GitHubAppClient {
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
-        let resp = check_github_response(resp, now_secs).await?;
-        let bytes = resp.bytes().await?;
-        Ok(Some(bytes.to_vec()))
+        let mut resp = check_github_response(resp, now_secs).await?;
+        if let Some(len) = resp.content_length()
+            && len > MAX_ARTIFACT_IMAGE_BYTES as u64
+        {
+            return Err(GitHubError::Api {
+                status: 413,
+                message: format!(
+                    "repository file '{trimmed_path}' exceeds max allowed size of {MAX_ARTIFACT_IMAGE_BYTES} bytes ({len} bytes)"
+                ),
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ARTIFACT_IMAGE_BYTES {
+                return Err(GitHubError::Api {
+                    status: 413,
+                    message: format!(
+                        "repository file '{trimmed_path}' exceeds max allowed size of {MAX_ARTIFACT_IMAGE_BYTES} bytes"
+                    ),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some(bytes))
     }
 }
 
@@ -629,7 +650,7 @@ pub fn verify_artifact_image_bytes(
         let lower = trimmed.to_ascii_lowercase();
         let looks_like_svg =
             lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"));
-        if looks_like_svg && !lower.contains("<script") {
+        if looks_like_svg && is_safe_svg_lower(&lower) {
             return Ok("image/svg+xml");
         }
     }
@@ -738,7 +759,12 @@ pub async fn inspect_pull_request<G: PrInspectionGitHubSource + ?Sized>(
     ) {
         Some(local_files) => (local_files, PrDiffSource::LocalMirror),
         None => (
-            github.list_pull_request_files(owner, repo, pr_number).await?,
+            github
+                .list_pull_request_files(owner, repo, pr_number)
+                .await?
+                .into_iter()
+                .map(|entry| (entry, false))
+                .collect(),
             PrDiffSource::GitHubApi,
         ),
     };
@@ -769,8 +795,137 @@ pub async fn inspect_pull_request<G: PrInspectionGitHubSource + ?Sized>(
     })
 }
 
+/// Hard cap on stdout bytes read from local `git diff` before terminating child and
+/// marking remaining files `patch_truncated: true` (2 MiB).
+const MAX_LOCAL_DIFF_READ_BYTES: usize = 4 * MAX_PR_DIFF_BYTES;
+
+fn is_safe_svg_lower(lower: &str) -> bool {
+    if lower.contains("<script")
+        || lower.contains("<foreignobject")
+        || lower.contains("javascript:")
+        || lower.contains("data:text/html")
+    {
+        return false;
+    }
+
+    // Reject any inline event handler attribute matching `on[a-z]+\s*=` preceded by
+    // whitespace, `/`, `'`, or `"`.
+    let bytes = lower.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i..].starts_with(b"on")
+            && (bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b'/' | b'\'' | b'"'))
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_lowercase() {
+                j += 1;
+            }
+            if j > i + 2 {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
 fn is_safe_git_rev(rev: &str) -> bool {
     !rev.is_empty() && !rev.starts_with('-') && !rev.contains("..") && !rev.contains('\0')
+}
+
+fn run_bounded_git_diff_cmd(
+    mirror_path: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> Option<(Vec<u8>, bool)> {
+    let mut child = Command::new("git")
+        .arg("-c")
+        .arg("core.quotePath=false")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut bytes = Vec::new();
+    if let Some(stdout) = child.stdout.take()
+        && stdout
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    if bytes.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        bytes.truncate(max_bytes);
+        return Some((bytes, true));
+    }
+
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some((bytes, false))
+}
+
+fn parse_name_status_z(raw: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(code_bytes) = parts.next() {
+        if code_bytes.is_empty() {
+            continue;
+        }
+        let Some(path_bytes) = parts.next() else {
+            break;
+        };
+        let code = String::from_utf8_lossy(code_bytes);
+        let status = match code.chars().next() {
+            Some('A') => "added",
+            Some('D') => "removed",
+            _ => "modified",
+        };
+        let filename = String::from_utf8_lossy(path_bytes).into_owned();
+        if !filename.is_empty() {
+            out.push((filename, status.to_string()));
+        }
+    }
+    out
+}
+
+fn parse_numstat_z(raw: &[u8]) -> BTreeMap<String, (u64, u64)> {
+    let mut map = BTreeMap::new();
+    for rec in raw.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        let mut cols = line.splitn(3, '\t');
+        let Some(add_str) = cols.next() else {
+            continue;
+        };
+        let Some(del_str) = cols.next() else {
+            continue;
+        };
+        let Some(path) = cols.next() else {
+            continue;
+        };
+        let additions = add_str.trim().parse::<u64>().unwrap_or(0);
+        let deletions = del_str.trim().parse::<u64>().unwrap_or(0);
+        map.insert(path.to_string(), (additions, deletions));
+    }
+    map
 }
 
 fn try_local_mirror_diff(
@@ -779,7 +934,7 @@ fn try_local_mirror_diff(
     repo: &str,
     base_sha: &str,
     head_sha: &str,
-) -> Option<Vec<PrDiffFileEntry>> {
+) -> Option<Vec<(PrDiffFileEntry, bool)>> {
     let store = mirror_store?;
     if !is_safe_git_rev(base_sha) || !is_safe_git_rev(head_sha) {
         return None;
@@ -792,20 +947,105 @@ fn try_local_mirror_diff(
         return None;
     }
 
-    let range = format!("{base_sha}..{head_sha}");
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(&mirror_path)
-        .args(["diff", "--unified=3", "--no-renames", &range])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    // Use `--merge-base` so advancing `base_ref` (`main`) after the PR forked never shows
+    // unrelated `main` commits as inverted deletions.
+    let (name_status_bytes, ns_truncated) = run_bounded_git_diff_cmd(
+        &mirror_path,
+        &[
+            "diff",
+            "--merge-base",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            base_sha,
+            head_sha,
+        ],
+        MAX_LOCAL_DIFF_READ_BYTES,
+    )?;
+    if ns_truncated {
         return None;
     }
+    let name_statuses = parse_name_status_z(&name_status_bytes);
 
-    let diff_text = String::from_utf8_lossy(&output.stdout);
-    Some(parse_unified_git_diff(&diff_text))
+    let (numstat_bytes, numstat_truncated) = run_bounded_git_diff_cmd(
+        &mirror_path,
+        &[
+            "diff",
+            "--merge-base",
+            "--numstat",
+            "--no-renames",
+            "-z",
+            base_sha,
+            head_sha,
+        ],
+        MAX_LOCAL_DIFF_READ_BYTES,
+    )?;
+    if numstat_truncated {
+        return None;
+    }
+    let numstats = parse_numstat_z(&numstat_bytes);
+
+    if name_statuses.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let (patch_bytes, stdout_truncated) = run_bounded_git_diff_cmd(
+        &mirror_path,
+        &[
+            "diff",
+            "--merge-base",
+            "--unified=3",
+            "--no-renames",
+            base_sha,
+            head_sha,
+        ],
+        MAX_LOCAL_DIFF_READ_BYTES,
+    )?;
+
+    let mut diff_text = String::from_utf8_lossy(&patch_bytes).into_owned();
+    if stdout_truncated
+        && let Some(last_nl) = diff_text.rfind('\n')
+    {
+        diff_text.truncate(last_nl);
+    }
+    let parsed_patches = parse_unified_git_diff(&diff_text);
+    let last_parsed_idx = parsed_patches.len().checked_sub(1);
+
+    let mut patch_by_file: BTreeMap<String, (PrDiffFileEntry, bool)> = BTreeMap::new();
+    for (idx, parsed) in parsed_patches.into_iter().enumerate() {
+        let cut_mid_stream = stdout_truncated && last_parsed_idx == Some(idx);
+        patch_by_file.insert(parsed.filename.clone(), (parsed, cut_mid_stream));
+    }
+
+    let mut results = Vec::with_capacity(name_statuses.len());
+    for (filename, status) in name_statuses {
+        let (additions, deletions) = numstats.get(&filename).copied().unwrap_or((0, 0));
+        if let Some((parsed, cut_mid_stream)) = patch_by_file.remove(&filename) {
+            results.push((
+                PrDiffFileEntry {
+                    filename,
+                    status,
+                    additions: additions.max(parsed.additions),
+                    deletions: deletions.max(parsed.deletions),
+                    patch: parsed.patch,
+                },
+                cut_mid_stream,
+            ));
+        } else {
+            results.push((
+                PrDiffFileEntry {
+                    filename,
+                    status,
+                    additions,
+                    deletions,
+                    patch: None,
+                },
+                stdout_truncated,
+            ));
+        }
+    }
+
+    Some(results)
 }
 
 fn parse_unified_git_diff(diff_text: &str) -> Vec<PrDiffFileEntry> {
@@ -920,17 +1160,20 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-fn cap_diff_payload(entries: Vec<PrDiffFileEntry>, max_bytes: usize) -> (Vec<PrDiffFile>, bool) {
+fn cap_diff_payload(
+    entries: Vec<(PrDiffFileEntry, bool)>,
+    max_bytes: usize,
+) -> (Vec<PrDiffFile>, bool) {
     let mut remaining = max_bytes;
     let mut any_truncated = false;
     let mut files = Vec::with_capacity(entries.len());
 
-    for entry in entries {
+    for (entry, force_truncated) in entries {
         let (patch, patch_truncated) = match entry.patch {
-            None => (None, false),
+            None => (None, force_truncated),
             Some(p) if p.len() <= remaining => {
                 remaining -= p.len();
-                (Some(p), false)
+                (Some(p), force_truncated)
             }
             Some(_) if remaining == 0 => {
                 any_truncated = true;
@@ -943,6 +1186,9 @@ fn cap_diff_payload(entries: Vec<PrDiffFileEntry>, max_bytes: usize) -> (Vec<PrD
                 (Some(clipped), true)
             }
         };
+        if patch_truncated {
+            any_truncated = true;
+        }
 
         files.push(PrDiffFile {
             filename: entry.filename,
@@ -1025,7 +1271,14 @@ pub async fn load_pr_artifact_image<G: PrInspectionGitHubSource + ?Sized>(
 
     let Some(bytes) = github_source
         .fetch_repo_file_bytes_at_ref(owner, repo, filename, &branch)
-        .await?
+        .await
+        .map_err(|err| match err {
+            GitHubError::Api { status: 413, .. } => PrInspectError::ArtifactTooLarge {
+                name: filename.to_string(),
+                max_bytes: MAX_ARTIFACT_IMAGE_BYTES,
+            },
+            other => PrInspectError::GitHub(other),
+        })?
     else {
         return Err(PrInspectError::ArtifactNotFound(format!(
             "{owner}/{repo}@{branch}:{filename}"
@@ -1046,25 +1299,52 @@ fn try_read_local_artifact_blob(
     filename: &str,
 ) -> Result<Option<Vec<u8>>, PrInspectError> {
     let spec = format!("{rev}:{filename}");
-    let exists = Command::new("git")
+    let size_out = Command::new("git")
         .arg("--git-dir")
         .arg(mirror_path)
-        .args(["cat-file", "-e", &spec])
+        .args(["cat-file", "-s", &spec])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
-    if !exists.status.success() {
+    if !size_out.status.success() {
         return Ok(None);
     }
-    let output = Command::new("git")
+    let size_str = String::from_utf8_lossy(&size_out.stdout);
+    if let Ok(size) = size_str.trim().parse::<u64>()
+        && size > MAX_ARTIFACT_IMAGE_BYTES as u64
+    {
+        return Err(PrInspectError::ArtifactTooLarge {
+            name: filename.to_string(),
+            max_bytes: MAX_ARTIFACT_IMAGE_BYTES,
+        });
+    }
+
+    let mut child = Command::new("git")
         .arg("--git-dir")
         .arg(mirror_path)
         .args(["show", &spec])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if !output.status.success() {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut bytes = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take((MAX_ARTIFACT_IMAGE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+    }
+    if bytes.len() > MAX_ARTIFACT_IMAGE_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(PrInspectError::ArtifactTooLarge {
+            name: filename.to_string(),
+            max_bytes: MAX_ARTIFACT_IMAGE_BYTES,
+        });
+    }
+    let status = child.wait()?;
+    if !status.success() {
         return Ok(None);
     }
-    Ok(Some(output.stdout))
+    Ok(Some(bytes))
 }
 
 /// Unified entrypoint to load and verify an authenticated image artifact from either a

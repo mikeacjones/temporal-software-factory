@@ -267,7 +267,7 @@ pub fn select_console_lan_host(
     detected_ipv4s: &[Ipv4Addr],
 ) -> String {
     if let Some(h) = explicit_lan_host.map(str::trim).filter(|s| !s.is_empty()) {
-        return h.to_string();
+        return strip_host_port(h);
     }
 
     if let Ok(sock) = ui_bind.parse::<SocketAddr>() {
@@ -335,11 +335,35 @@ fn parse_bind_port(ui_bind: &str) -> Option<u16> {
         .and_then(|(_, p)| p.trim().parse::<u16>().ok())
 }
 
+fn strip_host_port(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return sock.ip().to_string();
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && inner.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        return inner.to_string();
+    }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return trimmed.to_string();
+    }
+    if let Some((host_part, port_part)) = trimmed.rsplit_once(':')
+        && !host_part.is_empty()
+        && !host_part.contains(':')
+        && port_part.parse::<u16>().is_ok()
+    {
+        return host_part.to_string();
+    }
+    trimmed.to_string()
+}
+
 fn format_url_host(host: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
+    let clean = strip_host_port(host);
+    if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{clean}]")
     } else {
-        host.to_string()
+        clean
     }
 }
 

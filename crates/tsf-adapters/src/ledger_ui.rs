@@ -175,6 +175,11 @@ impl RunsLedger {
         self.ui_notify.notify_waiters();
     }
 
+    /// Notify in-process UI long-pollers that non-SQLite UI-visible state (such as `projects.toml`) changed.
+    pub fn notify_ui_state_changed(&self) {
+        self.bump_ui_change();
+    }
+
     /// Return a clone of the in-process wakeup notifier triggered whenever this `RunsLedger`
     /// commits a UI-visible mutation.
     pub fn ui_notifier(&self) -> Arc<Notify> {
