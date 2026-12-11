@@ -16,6 +16,7 @@ use temporalio_sdk::testing::{
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_policy::capacity::CapacityBudget;
+use tsf_policy::config::RunnerPool;
 use tsf_policy::harness::{HarnessKind, UsageStats};
 use tsf_policy::inception::{
     InceptionOwner, InceptionVisibility, workitem_inception_workflow_id,
@@ -59,6 +60,11 @@ impl ScriptedInceptionActivities {
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
         assert_eq!(input.role, AgentTaskRole::Inception);
+        assert_eq!(
+            input.pool,
+            RunnerPool::LinuxStandard,
+            "Stage 1 slug discovery must stay fast on linux-standard regardless of target repo pool"
+        );
         self.state.stage1_calls.fetch_add(1, Ordering::SeqCst);
         Ok(ExecuteAgentRunOutput {
             run_id: input.run_id,
@@ -155,6 +161,7 @@ impl ScriptedInceptionActivities {
 fn build_inception_workflow_input(
     inception_id: &str,
     auto_accept_first: bool,
+    pool: RunnerPool,
 ) -> WorkItemWorkflowInput {
     let wf_id = workitem_inception_workflow_id(inception_id);
     WorkItemWorkflowInput {
@@ -169,7 +176,7 @@ fn build_inception_workflow_input(
         enable_implement_execution: false,
         enable_rework_execution: false,
         autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
-        default_pool: tsf_policy::config::RunnerPool::LinuxStandard,
+        default_pool: pool,
         max_project_workitems: 2,
         operator_login: "mikeacjones".into(),
         base_branch: "main".into(),
@@ -182,6 +189,7 @@ fn build_inception_workflow_input(
             owner: InceptionOwner::Mikeacjones,
             visibility: InceptionVisibility::Private,
             auto_accept_first,
+            pool,
         }),
         enable_explore_execution: false,
         explore_auto_ready: false,
@@ -259,7 +267,7 @@ async fn workitem_inception_pauses_at_zero_runner_cost_for_human_pick_retries_pr
             let handle_1 = client
                 .start_workflow(
                     WorkItemWorkflow::run,
-                    build_inception_workflow_input(inc_id_1, false),
+                    build_inception_workflow_input(inc_id_1, false, RunnerPool::LinuxStandard),
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id_1).build(),
                 )
                 .await
@@ -338,13 +346,25 @@ async fn workitem_inception_pauses_at_zero_runner_cost_for_human_pick_retries_pr
                 "ProvisionRepository must retry transient 503 once and succeed"
             );
 
-            // 2. Non-interactive `--yes` (`auto_accept_first = true`): auto-picks candidate #1 without pausing!
+            assert_eq!(
+                state
+                    .last_provision_input
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .pool,
+                RunnerPool::LinuxStandard
+            );
+
+            // 2. Non-interactive `--yes` (`auto_accept_first = true`) with `macos-xcode`:
+            //    Stage 1 still executes on `linux-standard`, while Stage 2 forwards `pool = macos-xcode`!
             let inc_id_2 = "01JFG8K3N4P5Q6R7S8T9V0W002";
             let wf_id_2 = workitem_inception_workflow_id(inc_id_2);
             let handle_2 = client
                 .start_workflow(
                     WorkItemWorkflow::run,
-                    build_inception_workflow_input(inc_id_2, true),
+                    build_inception_workflow_input(inc_id_2, true, RunnerPool::MacosXcode),
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id_2).build(),
                 )
                 .await
@@ -358,6 +378,16 @@ async fn workitem_inception_pauses_at_zero_runner_cost_for_human_pick_retries_pr
                 .provisioned
                 .expect("provisioned output 2");
             assert_eq!(prov_2.slug, "temporal-chronicle");
+            assert_eq!(
+                state
+                    .last_provision_input
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .pool,
+                RunnerPool::MacosXcode
+            );
 
             coord_handle
                 .signal(

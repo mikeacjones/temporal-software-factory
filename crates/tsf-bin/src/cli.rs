@@ -51,7 +51,7 @@ use crate::replay::{
 use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
 use crate::schedule::{ScheduleArgs, ScheduleCliError, run_ctl_schedule};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
-use crate::ui::cli::{UiArgs, UiCliError, run_ui_command};
+use crate::ui::cli::{ConsoleArgs, ConsoleCliError, run_console_command};
 use crate::worker::{
     WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor_with_telemetry,
     spawn_unix_shutdown_listener,
@@ -99,7 +99,7 @@ pub enum CliError {
     Schedule(#[from] ScheduleCliError),
 
     #[error("{0}")]
-    Ui(#[from] UiCliError),
+    Console(#[from] ConsoleCliError),
 
     #[error("{0}")]
     Unsupported(String),
@@ -117,7 +117,7 @@ pub enum Commands {
     /// Run the Temporal worker supervisor or offline/live replay verification.
     Worker(WorkerArgs),
 
-    /// Run the always-up dual-listener GitHub webhook (:7335) and operator UI/health (:7334) daemon.
+    /// Run the always-up dual-listener GitHub webhook (:7335) and headless Operator console API/health (:7334) daemon.
     Ingress(IngressArgs),
 
     /// Orchestrator operator utilities (`schema`, `build-id`, `validate-config`, `export-history`, `runs`, `project`, `deploy`, `drain`).
@@ -136,8 +136,8 @@ pub enum Commands {
     /// dual-CLI wire contracts, and CLI binary upgrades.
     Doctor(DoctorArgs),
 
-    /// Open the pure-Rust :7334 `tsf ui` Board console locally or print a WireGuard QR pairing link.
-    Ui(UiArgs),
+    /// Pair TSFConsole (native macOS / iOS / iPadOS Operator console) with the headless :7334 Bearer API.
+    Console(ConsoleArgs),
 }
 
 #[derive(Debug, Args)]
@@ -282,7 +282,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
         },
         Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
-        Commands::Ui(args) => Ok(run_ui_command(args)?),
+        Commands::Console(args) => Ok(run_console_command(args)?),
     }
 }
 

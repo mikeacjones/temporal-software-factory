@@ -1352,6 +1352,8 @@ pub struct ProvisionRepositoryInput {
     pub rationale: String,
     pub visibility: InceptionVisibility,
     pub idea: String,
+    #[serde(default)]
+    pub pool: RunnerPool,
 }
 
 /// Output from `OrchestratorActivities::provision_repository`.

@@ -1232,6 +1232,7 @@ async fn multi_owner_mikeacjones_and_temporal_sa_operate_cleanly_end_to_end() {
                     idea: "Multi-owner Temporal SA FieldKit platform".into(),
                     owner: InceptionOwner::TemporalSa,
                     visibility: InceptionVisibility::Private,
+                    pool: tsf_policy::config::RunnerPool::LinuxStandard,
                     yes: true,
                     json: true,
                     profile: "factory".into(),

@@ -54,6 +54,9 @@ pub struct InceptionWorkflowSpec {
     /// When `true` (`tsf ctl project new --yes`), automatically picks candidate `#1` without pausing.
     #[serde(default)]
     pub auto_accept_first: bool,
+    /// Target Runner pool seeded into `.tsf.toml` in Stage 2 (Stage 1 slug proposal stays on `linux-standard`).
+    #[serde(default)]
+    pub pool: RunnerPool,
 }
 
 /// Operator signal payload selecting one of the 3 Stage-1 slug options (`"1"`, `"2"`, `"3"`, or exact slug).
@@ -68,6 +71,8 @@ pub struct InceptionSnapshot {
     pub inception_id: String,
     pub owner: InceptionOwner,
     pub visibility: InceptionVisibility,
+    #[serde(default)]
+    pub pool: RunnerPool,
     #[serde(default)]
     pub candidates: Vec<SlugOption>,
     #[serde(default)]
@@ -324,6 +329,7 @@ pub(crate) async fn run_inception(
             inception_id: spec.inception_id.clone(),
             owner: spec.owner,
             visibility: spec.visibility,
+            pool: spec.pool,
             ..InceptionSnapshot::default()
         });
     });
@@ -413,6 +419,7 @@ pub(crate) async fn run_inception(
         rationale: chosen.rationale,
         visibility: spec.visibility,
         idea: spec.idea,
+        pool: spec.pool,
     };
 
     match ctx
