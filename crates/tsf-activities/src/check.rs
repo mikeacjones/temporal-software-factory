@@ -117,11 +117,7 @@ pub struct RunnerCheckRunConfig {
 }
 
 impl RunnerCheckRunConfig {
-    pub fn new(
-        state_dir: PathBuf,
-        cache_dir: PathBuf,
-        runner: impl Into<Arc<dyn Runner>>,
-    ) -> Self {
+    pub fn new(state_dir: PathBuf, cache_dir: PathBuf, runner: impl Into<Arc<dyn Runner>>) -> Self {
         Self {
             state_dir,
             cache_dir,
@@ -294,28 +290,24 @@ impl RunnerCheckRunExecutor {
             None
         };
 
-        let blob_res = match mirrors.read_blob(
-            &input.owner,
-            &input.repo,
-            &input.head_sha,
-            ".tsf.toml",
-        ) {
-            Ok(None) if public_release_ctx.is_some() => {
-                let (primary_entry, _) = public_release_ctx.as_ref().unwrap();
-                let primary_rev = input
-                    .extra_refspecs
-                    .iter()
-                    .find_map(|r| r.strip_prefix("tsf-primary-config:"))
-                    .unwrap_or("HEAD");
-                mirrors.read_blob(
-                    &primary_entry.owner,
-                    &primary_entry.name,
-                    primary_rev,
-                    ".tsf.toml",
-                )
-            }
-            other => other,
-        };
+        let blob_res =
+            match mirrors.read_blob(&input.owner, &input.repo, &input.head_sha, ".tsf.toml") {
+                Ok(None) if public_release_ctx.is_some() => {
+                    let (primary_entry, _) = public_release_ctx.as_ref().unwrap();
+                    let primary_rev = input
+                        .extra_refspecs
+                        .iter()
+                        .find_map(|r| r.strip_prefix("tsf-primary-config:"))
+                        .unwrap_or("HEAD");
+                    mirrors.read_blob(
+                        &primary_entry.owner,
+                        &primary_entry.name,
+                        primary_rev,
+                        ".tsf.toml",
+                    )
+                }
+                other => other,
+            };
 
         let raw_tsf_toml = match blob_res {
             Ok(Some(bytes)) => match String::from_utf8(bytes) {
@@ -773,7 +765,9 @@ impl RunnerCheckRunExecutor {
                 let mirrors_c = mirrors.clone();
                 let comp_tar = tokio::task::spawn_blocking(move || {
                     let mut buf = Vec::new();
-                    mirrors_c.stream_checkout_tar(&comp_req, &mut buf).map(|_| buf)
+                    mirrors_c
+                        .stream_checkout_tar(&comp_req, &mut buf)
+                        .map(|_| buf)
                 })
                 .await
                 .map_err(|e| {
@@ -817,8 +811,10 @@ impl RunnerCheckRunExecutor {
             started_at_ms,
         );
 
-        let mut container_env =
-            vec![("CI".into(), "true".into()), ("TSF_CHECK".into(), "1".into())];
+        let mut container_env = vec![
+            ("CI".into(), "true".into()),
+            ("TSF_CHECK".into(), "1".into()),
+        ];
         if repo_cfg.runner.pool == RunnerPool::MacosXcode {
             for (k, v) in simulator_adhoc_signing_env() {
                 container_env.push((k.to_string(), v.to_string()));
@@ -1027,7 +1023,10 @@ impl RunnerCheckRunExecutor {
         if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
             for step in &effective_checks {
                 let step_start = current_unix_ms();
-                full_log.push_str(&format!("=== check step: {} ===\n$ {}\n", step.name, step.cmd));
+                full_log.push_str(&format!(
+                    "=== check step: {} ===\n$ {}\n",
+                    step.name, step.cmd
+                ));
                 match exec_cancellable_params(CancellableExecParams {
                     runner: &self.cfg.runner,
                     container_name: &container_name,
@@ -1346,9 +1345,7 @@ impl RunnerCheckRunExecutor {
         let passed =
             preflight_failure.is_none() && runner_failure.is_none() && failing_step.is_none();
 
-        let (archive_log, raw_excerpt) = if !passed
-            && let Some(ref step_name) = failing_step
-        {
+        let (archive_log, raw_excerpt) = if !passed && let Some(ref step_name) = failing_step {
             let passed_steps = step_results.iter().filter(|s| s.passed).count();
             let total_steps = step_results.len().max(1);
             let full_with_summary = prepend_greppable_error_summary(
@@ -1541,6 +1538,7 @@ pub struct LiveCheckEffectsPublisher {
     github: Option<Arc<dyn CheckPublishSurface>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     state_dir: Option<PathBuf>,
+    circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
 }
 
 impl LiveCheckEffectsPublisher {
@@ -1554,11 +1552,20 @@ impl LiveCheckEffectsPublisher {
             github,
             ops_sink,
             state_dir: None,
+            circuit_breaker: None,
         }
     }
 
     pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
         self.state_dir = Some(state_dir);
+        self
+    }
+
+    pub fn with_circuit_breaker(
+        mut self,
+        breaker: Arc<crate::automerge::AutonomyCircuitBreakerController>,
+    ) -> Self {
+        self.circuit_breaker = Some(breaker);
         self
     }
 }
@@ -1618,9 +1625,8 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                         external_id: Some(input.run_id.workflow_id()),
                         output_title: input.title.clone(),
                         output_summary: input.summary.clone(),
-                        output_text: (!input.excerpt.is_empty()).then(|| {
-                            format!("```\n{}\n```", truncate_tail(&input.excerpt, 8192))
-                        }),
+                        output_text: (!input.excerpt.is_empty())
+                            .then(|| format!("```\n{}\n```", truncate_tail(&input.excerpt, 8192))),
                     };
                     let created = gh
                         .create_check_run(&input.owner, &input.repo, &req)
@@ -1880,8 +1886,32 @@ impl CheckEffectsPublisher for LiveCheckEffectsPublisher {
                     });
                 }
 
+                // Circuit-Breaker #1 (`#52` AC 4): record post-merge `base_branch` break whenever
+                // `BaseBranchBroken` is reported or a `base_branch` check (`is_base_check`) fails.
+                let is_base_break = input.fault_code == Some(FaultCode::BaseBranchBroken)
+                    || (input.is_base_check && input.conclusion != CheckRunConclusion::Success);
+                if is_base_break {
+                    let _ = guard.record_post_merge_base_break(&input.project_id, now_ms);
+                }
+
                 wrote_base
             };
+
+            let is_base_break = input.fault_code == Some(FaultCode::BaseBranchBroken)
+                || (input.is_base_check && input.conclusion != CheckRunConclusion::Success);
+            if is_base_break && let Some(breaker) = &self.circuit_breaker {
+                let _ = breaker
+                    .evaluate_and_trip_if_needed(
+                        &input.project_id,
+                        Some(format!(
+                            "base_branch Check failed on {}: {}",
+                            input.head_sha, input.summary
+                        )),
+                        None,
+                        Some(input.workitem_id.clone()),
+                    )
+                    .await;
+            }
 
             // 3. Global `tsf:ops` alert + `terminal-notifier` when triggered (e.g., DiskFloorRefused / AutonomyDemoted).
             if input.trigger_global_ops

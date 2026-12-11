@@ -6,6 +6,7 @@
 
 mod adversarial;
 mod agent_lifecycle;
+mod automerge;
 mod check;
 pub mod climb;
 mod decompose;
@@ -26,8 +27,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::{
-    ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
-    WorkflowResult,
+    ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
 };
 use tsf_policy::adversarial::adversarial_idempotency_key;
 use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
@@ -51,8 +51,9 @@ use crate::activities::{
 };
 use crate::select::{RaceOutcome, race_biased};
 
-use adversarial::{run_adversarial_stage1_task, run_skip_verify_task};
+use adversarial::{run_adversarial_stage1_task, run_adversarial_stage2_task, run_skip_verify_task};
 use agent_lifecycle::ActiveChildRun;
+use automerge::run_autonomous_merge_task;
 use check::run_check_with_six_gate_triage;
 use climb::run_climb_issue_task;
 use decompose::{run_approve_plan_task, run_decompose_task};
@@ -331,6 +332,14 @@ pub struct WorkItemCarryOverState {
     #[serde(default)]
     pub decomposed_child_issues: Vec<u64>,
     #[serde(default)]
+    pub pending_adversarial_stage2: Option<PendingAdversarial>,
+    #[serde(default)]
+    pub quota_resume_adversarial_stage2: Option<PendingAdversarial>,
+    #[serde(default)]
+    pub pending_automerge: Option<PendingAutonomousMerge>,
+    #[serde(default)]
+    pub merged_commit_sha: Option<String>,
+    #[serde(default)]
     pub pending_climb: Option<PendingClimb>,
     #[serde(default)]
     pub active_climb_name: Option<String>,
@@ -542,6 +551,8 @@ pub struct WorkItemWorkflowSnapshot {
     #[serde(default)]
     pub decomposed_child_issues: Vec<u64>,
     #[serde(default)]
+    pub merged_commit_sha: Option<String>,
+    #[serde(default)]
     pub active_climb_name: Option<String>,
     #[serde(default)]
     pub wayfinder_mode: Option<WayfinderTicketMode>,
@@ -666,6 +677,16 @@ pub struct PendingSkipVerify {
     pub target_repo: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAutonomousMerge {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+}
+
 pub(crate) fn scoped_adversarial_idempotency_key(
     target_owner: Option<&str>,
     target_repo: Option<&str>,
@@ -699,7 +720,10 @@ pub(crate) fn scoped_review_idempotency_key(
     if owner.eq_ignore_ascii_case(primary_owner) && repo.eq_ignore_ascii_case(primary_repo) {
         review_idempotency_key(pr_number, head_sha)
     } else {
-        format!("{owner}/{repo}:{}", review_idempotency_key(pr_number, head_sha))
+        format!(
+            "{owner}/{repo}:{}",
+            review_idempotency_key(pr_number, head_sha)
+        )
     }
 }
 
@@ -873,6 +897,11 @@ pub struct WorkItemWorkflow {
     pub(crate) last_halted_decompose: bool,
     pub(crate) completed_decompose_runs: u64,
     pub(crate) decomposed_child_issues: Vec<u64>,
+    // Stage-2 cold Adversarial verification & Rung-3 `autonomous_squash` state (#52)
+    pub(crate) pending_adversarial_stage2: Option<PendingAdversarial>,
+    pub(crate) quota_resume_adversarial_stage2: Option<PendingAdversarial>,
+    pub(crate) pending_automerge: Option<PendingAutonomousMerge>,
+    pub(crate) merged_commit_sha: Option<String>,
     // Hill-Climbing Ratchet lifecycle state (#51)
     pub(crate) pending_climb: Option<PendingClimb>,
     pub(crate) active_climb_name: Option<String>,
@@ -915,7 +944,9 @@ impl WorkItemWorkflow {
             merged.append(&mut self.mailbox);
             self.mailbox = merged;
         }
-        self.received_signals = self.received_signals.saturating_add(carried.received_signals);
+        self.received_signals = self
+            .received_signals
+            .saturating_add(carried.received_signals);
         if self.last_delivery_id.is_none() {
             self.last_delivery_id = carried.last_delivery_id;
         }
@@ -996,6 +1027,10 @@ impl WorkItemWorkflow {
         self.last_halted_decompose = carried.last_halted_decompose;
         self.completed_decompose_runs = carried.completed_decompose_runs;
         self.decomposed_child_issues = carried.decomposed_child_issues;
+        self.pending_adversarial_stage2 = carried.pending_adversarial_stage2;
+        self.quota_resume_adversarial_stage2 = carried.quota_resume_adversarial_stage2;
+        self.pending_automerge = carried.pending_automerge;
+        self.merged_commit_sha = carried.merged_commit_sha;
         self.pending_climb = carried.pending_climb;
         self.active_climb_name = carried.active_climb_name;
         self.active_climb_hypothesis = carried.active_climb_hypothesis;
@@ -1094,6 +1129,10 @@ impl WorkItemWorkflow {
             last_halted_decompose: self.last_halted_decompose,
             completed_decompose_runs: self.completed_decompose_runs,
             decomposed_child_issues: self.decomposed_child_issues.clone(),
+            pending_adversarial_stage2: self.pending_adversarial_stage2.clone(),
+            quota_resume_adversarial_stage2: self.quota_resume_adversarial_stage2.clone(),
+            pending_automerge: self.pending_automerge.clone(),
+            merged_commit_sha: self.merged_commit_sha.clone(),
             pending_climb: self.pending_climb.clone(),
             active_climb_name: self.active_climb_name.clone(),
             active_climb_hypothesis: self.active_climb_hypothesis.clone(),
@@ -1112,9 +1151,11 @@ impl WorkItemWorkflow {
     }
 
     pub(crate) fn enqueue_companion_check(&mut self, check: PendingCheck) {
-        if let Some(existing) = self.pending_companion_checks.iter_mut().find(|c| {
-            c.target_owner == check.target_owner && c.target_repo == check.target_repo
-        }) {
+        if let Some(existing) = self
+            .pending_companion_checks
+            .iter_mut()
+            .find(|c| c.target_owner == check.target_owner && c.target_repo == check.target_repo)
+        {
             *existing = check;
         } else {
             self.pending_companion_checks.push(check);
@@ -1175,6 +1216,7 @@ impl WorkItemWorkflow {
             cancelled_explore_runs: self.cancelled_explore_runs,
             completed_decompose_runs: self.completed_decompose_runs,
             decomposed_child_issues: self.decomposed_child_issues.clone(),
+            merged_commit_sha: self.merged_commit_sha.clone(),
             active_climb_name: self.active_climb_name.clone(),
             wayfinder_mode: self.wayfinder_mode,
             completed_wayfinder_runs: self.completed_wayfinder_runs,
@@ -1252,9 +1294,11 @@ impl WorkItemWorkflow {
                     || s.pending_check.is_some()
                     || !s.pending_companion_checks.is_empty()
                     || s.pending_adversarial.is_some()
+                    || s.pending_adversarial_stage2.is_some()
                     || s.pending_skip_verify.is_some()
                     || s.pending_review.is_some()
                     || s.pending_skip_review.is_some()
+                    || s.pending_automerge.is_some()
                     || s.pending_rework.is_some()
                     || s.pending_pr_rework.is_some()
                     || s.pending_explore.is_some()
@@ -1280,9 +1324,11 @@ impl WorkItemWorkflow {
                             || s.pending_check.is_some()
                             || !s.pending_companion_checks.is_empty()
                             || s.pending_adversarial.is_some()
+                            || s.pending_adversarial_stage2.is_some()
                             || s.pending_skip_verify.is_some()
                             || s.pending_review.is_some()
                             || s.pending_skip_review.is_some()
+                            || s.pending_automerge.is_some()
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
                             || s.pending_explore.is_some()
@@ -1297,7 +1343,10 @@ impl WorkItemWorkflow {
                             || s.closed
                     });
 
-                    if matches!(race_biased(timer_fut, wakeup_fut).await, RaceOutcome::First(_)) {
+                    if matches!(
+                        race_biased(timer_fut, wakeup_fut).await,
+                        RaceOutcome::First(_)
+                    ) {
                         let (issue_num, pr_number, head_sha, base_sha, operator_login, epoch_id) =
                             ctx.state_mut(|s| {
                                 s.stall_deadline_ms = None;
@@ -1382,9 +1431,11 @@ impl WorkItemWorkflow {
                             || s.pending_check.is_some()
                             || !s.pending_companion_checks.is_empty()
                             || s.pending_adversarial.is_some()
+                            || s.pending_adversarial_stage2.is_some()
                             || s.pending_skip_verify.is_some()
                             || s.pending_review.is_some()
                             || s.pending_skip_review.is_some()
+                            || s.pending_automerge.is_some()
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
                             || s.pending_explore.is_some()
@@ -1444,7 +1495,10 @@ impl WorkItemWorkflow {
                         PendingLifecycleEffect::OperatorPaused {
                             issue_number,
                             pr_number,
-                        } => (issue_number, ImplementEffectKind::OperatorPaused { pr_number }),
+                        } => (
+                            issue_number,
+                            ImplementEffectKind::OperatorPaused { pr_number },
+                        ),
                         PendingLifecycleEffect::ClearLabels {
                             issue_number,
                             labels,
@@ -1660,14 +1714,16 @@ impl WorkItemWorkflow {
                                                     CheckRunConclusion::Success
                                                         | CheckRunConclusion::Neutral
                                                 )
-                                            ) && (input.autonomy_mode == AutonomyMode::HumanMerge
+                                            ) && (input.autonomy_mode
+                                                == AutonomyMode::HumanMerge
                                                 || s.force_human_merge)
                                             {
                                                 s.phase_label = "awaiting_human_review".into();
-                                                s.stall_deadline_ms = compute_review_stall_deadline_ms(
-                                                    now_ms,
-                                                    input.timing.stall_deadline_secs,
-                                                );
+                                                s.stall_deadline_ms =
+                                                    compute_review_stall_deadline_ms(
+                                                        now_ms,
+                                                        input.timing.stall_deadline_secs,
+                                                    );
                                                 s.stall_reminded = false;
                                             }
                                         }
@@ -1763,11 +1819,9 @@ impl WorkItemWorkflow {
                                 && input.timing.stall_deadline_secs > 0
                             {
                                 s.phase_label = "awaiting_human_review".into();
-                                s.stall_deadline_ms = Some(
-                                    now_ms.saturating_add(
-                                        input.timing.stall_deadline_secs.saturating_mul(1_000),
-                                    ),
-                                );
+                                s.stall_deadline_ms = Some(now_ms.saturating_add(
+                                    input.timing.stall_deadline_secs.saturating_mul(1_000),
+                                ));
                                 s.stall_reminded = false;
                             }
                         });
@@ -1792,6 +1846,13 @@ impl WorkItemWorkflow {
                 }
                 continue;
             }
+            if let Some(pending_adv_s2) = ctx.state_mut(|s| s.pending_adversarial_stage2.take()) {
+                run_adversarial_stage2_task(ctx, &input, pending_adv_s2).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
 
             // 3b. Operator `/tsf skip-review <reason>` (`human_merge` Projects only).
             if let Some(skip) = ctx.state_mut(|s| s.pending_skip_review.take()) {
@@ -1811,6 +1872,15 @@ impl WorkItemWorkflow {
                 continue;
             }
 
+            // 3d. Synchronous Rung-3 `autonomous_squash` Draft-to-Ready + squash merge (`#52` AC 3).
+            if let Some(pending_merge) = ctx.state_mut(|s| s.pending_automerge.take()) {
+                run_autonomous_merge_task(ctx, &input, pending_merge).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+
             // 4. Zero-slot Temporal quota pause timer (`<= 24h` ceiling, 0 strikes).
             if let Some(resume_at_ms) = ctx.state(|s| s.quota_resume_at_ms)
                 && ctx.state(|s| {
@@ -1818,8 +1888,10 @@ impl WorkItemWorkflow {
                         && s.pending_explore.is_none()
                         && s.pending_decompose.is_none()
                         && s.pending_approve_plan.is_none()
+                        && s.pending_adversarial_stage2.is_none()
                         && s.pending_wayfinder.is_none()
                         && s.pending_review.is_none()
+                        && s.pending_automerge.is_none()
                         && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
                 })
@@ -1831,41 +1903,38 @@ impl WorkItemWorkflow {
 
                 match race_biased(timer_fut, wakeup_fut).await {
                     RaceOutcome::First(_) => {
-                        let (
-                            issue_num,
-                            resume_review,
-                            resume_explore,
-                            resume_decompose,
-                            resume_wayfinder,
-                        ) = ctx.state_mut(|s| {
+                        let (issue_num, resume_non_implement) = ctx.state_mut(|s| {
                             s.quota_resume_at_ms = None;
+                            let adv_s2 = s.quota_resume_adversarial_stage2.take();
                             let rev = s.quota_resume_review.take();
                             let rw = s.quota_resume_rework.take();
                             let exp = s.quota_resume_explore.take();
                             let dec = s.quota_resume_decompose.take();
                             let wf = s.quota_resume_wayfinder.take();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
-                            if let Some(r) = rev.clone() {
+                            let non_impl = adv_s2.is_some()
+                                || rev.is_some()
+                                || exp.is_some()
+                                || dec.is_some()
+                                || wf.is_some();
+                            if let Some(a2) = adv_s2 {
+                                s.pending_adversarial_stage2 = Some(a2);
+                            } else if let Some(r) = rev {
                                 s.pending_review = Some(r);
                             } else if let Some(rework_task) = rw {
                                 s.pending_rework = Some(rework_task);
-                            } else if let Some(explore_task) = exp.clone() {
+                            } else if let Some(explore_task) = exp {
                                 s.pending_explore = Some(explore_task);
-                            } else if let Some(wayfinder_task) = wf.clone() {
+                            } else if let Some(wayfinder_task) = wf {
                                 s.pending_wayfinder = Some(wayfinder_task);
                             } else if let Some(decompose_iss) = dec {
                                 s.pending_decompose = Some(decompose_iss);
                             } else if iss > 0 {
                                 s.pending_implement = Some(iss);
                             }
-                            (iss, rev, exp, dec, wf)
+                            (iss, non_impl)
                         });
-                        if resume_review.is_none()
-                            && resume_explore.is_none()
-                            && resume_decompose.is_none()
-                            && resume_wayfinder.is_none()
-                            && issue_num > 0
-                        {
+                        if !resume_non_implement && issue_num > 0 {
                             let run_id = allocate_deterministic_run_id(ctx);
                             let epoch_id = ctx.state(|s| s.epoch_id);
                             publish_implement_effects(
@@ -1909,6 +1978,7 @@ impl WorkItemWorkflow {
                                 || s.pending_explore.is_some()
                                 || s.pending_decompose.is_some()
                                 || s.pending_approve_plan.is_some()
+                                || s.pending_adversarial_stage2.is_some()
                                 || s.pending_wayfinder.is_some()
                                 || s.pending_review.is_some()
                                 || s.pending_rework.is_some()
@@ -1925,6 +1995,7 @@ impl WorkItemWorkflow {
                                 .unwrap_or(0);
                             ctx.state_mut(|s| {
                                 s.quota_resume_at_ms = None;
+                                s.quota_resume_adversarial_stage2 = None;
                                 s.quota_resume_review = None;
                                 s.quota_resume_rework = None;
                                 s.quota_resume_explore = None;

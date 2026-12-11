@@ -3,6 +3,7 @@
 
 pub mod adversarial;
 pub mod agent;
+pub mod automerge;
 pub mod check;
 pub mod climb;
 pub mod decompose;
@@ -29,9 +30,7 @@ use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
-use tsf_adapters::github::{
-    GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
-};
+use tsf_adapters::github::{GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
@@ -42,9 +41,11 @@ use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ClimbBaseScoreSnapshot,
     ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
-    ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchClimbContextInput,
-    FetchClimbContextOutput, FetchDecomposeContextInput, FetchDecomposeContextOutput,
-    FetchExploreContextInput, FetchExploreContextOutput, FetchRetroContextInput,
+    ExecuteAgentRunOutput, ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
+    FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
+    FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchExploreContextInput,
+    FetchExploreContextOutput, FetchRetroContextInput,
     FetchRetroContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
     FetchReworkContextInput, FetchReworkContextOutput, FetchScoutContextInput,
     FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
@@ -53,10 +54,10 @@ use tsf_workflows::activities::{
     IngestPublicIssueInput, IngestPublicIssueOutput, LookupBaseCheckCacheInput,
     LookupClimbBaseScoreInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
     ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
-    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput,
-    PublishAdversarialEffectsOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    PublishClimbEffectsInput, PublishClimbEffectsOutput, PublishDecomposeEffectsInput,
-    PublishDecomposeEffectsOutput, PublishExploreEffectsInput, PublishExploreEffectsOutput,
+    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishClimbEffectsInput,
+    PublishClimbEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
+    PublishExploreEffectsInput, PublishExploreEffectsOutput,
     PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
     PublishPublicReleasePrOutput, PublishRetroEffectsInput, PublishRetroEffectsOutput,
     PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
@@ -68,8 +69,11 @@ use tsf_workflows::activities::{
     StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
 };
 
-use crate::adversarial::{AdversarialEffectsPublisher, AdversarialStage1Executor};
+use crate::adversarial::{
+    AdversarialEffectsPublisher, AdversarialStage1Executor, AdversarialStage2ContextFetcher,
+};
 use crate::agent::AgentRunExecutor;
+use crate::automerge::AutonomousMergeExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::climb::ClimbExecutor;
 use crate::decompose::DecomposeExecutor;
@@ -423,8 +427,7 @@ impl RunnerActivitiesImpl {
                 .await;
         }
 
-        let msg =
-            "ExecuteAdversarialStage1Run executor not configured on this worker".to_string();
+        let msg = "ExecuteAdversarialStage1Run executor not configured on this worker".to_string();
         Ok(ExecuteAdversarialStage1Output {
             run_id: input.run_id,
             passed: false,
@@ -451,6 +454,8 @@ impl RunnerActivitiesImpl {
             duration_ms: 0,
             started_at_ms: 0,
             finished_at_ms: 0,
+            stage2_required: false,
+            stage2_ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
         })
     }
 }
@@ -476,6 +481,8 @@ pub struct OrchestratorActivitiesImpl {
     decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
     wayfinder_executor: Option<Arc<dyn WayfinderExecutor>>,
     scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
+    adversarial_stage2_context_fetcher: Option<Arc<dyn AdversarialStage2ContextFetcher>>,
+    autonomous_merge_executor: Option<Arc<dyn AutonomousMergeExecutor>>,
     climb_executor: Option<Arc<dyn ClimbExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
@@ -581,6 +588,22 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_scout_retro_executor(mut self, executor: Arc<dyn ScoutRetroExecutor>) -> Self {
         self.scout_retro_executor = Some(executor);
+        self
+    }
+
+    pub fn with_adversarial_stage2_context_fetcher(
+        mut self,
+        fetcher: Arc<dyn AdversarialStage2ContextFetcher>,
+    ) -> Self {
+        self.adversarial_stage2_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_autonomous_merge_executor(
+        mut self,
+        executor: Arc<dyn AutonomousMergeExecutor>,
+    ) -> Self {
+        self.autonomous_merge_executor = Some(executor);
         self
     }
 
@@ -1009,9 +1032,7 @@ impl OrchestratorActivitiesImpl {
             return exec.fetch_scout_context(input).await;
         }
         Err(ActivityError::Application(Box::new(
-            ApplicationFailure::non_retryable(
-                "ScoutRetroExecutor not configured on this worker",
-            ),
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
         )))
     }
 
@@ -1025,9 +1046,7 @@ impl OrchestratorActivitiesImpl {
             return exec.publish_scout_effects(input).await;
         }
         Err(ActivityError::Application(Box::new(
-            ApplicationFailure::non_retryable(
-                "ScoutRetroExecutor not configured on this worker",
-            ),
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
         )))
     }
 
@@ -1041,9 +1060,7 @@ impl OrchestratorActivitiesImpl {
             return exec.fetch_retro_context(input).await;
         }
         Err(ActivityError::Application(Box::new(
-            ApplicationFailure::non_retryable(
-                "ScoutRetroExecutor not configured on this worker",
-            ),
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
         )))
     }
 
@@ -1057,8 +1074,39 @@ impl OrchestratorActivitiesImpl {
             return exec.publish_retro_effects(input).await;
         }
         Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
+        )))
+    }
+
+    // --- #52: Stage-2 Cold `Adversarial verification` & Rung-3 `autonomous_squash` ---
+    #[activity(definition = tsf_workflows::activities::FetchAdversarialStage2Context)]
+    pub async fn fetch_adversarial_stage2_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchAdversarialStage2ContextInput,
+    ) -> Result<FetchAdversarialStage2ContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.adversarial_stage2_context_fetcher {
+            return fetcher.fetch_adversarial_stage2_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
-                "ScoutRetroExecutor not configured on this worker",
+                "AdversarialStage2ContextFetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAutonomousMerge)]
+    pub async fn execute_autonomous_merge(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteAutonomousMergeInput,
+    ) -> Result<ExecuteAutonomousMergeOutput, ActivityError> {
+        if let Some(exec) = &self.autonomous_merge_executor {
+            return exec.execute_autonomous_merge(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "AutonomousMergeExecutor not configured on this worker",
             ),
         )))
     }

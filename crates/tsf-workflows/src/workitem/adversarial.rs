@@ -17,22 +17,32 @@ use tsf_policy::fault::{
     CheckRunConclusion, FailureBucket, FaultCode, FaultContext, RetryAction, SurfacingMode,
     classify_fault,
 };
+use tsf_policy::harness::{ModelFamily, RoutingTier, preferred_cli_slot};
+use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
+use tsf_policy::mcp::{AdversarialProbeOutcome, AgentTaskRole, RunProposal};
+use tsf_policy::readiness::{
+    AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge,
+};
 use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    AdversarialEffectKind, ExecuteAdversarialStage1Output, FetchReviewContextInput,
-    FetchReviewContextOutput, OrchestratorActivities, PublishAdversarialEffectsInput,
-    PublishAdversarialEffectsOutput, ReworkTriggerSpec,
+    AdversarialEffectKind, ExecuteAdversarialStage1Output, FetchAdversarialStage2ContextInput,
+    FetchAdversarialStage2ContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
+    OrchestratorActivities, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
+    ReworkTriggerSpec,
 };
-use crate::run::{RunAdversarialStage1TaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
+use crate::run::{
+    RunAdversarialStage1TaskInput, RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput,
+};
 use crate::select::{RaceOutcome, race_biased};
 
-use super::agent_lifecycle::ActiveChildRun;
+use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::review::compute_review_stall_deadline_ms;
 use super::{
-    PendingAdversarial, PendingReview, PendingSkipVerify, WorkItemWorkflow, WorkItemWorkflowInput,
-    allocate_deterministic_run_id, deterministic_workflow_time_ms,
+    MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingAdversarial, PendingAutonomousMerge,
+    PendingLifecycleEffect, PendingReview, PendingSkipVerify, WorkItemWorkflow,
+    WorkItemWorkflowInput, allocate_deterministic_run_id, deterministic_workflow_time_ms,
     scoped_adversarial_idempotency_key, scoped_review_idempotency_key,
 };
 
@@ -171,7 +181,11 @@ async fn publish_adversarial_effects(
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
     let res = ctx
-        .execute_activity(OrchestratorActivities::publish_adversarial_effects, req, opts)
+        .execute_activity(
+            OrchestratorActivities::publish_adversarial_effects,
+            req,
+            opts,
+        )
         .await?;
     Ok(res)
 }
@@ -515,6 +529,52 @@ pub(crate) async fn run_adversarial_stage1_task(
 
         // 4. Happy path: Stage-1 `0`-token `Adversarial verification` PASSED!
         if adv_out.passed {
+            let run_stage2 = adv_out.stage2_required && ctx.patched("p2d-stage2-adversarial-probe");
+            if run_stage2 {
+                publish_adversarial_effects(
+                    ctx,
+                    PublishAdversarialEffectsInput {
+                        run_id: adv_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
+                        pr_number: pending.pr_number,
+                        issue_number: pending.issue_number,
+                        head_sha: pending.head_sha.clone(),
+                        base_sha: base_sha.clone(),
+                        epoch_id,
+                        pool: input.default_pool,
+                        contract_sha256,
+                        issue_body_sha256,
+                        effect: AdversarialEffectKind::Stage1PassedPendingStage2 {
+                            outcome: Box::new(adv_out),
+                            summary: format!(
+                                "Stage-1 `0`-token `{ADVERSARIAL_VERIFY_CHECK_NAME}` passed on `{short_head}`; launching Stage-2 cross-family cold probe..."
+                            ),
+                        },
+                    },
+                )
+                .await?;
+
+                ctx.state_mut(|s| {
+                    s.consecutive_runner_faults = 0;
+                    s.halted = false;
+                    s.last_fault_code = None;
+                    s.completed_adversarial_runs = s.completed_adversarial_runs.saturating_add(1);
+                    if s.paused {
+                        s.phase_label = "paused_by_operator".into();
+                        return;
+                    }
+                    s.phase_label = "running_adversarial_stage2".into();
+                    s.pending_adversarial_stage2 = Some(PendingAdversarial {
+                        base_sha: Some(base_sha),
+                        ..pending
+                    });
+                });
+                return Ok(());
+            }
+
             let summary = adv_out.summary.clone();
             publish_adversarial_effects(
                 ctx,
@@ -549,6 +609,7 @@ pub(crate) async fn run_adversarial_stage1_task(
             )
             .await?;
 
+            let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
             let now_ms = deterministic_workflow_time_ms(ctx);
             let rev_key = scoped_review_idempotency_key(
                 pending.target_owner.as_deref(),
@@ -591,9 +652,23 @@ pub(crate) async fn run_adversarial_stage1_task(
                                 s.last_review_conclusion,
                                 Some(CheckRunConclusion::Success | CheckRunConclusion::Neutral)
                             ) {
-                                if input.autonomy_mode == AutonomyMode::HumanMerge
-                                    || s.force_human_merge
-                                {
+                                let eligible_automerge = p2d_automerge
+                                    && !is_companion
+                                    && is_eligible_for_autonomous_squash_merge(
+                                        &AutonomousMergeEligibilityInput {
+                                            autonomy_mode: input.autonomy_mode,
+                                            kind: input.kind,
+                                            force_human_merge: s.force_human_merge,
+                                            head_branch: s.branch_name.as_deref(),
+                                            pr_body: None,
+                                            paused: s.paused,
+                                            halted: s.halted,
+                                            check_conclusion: s.last_check_conclusion,
+                                            adversarial_conclusion: s.last_adversarial_conclusion,
+                                            review_conclusion: s.last_review_conclusion,
+                                        },
+                                    );
+                                if !eligible_automerge {
                                     s.phase_label = "awaiting_human_review".into();
                                     s.stall_deadline_ms = compute_review_stall_deadline_ms(
                                         now_ms,
@@ -603,6 +678,14 @@ pub(crate) async fn run_adversarial_stage1_task(
                                 } else {
                                     s.phase_label = "ready_to_autonomous_merge".into();
                                     s.stall_deadline_ms = None;
+                                    s.pending_automerge = Some(PendingAutonomousMerge {
+                                        pr_number: pending.pr_number,
+                                        head_sha: pending.head_sha,
+                                        base_sha: Some(base_sha),
+                                        issue_number: pending
+                                            .issue_number
+                                            .or_else(|| s.resolve_issue_number(None)),
+                                    });
                                 }
                             }
                         } else {
@@ -804,9 +887,7 @@ pub(crate) async fn run_skip_verify_task(
                         pr_number: skip.pr_number,
                         head_sha: skip.head_sha,
                         base_sha: (!base_sha.is_empty()).then_some(base_sha),
-                        issue_number: skip
-                            .issue_number
-                            .or_else(|| s.resolve_issue_number(None)),
+                        issue_number: skip.issue_number.or_else(|| s.resolve_issue_number(None)),
                         force: false,
                         target_owner: skip.target_owner,
                         target_repo: skip.target_repo,
@@ -830,4 +911,694 @@ pub(crate) async fn run_skip_verify_task(
 
 fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
+}
+
+async fn fetch_adversarial_stage2_context(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: FetchAdversarialStage2ContextInput,
+) -> WorkflowResult<FetchAdversarialStage2ContextOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(
+            OrchestratorActivities::fetch_adversarial_stage2_context,
+            req,
+            opts,
+        )
+        .await?;
+    Ok(res)
+}
+
+/// Execute Stage-2 cross-family cold `Adversarial verification` (`AgentTaskRole::AdversarialVerify`,
+/// `RoutingTier::CrossFamilyBrake`, `--effort high`, P2 lease, zero committed probe edits, and
+/// read-only live Simulator / headless Playwright UI runtime probing) (`#52` AC 1, Spec §2.1 #6).
+pub(crate) async fn run_adversarial_stage2_task(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: PendingAdversarial,
+) -> WorkflowResult<()> {
+    let eff_owner = pending
+        .target_owner
+        .clone()
+        .unwrap_or_else(|| input.owner.clone());
+    let eff_repo = pending
+        .target_repo
+        .clone()
+        .unwrap_or_else(|| input.repo.clone());
+    let is_companion = pending.is_companion(&input.owner, &input.repo);
+
+    let idem_key = scoped_adversarial_idempotency_key(
+        pending.target_owner.as_deref(),
+        pending.target_repo.as_deref(),
+        &input.owner,
+        &input.repo,
+        pending.pr_number,
+        &pending.head_sha,
+    );
+    if !pending.force && ctx.state(|s| s.adversarial_verified_keys.contains(&idem_key)) {
+        return Ok(());
+    }
+
+    let stage2_ctx = fetch_adversarial_stage2_context(
+        ctx,
+        FetchAdversarialStage2ContextInput {
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: eff_owner.clone(),
+            repo: eff_repo.clone(),
+            kind: input.kind,
+            pr_number: pending.pr_number,
+            issue_number: pending.issue_number,
+            head_sha_hint: Some(pending.head_sha.clone()),
+            base_sha_hint: pending.base_sha.clone(),
+            pool: input.default_pool,
+        },
+    )
+    .await?;
+
+    ctx.state_mut(|s| {
+        s.phase_label = "running_adversarial_stage2".into();
+        s.stall_deadline_ms = None;
+        if !is_companion {
+            s.last_pr_number = Some(stage2_ctx.pr_number);
+            s.last_base_sha = Some(stage2_ctx.base_sha.clone());
+            if !stage2_ctx.head_branch.is_empty() {
+                s.branch_name = Some(stage2_ctx.head_branch.clone());
+            }
+            if s.verification_contract.is_none() && stage2_ctx.verification_contract.is_some() {
+                s.verification_contract = stage2_ctx.verification_contract.clone();
+                s.contract_sha256 = stage2_ctx.contract_sha256.clone();
+            }
+        }
+    });
+
+    let coded_by = ctx
+        .state(|s| s.last_coding_family)
+        .unwrap_or(ModelFamily::Gemini);
+    let tier = RoutingTier::CrossFamilyBrake {
+        coded_by,
+        heavy_origin: true,
+    };
+    let user_prompt = format!(
+        "Stage-2 Cold Adversarial Verification for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
+        stage2_ctx.pr_number, stage2_ctx.pr_title, stage2_ctx.prompt_packet_md
+    );
+    let extra_refspecs = vec![format!(
+        "+refs/pull/{}/head:refs/pull/{}/head",
+        stage2_ctx.pr_number, stage2_ctx.pr_number
+    )];
+    let agent_task = RunAgentTaskInput {
+        owner: eff_owner.clone(),
+        repo: eff_repo.clone(),
+        role: AgentTaskRole::AdversarialVerify,
+        tier,
+        base_sha: stage2_ctx.base_sha.clone(),
+        head_sha: Some(stage2_ctx.head_sha.clone()),
+        system_prompt: stage2_ctx.system_prompt.clone(),
+        prompt: user_prompt,
+        context_markdown: Some(stage2_ctx.prompt_packet_md.clone()),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs,
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot(tier)),
+        broker_context: Box::new(stage2_ctx.broker_context.clone()),
+        priority: LeasePriority::P2,
+        max_project_workitems: input.max_project_workitems,
+        verification_contract: stage2_ctx.verification_contract.clone(),
+        contract_sha256: stage2_ctx.contract_sha256.clone(),
+        autonomy_mode: input.autonomy_mode,
+    };
+
+    let mut agent_out = match execute_child_agent_run(
+        ctx,
+        input,
+        agent_task,
+        ActiveChildRun::Adversarial {
+            owner: &eff_owner,
+            repo: &eff_repo,
+            head_sha: &stage2_ctx.head_sha,
+        },
+        "AdversarialVerify Stage-2 superseded by newer head_sha, /tsf pause, or workitem closed",
+    )
+    .await?
+    {
+        ChildAgentResult::Completed(out) => *out,
+        ChildAgentResult::Cancelled => return Ok(()),
+    };
+
+    let (epoch_id, contract_sha256, issue_body_sha256, operator_login) = ctx.state(|s| {
+        (
+            s.epoch_id,
+            s.contract_sha256.clone(),
+            s.issue_body_sha256.clone(),
+            s.operator_login.clone(),
+        )
+    });
+    let short_head = short_sha(&stage2_ctx.head_sha).to_string();
+
+    if agent_out.succeeded
+        && let Some(proposal) = agent_out.proposal.clone()
+    {
+        match proposal {
+            RunProposal::AdversarialProbeResult(probe) => {
+                let survived = probe.outcome == AdversarialProbeOutcome::Survived;
+                if survived {
+                    let summary = format!(
+                        "Stage-2 cross-family cold `{ADVERSARIAL_VERIFY_CHECK_NAME}` survived all `behavioral_criteria` probes on `{short_head}` (ui_grant={}).",
+                        stage2_ctx.ui_grant.as_str()
+                    );
+                    publish_adversarial_effects(
+                        ctx,
+                        PublishAdversarialEffectsInput {
+                            run_id: agent_out.run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: eff_owner.clone(),
+                            repo: eff_repo.clone(),
+                            pr_number: stage2_ctx.pr_number,
+                            issue_number: pending.issue_number,
+                            head_sha: stage2_ctx.head_sha.clone(),
+                            base_sha: stage2_ctx.base_sha.clone(),
+                            epoch_id,
+                            pool: input.default_pool,
+                            contract_sha256,
+                            issue_body_sha256,
+                            effect: AdversarialEffectKind::Stage2Outcome {
+                                proposal: Some(probe),
+                                ui_grant: stage2_ctx.ui_grant,
+                                harness: agent_out.harness,
+                                model: agent_out.model.clone(),
+                                duration_ms: agent_out.duration_ms,
+                                started_at_ms: agent_out.started_at_ms,
+                                finished_at_ms: agent_out.finished_at_ms,
+                                usage: agent_out.usage,
+                                conclusion: CheckRunConclusion::Success,
+                                fault_code: None,
+                                title: format!(
+                                    "{ADVERSARIAL_VERIFY_CHECK_NAME} passed (Stage-2 cold probe)"
+                                ),
+                                summary: summary.clone(),
+                                pinned_status_message: Some(summary),
+                                loud_escalation_message: None,
+                                add_labels: Vec::new(),
+                                trigger_global_ops: false,
+                            },
+                        },
+                    )
+                    .await?;
+
+                    let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
+                    let now_ms = deterministic_workflow_time_ms(ctx);
+                    let live_adv_key = scoped_adversarial_idempotency_key(
+                        pending.target_owner.as_deref(),
+                        pending.target_repo.as_deref(),
+                        &input.owner,
+                        &input.repo,
+                        stage2_ctx.pr_number,
+                        &stage2_ctx.head_sha,
+                    );
+                    let rev_key = scoped_review_idempotency_key(
+                        pending.target_owner.as_deref(),
+                        pending.target_repo.as_deref(),
+                        &input.owner,
+                        &input.repo,
+                        stage2_ctx.pr_number,
+                        &stage2_ctx.head_sha,
+                    );
+                    ctx.state_mut(|s| {
+                        s.consecutive_runner_faults = 0;
+                        s.halted = false;
+                        s.adversarial_verified_keys.insert(live_adv_key);
+                        s.last_adversarial_conclusion = Some(CheckRunConclusion::Success);
+                        s.last_fault_code = None;
+                        s.completed_adversarial_runs =
+                            s.completed_adversarial_runs.saturating_add(1);
+                        if s.paused {
+                            s.phase_label = "paused_by_operator".into();
+                            return;
+                        }
+                        match input.kind {
+                            WorkItemKind::Delivery => {
+                                if input.enable_implement_execution {
+                                    if !s.reviewed_keys.contains(&rev_key) {
+                                        s.pending_review = Some(PendingReview {
+                                            pr_number: stage2_ctx.pr_number,
+                                            head_sha: stage2_ctx.head_sha,
+                                            base_sha: Some(stage2_ctx.base_sha),
+                                            issue_number: pending
+                                                .issue_number
+                                                .or_else(|| s.resolve_issue_number(None)),
+                                            force: false,
+                                            target_owner: pending.target_owner,
+                                            target_repo: pending.target_repo,
+                                        });
+                                    } else if matches!(
+                                        s.last_review_conclusion,
+                                        Some(
+                                            CheckRunConclusion::Success
+                                                | CheckRunConclusion::Neutral
+                                        )
+                                    ) {
+                                        let eligible_automerge = p2d_automerge
+                                            && !is_companion
+                                            && is_eligible_for_autonomous_squash_merge(
+                                                &AutonomousMergeEligibilityInput {
+                                                    autonomy_mode: input.autonomy_mode,
+                                                    kind: input.kind,
+                                                    force_human_merge: s.force_human_merge,
+                                                    head_branch: s.branch_name.as_deref(),
+                                                    pr_body: None,
+                                                    paused: s.paused,
+                                                    halted: s.halted,
+                                                    check_conclusion: s.last_check_conclusion,
+                                                    adversarial_conclusion: s
+                                                        .last_adversarial_conclusion,
+                                                    review_conclusion: s.last_review_conclusion,
+                                                },
+                                            );
+                                        if !eligible_automerge {
+                                            s.phase_label = "awaiting_human_review".into();
+                                            s.stall_deadline_ms = compute_review_stall_deadline_ms(
+                                                now_ms,
+                                                input.timing.stall_deadline_secs,
+                                            );
+                                            s.stall_reminded = false;
+                                        } else {
+                                            s.phase_label = "ready_to_autonomous_merge".into();
+                                            s.stall_deadline_ms = None;
+                                            s.pending_automerge = Some(PendingAutonomousMerge {
+                                                pr_number: stage2_ctx.pr_number,
+                                                head_sha: stage2_ctx.head_sha,
+                                                base_sha: Some(stage2_ctx.base_sha),
+                                                issue_number: pending
+                                                    .issue_number
+                                                    .or_else(|| s.resolve_issue_number(None)),
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    s.phase_label = "idle".into();
+                                }
+                            }
+                            WorkItemKind::PrReview => {
+                                let should_review = !s.pr_is_draft || s.has_tsf_review_label;
+                                if input.enable_implement_execution
+                                    && should_review
+                                    && !s.reviewed_keys.contains(&rev_key)
+                                {
+                                    s.pending_review = Some(PendingReview {
+                                        pr_number: stage2_ctx.pr_number,
+                                        head_sha: stage2_ctx.head_sha,
+                                        base_sha: Some(stage2_ctx.base_sha),
+                                        issue_number: None,
+                                        force: false,
+                                        target_owner: pending.target_owner,
+                                        target_repo: pending.target_repo,
+                                    });
+                                } else {
+                                    s.phase_label = "report_only_idle".into();
+                                }
+                            }
+                            WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
+                        }
+                    });
+                    return Ok(());
+                }
+
+                // Counterexample found!
+                let step = probe
+                    .failing_step
+                    .clone()
+                    .unwrap_or_else(|| "stage2-probe".into());
+                let failure_excerpt = probe
+                    .failure_excerpt
+                    .clone()
+                    .unwrap_or_else(|| "Stage-2 cold probe found a counterexample.".into());
+                let test_diff = probe.test_diff.clone().unwrap_or_default();
+                let summary = format!(
+                    "Stage-2 cross-family cold `{ADVERSARIAL_VERIFY_CHECK_NAME}` found counterexample in `{step}`: {failure_excerpt}"
+                );
+                let combined_rework_excerpt = if test_diff.is_empty() {
+                    failure_excerpt.clone()
+                } else {
+                    format!(
+                        "Counterexample probe diff:\n```diff\n{test_diff}\n```\n\nFailure excerpt:\n{failure_excerpt}"
+                    )
+                };
+
+                publish_adversarial_effects(
+                    ctx,
+                    PublishAdversarialEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
+                        pr_number: stage2_ctx.pr_number,
+                        issue_number: pending.issue_number,
+                        head_sha: stage2_ctx.head_sha.clone(),
+                        base_sha: stage2_ctx.base_sha,
+                        epoch_id,
+                        pool: input.default_pool,
+                        contract_sha256,
+                        issue_body_sha256,
+                        effect: AdversarialEffectKind::Stage2Outcome {
+                            proposal: Some(probe),
+                            ui_grant: stage2_ctx.ui_grant,
+                            harness: agent_out.harness,
+                            model: agent_out.model,
+                            duration_ms: agent_out.duration_ms,
+                            started_at_ms: agent_out.started_at_ms,
+                            finished_at_ms: agent_out.finished_at_ms,
+                            usage: agent_out.usage,
+                            conclusion: CheckRunConclusion::Failure,
+                            fault_code: Some(FaultCode::AdversarialFailed),
+                            title: format!(
+                                "{ADVERSARIAL_VERIFY_CHECK_NAME} failed (Stage-2 counterexample)"
+                            ),
+                            summary: summary.clone(),
+                            pinned_status_message: Some(format!(
+                                "`{ADVERSARIAL_VERIFY_CHECK_NAME}` Stage-2 counterexample on `{short_head}` (epoch {epoch_id}): {summary}"
+                            )),
+                            loud_escalation_message: None,
+                            add_labels: Vec::new(),
+                            trigger_global_ops: false,
+                        },
+                    },
+                )
+                .await?;
+
+                ctx.state_mut(|s| {
+                    s.consecutive_runner_faults = 0;
+                    s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
+                    s.last_fault_code = Some(FaultCode::AdversarialFailed);
+                    s.completed_adversarial_runs = s.completed_adversarial_runs.saturating_add(1);
+                    if s.paused {
+                        s.phase_label = "paused_by_operator".into();
+                        return;
+                    }
+                    match input.kind {
+                        WorkItemKind::Delivery => {
+                            s.phase_label = "adversarial_failed".into();
+                            if input.enable_rework_execution {
+                                s.try_wake_automated_rework(
+                                    FaultCode::AdversarialFailed,
+                                    ReworkTriggerSpec::AdversarialFailed {
+                                        stage: "stage2_cross_family_probe".into(),
+                                        summary,
+                                        failure_reasons: vec![failure_excerpt],
+                                        excerpt: combined_rework_excerpt,
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                        WorkItemKind::PrReview => {
+                            s.phase_label = "report_only_idle".into();
+                            s.stall_deadline_ms = None;
+                        }
+                        WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
+                    }
+                });
+                return Ok(());
+            }
+
+            other => {
+                agent_out.succeeded = false;
+                agent_out.fault_code = Some(FaultCode::SchemaProposalInvalid);
+                agent_out.error_detail = Some(format!(
+                    "AdversarialVerify received disallowed proposal variant '{}'",
+                    other.variant_name()
+                ));
+            }
+        }
+    }
+
+    // Handle QuotaExhausted on Stage-2 (`<= 24h` zero-slot timer, `0` strikes).
+    let fault_code = agent_out
+        .fault_code
+        .unwrap_or(FaultCode::SchemaProposalInvalid);
+    if fault_code == FaultCode::QuotaExhausted {
+        let now_ms = deterministic_workflow_time_ms(ctx);
+        let max_wait_ms = input.timing.max_quota_pause_secs.saturating_mul(1_000);
+        match evaluate_quota_pause(now_ms, agent_out.quota_exhausted_reset_ms, max_wait_ms) {
+            QuotaPauseDecision::SleepUntil { resume_at_ms, .. } => {
+                publish_adversarial_effects(
+                    ctx,
+                    PublishAdversarialEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
+                        pr_number: stage2_ctx.pr_number,
+                        issue_number: pending.issue_number,
+                        head_sha: stage2_ctx.head_sha,
+                        base_sha: stage2_ctx.base_sha,
+                        epoch_id,
+                        pool: input.default_pool,
+                        contract_sha256,
+                        issue_body_sha256,
+                        effect: AdversarialEffectKind::QuotaPaused {
+                            resets_at_ms: Some(resume_at_ms),
+                            escalate_needs_human: false,
+                            operator_login,
+                            reason: "Stage-2 cold adversarial harness quota exhausted; sleeping until reset"
+                                .into(),
+                        },
+                    },
+                )
+                .await?;
+                ctx.state_mut(|s| {
+                    s.phase_label = "paused_quota".into();
+                    s.quota_resume_at_ms = Some(resume_at_ms);
+                    s.quota_resume_adversarial_stage2 = Some(pending);
+                    s.last_fault_code = Some(FaultCode::QuotaExhausted);
+                });
+            }
+            QuotaPauseDecision::EscalateNeedsHuman { reason } => {
+                publish_adversarial_effects(
+                    ctx,
+                    PublishAdversarialEffectsInput {
+                        run_id: agent_out.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: eff_owner,
+                        repo: eff_repo,
+                        pr_number: stage2_ctx.pr_number,
+                        issue_number: pending.issue_number,
+                        head_sha: stage2_ctx.head_sha,
+                        base_sha: stage2_ctx.base_sha,
+                        epoch_id,
+                        pool: input.default_pool,
+                        contract_sha256,
+                        issue_body_sha256,
+                        effect: AdversarialEffectKind::QuotaPaused {
+                            resets_at_ms: agent_out.quota_exhausted_reset_ms,
+                            escalate_needs_human: true,
+                            operator_login,
+                            reason,
+                        },
+                    },
+                )
+                .await?;
+                ctx.state_mut(|s| {
+                    s.halted = true;
+                    s.phase_label = "halted".into();
+                    s.quota_resume_at_ms = None;
+                    s.last_fault_code = Some(FaultCode::QuotaExhausted);
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    // Classify remaining faults (`RunnerFault` 1x retry vs `TaskFailure` retry within epoch vs halt).
+    let consec = ctx.state(|s| s.consecutive_runner_faults);
+    let policy = classify_fault(
+        fault_code,
+        &FaultContext {
+            consecutive_runner_faults: consec,
+            persistent_transient_duration_ms: 0,
+            quota_wait_duration_ms: None,
+            autonomy_mode: input.autonomy_mode,
+        },
+    );
+    if policy.bucket == FailureBucket::RunnerFault
+        && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
+    {
+        ctx.state_mut(|s| {
+            s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
+            if !s.paused {
+                s.pending_adversarial_stage2 = Some(pending);
+            }
+        });
+        return Ok(());
+    }
+
+    let message = agent_out.error_detail.unwrap_or_else(|| {
+        format!(
+            "Stage-2 AdversarialVerify failed with {}",
+            fault_code.as_str()
+        )
+    });
+
+    if matches!(policy.retry_action, RetryAction::WakeRework) {
+        let is_standalone_pr = input.kind == WorkItemKind::PrReview;
+        publish_adversarial_effects(
+            ctx,
+            PublishAdversarialEffectsInput {
+                run_id: agent_out.run_id,
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                owner: eff_owner,
+                repo: eff_repo,
+                pr_number: stage2_ctx.pr_number,
+                issue_number: pending.issue_number,
+                head_sha: stage2_ctx.head_sha,
+                base_sha: stage2_ctx.base_sha,
+                epoch_id,
+                pool: input.default_pool,
+                contract_sha256,
+                issue_body_sha256,
+                effect: AdversarialEffectKind::Stage2Outcome {
+                    proposal: None,
+                    ui_grant: stage2_ctx.ui_grant,
+                    harness: agent_out.harness,
+                    model: agent_out.model,
+                    duration_ms: agent_out.duration_ms,
+                    started_at_ms: agent_out.started_at_ms,
+                    finished_at_ms: agent_out.finished_at_ms,
+                    usage: agent_out.usage,
+                    conclusion: CheckRunConclusion::Failure,
+                    fault_code: Some(fault_code),
+                    title: format!(
+                        "{ADVERSARIAL_VERIFY_CHECK_NAME} failed ({})",
+                        fault_code.as_str()
+                    ),
+                    summary: message.clone(),
+                    pinned_status_message: Some(message.clone()),
+                    loud_escalation_message: is_standalone_pr
+                        .then(|| format!("@{operator_login} {message}")),
+                    add_labels: if is_standalone_pr {
+                        vec!["needs-human".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    trigger_global_ops: false,
+                },
+            },
+        )
+        .await?;
+
+        ctx.state_mut(|s| {
+            s.last_adversarial_conclusion = Some(CheckRunConclusion::Failure);
+            s.last_fault_code = Some(fault_code);
+            if s.paused {
+                s.phase_label = "paused_by_operator".into();
+                return;
+            }
+            match input.kind {
+                WorkItemKind::PrReview => {
+                    s.phase_label = "report_only_idle".into();
+                    s.stall_deadline_ms = None;
+                }
+                WorkItemKind::Delivery => {
+                    if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
+                        s.halted = true;
+                        s.phase_label = "halted".into();
+                        s.last_fault_code = Some(FaultCode::ReworkCapReached);
+                        let target_issue = pending
+                            .issue_number
+                            .or_else(|| s.resolve_issue_number(None))
+                            .unwrap_or(stage2_ctx.pr_number);
+                        s.pending_lifecycle_effects.push(
+                            PendingLifecycleEffect::ReworkCapReached {
+                                issue_number: target_issue,
+                                pr_number: Some(stage2_ctx.pr_number),
+                                triggering_fault: fault_code,
+                                attempts: s.rework_attempts_in_epoch,
+                                max_attempts: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                            },
+                        );
+                    } else {
+                        s.rework_attempts_in_epoch = s.rework_attempts_in_epoch.saturating_add(1);
+                        s.phase_label = "retrying_adversarial_stage2".into();
+                        s.pending_adversarial_stage2 = Some(PendingAdversarial {
+                            force: true,
+                            ..pending
+                        });
+                    }
+                }
+                WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
+            }
+        });
+        return Ok(());
+    }
+
+    let add_labels: Vec<String> = policy
+        .surfacing
+        .add_labels
+        .iter()
+        .map(|l| l.as_str().to_string())
+        .collect();
+    let loud_msg = (policy.surfacing.mode == SurfacingMode::LoudEscalation).then(|| {
+        format!(
+            "@{operator_login} `{ADVERSARIAL_VERIFY_CHECK_NAME}` Stage-2 halted (`{}`): {message}",
+            fault_code.as_str()
+        )
+    });
+    publish_adversarial_effects(
+        ctx,
+        PublishAdversarialEffectsInput {
+            run_id: agent_out.run_id,
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: eff_owner,
+            repo: eff_repo,
+            pr_number: stage2_ctx.pr_number,
+            issue_number: pending.issue_number,
+            head_sha: stage2_ctx.head_sha,
+            base_sha: stage2_ctx.base_sha,
+            epoch_id,
+            pool: input.default_pool,
+            contract_sha256,
+            issue_body_sha256,
+            effect: AdversarialEffectKind::Stage2Outcome {
+                proposal: None,
+                ui_grant: stage2_ctx.ui_grant,
+                harness: agent_out.harness,
+                model: agent_out.model,
+                duration_ms: agent_out.duration_ms,
+                started_at_ms: agent_out.started_at_ms,
+                finished_at_ms: agent_out.finished_at_ms,
+                usage: agent_out.usage,
+                conclusion: CheckRunConclusion::ActionRequired,
+                fault_code: Some(fault_code),
+                title: format!(
+                    "{ADVERSARIAL_VERIFY_CHECK_NAME} halted ({})",
+                    fault_code.as_str()
+                ),
+                summary: message.clone(),
+                pinned_status_message: Some(message),
+                loud_escalation_message: loud_msg,
+                add_labels,
+                trigger_global_ops: policy.global_ops.file_tsf_ops_ticket,
+            },
+        },
+    )
+    .await?;
+    ctx.state_mut(|s| {
+        s.halted = true;
+        s.phase_label = "halted".into();
+        s.last_adversarial_conclusion = Some(CheckRunConclusion::ActionRequired);
+        s.last_fault_code = Some(fault_code);
+        s.completed_adversarial_runs = s.completed_adversarial_runs.saturating_add(1);
+    });
+    Ok(())
 }

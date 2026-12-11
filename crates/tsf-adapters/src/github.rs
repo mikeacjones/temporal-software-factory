@@ -20,6 +20,7 @@ use tsf_policy::config::GitHubAppConfig;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode, FaultContext, classify_fault};
 use zeroize::Zeroizing;
 
+use crate::github_automerge::{SquashMergePullRequestOutcome, SquashMergePullRequestRequest};
 use crate::github_inception::InceptionIssueSummary;
 use crate::github_review::{
     ExistingPullRequestReview, ReviewPullRequestDetail, SubmitPullRequestReviewRequest,
@@ -869,8 +870,7 @@ fn unimplemented_surface_future<'a, T: Send + 'a>(
 }
 
 /// Boxed `Send` future returned by object-safe [`HumanSurface`] methods.
-pub type BoxGitHubFuture<'a, T> =
-    Pin<Box<dyn Future<Output = Result<T, GitHubError>> + Send + 'a>>;
+pub type BoxGitHubFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, GitHubError>> + Send + 'a>>;
 
 /// Unified Ticket tracker & Git host seam (ADR-0004).
 pub trait HumanSurface: Send + Sync {
@@ -1275,6 +1275,18 @@ pub trait HumanSurface: Send + Sync {
         unimplemented_surface_future("add_blocked_by_dependency")
     }
 
+    // --- #52: Rung-3 `autonomous_squash` pull request merge ---
+
+    fn merge_pull_request_squash<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+        _req: &'a SquashMergePullRequestRequest,
+    ) -> BoxGitHubFuture<'a, SquashMergePullRequestOutcome> {
+        unimplemented_surface_future("merge_pull_request_squash")
+    }
+
     fn close_issue<'a>(
         &'a self,
         _owner: &'a str,
@@ -1407,7 +1419,8 @@ impl HumanSurface for GitHubAppClient {
         owner: &'a str,
         repo: &'a str,
         issue_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<GitHubIssueComment>, GitHubError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<GitHubIssueComment>, GitHubError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let now_secs = current_unix_secs();
             let scope = TokenScope::for_repo(repo)
@@ -1545,7 +1558,8 @@ impl HumanSurface for GitHubAppClient {
         owner: &'a str,
         repo: &'a str,
         head_branch: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let now_secs = current_unix_secs();
             let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
@@ -1955,7 +1969,10 @@ impl HumanSurface for GitHubAppClient {
                 .await?;
             let resp = check_github_response(resp, now_secs).await?;
             let items: Vec<PullRequestResponseApi> = resp.json().await?;
-            let prefix = branch_prefix.trim().strip_prefix("refs/heads/").unwrap_or(branch_prefix.trim());
+            let prefix = branch_prefix
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or(branch_prefix.trim());
             Ok(items
                 .into_iter()
                 .map(pr_api_to_info)
@@ -2030,6 +2047,16 @@ impl HumanSurface for GitHubAppClient {
         blocking_issue_id: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
         Box::pin(self.post_blocked_by_dependency(owner, repo, issue_number, blocking_issue_id))
+    }
+
+    fn merge_pull_request_squash<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+        req: &'a SquashMergePullRequestRequest,
+    ) -> BoxGitHubFuture<'a, SquashMergePullRequestOutcome> {
+        Box::pin(self.put_pull_request_squash_merge(owner, repo, pr_number, req))
     }
 
     fn close_issue<'a>(
@@ -2334,7 +2361,10 @@ impl<H: HumanSurface, N: Notifier> OpsFaultReporter<H, N> {
         }
     }
 
-    pub async fn report_fault(&self, report: &OpsFaultReport) -> Result<OpsFaultOutcome, GitHubError> {
+    pub async fn report_fault(
+        &self,
+        report: &OpsFaultReport,
+    ) -> Result<OpsFaultOutcome, GitHubError> {
         let (owner, repo) = split_repo_slug(&self.ops_repo)?;
         let code = report.fault_code.as_str();
         let marker = ops_fault_dedupe_marker(report.fault_code);

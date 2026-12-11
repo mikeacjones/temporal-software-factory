@@ -35,6 +35,10 @@ use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTi
 
 use crate::temporal::connect_temporal_client;
 
+pub use crate::project_autonomy::{
+    ProjectSetAutonomyArgs, SetProjectAutonomyReport, run_ctl_project_set_autonomy,
+    set_project_autonomy,
+};
 pub use crate::project_new::{NewProjectReport, ProjectNewArgs, run_project_new_with_io};
 pub use crate::project_readiness::{
     ProjectReadinessArgs, evaluate_enrolled_project_readiness, run_ctl_project_readiness,
@@ -55,7 +59,9 @@ pub enum ProjectCliError {
         source: GitMirrorError,
     },
 
-    #[error("working repository '{repo}' is missing required '.tsf.toml' v1 at default branch HEAD")]
+    #[error(
+        "working repository '{repo}' is missing required '.tsf.toml' v1 at default branch HEAD"
+    )]
     MissingRepoConfig { repo: String },
 
     #[error("working repository '{repo}' has invalid '.tsf.toml' v1: {message}")]
@@ -79,6 +85,14 @@ pub enum ProjectCliError {
 
     #[error("greenfield project inception failed: {0}")]
     Inception(String),
+
+    #[error(
+        "refusing to graduate project '{project_id}' to `autonomous_squash` — Rung 3 SQL readiness failed: {failed_criteria}"
+    )]
+    AutonomyGraduationRefused {
+        project_id: String,
+        failed_criteria: String,
+    },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -115,6 +129,10 @@ pub enum ProjectCommands {
 
     /// Evaluate Rung 1, Rung 2, and Rung 3 SQL graduation criteria from `runs-ledger.db` + `.tsf.toml` (`#50`).
     Readiness(ProjectReadinessArgs),
+
+    /// Graduate an enrolled Project to `autonomous_squash` (enforcing Rung-3 SQL readiness and
+    /// reconciling `tsf-default-branch` to `0` required human approvals) or demote to `human_merge` (`#52`).
+    SetAutonomy(ProjectSetAutonomyArgs),
 
     /// Trigger the two-step zero-bot `Public Release` pipeline (`workitem/<owner>/<primary>/release/<vX.Y.Z>`)
     /// for an enrolled paired `primary` ↔ `public_release` Project (`#45`).
@@ -359,6 +377,9 @@ pub async fn run_ctl_project(args: ProjectArgs) -> Result<(), ProjectCliError> {
         ProjectCommands::Readiness(readiness_args) => {
             run_ctl_project_readiness(&state_dir, readiness_args)
         }
+        ProjectCommands::SetAutonomy(autonomy_args) => {
+            run_ctl_project_set_autonomy(&state_dir, autonomy_args)
+        }
         ProjectCommands::PublishPublic(pub_args) => {
             let emit_json = pub_args.json;
             let report = publish_public_project(&state_dir, pub_args).await?;
@@ -565,10 +586,9 @@ pub fn onboard_project(
             ingest_public_issues: args.ingest_public_issues,
         })
     } else if has_any_sanitization_flag {
-        return Err(ConfigError::Validation(
-            "sanitization flags require --public-release".into(),
-        )
-        .into());
+        return Err(
+            ConfigError::Validation("sanitization flags require --public-release".into()).into(),
+        );
     } else {
         None
     };
@@ -836,9 +856,7 @@ fn local_git_dir_from_url(url: &str) -> Option<PathBuf> {
     }
 }
 
-fn parse_repo_url_overrides(
-    raw: &[String],
-) -> Result<BTreeMap<String, String>, ProjectCliError> {
+fn parse_repo_url_overrides(raw: &[String]) -> Result<BTreeMap<String, String>, ProjectCliError> {
     let mut map = BTreeMap::new();
     for item in raw {
         let Some((slug, url)) = item.split_once('=') else {
@@ -863,7 +881,9 @@ fn resolve_remote_url(repo: &ProjectRepoEntry, overrides: &BTreeMap<String, Stri
     }
 }
 
-fn load_projects_config_or_empty(state_dir: &Path) -> Result<ProjectsConfig, ProjectCliError> {
+pub(crate) fn load_projects_config_or_empty(
+    state_dir: &Path,
+) -> Result<ProjectsConfig, ProjectCliError> {
     let path = state_dir.join("projects.toml");
     if !path.exists() {
         return Ok(ProjectsConfig {
@@ -875,7 +895,7 @@ fn load_projects_config_or_empty(state_dir: &Path) -> Result<ProjectsConfig, Pro
     Ok(ProjectsConfig::from_toml_str(&raw)?)
 }
 
-fn write_projects_config_atomic(
+pub(crate) fn write_projects_config_atomic(
     state_dir: &Path,
     cfg: &ProjectsConfig,
 ) -> Result<(), ProjectCliError> {
@@ -997,7 +1017,7 @@ fn try_gh_auth_token(gh_bin: Option<&Path>) -> Option<GitAuth> {
     None
 }
 
-fn load_optional_host_app_ids(state_dir: &Path) -> BTreeMap<String, u64> {
+pub(crate) fn load_optional_host_app_ids(state_dir: &Path) -> BTreeMap<String, u64> {
     let path = state_dir.join("host.toml");
     let Ok(raw) = fs::read_to_string(path) else {
         return BTreeMap::new();

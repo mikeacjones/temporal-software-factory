@@ -112,11 +112,7 @@ impl LiveDecomposeExecutor {
         }
     }
 
-    pub fn with_mutation_pacing(
-        mut self,
-        delay: Duration,
-        pacer: Arc<dyn MutationPacer>,
-    ) -> Self {
+    pub fn with_mutation_pacing(mut self, delay: Duration, pacer: Arc<dyn MutationPacer>) -> Self {
         self.mutation_pacing = delay;
         self.pacer = pacer;
         self
@@ -179,7 +175,9 @@ impl LiveDecomposeExecutor {
         };
         let fts = RunFtsEntry {
             summary_text: summary.to_string(),
-            findings_text: fault_code.map(|f| f.as_str().to_string()).unwrap_or_default(),
+            findings_text: fault_code
+                .map(|f| f.as_str().to_string())
+                .unwrap_or_default(),
             check_excerpt: String::new(),
             tool_signatures: String::new(),
         };
@@ -189,9 +187,7 @@ impl LiveDecomposeExecutor {
             ))))
         })?;
 
-        if emit_ops_fault_event
-            && let Some(fc) = fault_code
-        {
+        if emit_ops_fault_event && let Some(fc) = fault_code {
             let _ = guard.append_event(&EventInsert {
                 project_id: input.project_id.clone(),
                 channel_path: "ops/".into(),
@@ -307,10 +303,8 @@ impl LiveDecomposeExecutor {
             .map_err(|err| github_error_to_activity_error("list_sub_issues", err))?;
 
         let linked_ids: BTreeSet<u64> = linked.iter().map(|i| i.id).collect();
-        let mut combined_by_number: BTreeMap<u64, SubIssueSummary> = linked
-            .into_iter()
-            .map(|i| (i.number, i))
-            .collect();
+        let mut combined_by_number: BTreeMap<u64, SubIssueSummary> =
+            linked.into_iter().map(|i| (i.number, i)).collect();
 
         // Crash-recovery scan: also pick up any already-created repository issue carrying
         // `<!-- tsf-decompose: parent=<parent_issue_number> node=<slug> -->` that crashed
@@ -482,6 +476,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     commits: Vec::new(),
                     pr_prose: Vec::new(),
                     check_logs: BTreeMap::new(),
+                    ..Default::default()
                 },
             })
         })
@@ -587,9 +582,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         let blocker_issue_numbers: Vec<u64> = child
                             .depends_on
                             .iter()
-                            .filter_map(|dep_slug| {
-                                resolved_by_slug.get(dep_slug).map(|s| s.number)
-                            })
+                            .filter_map(|dep_slug| resolved_by_slug.get(dep_slug).map(|s| s.number))
                             .collect();
 
                         let stamped_body = render_decomposed_child_issue_body(
@@ -599,83 +592,78 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             &blocker_issue_numbers,
                         );
 
-                        let (mut summary, created) =
-                            if let Some(existing) = existing_by_slug.get(&child.id) {
-                                let updated = if existing.title != child.title
-                                    || existing.body != stamped_body
-                                {
-                                    self.pace_before_next_mutation(&mut did_first_mutation)
-                                        .await;
-                                    self.cfg
-                                        .github
-                                        .update_issue_ticket(
-                                            &input.owner,
-                                            &input.repo,
-                                            existing.number,
-                                            &child.title,
-                                            &stamped_body,
-                                        )
-                                        .await
-                                        .map_err(|err| {
-                                            github_error_to_activity_error(
-                                                "update_issue_ticket",
-                                                err,
-                                            )
-                                        })?
-                                } else {
-                                    existing.clone()
-                                };
-
-                                if *autonomy_mode == AutonomyMode::HumanMerge
-                                    && updated.state.eq_ignore_ascii_case("open")
-                                    && !updated.labels.iter().any(|l| l == "tsf:intake")
-                                    && !updated.labels.iter().any(|l| l == "tsf:ready")
-                                {
-                                    self.pace_before_next_mutation(&mut did_first_mutation)
-                                        .await;
-                                    self.cfg
-                                        .github
-                                        .add_labels(
-                                            &input.owner,
-                                            &input.repo,
-                                            updated.number,
-                                            &["tsf:intake".to_string()],
-                                        )
-                                        .await
-                                        .map_err(|err| {
-                                            github_error_to_activity_error(
-                                                "add_labels(tsf:intake)",
-                                                err,
-                                            )
-                                        })?;
-                                }
-                                (updated, false)
-                            } else {
-                                let create_labels: Vec<String> = match autonomy_mode {
-                                    AutonomyMode::HumanMerge => vec!["tsf:intake".into()],
-                                    AutonomyMode::AutonomousSquash => Vec::new(),
-                                };
+                        let (mut summary, created) = if let Some(existing) =
+                            existing_by_slug.get(&child.id)
+                        {
+                            let updated = if existing.title != child.title
+                                || existing.body != stamped_body
+                            {
                                 self.pace_before_next_mutation(&mut did_first_mutation)
                                     .await;
-                                let created_issue = self
-                                    .cfg
+                                self.cfg
                                     .github
-                                    .create_sub_issue_ticket(
+                                    .update_issue_ticket(
                                         &input.owner,
                                         &input.repo,
+                                        existing.number,
                                         &child.title,
                                         &stamped_body,
-                                        &create_labels,
+                                    )
+                                    .await
+                                    .map_err(|err| {
+                                        github_error_to_activity_error("update_issue_ticket", err)
+                                    })?
+                            } else {
+                                existing.clone()
+                            };
+
+                            if *autonomy_mode == AutonomyMode::HumanMerge
+                                && updated.state.eq_ignore_ascii_case("open")
+                                && !updated.labels.iter().any(|l| l == "tsf:intake")
+                                && !updated.labels.iter().any(|l| l == "tsf:ready")
+                            {
+                                self.pace_before_next_mutation(&mut did_first_mutation)
+                                    .await;
+                                self.cfg
+                                    .github
+                                    .add_labels(
+                                        &input.owner,
+                                        &input.repo,
+                                        updated.number,
+                                        &["tsf:intake".to_string()],
                                     )
                                     .await
                                     .map_err(|err| {
                                         github_error_to_activity_error(
-                                            "create_sub_issue_ticket",
+                                            "add_labels(tsf:intake)",
                                             err,
                                         )
                                     })?;
-                                (created_issue, true)
+                            }
+                            (updated, false)
+                        } else {
+                            let create_labels: Vec<String> = match autonomy_mode {
+                                AutonomyMode::HumanMerge => vec!["tsf:intake".into()],
+                                AutonomyMode::AutonomousSquash => Vec::new(),
                             };
+                            self.pace_before_next_mutation(&mut did_first_mutation)
+                                .await;
+                            let created_issue = self
+                                .cfg
+                                .github
+                                .create_sub_issue_ticket(
+                                    &input.owner,
+                                    &input.repo,
+                                    &child.title,
+                                    &stamped_body,
+                                    &create_labels,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error("create_sub_issue_ticket", err)
+                                })?;
+                            (created_issue, true)
+                        };
 
                         if !linked_sub_issue_ids.contains(&summary.id) {
                             self.pace_before_next_mutation(&mut did_first_mutation)
@@ -1038,9 +1026,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         )
                     };
 
-                    if *trigger_global_ops
-                        && let Some(sink) = &self.cfg.ops_sink
-                    {
+                    if *trigger_global_ops && let Some(sink) = &self.cfg.ops_sink {
                         let _ = sink
                             .report_ops_fault(OpsFaultReport {
                                 fault_code: *fault_code,
@@ -1086,10 +1072,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         .count_open_blockers(&input.owner, &input.repo, sub.number)
                         .await
                         .map_err(|err| {
-                            github_error_to_activity_error(
-                                "count_open_blockers(approve_plan)",
-                                err,
-                            )
+                            github_error_to_activity_error("count_open_blockers(approve_plan)", err)
                         })?
                 } else {
                     0

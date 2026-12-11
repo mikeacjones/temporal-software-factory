@@ -23,16 +23,19 @@ use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
+use tsf_policy::readiness::{
+    is_human_revert_commit_or_pr, is_retro_branch_or_pr, should_trigger_watermark_retro,
+};
 use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
     RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
     route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
 };
-use tsf_policy::readiness::{is_retro_branch_or_pr, should_trigger_watermark_retro};
 use tsf_policy::workitem::{BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput};
 use tsf_workflows::scheduled::{
-    ScheduledRetroInput, ScheduledTaskKind, ScheduledTriggerInput, ScheduledTriggerWorkflow,
+    ScheduledPostMergeBaseCheckInput, ScheduledRetroInput, ScheduledTaskKind,
+    ScheduledTriggerInput, ScheduledTriggerWorkflow,
 };
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
@@ -106,6 +109,16 @@ pub trait WebhookTriggerClient: Send + Sync {
     /// Start a `1-in-10` watermark `Retro` workflow (`sched/<project>/retro-watermark-<count>`)
     /// idempotently (`#50` AC 4). Default no-op on lightweight unit-test stubs.
     fn start_watermark_retro<'a>(
+        &'a self,
+        _workflow_id: String,
+        _input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Start a post-merge `base_branch` `Check` workflow (`sched/<project>/post-merge-base-check-<sha>`)
+    /// under `autonomous_squash` so post-merge `base_branch` breaks trip Circuit-Breaker #1 (`#52` AC 4).
+    fn start_post_merge_base_check<'a>(
         &'a self,
         _workflow_id: String,
         _input: ScheduledTriggerInput,
@@ -211,6 +224,14 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                 }
             }
         })
+    }
+
+    fn start_post_merge_base_check<'a>(
+        &'a self,
+        workflow_id: String,
+        input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.start_watermark_retro(workflow_id, input)
     }
 }
 
@@ -341,6 +362,7 @@ pub struct WebhookProcessor {
     dependency_resolver: Option<Arc<dyn BlockerDependencyResolver>>,
     operator_login: String,
     state_dir: Option<PathBuf>,
+    circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
 }
 
 impl WebhookProcessor {
@@ -356,7 +378,16 @@ impl WebhookProcessor {
             dependency_resolver: None,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
             state_dir: None,
+            circuit_breaker: None,
         }
+    }
+
+    pub fn with_circuit_breaker(
+        mut self,
+        breaker: Arc<crate::automerge::AutonomyCircuitBreakerController>,
+    ) -> Self {
+        self.circuit_breaker = Some(breaker);
+        self
     }
 
     pub fn with_operator_login(mut self, login: impl Into<String>) -> Self {
@@ -391,11 +422,7 @@ impl WebhookProcessor {
                 && let Ok(raw) = String::from_utf8(bytes)
                 && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
             {
-                return (
-                    cfg.runner.pool,
-                    cfg.git.base_branch,
-                    cfg.git.branch_prefix,
-                );
+                return (cfg.runner.pool, cfg.git.base_branch, cfg.git.branch_prefix);
             }
         }
         (RunnerPool::LinuxStandard, "main".into(), "tsf/".into())
@@ -446,13 +473,10 @@ impl WebhookProcessor {
 
         let (repo_label, dispatched_workflow_id) = match &decision {
             WebhookRouteDecision::AcknowledgePing { .. } => ("_app".to_string(), None),
-            WebhookRouteDecision::Drop { .. } => {
-                (extract_repo_slug(&delivery.payload), None)
+            WebhookRouteDecision::Drop { .. } => (extract_repo_slug(&delivery.payload), None),
+            WebhookRouteDecision::Dispatch(routed) => {
+                (routed.source_repo.clone(), Some(routed.workflow_id.clone()))
             }
-            WebhookRouteDecision::Dispatch(routed) => (
-                routed.source_repo.clone(),
-                Some(routed.workflow_id.clone()),
-            ),
             WebhookRouteDecision::BaseBranchPush(push) => (push.source_repo.clone(), None),
         };
 
@@ -466,7 +490,9 @@ impl WebhookProcessor {
 
         let (claimed, matched_ui_echo, newly_claimed_immutable_echo) = {
             let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-            let cutoff_ms = delivery.received_at_ms.saturating_sub(WEBHOOK_DELIVERY_TTL_MS);
+            let cutoff_ms = delivery
+                .received_at_ms
+                .saturating_sub(WEBHOOK_DELIVERY_TTL_MS);
             let _ = guard.prune_webhook_deliveries(cutoff_ms);
             let claimed = guard.record_webhook_delivery(&WebhookDeliveryRow {
                 delivery_guid: delivery.delivery_guid.clone(),
@@ -525,7 +551,8 @@ impl WebhookProcessor {
             }
             WebhookRouteDecision::Drop { reason } => Ok(WebhookProcessOutcome::Dropped { reason }),
             WebhookRouteDecision::BaseBranchPush(push) => {
-                let is_human_revert = is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
+                let is_human_revert =
+                    is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
                 let stale_discoveries = {
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                     if is_human_revert {
@@ -542,6 +569,63 @@ impl WebhookProcessor {
                         &push.modified_paths,
                     )?
                 };
+                if is_human_revert {
+                    if let Some(breaker) = &self.circuit_breaker {
+                        let _ = breaker
+                            .evaluate_and_trip_if_needed(
+                                &push.project_id,
+                                None,
+                                Some(
+                                    push.after_sha
+                                        .clone()
+                                        .unwrap_or_else(|| "base_branch".to_string()),
+                                ),
+                                None,
+                            )
+                            .await;
+                    }
+                } else {
+                    let project_autonomy = projects
+                        .projects
+                        .iter()
+                        .find(|p| p.project_id == push.project_id && p.enabled)
+                        .map(|p| p.autonomy_mode)
+                        .unwrap_or(AutonomyMode::HumanMerge);
+                    if project_autonomy == AutonomyMode::AutonomousSquash
+                        && let Some(after_sha) = push
+                            .after_sha
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
+                    {
+                        let (default_pool, _, _) = self.resolve_repo_workflow_defaults(
+                            &push.source_owner,
+                            &push.source_repo_name,
+                        );
+                        let short_sha = &after_sha[..after_sha.len().min(12)];
+                        let wf_id = format!(
+                            "sched/{}/post-merge-base-check-{short_sha}",
+                            push.project_id
+                        );
+                        let chk_input = ScheduledTriggerInput {
+                            schedule_name: format!("post-merge-base-check-{short_sha}"),
+                            project_id: push.project_id.clone(),
+                            task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                                ScheduledPostMergeBaseCheckInput {
+                                    owner: push.source_owner.clone(),
+                                    repo: push.source_repo_name.clone(),
+                                    base_sha: after_sha.to_string(),
+                                    pool: default_pool,
+                                },
+                            ),
+                            timing: WorkflowTimingConfig::default(),
+                        };
+                        let _ = self
+                            .trigger_client
+                            .start_post_merge_base_check(wf_id, chk_input)
+                            .await;
+                    }
+                }
                 Ok(WebhookProcessOutcome::BaseBranchSwept {
                     project_id: push.project_id,
                     repo: push.source_repo,
@@ -774,10 +858,7 @@ impl WebhookProcessor {
                     ),
                 };
 
-                let by_human = routed
-                    .sender
-                    .as_deref()
-                    .map(|s| !s.ends_with("[bot]"));
+                let by_human = routed.sender.as_deref().map(|s| !s.ends_with("[bot]"));
                 let is_issue_closed =
                     routed.event_type == "issues" && routed.action.as_deref() == Some("closed");
                 let is_primary_source = !routed.is_companion_source();
@@ -889,10 +970,8 @@ impl WebhookProcessor {
                     && let Some(promoted_num) = issue_number
                 {
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                    let _ = guard.mark_ticket_dedupe_triaged_ready(
-                        &project_id_clone,
-                        promoted_num as i64,
-                    );
+                    let _ = guard
+                        .mark_ticket_dedupe_triaged_ready(&project_id_clone, promoted_num as i64);
                 }
 
                 // Record merged primary `Delivery` PRs (excluding `tsf/retro-*` PRs) and check `1-in-10` Retro watermark.
@@ -904,10 +983,48 @@ impl WebhookProcessor {
                         .and_then(|p| p.get("merged"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                let raw_pr_title = delivery
+                    .payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("title"))
+                    .and_then(Value::as_str);
+                let is_human_revert_pr = pr_merged
+                    && is_human_revert_commit_or_pr(
+                        sender_clone.as_deref(),
+                        &[raw_pr_title.unwrap_or(""), raw_pr_body.unwrap_or("")],
+                        signal.head_branch.as_deref(),
+                    );
+                if is_human_revert_pr {
+                    let merge_sha = delivery
+                        .payload
+                        .get("pull_request")
+                        .and_then(|p| p.get("merge_commit_sha"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.record_human_revert(
+                            &project_id_clone,
+                            merge_sha.as_deref(),
+                            delivery.received_at_ms,
+                        );
+                    }
+                    if let Some(breaker) = &self.circuit_breaker {
+                        let _ = breaker
+                            .evaluate_and_trip_if_needed(
+                                &project_id_clone,
+                                None,
+                                Some(merge_sha.unwrap_or_else(|| "revert-pr".into())),
+                                Some(workflow_id.clone()),
+                            )
+                            .await;
+                    }
+                }
                 let is_retro_pr =
                     is_retro_branch_or_pr(signal.head_branch.as_deref(), raw_pr_body);
                 let mut retro_watermark_to_dispatch: Option<i64> = None;
                 if pr_merged
+                    && !is_human_revert_pr
                     && is_primary_source
                     && workitem_kind == WorkItemKind::Delivery
                     && !is_retro_pr
@@ -1145,7 +1262,9 @@ impl GitHubWebhookReplayer {
                     } else {
                         has_non_rate_limit_error = true;
                     }
-                    errors.push(format!("owner '{owner}' list_hook_deliveries failed: {err}"));
+                    errors.push(format!(
+                        "owner '{owner}' list_hook_deliveries failed: {err}"
+                    ));
                     continue;
                 }
             };
@@ -1189,8 +1308,7 @@ impl GitHubWebhookReplayer {
                     Err(err) => {
                         if let GitHubError::RateLimited { retry_after, .. } = &err {
                             max_retry_after = Some(
-                                max_retry_after
-                                    .map_or(*retry_after, |prev| prev.max(*retry_after)),
+                                max_retry_after.map_or(*retry_after, |prev| prev.max(*retry_after)),
                             );
                         } else {
                             has_non_rate_limit_error = true;
@@ -1295,9 +1413,7 @@ impl WebhookReplayExecutor for GitHubWebhookReplayer {
         input: ReplayMissedWebhooksInput,
     ) -> Pin<Box<dyn Future<Output = Result<ReplayMissedWebhooksOutput, ActivityError>> + Send + 'a>>
     {
-        Box::pin(async move {
-            self.replay_at(input, current_unix_secs()).await
-        })
+        Box::pin(async move { self.replay_at(input, current_unix_secs()).await })
     }
 }
 
@@ -1318,32 +1434,20 @@ fn extract_repo_slug(payload: &Value) -> String {
 }
 
 fn is_human_revert_base_push(payload: &Value, sender: Option<&str>) -> bool {
-    if sender.is_some_and(|s| s.ends_with("[bot]")) {
-        return false;
-    }
-    let is_revert_msg = |msg: &str| {
-        let lower = msg.trim().to_ascii_lowercase();
-        lower.starts_with("revert \"")
-            || lower.starts_with("revert:")
-            || lower.starts_with("revert(")
-            || lower.contains("this reverts commit ")
-    };
-    if payload
+    let mut messages = Vec::new();
+    if let Some(head_msg) = payload
         .get("head_commit")
         .and_then(|c| c.get("message"))
         .and_then(Value::as_str)
-        .is_some_and(is_revert_msg)
     {
-        return true;
+        messages.push(head_msg);
     }
-    payload
-        .get("commits")
-        .and_then(Value::as_array)
-        .is_some_and(|commits| {
-            commits.iter().any(|c| {
-                c.get("message")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_revert_msg)
-            })
-        })
+    if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
+        for c in commits {
+            if let Some(m) = c.get("message").and_then(Value::as_str) {
+                messages.push(m);
+            }
+        }
+    }
+    is_human_revert_commit_or_pr(sender, &messages, None)
 }

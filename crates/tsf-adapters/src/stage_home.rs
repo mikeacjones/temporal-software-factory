@@ -17,6 +17,9 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
+use tsf_policy::adversarial::{
+    READ_ONLY_PLAYWRIGHT_MCP_TOOLS, READ_ONLY_SIMULATOR_MCP_TOOLS, Stage2UiRuntimeToolGrant,
+};
 use tsf_policy::config::RunnerPool;
 use tsf_policy::harness::{HarnessKind, QuotaPool, QuotaSnapshot};
 use tsf_policy::id::RunId;
@@ -137,14 +140,10 @@ impl AgyUsageRunner for HostAgyUsageRunner {
             let agy_cfg_dir = tmp_home.path().join(".config").join("antigravity");
             fs::create_dir_all(&agy_cli_dir).map_err(|e| e.to_string())?;
             fs::create_dir_all(&agy_cfg_dir).map_err(|e| e.to_string())?;
-            let _ = std::os::unix::fs::symlink(
-                &token_src,
-                agy_cli_dir.join("antigravity-oauth-token"),
-            );
-            let _ = std::os::unix::fs::symlink(
-                &scope_src,
-                agy_cfg_dir.join("credential-user-scope"),
-            );
+            let _ =
+                std::os::unix::fs::symlink(&token_src, agy_cli_dir.join("antigravity-oauth-token"));
+            let _ =
+                std::os::unix::fs::symlink(&scope_src, agy_cfg_dir.join("credential-user-scope"));
 
             let out = TokioCommand::new(&self.agy_bin)
                 .args(["usage", "--json"])
@@ -423,7 +422,11 @@ pub fn stage_runner_home(
                 &tok_bytes,
                 0o600,
             )?;
-            write_file_mode(&agy_cfg_dir.join("credential-user-scope"), &scope_bytes, 0o600)?;
+            write_file_mode(
+                &agy_cfg_dir.join("credential-user-scope"),
+                &scope_bytes,
+                0o600,
+            )?;
         }
     }
 
@@ -573,6 +576,135 @@ pub fn build_agy_workspace_mcp_json_for_pool(pool: RunnerPool) -> String {
     }
     serde_json::to_string_pretty(&json!({ "mcpServers": servers }))
         .expect("agy mcp_config JSON serialization cannot fail")
+}
+
+fn mobilebuildmcp_read_only_env_json() -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (k, v) in mobilebuildmcp_telemetry_disabled_env() {
+        map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+    }
+    map.insert(
+        "MOBILEBUILDMCP_READ_ONLY".to_string(),
+        serde_json::Value::String("1".to_string()),
+    );
+    serde_json::Value::Object(map)
+}
+
+/// Build `/run/mcp.json` for Stage-2 cold `AdversarialVerify` (`claude --strict-mcp-config`),
+/// omitting UI runtime MCP servers on non-UI diffs and restricting UI-touching diffs strictly to
+/// [`READ_ONLY_SIMULATOR_MCP_TOOLS`] or [`READ_ONLY_PLAYWRIGHT_MCP_TOOLS`] (`#52` AC 1).
+///
+/// Notice `playwright_mcp_installed` guards the `"playwright"` stdio entry so headless `claude -p`
+/// never triggers `mcp_server_errors` (`ContractParseFailed`) when `playwright-mcp` is absent from `$PATH`.
+pub fn build_claude_mcp_json_for_stage2(
+    pool: RunnerPool,
+    ui_grant: Stage2UiRuntimeToolGrant,
+    playwright_mcp_installed: bool,
+) -> String {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "tsf".into(),
+        json!({
+            "type": "stdio",
+            "command": GUEST_RELAY_BIN_PATH,
+            "args": ["connect", GUEST_RELAY_SOCK_PATH],
+            "alwaysLoad": true
+        }),
+    );
+    match ui_grant {
+        Stage2UiRuntimeToolGrant::SimulatorReadOnly if pool == RunnerPool::MacosXcode => {
+            servers.insert(
+                "mobilebuildmcp".into(),
+                json!({
+                    "type": "stdio",
+                    "command": "mobilebuildmcp",
+                    "args": ["mcp"],
+                    "env": mobilebuildmcp_read_only_env_json(),
+                    "allowedTools": READ_ONLY_SIMULATOR_MCP_TOOLS,
+                }),
+            );
+        }
+        Stage2UiRuntimeToolGrant::PlaywrightReadOnly if playwright_mcp_installed => {
+            servers.insert(
+                "playwright".into(),
+                json!({
+                    "type": "stdio",
+                    "command": "playwright-mcp",
+                    "args": ["--headless", "--isolated"],
+                    "allowedTools": READ_ONLY_PLAYWRIGHT_MCP_TOOLS,
+                }),
+            );
+        }
+        _ => {}
+    }
+    serde_json::to_string_pretty(&json!({ "mcpServers": servers }))
+        .expect("claude stage2 mcp JSON serialization cannot fail")
+}
+
+/// Build `<workspace>/<repo>/.agents/mcp_config.json` for Stage-2 cold `AdversarialVerify` (`agy`),
+/// restricting UI-touching diffs strictly to read-only Simulator or headless Playwright tools (`#52` AC 1).
+pub fn build_agy_workspace_mcp_json_for_stage2(
+    pool: RunnerPool,
+    ui_grant: Stage2UiRuntimeToolGrant,
+    playwright_mcp_installed: bool,
+) -> String {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "tsf".into(),
+        json!({
+            "command": GUEST_RELAY_BIN_PATH,
+            "args": ["connect", GUEST_RELAY_SOCK_PATH],
+            "tools": {
+                "get_context": { "eager": true, "background": "off" },
+                "get_check_log": { "eager": true, "background": "off" },
+                "record_discovery": { "eager": true, "background": "off" },
+                "stage_artifact": { "eager": true, "background": "off" },
+                "submit_proposal": { "eager": true, "background": "off" }
+            }
+        }),
+    );
+    match ui_grant {
+        Stage2UiRuntimeToolGrant::SimulatorReadOnly if pool == RunnerPool::MacosXcode => {
+            let mut tool_cfg = serde_json::Map::new();
+            for tool in READ_ONLY_SIMULATOR_MCP_TOOLS {
+                tool_cfg.insert(
+                    (*tool).to_string(),
+                    json!({ "eager": true, "background": "off" }),
+                );
+            }
+            servers.insert(
+                "mobilebuildmcp".into(),
+                json!({
+                    "command": "mobilebuildmcp",
+                    "args": ["mcp"],
+                    "env": mobilebuildmcp_read_only_env_json(),
+                    "allowedTools": READ_ONLY_SIMULATOR_MCP_TOOLS,
+                    "tools": serde_json::Value::Object(tool_cfg),
+                }),
+            );
+        }
+        Stage2UiRuntimeToolGrant::PlaywrightReadOnly if playwright_mcp_installed => {
+            let mut tool_cfg = serde_json::Map::new();
+            for tool in READ_ONLY_PLAYWRIGHT_MCP_TOOLS {
+                tool_cfg.insert(
+                    (*tool).to_string(),
+                    json!({ "eager": true, "background": "off" }),
+                );
+            }
+            servers.insert(
+                "playwright".into(),
+                json!({
+                    "command": "playwright-mcp",
+                    "args": ["--headless", "--isolated"],
+                    "allowedTools": READ_ONLY_PLAYWRIGHT_MCP_TOOLS,
+                    "tools": serde_json::Value::Object(tool_cfg),
+                }),
+            );
+        }
+        _ => {}
+    }
+    serde_json::to_string_pretty(&json!({ "mcpServers": servers }))
+        .expect("agy stage2 mcp_config JSON serialization cannot fail")
 }
 
 /// Build `<workspace>/<repo>/.agents/hooks.json` for `agy` implementing:
