@@ -780,6 +780,7 @@ impl CheckRunExecutor for StubCheckExecutor {
                 force_human_merge: false,
                 policy_floor_relaxations: vec![],
                 forbidden_path_failure: None,
+                climb_measurement: None,
             })
         })
     }

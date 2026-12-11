@@ -624,6 +624,21 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     tsf_activities::scout_retro::LiveScoutRetroExecutor::new(
                         tsf_activities::scout_retro::LiveScoutRetroConfig {
                             state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                            sweep_runner: None,
+                        },
+                    ),
+                ));
+                orch_impl = orch_impl.with_climb_executor(Arc::new(
+                    tsf_activities::climb::LiveClimbExecutor::new(
+                        tsf_activities::climb::LiveClimbConfig {
+                            state_dir: state_dir.clone(),
                             ledger,
                             github: human_surface,
                             secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
@@ -631,7 +646,6 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             committer_name: hc.signing.committer_name.clone(),
                             committer_email: hc.signing.committer_email.clone(),
                             git_remote_base_url: None,
-                            sweep_runner: None,
                         },
                     ),
                 ));

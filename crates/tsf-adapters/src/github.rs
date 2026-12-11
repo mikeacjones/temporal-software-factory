@@ -975,6 +975,16 @@ pub trait HumanSurface: Send + Sync {
         unimplemented_surface_future("update_pull_request_body")
     }
 
+    fn close_pull_request<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+        _comment: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn get_pull_request<'a>(
         &'a self,
         _owner: &'a str,
@@ -1613,6 +1623,37 @@ impl HumanSurface for GitHubAppClient {
             let resp = check_github_response(resp, now_secs).await?;
             let parsed: PullRequestResponseApi = resp.json().await?;
             Ok(pr_api_to_info(parsed))
+        })
+    }
+
+    fn close_pull_request<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+        comment: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(body) = comment.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = HumanSurface::create_comment(self, owner, repo, pr_number, body).await?;
+            }
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+            let resp = self
+                .http
+                .patch(format!(
+                    "{}/repos/{owner}/{repo}/pulls/{pr_number}",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .json(&serde_json::json!({ "state": "closed" }))
+                .send()
+                .await?;
+            let _ = check_github_response(resp, now_secs).await?;
+            Ok(())
         })
     }
 

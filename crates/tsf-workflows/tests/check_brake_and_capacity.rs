@@ -137,6 +137,7 @@ impl ScriptedActivities {
                 force_human_merge: false,
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
+                climb_measurement: None,
             }),
             "sha-flaky" if attempt == 1 => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -158,6 +159,7 @@ impl ScriptedActivities {
                 force_human_merge: false,
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
+                climb_measurement: None,
             }),
             "sha-broken-head" | "sha-broken-base" => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -179,6 +181,7 @@ impl ScriptedActivities {
                 force_human_merge: false,
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
+                climb_measurement: None,
             }),
             _ => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -200,6 +203,7 @@ impl ScriptedActivities {
                 force_human_merge: false,
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
+                climb_measurement: None,
             }),
         }
     }
@@ -643,6 +647,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             max_project_workitems: 2,
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            climb_name: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -676,6 +681,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             max_project_workitems: 2,
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            climb_name: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),
@@ -719,6 +725,7 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                             max_project_workitems: 2,
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            climb_name: None,
                         }),
                         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
                         timing: WorkflowTimingConfig::fast_test(),

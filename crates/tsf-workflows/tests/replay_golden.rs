@@ -330,6 +330,7 @@ mod main_v1_workitem_fixture {
                             max_project_workitems: input.max_project_workitems,
                             verification_contract: None,
                             autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            climb_name: None,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,
@@ -470,6 +471,7 @@ mod main_v1_workitem_fixture {
                 cancelled_adversarial_runs: 0,
                 completed_decompose_runs: 0,
                 decomposed_child_issues: Vec::new(),
+                active_climb_name: None,
             })
         }
 
@@ -625,6 +627,7 @@ mod main_v1_workitem_fixture {
                 force_human_merge: false,
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
+                climb_measurement: None,
             })
         }
 

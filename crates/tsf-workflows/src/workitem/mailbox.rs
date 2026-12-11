@@ -3,6 +3,7 @@
 //! for [`WorkItemWorkflow`] (`#33`, `#34`, Spec §2.1, §2.3).
 
 use tsf_policy::adversarial::ADVERSARIAL_VERIFY_CHECK_NAME;
+use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_label};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{is_bot_status_comment, parse_clarification_marker};
 use tsf_policy::review::AUTOMATED_REVIEW_CHECK_NAME;
@@ -15,9 +16,9 @@ use crate::activities::ReworkTriggerSpec;
 use super::agent_lifecycle::ActiveChildRun;
 use super::{
     CompanionWorkItemState, MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
-    PendingAdversarial, PendingCheck, PendingLifecycleEffect, PendingReview, PendingRework,
-    PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice, WorkItemSignal,
-    WorkItemWorkflow, scoped_review_idempotency_key,
+    PendingAdversarial, PendingCheck, PendingClimb, PendingLifecycleEffect, PendingReview,
+    PendingRework, PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice,
+    WorkItemSignal, WorkItemWorkflow, scoped_review_idempotency_key,
 };
 
 fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
@@ -291,7 +292,21 @@ impl WorkItemWorkflow {
                     if tsf_policy::readiness::is_retro_branch_or_pr(Some(branch), None) {
                         self.force_human_merge = true;
                     }
+                    if self.active_climb_name.is_none()
+                        && let Some(cname) = extract_climb_name_from_pr(Some(branch), None)
+                    {
+                        self.active_climb_name = Some(cname);
+                    }
                     self.branch_name = Some(branch.clone());
+                }
+                if let Some(cname) = &sig.climb_name {
+                    self.active_climb_name = Some(cname.clone());
+                }
+                if let Some(hyp) = &sig.climb_hypothesis {
+                    self.active_climb_hypothesis = Some(hyp.clone());
+                }
+                if !sig.climb_changed_paths.is_empty() {
+                    self.active_climb_changed_paths = sig.climb_changed_paths.clone();
                 }
                 if let Some(draft) = sig.is_draft {
                     self.pr_is_draft = draft;
@@ -438,6 +453,17 @@ impl WorkItemWorkflow {
                                 && sig.label.as_deref() == Some("tsf:decompose"))
                                 || (matches!(action, "opened" | "reopened")
                                     && sig.has_tsf_decompose_label == Some(true)));
+                        let climb_trigger_name = if !self.paused {
+                            if action == "labeled" {
+                                sig.label.as_deref().and_then(parse_climb_label)
+                            } else if matches!(action, "opened" | "reopened") {
+                                sig.climb_name.clone()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
 
                         if is_decompose_trigger {
                             if let Some(sha) = &sig.issue_body_sha256 {
@@ -451,6 +477,20 @@ impl WorkItemWorkflow {
                                 self.last_halted_decompose = false;
                                 self.consecutive_runner_faults = 0;
                                 self.pending_decompose = Some(issue_num);
+                            }
+                        } else if let Some(cname) = climb_trigger_name {
+                            if !running_coding
+                                && self.last_pr_number.is_none()
+                                && let Some(issue_num) =
+                                    self.resolve_issue_number(sig.issue_number)
+                            {
+                                self.halted = false;
+                                self.consecutive_runner_faults = 0;
+                                self.active_climb_name = Some(cname.clone());
+                                self.pending_climb = Some(PendingClimb {
+                                    issue_number: issue_num,
+                                    climb_name: cname,
+                                });
                             }
                         } else if is_ready_trigger {
                             if let Some(sha) = &sig.issue_body_sha256 {

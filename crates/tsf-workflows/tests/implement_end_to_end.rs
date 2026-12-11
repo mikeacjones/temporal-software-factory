@@ -123,6 +123,7 @@ impl ScriptedImplementActivities {
             force_human_merge: false,
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
+            climb_measurement: None,
         })
     }
 

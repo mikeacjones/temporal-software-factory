@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::{ChildWorkflowOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::config::{RunnerPool, ScheduledTicketPolicy};
+use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
 
 use crate::activities::{
@@ -13,7 +14,9 @@ use crate::activities::{
     RunHotBackupsInput,
 };
 use crate::run::{RunTaskKind, RunWorkflow, RunWorkflowInput};
-use crate::workitem::{retro::execute_scheduled_retro, scout::execute_scheduled_scout};
+use crate::workitem::{
+    climb::execute_scheduled_ratchet, retro::execute_scheduled_retro, scout::execute_scheduled_scout,
+};
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
 const fn default_linux_standard() -> RunnerPool {
@@ -50,6 +53,20 @@ pub struct ScheduledRetroInput {
     pub manual_trigger: bool,
 }
 
+/// Payload for a scheduled or manually-triggered `Ratchet` (`[[climbs]]`) Run (`#51` AC 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledRatchetInput {
+    pub owner: String,
+    pub repo: String,
+    pub climb_name: String,
+    #[serde(default)]
+    pub prompt_file: Option<String>,
+    #[serde(default)]
+    pub pool: Option<RunnerPool>,
+    #[serde(default)]
+    pub manual_trigger: bool,
+}
+
 /// Maintenance or project task triggered by a Temporal Schedule (or `1-in-10` `Retro` watermark).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -60,6 +77,7 @@ pub enum ScheduledTaskKind {
     PruneCachesAndArchives(PruneCachesAndArchivesInput),
     Scout(ScheduledScoutInput),
     Retro(ScheduledRetroInput),
+    Ratchet(ScheduledRatchetInput),
 }
 
 /// Input payload configured on Temporal Schedule actions targeting `ScheduledTriggerWorkflow`.
@@ -87,6 +105,8 @@ pub struct ScheduledTriggerOutput {
     pub created_issue_numbers: Vec<u64>,
     #[serde(default)]
     pub force_human_merge: bool,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
 }
 
 /// Thin scheduled-trigger workflow that allocates a deterministic ULID and invokes `RunWorkflow`.
@@ -130,6 +150,9 @@ impl ScheduledTriggerWorkflow {
             ScheduledTaskKind::Retro(retro) => {
                 return execute_scheduled_retro(ctx, run_id, now_ms, &input, retro).await;
             }
+            ScheduledTaskKind::Ratchet(ratchet) => {
+                return execute_scheduled_ratchet(ctx, run_id, now_ms, &input, ratchet).await;
+            }
         };
 
         let child_input = RunWorkflowInput {
@@ -163,6 +186,7 @@ impl ScheduledTriggerWorkflow {
             opened_pr_number: None,
             created_issue_numbers: Vec::new(),
             force_human_merge: false,
+            fault_code: None,
         })
     }
 }

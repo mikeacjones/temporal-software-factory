@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::climb::{is_climb_branch_or_pr, parse_climb_label};
 use crate::config::{ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole};
 use crate::evidence::normalize_discovery_paths;
 use crate::implement::compute_issue_body_sha256;
@@ -300,6 +301,8 @@ pub enum RoutedWebhookDetail {
         issue_body_sha256: Option<String>,
         #[serde(default)]
         close_reason: Option<BlockerCloseReason>,
+        #[serde(default)]
+        climb_name: Option<String>,
     },
     PullRequest {
         pr_number: u64,
@@ -564,6 +567,25 @@ pub fn route_github_webhook_with_base_branch_override(
                 });
             let has_tsf_decompose_label = labels_has_decompose
                 || (act == "labeled" && label.as_deref() == Some("tsf:decompose"));
+            let climb_name = label
+                .as_deref()
+                .and_then(parse_climb_label)
+                .filter(|_| act == "labeled")
+                .or_else(|| {
+                    if matches!(act, "opened" | "reopened") {
+                        payload
+                            .get("issue")
+                            .and_then(|i| i.get("labels"))
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find_map(|l| {
+                                    l.get("name").and_then(Value::as_str).and_then(parse_climb_label)
+                                })
+                            })
+                    } else {
+                        None
+                    }
+                });
             let issue_body_sha256 = payload
                 .get("issue")
                 .and_then(|i| i.get("body"))
@@ -589,6 +611,7 @@ pub fn route_github_webhook_with_base_branch_override(
                 has_tsf_decompose_label,
                 issue_body_sha256,
                 close_reason,
+                climb_name,
             };
             let workflow_id =
                 workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
@@ -682,7 +705,9 @@ pub fn route_github_webhook_with_base_branch_override(
                         &enrolled_repo.name,
                         pr_number,
                     );
-                    let kind = if is_retro_branch_or_pr(head_branch.as_deref(), pr_body) {
+                    let kind = if is_retro_branch_or_pr(head_branch.as_deref(), pr_body)
+                        || is_climb_branch_or_pr(head_branch.as_deref(), pr_body)
+                    {
                         WorkItemKind::Delivery
                     } else {
                         WorkItemKind::PrReview
@@ -896,7 +921,9 @@ pub fn route_github_webhook_with_base_branch_override(
                             &enrolled_repo.name,
                             issue_number,
                         );
-                        let kind = if is_retro_branch_or_pr(pr_head_ref, issue_body) {
+                        let kind = if is_retro_branch_or_pr(pr_head_ref, issue_body)
+                            || is_climb_branch_or_pr(pr_head_ref, issue_body)
+                        {
                             WorkItemKind::Delivery
                         } else {
                             WorkItemKind::PrReview
@@ -1030,7 +1057,9 @@ pub fn route_github_webhook_with_base_branch_override(
             } else if let Some(pr_num) = pr_number {
                 let wf_id =
                     workitem_pr_workflow_id(&enrolled_repo.owner, &enrolled_repo.name, pr_num);
-                let kind = if is_retro_branch_or_pr(head_branch.as_deref().or(pr_head_ref), None) {
+                let kind = if is_retro_branch_or_pr(head_branch.as_deref().or(pr_head_ref), None)
+                    || is_climb_branch_or_pr(head_branch.as_deref().or(pr_head_ref), None)
+                {
                     WorkItemKind::Delivery
                 } else {
                     WorkItemKind::PrReview
