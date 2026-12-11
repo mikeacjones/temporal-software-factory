@@ -16,6 +16,7 @@ pub mod retro;
 mod review;
 mod rework;
 pub mod scout;
+mod wayfinder;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -35,6 +36,7 @@ use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{ChangeKind, ReviewFinding};
 use tsf_policy::review::review_idempotency_key;
+use tsf_policy::wayfinder::WayfinderTicketMode;
 use tsf_policy::workitem::{
     BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, DEFAULT_STALL_WAKING_HOURS, WorkItemKind,
 };
@@ -58,6 +60,8 @@ use review::{
 };
 use rework::run_rework_task;
 pub use tsf_policy::inception::workitem_inception_workflow_id;
+pub use wayfinder::PendingWayfinder;
+use wayfinder::run_wayfinder_task;
 
 /// Canonical Workflow ID helpers (`workitem/<owner>/<repo>/issue/<n>` and `/pr/<m>`),
 /// defined once in `tsf_policy::webhook` and re-exported here.
@@ -299,6 +303,26 @@ pub struct WorkItemCarryOverState {
     pub completed_decompose_runs: u64,
     #[serde(default)]
     pub decomposed_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub wayfinder_mode: Option<WayfinderTicketMode>,
+    #[serde(default)]
+    pub pending_wayfinder: Option<PendingWayfinder>,
+    #[serde(default)]
+    pub awaiting_wayfinder_reply: bool,
+    #[serde(default)]
+    pub quota_resume_wayfinder: Option<PendingWayfinder>,
+    #[serde(default)]
+    pub last_halted_wayfinder: Option<PendingWayfinder>,
+    #[serde(default)]
+    pub completed_wayfinder_runs: u64,
+    #[serde(default)]
+    pub wayfinder_spawned_issues: Vec<u64>,
+    #[serde(default)]
+    pub wayfinder_research_branch: Option<String>,
+    #[serde(default)]
+    pub wayfinder_ready_for_decompose: bool,
+    #[serde(default)]
+    pub last_wayfinder_initial_sha: Option<String>,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -382,6 +406,9 @@ pub struct WorkItemSignal {
     /// True when the issue carries `tsf:decompose` (`issues.{opened,reopened,labeled}`, `#49`).
     #[serde(default)]
     pub has_tsf_decompose_label: Option<bool>,
+    /// Active `wayfinder:{map,grilling,research}` ticket classification (`#48`).
+    #[serde(default)]
+    pub wayfinder_mode: Option<WayfinderTicketMode>,
 }
 
 /// Queryable snapshot of a `WorkItemWorkflow`'s mailbox, active Check Brake state, and lifecycle status.
@@ -460,6 +487,16 @@ pub struct WorkItemWorkflowSnapshot {
     pub completed_decompose_runs: u64,
     #[serde(default)]
     pub decomposed_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub wayfinder_mode: Option<WayfinderTicketMode>,
+    #[serde(default)]
+    pub completed_wayfinder_runs: u64,
+    #[serde(default)]
+    pub wayfinder_spawned_issues: Vec<u64>,
+    #[serde(default)]
+    pub wayfinder_research_branch: Option<String>,
+    #[serde(default)]
+    pub wayfinder_ready_for_decompose: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -758,6 +795,17 @@ pub struct WorkItemWorkflow {
     pub(crate) last_halted_decompose: bool,
     pub(crate) completed_decompose_runs: u64,
     pub(crate) decomposed_child_issues: Vec<u64>,
+    // Stateless per-turn Wayfinder planning & parallel AFK research lifecycle state (#48)
+    pub(crate) wayfinder_mode: Option<WayfinderTicketMode>,
+    pub(crate) pending_wayfinder: Option<PendingWayfinder>,
+    pub(crate) awaiting_wayfinder_reply: bool,
+    pub(crate) quota_resume_wayfinder: Option<PendingWayfinder>,
+    pub(crate) last_halted_wayfinder: Option<PendingWayfinder>,
+    pub(crate) completed_wayfinder_runs: u64,
+    pub(crate) wayfinder_spawned_issues: Vec<u64>,
+    pub(crate) wayfinder_research_branch: Option<String>,
+    pub(crate) wayfinder_ready_for_decompose: bool,
+    pub(crate) last_wayfinder_initial_sha: Option<String>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -859,6 +907,16 @@ impl WorkItemWorkflow {
         self.last_halted_decompose = carried.last_halted_decompose;
         self.completed_decompose_runs = carried.completed_decompose_runs;
         self.decomposed_child_issues = carried.decomposed_child_issues;
+        self.wayfinder_mode = carried.wayfinder_mode;
+        self.pending_wayfinder = carried.pending_wayfinder;
+        self.awaiting_wayfinder_reply = carried.awaiting_wayfinder_reply;
+        self.quota_resume_wayfinder = carried.quota_resume_wayfinder;
+        self.last_halted_wayfinder = carried.last_halted_wayfinder;
+        self.completed_wayfinder_runs = carried.completed_wayfinder_runs;
+        self.wayfinder_spawned_issues = carried.wayfinder_spawned_issues;
+        self.wayfinder_research_branch = carried.wayfinder_research_branch;
+        self.wayfinder_ready_for_decompose = carried.wayfinder_ready_for_decompose;
+        self.last_wayfinder_initial_sha = carried.last_wayfinder_initial_sha;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -937,6 +995,16 @@ impl WorkItemWorkflow {
             last_halted_decompose: self.last_halted_decompose,
             completed_decompose_runs: self.completed_decompose_runs,
             decomposed_child_issues: self.decomposed_child_issues.clone(),
+            wayfinder_mode: self.wayfinder_mode,
+            pending_wayfinder: self.pending_wayfinder.clone(),
+            awaiting_wayfinder_reply: self.awaiting_wayfinder_reply,
+            quota_resume_wayfinder: self.quota_resume_wayfinder.clone(),
+            last_halted_wayfinder: self.last_halted_wayfinder.clone(),
+            completed_wayfinder_runs: self.completed_wayfinder_runs,
+            wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
+            wayfinder_research_branch: self.wayfinder_research_branch.clone(),
+            wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
+            last_wayfinder_initial_sha: self.last_wayfinder_initial_sha.clone(),
         }
     }
 
@@ -1002,6 +1070,11 @@ impl WorkItemWorkflow {
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
             completed_decompose_runs: self.completed_decompose_runs,
             decomposed_child_issues: self.decomposed_child_issues.clone(),
+            wayfinder_mode: self.wayfinder_mode,
+            completed_wayfinder_runs: self.completed_wayfinder_runs,
+            wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
+            wayfinder_research_branch: self.wayfinder_research_branch.clone(),
+            wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
         }
     }
 }
@@ -1080,6 +1153,7 @@ impl WorkItemWorkflow {
                     || s.pending_implement.is_some()
                     || s.pending_decompose.is_some()
                     || s.pending_approve_plan.is_some()
+                    || s.pending_wayfinder.is_some()
                     || s.pending_clarification_resumed.is_some()
                     || s.pending_rejected_clarification.is_some()
                     || s.quota_resume_at_ms.is_some()
@@ -1105,6 +1179,7 @@ impl WorkItemWorkflow {
                             || s.pending_implement.is_some()
                             || s.pending_decompose.is_some()
                             || s.pending_approve_plan.is_some()
+                            || s.pending_wayfinder.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
                             || s.quota_resume_at_ms.is_some()
@@ -1204,6 +1279,7 @@ impl WorkItemWorkflow {
                             || s.pending_implement.is_some()
                             || s.pending_decompose.is_some()
                             || s.pending_approve_plan.is_some()
+                            || s.pending_wayfinder.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
                             || s.quota_resume_at_ms.is_some()
@@ -1627,6 +1703,7 @@ impl WorkItemWorkflow {
                     s.pending_implement.is_none()
                         && s.pending_decompose.is_none()
                         && s.pending_approve_plan.is_none()
+                        && s.pending_wayfinder.is_none()
                         && s.pending_review.is_none()
                         && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
@@ -1644,11 +1721,14 @@ impl WorkItemWorkflow {
                             let rev = s.quota_resume_review.take();
                             let rw = s.quota_resume_rework.take();
                             let dec = s.quota_resume_decompose.take();
+                            let wf = s.quota_resume_wayfinder.take();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
                             if let Some(r) = rev.clone() {
                                 s.pending_review = Some(r);
                             } else if let Some(rework_task) = rw {
                                 s.pending_rework = Some(rework_task);
+                            } else if let Some(wayfinder_task) = wf {
+                                s.pending_wayfinder = Some(wayfinder_task);
                             } else if let Some(decompose_iss) = dec {
                                 s.pending_decompose = Some(decompose_iss);
                             } else if iss > 0 {
@@ -1699,6 +1779,7 @@ impl WorkItemWorkflow {
                             s.pending_implement.is_some()
                                 || s.pending_decompose.is_some()
                                 || s.pending_approve_plan.is_some()
+                                || s.pending_wayfinder.is_some()
                                 || s.pending_review.is_some()
                                 || s.pending_rework.is_some()
                                 || s.pending_pr_rework.is_some()
@@ -1715,6 +1796,7 @@ impl WorkItemWorkflow {
                                 s.quota_resume_review = None;
                                 s.quota_resume_rework = None;
                                 s.quota_resume_decompose = None;
+                                s.quota_resume_wayfinder = None;
                             });
                             if issue_num > 0 {
                                 let run_id = allocate_deterministic_run_id(ctx);
@@ -1797,6 +1879,18 @@ impl WorkItemWorkflow {
                 if !ctx.state(|s| s.paused) {
                     ctx.state_mut(|s| s.stall_deadline_ms = None);
                     run_decompose_task(ctx, &input, parent_issue_num).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5d. Execute serialized stateless `Wayfinder` turn (`heavy` `--effort high`, P3 lease, `#48` AC 1–4).
+            if let Some(pending_wf) = ctx.state_mut(|s| s.pending_wayfinder.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_wayfinder_task(ctx, &input, pending_wf).await?;
                     if ctx.state(|s| s.closed) {
                         break;
                     }

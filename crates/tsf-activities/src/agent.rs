@@ -58,10 +58,14 @@ use tsf_policy::id::RunId;
 use tsf_policy::inception::InceptionOwner;
 use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
 use tsf_policy::mcp::{
-    AgentTaskRole, DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams,
+    AgentTaskRole, DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams, WayfinderAction,
     validate_proposal_structure, validate_required_screenshots,
 };
 use tsf_policy::triage::RunnerFailureKind;
+use tsf_policy::wayfinder::{
+    WayfinderTicketMode, infer_wayfinder_mode_from_prompt, validate_wayfinder_committed_paths,
+    validate_wayfinder_turn_for_mode,
+};
 use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteAgentRunOutput};
 
 use crate::runner_common::{
@@ -1251,7 +1255,8 @@ impl RunnerAgentRunExecutor {
         .with_require_pr_screenshots_on_globs(require_pr_screenshots_on_globs.to_vec())
         .with_companion_repo_policies(companion_policies)
         .with_verification_contract(input.verification_contract.clone())
-        .with_base_repo_policy(base_repo_cfg.cloned(), input.autonomy_mode);
+        .with_base_repo_policy(base_repo_cfg.cloned(), input.autonomy_mode)
+        .with_wayfinder_mode(infer_wayfinder_mode_from_prompt(&input.system_prompt));
 
         let relay_session = match self
             .cfg
@@ -1363,7 +1368,7 @@ impl RunnerAgentRunExecutor {
 
         let mut extracted_companion_bundles: Vec<(PersistedCompanionBundleMeta, Vec<u8>)> =
             Vec::new();
-        let bundle_bytes = if input.role.requires_git_commits() {
+        let bundle_bytes = if input.role.extracts_git_bundle() {
             let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
             let bundle_script = format!(
                 "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
@@ -1465,7 +1470,7 @@ impl RunnerAgentRunExecutor {
 
         // 6b. Inspect guest changed paths before Runner teardown for post-exit `--json-schema`
         //     fallback validation (`[evidence].require_pr_screenshots_on_globs`).
-        let fallback_git_state = if input.role.requires_git_commits() {
+        let fallback_git_state = if input.role.extracts_git_bundle() {
             proposal_validator.validate_git_state().await.ok()
         } else {
             None
@@ -1652,6 +1657,41 @@ impl RunnerAgentRunExecutor {
                                         fallback_fault_code = Some(FaultCode::ForbiddenPath);
                                     }
                                     collision_errs.extend(failure.errors);
+                                }
+                            }
+                        }
+                        if let RunProposal::WayfinderTurn(ref turn) = prop {
+                            let wf_mode = infer_wayfinder_mode_from_prompt(&input.system_prompt)
+                                .unwrap_or(WayfinderTicketMode::Map);
+                            if let Err(errs) = validate_wayfinder_turn_for_mode(wf_mode, turn) {
+                                collision_errs.extend(errs);
+                            }
+                            if let Some(ref gs) = fallback_git_state {
+                                if !gs.working_tree_clean {
+                                    collision_errs.push(
+                                        "working tree has uncommitted changes; commit or discard before finalizing WayfinderTurn"
+                                            .into(),
+                                    );
+                                }
+                                if turn.action == WayfinderAction::AskRound
+                                    && gs.has_commits_ahead_of_base
+                                {
+                                    collision_errs.push(
+                                        "WayfinderTurn with action=ask_round must not create git commits"
+                                            .into(),
+                                    );
+                                } else if turn.action == WayfinderAction::ResolveTicket
+                                    && gs.has_commits_ahead_of_base
+                                    && let Err(errs) = validate_wayfinder_committed_paths(
+                                        wf_mode,
+                                        &gs.changed_paths,
+                                        &input.immutable_globs,
+                                    )
+                                {
+                                    if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
+                                        fallback_fault_code = Some(FaultCode::ForbiddenPath);
+                                    }
+                                    collision_errs.extend(errs);
                                 }
                             }
                         }

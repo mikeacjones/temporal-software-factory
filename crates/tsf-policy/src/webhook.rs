@@ -19,6 +19,9 @@ use crate::public_release::{
     SemverReleaseTag, workitem_public_intake_workflow_id, workitem_release_workflow_id,
 };
 use crate::readiness::is_retro_branch_or_pr;
+use crate::wayfinder::{
+    WayfinderTicketMode, classify_wayfinder_issue_labels, classify_wayfinder_label,
+};
 use crate::workitem::{
     BlockerCloseReason, SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command,
 };
@@ -297,6 +300,8 @@ pub enum RoutedWebhookDetail {
         #[serde(default)]
         has_tsf_decompose_label: bool,
         #[serde(default)]
+        wayfinder_mode: Option<WayfinderTicketMode>,
+        #[serde(default)]
         issue_body_sha256: Option<String>,
         #[serde(default)]
         close_reason: Option<BlockerCloseReason>,
@@ -331,6 +336,8 @@ pub enum RoutedWebhookDetail {
         is_pr_comment: bool,
         linked_issue: Option<u64>,
         slash_command: Option<SlashCommand>,
+        #[serde(default)]
+        wayfinder_mode: Option<WayfinderTicketMode>,
         #[serde(default)]
         issue_body_sha256: Option<String>,
         #[serde(default)]
@@ -564,6 +571,31 @@ pub fn route_github_webhook_with_base_branch_override(
                 });
             let has_tsf_decompose_label = labels_has_decompose
                 || (act == "labeled" && label.as_deref() == Some("tsf:decompose"));
+            let issue_labels_vec: Vec<String> = payload
+                .get("issue")
+                .and_then(|i| i.get("labels"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.get("name").and_then(Value::as_str))
+                        .filter(|name| {
+                            !(act == "unlabeled"
+                                && label
+                                    .as_deref()
+                                    .is_some_and(|removed| removed.eq_ignore_ascii_case(name)))
+                        })
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let wayfinder_mode = if act == "labeled" {
+                label
+                    .as_deref()
+                    .and_then(classify_wayfinder_label)
+                    .or_else(|| classify_wayfinder_issue_labels(&issue_labels_vec))
+            } else {
+                classify_wayfinder_issue_labels(&issue_labels_vec)
+            };
             let issue_body_sha256 = payload
                 .get("issue")
                 .and_then(|i| i.get("body"))
@@ -587,6 +619,7 @@ pub fn route_github_webhook_with_base_branch_override(
                 label,
                 has_tsf_ready_label,
                 has_tsf_decompose_label,
+                wayfinder_mode,
                 issue_body_sha256,
                 close_reason,
             };
@@ -926,6 +959,21 @@ pub fn route_github_webhook_with_base_branch_override(
             let is_bot_author = comment_author.ends_with("[bot]")
                 || str_at(payload, &["comment", "user", "type"])
                     .is_some_and(|t| t.eq_ignore_ascii_case("Bot"));
+            let wayfinder_mode = if is_pr_comment {
+                None
+            } else {
+                let comment_issue_labels: Vec<String> = payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                classify_wayfinder_issue_labels(&comment_issue_labels)
+            };
 
             let detail = RoutedWebhookDetail::IssueComment {
                 issue_number,
@@ -933,6 +981,7 @@ pub fn route_github_webhook_with_base_branch_override(
                 is_pr_comment,
                 linked_issue,
                 slash_command,
+                wayfinder_mode,
                 issue_body_sha256,
                 comment_body: Some(comment_body.to_string()),
                 is_bot_author,
