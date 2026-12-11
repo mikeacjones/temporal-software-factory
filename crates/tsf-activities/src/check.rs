@@ -28,18 +28,23 @@ use tsf_adapters::runner::{
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::capacity::runner_pool_as_str;
-use tsf_policy::config::{AutonomyMode, RepoConfig, RunnerPool};
+use tsf_policy::climb::{
+    compute_median_score, effective_climb_immutable_globs, parse_metric_sample_json,
+    validate_climb_immutable_coverage,
+};
+use tsf_policy::config::{AutonomyMode, ClimbConfig, RepoConfig, RunnerPool};
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, prepend_greppable_error_summary,
     validate_interactive_ui_checks,
 };
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
+use tsf_policy::mcp::validate_changed_paths;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 use tsf_workflows::activities::{
-    CheckStepResult, CiHealthKind, DiskFloorRefusal, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    ReapOrphanRunInput, ReapOrphanRunOutput,
+    CheckStepResult, CiHealthKind, ClimbCheckMeasurement, DiskFloorRefusal, ExecuteCheckRunInput,
+    ExecuteCheckRunOutput, LookupBaseCheckCacheInput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
 };
 
 use crate::runner_common::{
@@ -179,6 +184,7 @@ impl RunnerCheckRunExecutor {
                     force_human_merge: false,
                     policy_floor_relaxations: Vec::new(),
                     forbidden_path_failure: None,
+                    climb_measurement: None,
                 });
             }
         }
@@ -346,6 +352,7 @@ impl RunnerCheckRunExecutor {
                         force_human_merge: false,
                         policy_floor_relaxations: vec![msg.clone()],
                         forbidden_path_failure: Some(msg),
+                        climb_measurement: None,
                     });
                 }
                 let mut out = preflight_failed_output(
@@ -396,6 +403,7 @@ impl RunnerCheckRunExecutor {
             effective_ui_globs,
             force_human_merge,
             policy_floor_relaxations,
+            effective_climbs,
         ) = if !input.is_base_check && input.base_sha.is_some() && public_release_ctx.is_none() {
             let floor = evaluate_base_anchored_repo_config(
                 base_repo_cfg.as_ref(),
@@ -454,6 +462,7 @@ impl RunnerCheckRunExecutor {
                     force_human_merge: floor.force_human_merge,
                     policy_floor_relaxations: floor.relaxations,
                     forbidden_path_failure: Some(msg),
+                    climb_measurement: None,
                 });
             }
             let adv_on = floor
@@ -472,6 +481,7 @@ impl RunnerCheckRunExecutor {
                 ui_globs,
                 floor.force_human_merge,
                 floor.relaxations,
+                floor.effective_climbs,
             )
         } else {
             let adv_on = repo_cfg.adversarial.as_ref().is_some_and(|a| a.enabled);
@@ -487,7 +497,91 @@ impl RunnerCheckRunExecutor {
                 ui_globs,
                 false,
                 Vec::new(),
+                repo_cfg.climbs.clone(),
             )
+        };
+
+        // 3c. Resolve selected `[[climbs]]` entry (if any) and enforce immutable_globs covering
+        //     `metric_cmd` + `.tsf.toml`, as well as immutable diff check against `base_sha` (`#51` AC 1).
+        let selected_climb: Option<ClimbConfig> = if let Some(ref climb_name) = input.climb_name {
+            let found = effective_climbs.iter().find(|c| c.name == *climb_name).cloned();
+            let climb_err = match found {
+                None => Some(format!(
+                    "ForbiddenPath: [[climbs]] target '{climb_name}' missing from effective .tsf.toml"
+                )),
+                Some(ref climb) => {
+                    if let Err(reason) = validate_climb_immutable_coverage(climb) {
+                        Some(format!("ForbiddenPath: {reason}"))
+                    } else if !input.is_base_check
+                        && let Some(ref base_sha) = input.base_sha
+                        && let Ok(mirror_dir) = mirrors.repo_mirror_path(&input.owner, &input.repo)
+                    {
+                        let changed_paths =
+                            list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha);
+                        let imm = effective_climb_immutable_globs(climb, &[]);
+                        validate_changed_paths(&changed_paths, &imm)
+                            .err()
+                            .map(|errs| errs.join("; "))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(msg) = climb_err {
+                let finished_at_ms = current_unix_ms();
+                let formatted =
+                    prepend_greppable_error_summary("climb-immutable", Some(1), 0, 1, &msg);
+                let manifest = RunArchiveManifest {
+                    run_id: input.run_id.to_string(),
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    task: if input.is_base_check {
+                        "check-base".into()
+                    } else {
+                        "check".into()
+                    },
+                    head_sha: Some(input.head_sha.clone()),
+                    base_sha: input.base_sha.clone(),
+                    passed: false,
+                    fault_code: Some(FaultCode::ForbiddenPath.as_str().into()),
+                    duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
+                    started_at_ms,
+                    finished_at_ms,
+                };
+                let archive_path = write_check_archive_zst(
+                    &self.cfg.state_dir,
+                    input.run_id,
+                    formatted.as_bytes(),
+                    &manifest,
+                )
+                .ok()
+                .map(|p| p.check_log_zst.display().to_string());
+                return Ok(ExecuteCheckRunOutput {
+                    run_id: input.run_id,
+                    passed: false,
+                    check_config_sha,
+                    flaky_reruns_allowed: effective_flaky_reruns,
+                    failing_step: Some("climb-immutable".into()),
+                    exit_code: Some(1),
+                    raw_excerpt: formatted,
+                    preflight_failure: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
+                    step_results: Vec::new(),
+                    archive_path,
+                    started_at_ms,
+                    finished_at_ms,
+                    adversarial_enabled,
+                    force_human_merge,
+                    policy_floor_relaxations,
+                    forbidden_path_failure: Some(msg),
+                    climb_measurement: None,
+                });
+            }
+            found
+        } else {
+            None
         };
 
         if !input.is_base_check
@@ -552,6 +646,7 @@ impl RunnerCheckRunExecutor {
                     force_human_merge,
                     policy_floor_relaxations,
                     forbidden_path_failure: None,
+                    climb_measurement: None,
                 });
             }
         }
@@ -1107,6 +1202,132 @@ impl RunnerCheckRunExecutor {
             }
         }
 
+        // 8d. Execute clean-room multi-sample `[[climbs]].metric_cmd` (`1..=5`) after all
+        //     deterministic `[[checks]]` and contract checks pass (`#51` AC 2).
+        let mut climb_measurement: Option<ClimbCheckMeasurement> = None;
+        if runner_failure.is_none()
+            && preflight_failure.is_none()
+            && cancelled_err.is_none()
+            && failing_step.is_none()
+            && let Some(ref climb) = selected_climb
+        {
+            let sample_count = climb.samples.clamp(1, 5);
+            let mut sample_scores: Vec<f64> = Vec::with_capacity(sample_count as usize);
+            let mut sample_unit: Option<String> = None;
+            for sample_idx in 1..=sample_count {
+                let step_label = format!("climb-metric:{}:sample-{sample_idx}", climb.name);
+                let step_start = current_unix_ms();
+                full_log.push_str(&format!(
+                    "=== check step: {step_label} ===\n$ {}\n",
+                    climb.metric_cmd
+                ));
+                match exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: &climb.metric_cmd,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease: &active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await
+                {
+                    Ok(out) => {
+                        let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                        full_log.push_str(&out.combined_output);
+                        if !full_log.ends_with('\n') {
+                            full_log.push('\n');
+                        }
+                        if out.exit_code != Some(0) {
+                            step_results.push(CheckStepResult {
+                                name: step_label.clone(),
+                                passed: false,
+                                exit_code: out.exit_code,
+                                duration_ms: step_dur,
+                            });
+                            failing_step = Some(step_label);
+                            failing_exit = out.exit_code;
+                            let oom_hit = out.exit_code == Some(137)
+                                || self
+                                    .cfg
+                                    .runner
+                                    .inspect_oom(&container_name)
+                                    .await
+                                    .is_ok_and(|insp| insp.is_oom());
+                            if oom_hit {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            }
+                            break;
+                        }
+                        match parse_metric_sample_json(&out.combined_output) {
+                            Ok(sample) => {
+                                if let Some(ref existing_unit) = sample_unit {
+                                    if *existing_unit != sample.unit {
+                                        let msg = format!(
+                                            "inconsistent metric unit across samples: expected '{existing_unit}', got '{}'",
+                                            sample.unit
+                                        );
+                                        full_log.push_str(&format!("{msg}\n"));
+                                        step_results.push(CheckStepResult {
+                                            name: step_label.clone(),
+                                            passed: false,
+                                            exit_code: Some(1),
+                                            duration_ms: step_dur,
+                                        });
+                                        failing_step = Some(step_label);
+                                        failing_exit = Some(1);
+                                        break;
+                                    }
+                                } else {
+                                    sample_unit = Some(sample.unit.clone());
+                                }
+                                sample_scores.push(sample.score);
+                                step_results.push(CheckStepResult {
+                                    name: step_label,
+                                    passed: true,
+                                    exit_code: out.exit_code,
+                                    duration_ms: step_dur,
+                                });
+                            }
+                            Err(parse_err) => {
+                                full_log.push_str(&format!(
+                                    "metric output parse error on sample {sample_idx}: {parse_err}\n"
+                                ));
+                                step_results.push(CheckStepResult {
+                                    name: step_label.clone(),
+                                    passed: false,
+                                    exit_code: Some(1),
+                                    duration_ms: step_dur,
+                                });
+                                failing_step = Some(step_label);
+                                failing_exit = Some(1);
+                                break;
+                            }
+                        }
+                    }
+                    Err(act_err) => {
+                        cancelled_err = Some(act_err);
+                        break;
+                    }
+                }
+            }
+            if failing_step.is_none()
+                && cancelled_err.is_none()
+                && runner_failure.is_none()
+                && let Ok(median_score) = compute_median_score(&sample_scores)
+            {
+                climb_measurement = Some(ClimbCheckMeasurement {
+                    climb_name: climb.name.clone(),
+                    direction: climb.direction,
+                    min_delta: climb.min_delta,
+                    target_score: climb.target_score,
+                    samples: sample_scores,
+                    median_score,
+                    unit: sample_unit.unwrap_or_default(),
+                });
+            }
+        }
+
         if let Some(t) = hb_task {
             t.abort();
         }
@@ -1202,6 +1423,7 @@ impl RunnerCheckRunExecutor {
             force_human_merge,
             policy_floor_relaxations,
             forbidden_path_failure: None,
+            climb_measurement,
         })
     }
 }
@@ -1754,6 +1976,7 @@ fn preflight_failed_output(
         force_human_merge: false,
         policy_floor_relaxations: Vec::new(),
         forbidden_path_failure: None,
+        climb_measurement: None,
     }
 }
 
@@ -1784,6 +2007,7 @@ fn runner_failed_output(
         force_human_merge: false,
         policy_floor_relaxations: Vec::new(),
         forbidden_path_failure: None,
+        climb_measurement: None,
     }
 }
 

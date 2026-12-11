@@ -5,6 +5,7 @@ pub mod adversarial;
 pub mod agent;
 pub mod automerge;
 pub mod check;
+pub mod climb;
 pub mod decompose;
 pub mod implement;
 pub mod inception;
@@ -16,6 +17,7 @@ pub mod rework;
 pub mod runner_common;
 pub mod scout_retro;
 pub mod telemetry;
+pub mod wayfinder;
 pub mod webhook;
 
 use std::future::Future;
@@ -36,25 +38,30 @@ use tsf_policy::harness::UsageStats;
 use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ExecuteAdversarialStage1Input,
-    ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
-    ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput, ExecuteCheckRunInput,
-    ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput, FetchAdversarialStage2ContextOutput,
+    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ClimbBaseScoreSnapshot,
+    ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
+    ExecuteAgentRunOutput, ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
+    FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
     FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchRetroContextInput,
     FetchRetroContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
     FetchReworkContextInput, FetchReworkContextOutput, FetchScoutContextInput,
-    FetchScoutContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
-    IngestPublicIssueOutput, LookupBaseCheckCacheInput, PreparePublicReleaseTreeInput,
-    PreparePublicReleaseTreeOutput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
-    PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput,
-    PublishAdversarialEffectsOutput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
-    PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput, PublishImplementEffectsInput,
-    PublishImplementEffectsOutput, PublishPublicReleasePrInput, PublishPublicReleasePrOutput,
-    PublishRetroEffectsInput, PublishRetroEffectsOutput, PublishReviewEffectsInput,
-    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
-    PublishScoutEffectsInput, PublishScoutEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
+    FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput,
+    FinalizeClimbCheckOutcomeOutput, FinalizePublicReleaseInput, FinalizePublicReleaseOutput,
+    IngestPublicIssueInput, IngestPublicIssueOutput, LookupBaseCheckCacheInput,
+    LookupClimbBaseScoreInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
+    ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
+    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishClimbEffectsInput,
+    PublishClimbEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
+    PublishPublicReleasePrOutput, PublishRetroEffectsInput, PublishRetroEffectsOutput,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, PublishScoutEffectsInput, PublishScoutEffectsOutput,
+    PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput, ReapOrphanRunInput,
+    ReapOrphanRunOutput, ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput,
+    RecordClimbBaseScoreInput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
     StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
 };
@@ -65,6 +72,7 @@ use crate::adversarial::{
 use crate::agent::AgentRunExecutor;
 use crate::automerge::AutonomousMergeExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
+use crate::climb::ClimbExecutor;
 use crate::decompose::DecomposeExecutor;
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
@@ -74,6 +82,7 @@ use crate::reaper::OrphanReconcileExecutor;
 use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 use crate::rework::ReworkContextFetcher;
 use crate::scout_retro::ScoutRetroExecutor;
+use crate::wayfinder::WayfinderExecutor;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
 /// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
@@ -301,6 +310,7 @@ impl RunnerActivitiesImpl {
                 force_human_merge: false,
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
+                climb_measurement: None,
             })
         };
 
@@ -463,9 +473,11 @@ pub struct OrchestratorActivitiesImpl {
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
     public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
     decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
+    wayfinder_executor: Option<Arc<dyn WayfinderExecutor>>,
     scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
     adversarial_stage2_context_fetcher: Option<Arc<dyn AdversarialStage2ContextFetcher>>,
     autonomous_merge_executor: Option<Arc<dyn AutonomousMergeExecutor>>,
+    climb_executor: Option<Arc<dyn ClimbExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -550,6 +562,11 @@ impl OrchestratorActivitiesImpl {
         self
     }
 
+    pub fn with_wayfinder_executor(mut self, executor: Arc<dyn WayfinderExecutor>) -> Self {
+        self.wayfinder_executor = Some(executor);
+        self
+    }
+
     pub fn with_scout_retro_executor(mut self, executor: Arc<dyn ScoutRetroExecutor>) -> Self {
         self.scout_retro_executor = Some(executor);
         self
@@ -568,6 +585,11 @@ impl OrchestratorActivitiesImpl {
         executor: Arc<dyn AutonomousMergeExecutor>,
     ) -> Self {
         self.autonomous_merge_executor = Some(executor);
+        self
+    }
+
+    pub fn with_climb_executor(mut self, executor: Arc<dyn ClimbExecutor>) -> Self {
+        self.climb_executor = Some(executor);
         self
     }
 }
@@ -918,6 +940,35 @@ impl OrchestratorActivitiesImpl {
         )))
     }
 
+    // --- #48: Stateless per-turn Wayfinder planning & parallel AFK research ---
+    #[activity(definition = tsf_workflows::activities::FetchWayfinderContext)]
+    pub async fn fetch_wayfinder_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchWayfinderContextInput,
+    ) -> Result<FetchWayfinderContextOutput, ActivityError> {
+        if let Some(exec) = &self.wayfinder_executor {
+            return exec.fetch_wayfinder_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("WayfinderExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishWayfinderEffects)]
+    pub async fn publish_wayfinder_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishWayfinderEffectsInput,
+    ) -> Result<PublishWayfinderEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.wayfinder_executor {
+            return exec.publish_wayfinder_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("WayfinderExecutor not configured on this worker"),
+        )))
+    }
+
     // --- #50: Scheduled Scout & 1-in-10 Retro ---
     #[activity(definition = tsf_workflows::activities::FetchScoutContext)]
     pub async fn fetch_scout_context(
@@ -1005,6 +1056,73 @@ impl OrchestratorActivitiesImpl {
             ApplicationFailure::non_retryable(
                 "AutonomousMergeExecutor not configured on this worker",
             ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchClimbContext)]
+    pub async fn fetch_climb_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchClimbContextInput,
+    ) -> Result<FetchClimbContextOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.fetch_climb_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishClimbEffects)]
+    pub async fn publish_climb_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishClimbEffectsInput,
+    ) -> Result<PublishClimbEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.publish_climb_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupClimbBaseScore)]
+    pub async fn lookup_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: LookupClimbBaseScoreInput,
+    ) -> Result<Option<ClimbBaseScoreSnapshot>, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.lookup_climb_base_score(input).await;
+        }
+        Ok(None)
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordClimbBaseScore)]
+    pub async fn record_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RecordClimbBaseScoreInput,
+    ) -> Result<bool, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            exec.record_climb_base_score(input).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[activity(definition = tsf_workflows::activities::FinalizeClimbCheckOutcome)]
+    pub async fn finalize_climb_check_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FinalizeClimbCheckOutcomeInput,
+    ) -> Result<FinalizeClimbCheckOutcomeOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.finalize_climb_check_outcome(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
         )))
     }
 }

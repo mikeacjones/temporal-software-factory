@@ -17,7 +17,9 @@ use crate::activities::{
     ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
-use crate::workitem::{retro::execute_scheduled_retro, scout::execute_scheduled_scout};
+use crate::workitem::{
+    climb::execute_scheduled_ratchet, retro::execute_scheduled_retro, scout::execute_scheduled_scout,
+};
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
 const fn default_linux_standard() -> RunnerPool {
@@ -54,6 +56,20 @@ pub struct ScheduledRetroInput {
     pub manual_trigger: bool,
 }
 
+/// Payload for a scheduled or manually-triggered `Ratchet` (`[[climbs]]`) Run (`#51` AC 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledRatchetInput {
+    pub owner: String,
+    pub repo: String,
+    pub climb_name: String,
+    #[serde(default)]
+    pub prompt_file: Option<String>,
+    #[serde(default)]
+    pub pool: Option<RunnerPool>,
+    #[serde(default)]
+    pub manual_trigger: bool,
+}
+
 /// Payload for a post-merge `base_branch` `Check` Run verifying `base_branch` health under
 /// `autonomous_squash` and tripping Circuit-Breaker #1 on failure (`#52` AC 4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +91,7 @@ pub enum ScheduledTaskKind {
     PruneCachesAndArchives(PruneCachesAndArchivesInput),
     Scout(ScheduledScoutInput),
     Retro(ScheduledRetroInput),
+    Ratchet(ScheduledRatchetInput),
     PostMergeBaseCheck(ScheduledPostMergeBaseCheckInput),
 }
 
@@ -103,6 +120,8 @@ pub struct ScheduledTriggerOutput {
     pub created_issue_numbers: Vec<u64>,
     #[serde(default)]
     pub force_human_merge: bool,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
 }
 
 /// Thin scheduled-trigger workflow that allocates a deterministic ULID and invokes `RunWorkflow`.
@@ -146,6 +165,9 @@ impl ScheduledTriggerWorkflow {
             ScheduledTaskKind::Retro(retro) => {
                 return execute_scheduled_retro(ctx, run_id, now_ms, &input, retro).await;
             }
+            ScheduledTaskKind::Ratchet(ratchet) => {
+                return execute_scheduled_ratchet(ctx, run_id, now_ms, &input, ratchet).await;
+            }
             ScheduledTaskKind::PostMergeBaseCheck(base_chk) => {
                 return execute_post_merge_base_check(ctx, run_id, now_ms, &input, base_chk).await;
             }
@@ -182,6 +204,7 @@ impl ScheduledTriggerWorkflow {
             opened_pr_number: None,
             created_issue_numbers: Vec::new(),
             force_human_merge: false,
+            fault_code: None,
         })
     }
 }
@@ -217,6 +240,7 @@ async fn execute_post_merge_base_check(
             max_project_workitems: 2,
             verification_contract: None,
             autonomy_mode: AutonomyMode::AutonomousSquash,
+            climb_name: None,
         }),
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
         timing: trigger_input.timing,
@@ -331,5 +355,6 @@ async fn execute_post_merge_base_check(
         opened_pr_number: None,
         created_issue_numbers: Vec::new(),
         force_human_merge: false,
+        fault_code: (!passed).then_some(FaultCode::BaseBranchBroken),
     })
 }

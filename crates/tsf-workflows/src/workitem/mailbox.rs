@@ -3,19 +3,24 @@
 //! for [`WorkItemWorkflow`] (`#33`, `#34`, Spec §2.1, §2.3).
 
 use tsf_policy::adversarial::ADVERSARIAL_VERIFY_CHECK_NAME;
+use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_label};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{is_bot_status_comment, parse_clarification_marker};
 use tsf_policy::review::AUTOMATED_REVIEW_CHECK_NAME;
+use tsf_policy::wayfinder::{
+    WayfinderTicketMode, classify_wayfinder_label, parse_wayfinder_turn_marker,
+};
 use tsf_policy::workitem::{BlockerCloseReason, SlashCommand, WorkItemKind, parse_slash_command};
 
 use crate::activities::ReworkTriggerSpec;
 
 use super::agent_lifecycle::ActiveChildRun;
+use super::wayfinder::PendingWayfinder;
 use super::{
     CompanionWorkItemState, MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
-    PendingAdversarial, PendingCheck, PendingLifecycleEffect, PendingReview, PendingRework,
-    PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice, WorkItemSignal,
-    WorkItemWorkflow, scoped_review_idempotency_key,
+    PendingAdversarial, PendingCheck, PendingClimb, PendingLifecycleEffect, PendingReview,
+    PendingRework, PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice,
+    WorkItemSignal, WorkItemWorkflow, scoped_review_idempotency_key,
 };
 
 fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
@@ -325,7 +330,21 @@ impl WorkItemWorkflow {
                     if tsf_policy::readiness::is_retro_branch_or_pr(Some(branch), None) {
                         self.force_human_merge = true;
                     }
+                    if self.active_climb_name.is_none()
+                        && let Some(cname) = extract_climb_name_from_pr(Some(branch), None)
+                    {
+                        self.active_climb_name = Some(cname);
+                    }
                     self.branch_name = Some(branch.clone());
+                }
+                if let Some(cname) = &sig.climb_name {
+                    self.active_climb_name = Some(cname.clone());
+                }
+                if let Some(hyp) = &sig.climb_hypothesis {
+                    self.active_climb_hypothesis = Some(hyp.clone());
+                }
+                if !sig.climb_changed_paths.is_empty() {
+                    self.active_climb_changed_paths = sig.climb_changed_paths.clone();
                 }
                 if let Some(draft) = sig.is_draft {
                     self.pr_is_draft = draft;
@@ -474,6 +493,30 @@ impl WorkItemWorkflow {
                                 && sig.label.as_deref() == Some("tsf:decompose"))
                                 || (matches!(action, "opened" | "reopened")
                                     && sig.has_tsf_decompose_label == Some(true)));
+                        let climb_trigger_name = if !self.paused {
+                            if action == "labeled" {
+                                sig.label.as_deref().and_then(parse_climb_label)
+                            } else if matches!(action, "opened" | "reopened") {
+                                sig.climb_name.clone()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let wayfinder_trigger_mode = if self.paused
+                            || is_decompose_trigger
+                            || is_ready_trigger
+                            || climb_trigger_name.is_some()
+                        {
+                            None
+                        } else if action == "labeled" {
+                            sig.label.as_deref().and_then(classify_wayfinder_label)
+                        } else if matches!(action, "opened" | "reopened") {
+                            sig.wayfinder_mode
+                        } else {
+                            None
+                        };
 
                         if is_decompose_trigger {
                             if let Some(sha) = &sig.issue_body_sha256 {
@@ -484,8 +527,53 @@ impl WorkItemWorkflow {
                             {
                                 self.halted = false;
                                 self.last_halted_decompose = false;
+                                self.awaiting_wayfinder_reply = false;
                                 self.consecutive_runner_faults = 0;
                                 self.pending_decompose = Some(issue_num);
+                            }
+                        } else if let Some(cname) = climb_trigger_name {
+                            if !running_coding
+                                && self.last_pr_number.is_none()
+                                && let Some(issue_num) =
+                                    self.resolve_issue_number(sig.issue_number)
+                            {
+                                self.halted = false;
+                                self.consecutive_runner_faults = 0;
+                                self.active_climb_name = Some(cname.clone());
+                                self.pending_climb = Some(PendingClimb {
+                                    issue_number: issue_num,
+                                    climb_name: cname,
+                                });
+                            }
+                        } else if let Some(wf_mode) = wayfinder_trigger_mode {
+                            let is_duplicate_bot_open = action == "opened"
+                                && sig.by_human == Some(false)
+                                && (self.pending_wayfinder.is_some()
+                                    || self.awaiting_wayfinder_reply
+                                    || self.completed_wayfinder_runs > 0)
+                                && sig.issue_body_sha256.is_some()
+                                && sig.issue_body_sha256 == self.last_wayfinder_initial_sha;
+                            if !is_duplicate_bot_open {
+                                self.wayfinder_mode = Some(wf_mode);
+                                if let Some(sha) = &sig.issue_body_sha256 {
+                                    self.issue_body_sha256 = Some(sha.clone());
+                                    if self.last_wayfinder_initial_sha.is_none() {
+                                        self.last_wayfinder_initial_sha = Some(sha.clone());
+                                    }
+                                }
+                                if !running_coding
+                                    && let Some(issue_num) =
+                                        self.resolve_issue_number(sig.issue_number)
+                                {
+                                    self.halted = false;
+                                    self.last_halted_wayfinder = None;
+                                    self.awaiting_wayfinder_reply = false;
+                                    self.consecutive_runner_faults = 0;
+                                    self.pending_wayfinder = Some(PendingWayfinder {
+                                        issue_number: issue_num,
+                                        mode: wf_mode,
+                                    });
+                                }
                             }
                         } else if is_ready_trigger {
                             if let Some(sha) = &sig.issue_body_sha256 {
@@ -538,6 +626,28 @@ impl WorkItemWorkflow {
                                     self.consecutive_runner_faults = 0;
                                     self.pending_implement = Some(issue_num);
                                 }
+                            }
+                        } else if action == "edited"
+                            && !self.paused
+                            && sig.by_human != Some(false)
+                            && self.awaiting_wayfinder_reply
+                            && let Some(new_sha) = &sig.issue_body_sha256
+                            && self.issue_body_sha256.as_deref() != Some(new_sha.as_str())
+                        {
+                            self.prompt_rev = self.prompt_rev.saturating_add(1);
+                            self.issue_body_sha256 = Some(new_sha.clone());
+                            self.awaiting_wayfinder_reply = false;
+                            if !running_coding
+                                && let Some(issue_num) = self.resolve_issue_number(sig.issue_number)
+                            {
+                                let wf_mode = self
+                                    .wayfinder_mode
+                                    .or(sig.wayfinder_mode)
+                                    .unwrap_or(WayfinderTicketMode::Map);
+                                self.pending_wayfinder = Some(PendingWayfinder {
+                                    issue_number: issue_num,
+                                    mode: wf_mode,
+                                });
                             }
                         } else if action == "edited"
                             && !self.paused
@@ -598,6 +708,7 @@ impl WorkItemWorkflow {
                                     self.pending_implement = None;
                                     self.pending_decompose = None;
                                     self.pending_approve_plan = None;
+                                    self.pending_wayfinder = None;
                                     if cancel_non_coding(active_run) {
                                         cancel_active = true;
                                     }
@@ -616,11 +727,14 @@ impl WorkItemWorkflow {
                                 Ok(SlashCommand::Retry) if is_operator => {
                                     let halted_rework = self.last_halted_rework.take();
                                     let halted_decompose = self.last_halted_decompose;
+                                    let halted_wayfinder = self.last_halted_wayfinder.take();
                                     self.last_halted_decompose = false;
                                     self.reset_epoch_with_effects(rework_enabled);
                                     if rework_enabled && let Some(mut rw) = halted_rework {
                                         rw.attempt_in_epoch = 0;
                                         self.pending_rework = Some(rw);
+                                    } else if let Some(wf) = halted_wayfinder {
+                                        self.pending_wayfinder = Some(wf);
                                     } else if halted_decompose {
                                         if let Some(issue_num) =
                                             self.resolve_issue_number(sig.issue_number)
@@ -832,6 +946,7 @@ impl WorkItemWorkflow {
                                     {
                                         self.halted = false;
                                         self.last_halted_decompose = false;
+                                        self.awaiting_wayfinder_reply = false;
                                         self.consecutive_runner_faults = 0;
                                         self.pending_decompose = Some(issue_num);
                                     }
@@ -841,6 +956,84 @@ impl WorkItemWorkflow {
                                         self.resolve_issue_number(sig.issue_number)
                                     {
                                         self.pending_approve_plan = Some(issue_num);
+                                    }
+                                }
+                                _ if !self.paused
+                                    && is_operator
+                                    && (self.awaiting_wayfinder_reply
+                                        || sig
+                                            .wayfinder_mode
+                                            .is_some_and(|m| m.is_interactive_hitl())) =>
+                                {
+                                    let wf_mode = sig
+                                        .wayfinder_mode
+                                        .or(self.wayfinder_mode)
+                                        .unwrap_or(WayfinderTicketMode::Map);
+                                    self.wayfinder_mode = Some(wf_mode);
+
+                                    let expected_rev = self.prompt_rev;
+                                    let expected_sha =
+                                        self.issue_body_sha256.as_deref().unwrap_or("");
+                                    let issue_num =
+                                        self.resolve_issue_number(sig.issue_number).unwrap_or(0);
+
+                                    let marker_check = parse_wayfinder_turn_marker(comment_body)
+                                        .or_else(|| parse_clarification_marker(comment_body));
+                                    let mismatch_reason: Option<(Option<u32>, String)> =
+                                        if let Some((obs_rev, obs_sha)) = marker_check {
+                                            if obs_rev != expected_rev {
+                                                Some((
+                                                    Some(obs_rev),
+                                                    format!(
+                                                        "stale prompt_rev (expected {expected_rev}, got {obs_rev})"
+                                                    ),
+                                                ))
+                                            } else if !expected_sha.is_empty()
+                                                && obs_sha != expected_sha
+                                            {
+                                                Some((
+                                                    Some(obs_rev),
+                                                    "issue_body_sha256 mismatch in Wayfinder prompt token"
+                                                        .into(),
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        } else if self.awaiting_wayfinder_reply
+                                            && let Some(sig_sha) = &sig.issue_body_sha256
+                                            && !expected_sha.is_empty()
+                                            && sig_sha != expected_sha
+                                        {
+                                            Some((
+                                                None,
+                                                "issue_body_sha256 changed before Wayfinder reply was processed"
+                                                    .into(),
+                                            ))
+                                        } else {
+                                            None
+                                        };
+
+                                    if let Some((obs_rev, reason)) = mismatch_reason {
+                                        self.pending_rejected_clarification =
+                                            Some(RejectedClarificationNotice {
+                                                issue_number: issue_num,
+                                                expected_prompt_rev: expected_rev,
+                                                observed_prompt_rev: obs_rev,
+                                                reason,
+                                            });
+                                    } else if !running_coding && issue_num > 0 {
+                                        self.awaiting_wayfinder_reply = false;
+                                        self.halted = false;
+                                        self.last_halted_wayfinder = None;
+                                        if self.issue_body_sha256.is_none()
+                                            && let Some(sha) = &sig.issue_body_sha256
+                                        {
+                                            self.issue_body_sha256 = Some(sha.clone());
+                                        }
+                                        self.pending_wayfinder = Some(PendingWayfinder {
+                                            issue_number: issue_num,
+                                            mode: wf_mode,
+                                        });
                                     }
                                 }
                                 _ if !self.paused && self.awaiting_clarification && is_operator => {
