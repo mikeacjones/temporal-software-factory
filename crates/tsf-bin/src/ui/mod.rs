@@ -4,23 +4,29 @@
 pub mod actions;
 pub mod auth;
 pub mod cli;
+pub mod ops_routes;
 pub mod qr;
 pub mod routes;
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
+use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_activities::webhook::{ProjectsProvider, WebhookProcessor};
 use tsf_adapters::gh_operator::OperatorGitHubClient;
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::RunsLedger;
+use tsf_adapters::pr_inspect::PrInspectionGitHubSource;
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::CidrAllowlist;
 
 pub use actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
+pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 
 /// Configuration inputs for [`UiConsoleState`].
 pub struct UiConsoleConfig {
@@ -45,6 +51,11 @@ pub struct UiConsoleState {
     pub gh_operator: Option<Arc<dyn OperatorGitHubClient>>,
     pub webhook_processor: Option<Arc<WebhookProcessor>>,
     pub orchestrator: Option<Arc<dyn UiOrchestratorClient>>,
+    pub state_dir: Option<PathBuf>,
+    pub pr_github: Option<Arc<dyn PrInspectionGitHubSource>>,
+    pub ruleset_reconciler: Option<Arc<dyn RulesetProtectionReconciler>>,
+    pub app_ids_by_owner: BTreeMap<String, u64>,
+    pub schedules: Option<Arc<dyn UiScheduleClient>>,
 }
 
 impl UiConsoleState {
@@ -60,6 +71,11 @@ impl UiConsoleState {
             gh_operator: None,
             webhook_processor: None,
             orchestrator: None,
+            state_dir: None,
+            pr_github: None,
+            ruleset_reconciler: None,
+            app_ids_by_owner: BTreeMap::new(),
+            schedules: None,
         }
     }
 
@@ -79,6 +95,40 @@ impl UiConsoleState {
     /// Attach the Temporal Orchestrator client for greenfield `Inception` start and slug selection.
     pub fn with_orchestrator(mut self, orchestrator: Arc<dyn UiOrchestratorClient>) -> Self {
         self.orchestrator = Some(orchestrator);
+        self
+    }
+
+    /// Attach host `state_dir` for Run archive inspection, `BareMirrorStore` diffs/artifacts,
+    /// atomic `projects.toml` mutations, and schedule Rung-1 checks.
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
+        self
+    }
+
+    /// Attach the GitHub App read-only PR & artifact inspection source.
+    pub fn with_pr_github(mut self, pr_github: Arc<dyn PrInspectionGitHubSource>) -> Self {
+        self.pr_github = Some(pr_github);
+        self
+    }
+
+    /// Attach the GitHub Ruleset reconciler used by emergency `demote-autonomy`.
+    pub fn with_ruleset_reconciler(
+        mut self,
+        reconciler: Arc<dyn RulesetProtectionReconciler>,
+    ) -> Self {
+        self.ruleset_reconciler = Some(reconciler);
+        self
+    }
+
+    /// Attach per-owner GitHub App integration IDs used when reconciling `tsf-default-branch`.
+    pub fn with_app_ids_by_owner(mut self, app_ids_by_owner: BTreeMap<String, u64>) -> Self {
+        self.app_ids_by_owner = app_ids_by_owner;
+        self
+    }
+
+    /// Attach the Temporal Schedule client for listing and controlling schedules.
+    pub fn with_schedules(mut self, schedules: Arc<dyn UiScheduleClient>) -> Self {
+        self.schedules = Some(schedules);
         self
     }
 }
@@ -124,6 +174,51 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
         .route(
             "/actions/inception/pick",
             post(actions::handle_pick_inception_slug),
+        )
+        .route("/runs", get(ops_routes::handle_list_runs))
+        .route("/runs/{ulid}", get(ops_routes::handle_get_run))
+        .route("/runs/{ulid}/log", get(ops_routes::handle_get_run_log))
+        .route(
+            "/runs/{ulid}/transcript",
+            get(ops_routes::handle_get_run_transcript),
+        )
+        .route(
+            "/prs/{owner}/{repo}/{number}",
+            get(ops_routes::handle_get_pr_detail),
+        )
+        .route(
+            "/artifacts/run/{ulid}/{filename}",
+            get(ops_routes::handle_get_run_artifact),
+        )
+        .route(
+            "/artifacts/repo/{owner}/{repo}/pr/{number}/{filename}",
+            get(ops_routes::handle_get_pr_artifact),
+        )
+        .route("/projects", get(ops_routes::handle_list_projects))
+        .route(
+            "/projects/{project_id}/pause",
+            post(ops_routes::handle_pause_project),
+        )
+        .route(
+            "/projects/{project_id}/resume",
+            post(ops_routes::handle_resume_project),
+        )
+        .route(
+            "/projects/{project_id}/demote-autonomy",
+            post(ops_routes::handle_demote_project_autonomy),
+        )
+        .route("/schedules", get(ops_routes::handle_list_schedules))
+        .route(
+            "/schedules/{project_id}/{name}/trigger",
+            post(ops_routes::handle_trigger_schedule),
+        )
+        .route(
+            "/schedules/{project_id}/{name}/pause",
+            post(ops_routes::handle_pause_schedule),
+        )
+        .route(
+            "/schedules/{project_id}/{name}/resume",
+            post(ops_routes::handle_resume_schedule),
         )
         .method_not_allowed_fallback(api_not_found)
         .fallback(api_not_found)

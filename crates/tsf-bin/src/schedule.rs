@@ -782,7 +782,7 @@ pub async fn list_schedules_entries(
     Ok(entries)
 }
 
-async fn resolve_schedule_target(
+pub(crate) async fn resolve_schedule_target(
     client: &Client,
     state_dir: &Path,
     target: &[String],
@@ -852,7 +852,7 @@ async fn resolve_schedule_target(
     }
 }
 
-fn verify_project_allows_schedule_resume(
+pub(crate) fn verify_project_allows_schedule_resume(
     state_dir: &Path,
     project_id: &str,
     schedule_id: &str,
@@ -878,7 +878,7 @@ fn verify_project_allows_schedule_resume(
     Ok(())
 }
 
-fn map_schedule_rpc_error(schedule_id: &str, err: ScheduleError) -> ScheduleCliError {
+pub(crate) fn map_schedule_rpc_error(schedule_id: &str, err: ScheduleError) -> ScheduleCliError {
     match err {
         ScheduleError::Rpc(status) if status.code() == Code::NotFound => {
             ScheduleCliError::NotFound(schedule_id.to_string())
