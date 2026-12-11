@@ -489,6 +489,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     commits: broker_commits,
                     pr_prose: Vec::new(),
                     check_logs,
+                    ..Default::default()
                 },
                 contract_sha256: packet.contract_sha256,
                 verification_contract: packet.verification_contract,

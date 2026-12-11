@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Request, State};
@@ -23,7 +24,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Json;
 use clap::Args;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -199,19 +199,19 @@ pub async fn run_ingress_servers_with_ui(
 ) -> Result<BoundIngressServers, IngressError> {
     let ui_allowed_cidrs = CidrAllowlist::from_strings(&cfg.ui_allowed_cidrs)?;
 
-    let webhook_listener =
-        TcpListener::bind(&cfg.webhook_bind)
-            .await
-            .map_err(|source| IngressError::Bind {
-                addr: cfg.webhook_bind.clone(),
-                source,
-            })?;
-    let ui_listener = TcpListener::bind(&cfg.ui_bind)
+    let webhook_listener = TcpListener::bind(&cfg.webhook_bind)
         .await
         .map_err(|source| IngressError::Bind {
-            addr: cfg.ui_bind.clone(),
+            addr: cfg.webhook_bind.clone(),
             source,
         })?;
+    let ui_listener =
+        TcpListener::bind(&cfg.ui_bind)
+            .await
+            .map_err(|source| IngressError::Bind {
+                addr: cfg.ui_bind.clone(),
+                source,
+            })?;
 
     let webhook_addr = webhook_listener
         .local_addr()
@@ -367,12 +367,19 @@ pub async fn run_ingress_daemon(
         None
     };
 
-    let mut processor_builder = WebhookProcessor::new(
-        Arc::clone(&ledger),
-        Arc::clone(&projects),
-        trigger_client,
-    )
-    .with_state_dir(state_dir.clone());
+    let circuit_breaker = Arc::new(
+        tsf_activities::automerge::AutonomyCircuitBreakerController::new(
+            state_dir.clone(),
+            Arc::clone(&ledger),
+            Arc::new(tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default()),
+            ops_sink.clone(),
+            host_cfg.github.app_ids_by_owner(),
+        ),
+    );
+    let mut processor_builder =
+        WebhookProcessor::new(Arc::clone(&ledger), Arc::clone(&projects), trigger_client)
+            .with_state_dir(state_dir.clone())
+            .with_circuit_breaker(circuit_breaker);
     if let Some(gh) = &gh_client {
         let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
             Arc::clone(gh) as Arc<dyn tsf_adapters::github::HumanSurface>,
@@ -381,8 +388,7 @@ pub async fn run_ingress_daemon(
     }
     let processor = Arc::new(processor_builder);
 
-    let ui_allowed_cidrs_parsed =
-        CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
+    let ui_allowed_cidrs_parsed = CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
     let ui_console = Arc::new(
         UiConsoleState::new(UiConsoleConfig {
             ledger,
@@ -478,12 +484,9 @@ async fn enforce_ui_cidr(
             .headers()
             .get(axum::http::header::ORIGIN)
             .and_then(|v| v.to_str().ok());
-        if let Err(err) = tsf_policy::ui::validate_ui_origin_header(
-            origin,
-            host,
-            false,
-            &state.ui_allowed_cidrs,
-        ) {
+        if let Err(err) =
+            tsf_policy::ui::validate_ui_origin_header(origin, host, false, &state.ui_allowed_cidrs)
+        {
             tracing::warn!(peer_ip = %peer.ip(), error = %err, "rejected :7334 request failing Host/Origin check");
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -517,8 +520,7 @@ async fn handle_github_webhook(
         );
     };
 
-    let matched_owners =
-        matching_webhook_secret_owners(&state.webhook_secrets, &body, sig_header);
+    let matched_owners = matching_webhook_secret_owners(&state.webhook_secrets, &body, sig_header);
     if matched_owners.is_empty() {
         tracing::warn!(peer_ip = %peer.ip(), "rejected :7335 webhook with invalid HMAC signature");
         return (

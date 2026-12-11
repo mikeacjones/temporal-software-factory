@@ -14,9 +14,7 @@ use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::{BareMirrorStore, git_commit_exists};
 use tsf_adapters::github::{CreateCheckRunRequest, GitHubAppClient, HumanSurface, OpsFaultReport};
-use tsf_adapters::github_review::{
-    InlinePullRequestReviewComment, SubmitPullRequestReviewRequest,
-};
+use tsf_adapters::github_review::{InlinePullRequestReviewComment, SubmitPullRequestReviewRequest};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
@@ -55,9 +53,7 @@ pub trait ReviewEffectsPublisher: Send + Sync {
     fn publish_review_effects<'a>(
         &'a self,
         input: PublishReviewEffectsInput,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>,
-    >;
+    ) -> Pin<Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>>;
 }
 
 /// Production `FetchReviewContext` executor enforcing the Rust cold read barrier and highlighting
@@ -294,6 +290,7 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                     commits: Vec::new(),
                     pr_prose: Vec::new(),
                     check_logs: BTreeMap::new(),
+                    ..Default::default()
                 },
                 contract_sha256: packet.contract_sha256,
                 verification_contract: packet.verification_contract,
@@ -397,16 +394,17 @@ impl LiveReviewEffectsPublisher {
         let repo_slug = format!("{}/{}", input.owner, input.repo);
 
         let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-        let already_recorded_findings = guard
-            .get_run(&run_id_str)
-            .ok()
-            .flatten()
-            .is_some_and(|detail| {
-                detail
-                    .events
-                    .iter()
-                    .any(|e| e.block_schema == "review-finding@1")
-            });
+        let already_recorded_findings =
+            guard
+                .get_run(&run_id_str)
+                .ok()
+                .flatten()
+                .is_some_and(|detail| {
+                    detail
+                        .events
+                        .iter()
+                        .any(|e| e.block_schema == "review-finding@1")
+                });
 
         let record = RunRecord {
             run_ulid: run_id_str.clone(),
@@ -474,9 +472,8 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
     fn publish_review_effects<'a>(
         &'a self,
         input: PublishReviewEffectsInput,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>,
-    > {
+    ) -> Pin<Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let comment_target = input.issue_number.unwrap_or(input.pr_number);
             let short_sha = &input.head_sha[..input.head_sha.len().min(12)];
@@ -490,8 +487,8 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     let conclusion = evaluate_review_verdict_conclusion(verdict);
                     let blocking_count = verdict.blocking.len();
                     let judgement_count = verdict.judgement_calls.len();
-                    let fault_code =
-                        (conclusion == CheckRunConclusion::Failure).then_some(FaultCode::ReviewChangesRequested);
+                    let fault_code = (conclusion == CheckRunConclusion::Failure)
+                        .then_some(FaultCode::ReviewChangesRequested);
 
                     let title = if blocking_count == 0 {
                         format!(
@@ -509,8 +506,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
 
                     // 1. Record `runs` + `runs_fts` + idempotent `review-finding@1` events in `runs-ledger.db`.
                     let mut findings_fts = String::new();
-                    let mut finding_events =
-                        Vec::with_capacity(blocking_count + judgement_count);
+                    let mut finding_events = Vec::with_capacity(blocking_count + judgement_count);
                     for f in &verdict.blocking {
                         findings_fts.push_str(&f.path);
                         findings_fts.push(' ');
@@ -574,7 +570,8 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                                 external_id: Some(input.run_id.to_string()),
                                 output_title: title.clone(),
                                 output_summary: summary.clone(),
-                                output_text: (!findings_fts.is_empty()).then_some(findings_fts.clone()),
+                                output_text: (!findings_fts.is_empty())
+                                    .then_some(findings_fts.clone()),
                             },
                         )
                         .await
@@ -1081,9 +1078,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             .await
                             .map_err(|err| github_error_to_activity_error("create_comment", err))?;
                     }
-                    if *trigger_global_ops
-                        && let Some(sink) = &self.cfg.ops_sink
-                    {
+                    if *trigger_global_ops && let Some(sink) = &self.cfg.ops_sink {
                         let _ = sink
                             .report_ops_fault(OpsFaultReport {
                                 fault_code: *fault_code,

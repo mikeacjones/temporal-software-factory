@@ -33,8 +33,7 @@ use crate::activities::{
 };
 use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
 use crate::{
-    ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE,
-    WorkflowTimingConfig,
+    ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE, WorkflowTimingConfig,
 };
 
 /// Input payload for executing a deterministic `Check` Brake Run inside `RunWorkflow`.
@@ -162,10 +161,7 @@ pub struct RunAdversarialStage1TaskInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunTaskKind {
-    RunnerStep {
-        task_queue: String,
-        payload: String,
-    },
+    RunnerStep { task_queue: String, payload: String },
     Check(RunCheckTaskInput),
     AdversarialStage1(RunAdversarialStage1TaskInput),
     Agent(RunAgentTaskInput),
@@ -423,6 +419,8 @@ fn synthetic_adversarial_failure(
         duration_ms: 0,
         started_at_ms: 0,
         finished_at_ms: 0,
+        stage2_required: false,
+        stage2_ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
     }
 }
 
@@ -647,8 +645,11 @@ impl RunWorkflow {
                                     msg.clone(),
                                 )
                                 .await;
-                                let synth_out =
-                                    synthetic_check_failure(input.run_id, failure_kind, msg.clone());
+                                let synth_out = synthetic_check_failure(
+                                    input.run_id,
+                                    failure_kind,
+                                    msg.clone(),
+                                );
                                 (false, reaped, false, Some(synth_out), Some(msg))
                             }
                         }
@@ -817,7 +818,8 @@ impl RunWorkflow {
 
             RunTaskKind::Agent(req) => {
                 let runner_queue = task_queue_for_pool(req.pool);
-                let effective_cli_slot = req.cli_slot.unwrap_or_else(|| preferred_cli_slot(req.tier));
+                let effective_cli_slot =
+                    req.cli_slot.unwrap_or_else(|| preferred_cli_slot(req.tier));
 
                 // 1. Acquire budgeted capacity + per-CLI slot lease from CapacityCoordinatorWorkflow.
                 if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
@@ -928,8 +930,11 @@ impl RunWorkflow {
                                     msg.clone(),
                                 )
                                 .await;
-                                let synth =
-                                    synthetic_agent_failure(input.run_id, failure_kind, msg.clone());
+                                let synth = synthetic_agent_failure(
+                                    input.run_id,
+                                    failure_kind,
+                                    msg.clone(),
+                                );
                                 (false, reaped, false, Some(synth), Some(msg))
                             }
                         }

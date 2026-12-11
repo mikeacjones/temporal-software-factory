@@ -1,0 +1,664 @@
+//! Synchronous Rung-3 `autonomous_squash` pull request handoff & squash merge
+//! (`ExecuteAutonomousMerge`) and the three instant auto-demotion circuit-breakers
+//! (`AutonomyCircuitBreakerController`) (`#52` AC 3 & AC 4, Spec §2.1 #3, §2.3, §3.4).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use temporalio_sdk::activities::ActivityError;
+use tsf_adapters::gh_rulesets::{
+    GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+};
+use tsf_adapters::github::{HumanSurface, OpsFaultReport};
+use tsf_adapters::github_automerge::{
+    SquashMergePullRequestOutcome, SquashMergePullRequestRequest,
+};
+use tsf_adapters::ledger::{EventInsert, RunsLedger};
+use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
+use tsf_policy::config::{AutonomyMode, ProjectsConfig};
+use tsf_policy::fault::FaultCode;
+use tsf_policy::readiness::{
+    AUTONOMY_CIRCUIT_BREAKER_WINDOW, AutonomyCircuitBreakerInput, AutonomyCircuitBreakerReason,
+    ProjectAutonomyDemotionDiff, apply_autonomy_demotion_to_project,
+    evaluate_autonomy_circuit_breaker, is_retro_branch_or_pr, should_trigger_watermark_retro,
+};
+use tsf_workflows::WorkflowTimingConfig;
+use tsf_workflows::activities::{
+    AutonomousMergeDisposition, ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput,
+};
+use tsf_workflows::scheduled::{ScheduledRetroInput, ScheduledTaskKind, ScheduledTriggerInput};
+
+use crate::runner_common::load_companion_working_repos;
+use crate::webhook::WebhookTriggerClient;
+use crate::{OpsAlertSink, github_error_to_activity_error};
+
+/// Injectable GitHub Ruleset reconciler seam so `AutonomyCircuitBreakerController` uses
+/// `GhCliRulesetClient` in production and hermetic recorders in tests (`#52` AC 4).
+pub trait RulesetProtectionReconciler: Send + Sync {
+    fn reconcile_protections(
+        &self,
+        req: &ReconcileRepoProtectionsRequest,
+    ) -> Result<RepoProtectionReport, String>;
+}
+
+/// Production [`RulesetProtectionReconciler`] backed by [`GhCliRulesetClient`].
+#[derive(Debug, Clone)]
+pub struct LiveGhRulesetProtectionReconciler {
+    client: GhCliRulesetClient,
+}
+
+impl Default for LiveGhRulesetProtectionReconciler {
+    fn default() -> Self {
+        Self {
+            client: GhCliRulesetClient::resolve_default(),
+        }
+    }
+}
+
+impl LiveGhRulesetProtectionReconciler {
+    pub fn new(client: GhCliRulesetClient) -> Self {
+        Self { client }
+    }
+}
+
+impl RulesetProtectionReconciler for LiveGhRulesetProtectionReconciler {
+    fn reconcile_protections(
+        &self,
+        req: &ReconcileRepoProtectionsRequest,
+    ) -> Result<RepoProtectionReport, String> {
+        self.client
+            .reconcile_repo_protections(req)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Summary returned when [`AutonomyCircuitBreakerController`] trips and auto-demotes a Project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutonomyDemotionOutcome {
+    pub project_id: String,
+    pub reason: AutonomyCircuitBreakerReason,
+    pub diff: ProjectAutonomyDemotionDiff,
+    pub rulesets_reconciled: usize,
+}
+
+/// Shared host controller enforcing the three Spec §2.3 `autonomous_squash` instant auto-demotion
+/// circuit-breakers (`#52` AC 4):
+/// 1. Post-merge `base_branch` `Check` failure or `PolicyStop:BaseBranchBroken`,
+/// 2. Human `Revert` of a factory commit on `base_branch`, or
+/// 3. `>= 2` Work items in a rolling window of `5` hitting `ReworkCapReached` or post-eligibility failure.
+///
+/// Tripping any breaker immediately:
+/// - Demotes `projects.toml` to `autonomy_mode = "human_merge"`,
+/// - Pauses `"auto_ready"` promotions (`scheduled_ticket_policy = "intake"`, `explore_auto_ready = false`),
+/// - Reconciles `tsf-default-branch` back to `required_approving_review_count: 1`, and
+/// - Fires `AutonomyDemoted` (`ops-fault@1` + `tsf:ops` issue + `terminal-notifier` desktop alert).
+pub struct AutonomyCircuitBreakerController {
+    state_dir: PathBuf,
+    ledger: Arc<Mutex<RunsLedger>>,
+    rulesets: Arc<dyn RulesetProtectionReconciler>,
+    ops_sink: Option<Arc<dyn OpsAlertSink>>,
+    app_ids_by_owner: BTreeMap<String, u64>,
+    registry_write_lock: Mutex<()>,
+}
+
+impl AutonomyCircuitBreakerController {
+    pub fn new(
+        state_dir: PathBuf,
+        ledger: Arc<Mutex<RunsLedger>>,
+        rulesets: Arc<dyn RulesetProtectionReconciler>,
+        ops_sink: Option<Arc<dyn OpsAlertSink>>,
+        app_ids_by_owner: BTreeMap<String, u64>,
+    ) -> Self {
+        Self {
+            state_dir,
+            ledger,
+            rulesets,
+            ops_sink,
+            app_ids_by_owner,
+            registry_write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Record a Work-item `ReworkCapReached` or post-eligibility failure in `RunsLedger` and
+    /// immediately evaluate Circuit-Breaker #3 across the trailing `5` Work items (`#52` AC 4).
+    pub async fn record_workitem_failure_and_trip_if_needed(
+        &self,
+        project_id: &str,
+        workitem_id: &str,
+        epoch_id: u32,
+        fault_code: FaultCode,
+        detail: &str,
+        occurred_at_ms: i64,
+    ) -> Result<Option<AutonomyDemotionOutcome>, String> {
+        {
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            guard
+                .record_autonomy_workitem_failure(
+                    project_id,
+                    workitem_id,
+                    epoch_id,
+                    fault_code.as_str(),
+                    detail,
+                    occurred_at_ms,
+                )
+                .map_err(|e| format!("record_autonomy_workitem_failure failed: {e}"))?;
+        }
+        self.evaluate_and_trip_if_needed(project_id, None, None, Some(workitem_id.to_string()))
+            .await
+    }
+
+    /// Evaluate all three circuit-breakers for `project_id` and execute instant auto-demotion if
+    /// `project_id` is currently in `autonomous_squash` and any breaker tripped.
+    pub async fn evaluate_and_trip_if_needed(
+        &self,
+        project_id: &str,
+        post_merge_base_broken_detail: Option<String>,
+        human_revert_commit: Option<String>,
+        triggering_workitem_id: Option<String>,
+    ) -> Result<Option<AutonomyDemotionOutcome>, String> {
+        let rolling_outcomes = {
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            guard
+                .query_trailing_autonomy_workitem_outcomes(
+                    project_id,
+                    AUTONOMY_CIRCUIT_BREAKER_WINDOW,
+                )
+                .map_err(|e| format!("query_trailing_autonomy_workitem_outcomes failed: {e}"))?
+        };
+
+        let (reason, diff, repos_to_reconcile) = {
+            let _guard = self
+                .registry_write_lock
+                .lock()
+                .expect("poisoned registry_write_lock");
+            let projects_path = self.state_dir.join("projects.toml");
+            if !projects_path.exists() {
+                return Ok(None);
+            }
+            let raw = fs::read_to_string(&projects_path)
+                .map_err(|e| format!("failed to read projects.toml: {e}"))?;
+            let mut cfg = ProjectsConfig::from_toml_str(&raw)
+                .map_err(|e| format!("invalid projects.toml: {e}"))?;
+            let Some(project) = cfg.projects.iter_mut().find(|p| p.project_id == project_id) else {
+                return Ok(None);
+            };
+
+            let Some(reason) = evaluate_autonomy_circuit_breaker(&AutonomyCircuitBreakerInput {
+                autonomy_mode: project.autonomy_mode,
+                post_merge_base_broken_detail,
+                human_revert_commit,
+                rolling_workitem_outcomes: &rolling_outcomes,
+                triggering_workitem_id: triggering_workitem_id.clone(),
+            }) else {
+                return Ok(None);
+            };
+
+            let diff = apply_autonomy_demotion_to_project(project);
+            let repos_snapshot = project.repos.clone();
+            write_projects_toml_atomic(&self.state_dir, &cfg)?;
+            (reason, diff, repos_snapshot)
+        };
+
+        let mut rulesets_reconciled = 0usize;
+        let mut ruleset_errors = Vec::new();
+        for repo_entry in &repos_to_reconcile {
+            let app_id = self
+                .app_ids_by_owner
+                .get(&repo_entry.owner.to_ascii_lowercase())
+                .copied();
+            match self
+                .rulesets
+                .reconcile_protections(&ReconcileRepoProtectionsRequest {
+                    owner: repo_entry.owner.clone(),
+                    repo: repo_entry.name.clone(),
+                    role: repo_entry.role,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    app_integration_id: app_id,
+                    dry_run: false,
+                }) {
+                Ok(_) => rulesets_reconciled += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        project_id = project_id,
+                        repo = %repo_entry.full_name(),
+                        error = %err,
+                        "failed to reconcile GitHub Ruleset back to human_merge during AutonomyDemoted"
+                    );
+                    ruleset_errors.push(format!("{}: {err}", repo_entry.full_name()));
+                }
+            }
+        }
+
+        let summary = reason.summary(project_id);
+        let detail = format!(
+            "{summary}\n- projects.toml demoted to `autonomy_mode = \"human_merge\"`\n- paused_scheduled_auto_ready = {}\n- paused_explore_auto_ready = {}\n- rulesets_reconciled = {rulesets_reconciled}{}",
+            diff.paused_scheduled_auto_ready,
+            diff.paused_explore_auto_ready,
+            if ruleset_errors.is_empty() {
+                String::new()
+            } else {
+                format!("\n- ruleset_warnings = {}", ruleset_errors.join("; "))
+            }
+        );
+
+        let now_ms = current_unix_ms();
+        {
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            let payload_json = json!({
+                "fault_code": FaultCode::AutonomyDemoted.as_str(),
+                "project_id": project_id,
+                "reason": &reason,
+                "summary": &summary,
+                "detail": &detail,
+                "paused_scheduled_auto_ready": diff.paused_scheduled_auto_ready,
+                "paused_explore_auto_ready": diff.paused_explore_auto_ready,
+                "rulesets_reconciled": rulesets_reconciled,
+            })
+            .to_string();
+            let thread_id = triggering_workitem_id
+                .clone()
+                .unwrap_or_else(|| format!("ops/{project_id}/autonomy-demoted/{now_ms}"));
+            let _ = guard.append_event(&EventInsert {
+                project_id: project_id.to_string(),
+                channel_path: "ops/".into(),
+                thread_id,
+                workitem_id: triggering_workitem_id,
+                run_ulid: None,
+                block_schema: "ops-fault@1".into(),
+                actionable: true,
+                prompt_rev: None,
+                issue_body_sha256: None,
+                payload_json,
+                created_at_ms: now_ms,
+            });
+        }
+
+        if let Some(sink) = &self.ops_sink
+            && let Err(err) = sink
+                .report_ops_fault(OpsFaultReport {
+                    fault_code: FaultCode::AutonomyDemoted,
+                    summary: summary.clone(),
+                    detail,
+                    occurred_at_utc: current_utc_rfc3339(),
+                })
+                .await
+        {
+            tracing::warn!(
+                project_id = project_id,
+                error = %err,
+                "failed to deliver AutonomyDemoted tsf:ops alert"
+            );
+        }
+
+        Ok(Some(AutonomyDemotionOutcome {
+            project_id: project_id.to_string(),
+            reason,
+            diff,
+            rulesets_reconciled,
+        }))
+    }
+}
+
+fn write_projects_toml_atomic(state_dir: &Path, cfg: &ProjectsConfig) -> Result<(), String> {
+    cfg.validate().map_err(|e| e.to_string())?;
+    fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+
+    let rendered = cfg.to_toml_string().map_err(|e| e.to_string())?;
+    let path = state_dir.join("projects.toml");
+    let tmp = state_dir.join(format!(
+        ".projects.toml.demote.{}.{}",
+        std::process::id(),
+        current_unix_ms()
+    ));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    f.write_all(rendered.as_bytes())
+        .map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    drop(f);
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Injectable execution seam for `OrchestratorActivities::execute_autonomous_merge` (`#52` AC 3).
+pub trait AutonomousMergeExecutor: Send + Sync {
+    fn execute_autonomous_merge<'a>(
+        &'a self,
+        input: ExecuteAutonomousMergeInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ExecuteAutonomousMergeOutput, ActivityError>> + Send + 'a>,
+    >;
+}
+
+/// Configuration for [`LiveAutonomousMergeExecutor`].
+#[derive(Clone)]
+pub struct LiveAutonomousMergeExecutorConfig {
+    pub state_dir: PathBuf,
+    pub ledger: Arc<Mutex<RunsLedger>>,
+    pub github: Arc<dyn HumanSurface>,
+    pub trigger_client: Option<Arc<dyn WebhookTriggerClient>>,
+}
+
+/// Production retryable `ExecuteAutonomousMerge` implementation on `orchestrator` (`#52` AC 3).
+pub struct LiveAutonomousMergeExecutor {
+    cfg: LiveAutonomousMergeExecutorConfig,
+}
+
+impl LiveAutonomousMergeExecutor {
+    pub fn new(cfg: LiveAutonomousMergeExecutorConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
+    fn execute_autonomous_merge<'a>(
+        &'a self,
+        input: ExecuteAutonomousMergeInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ExecuteAutonomousMergeOutput, ActivityError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let comment_target = input.issue_number.unwrap_or(input.pr_number);
+
+            // 1. Honor explicit `force_human_merge` (`Retro` PRs and `.tsf.toml` floor relaxations).
+            if input.force_human_merge {
+                return Ok(ExecuteAutonomousMergeOutput {
+                    run_id: input.run_id,
+                    disposition: AutonomousMergeDisposition::ForceHumanMerge {
+                        reason: "force_human_merge = true requires human merge approval".into(),
+                    },
+                    pinned_comment_id: None,
+                });
+            }
+
+            // 2. Re-check live `projects.toml` so an asynchronous circuit-breaker demotion halts
+            //    any in-flight autonomous merge immediately!
+            let projects_path = self.cfg.state_dir.join("projects.toml");
+            if projects_path.exists()
+                && let Ok(raw) = fs::read_to_string(&projects_path)
+                && let Ok(projects_cfg) = ProjectsConfig::from_toml_str(&raw)
+                && let Some(proj) = projects_cfg
+                    .projects
+                    .iter()
+                    .find(|p| p.project_id == input.project_id)
+            {
+                if !proj.enabled {
+                    return Ok(ExecuteAutonomousMergeOutput {
+                        run_id: input.run_id,
+                        disposition: AutonomousMergeDisposition::DemotedToHumanMerge {
+                            reason: format!(
+                                "project '{}' is paused (`enabled = false`)",
+                                input.project_id
+                            ),
+                        },
+                        pinned_comment_id: None,
+                    });
+                }
+                if proj.autonomy_mode != AutonomyMode::AutonomousSquash {
+                    return Ok(ExecuteAutonomousMergeOutput {
+                        run_id: input.run_id,
+                        disposition: AutonomousMergeDisposition::DemotedToHumanMerge {
+                            reason: format!(
+                                "project '{}' is currently in `human_merge` mode",
+                                input.project_id
+                            ),
+                        },
+                        pinned_comment_id: None,
+                    });
+                }
+            }
+
+            // 3. Inspect live pull request state, SHA match, Retro marker, and `mergeable`.
+            let pr = self
+                .cfg
+                .github
+                .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                .await
+                .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+
+            if pr.state.eq_ignore_ascii_case("closed") {
+                return Ok(ExecuteAutonomousMergeOutput {
+                    run_id: input.run_id,
+                    disposition: AutonomousMergeDisposition::AlreadyMerged,
+                    pinned_comment_id: None,
+                });
+            }
+
+            if is_retro_branch_or_pr(Some(&pr.head_ref), Some(&pr.body)) {
+                return Ok(ExecuteAutonomousMergeOutput {
+                    run_id: input.run_id,
+                    disposition: AutonomousMergeDisposition::ForceHumanMerge {
+                        reason: "Retro PRs (`tsf/retro-*`) always require human merge".into(),
+                    },
+                    pinned_comment_id: None,
+                });
+            }
+
+            if !pr.head_sha.is_empty() && pr.head_sha != input.head_sha {
+                return Ok(ExecuteAutonomousMergeOutput {
+                    run_id: input.run_id,
+                    disposition: AutonomousMergeDisposition::SupersededHeadSha {
+                        observed_head_sha: pr.head_sha,
+                    },
+                    pinned_comment_id: None,
+                });
+            }
+
+            if pr.mergeable == Some(false) {
+                return Ok(ExecuteAutonomousMergeOutput {
+                    run_id: input.run_id,
+                    disposition: AutonomousMergeDisposition::MergeConflict {
+                        base_branch: pr.base_ref,
+                        base_sha: pr.base_sha,
+                        detail:
+                            "GitHub reported `pull_request.mergeable == false` against base_branch"
+                                .into(),
+                    },
+                    pinned_comment_id: None,
+                });
+            }
+
+            // 4. Undraft via GraphQL `markPullRequestReadyForReview` with ZERO `requested_reviewers`
+            //    calls so operators never receive unnecessary human review notifications (`#52` AC 3).
+            let mut undrafted = false;
+            if pr.draft && !pr.node_id.is_empty() {
+                self.cfg
+                    .github
+                    .mark_pull_request_ready_for_review(&input.owner, &input.repo, &pr.node_id)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("mark_pull_request_ready_for_review", err)
+                    })?;
+                undrafted = true;
+            }
+
+            // 5. Synchronous `PUT /repos/{owner}/{repo}/pulls/{n}/merge` (`merge_method: "squash"`, `sha: head_sha`).
+            let merge_outcome = self
+                .cfg
+                .github
+                .merge_pull_request_squash(
+                    &input.owner,
+                    &input.repo,
+                    input.pr_number,
+                    &SquashMergePullRequestRequest {
+                        sha: input.head_sha.clone(),
+                        commit_title: None,
+                        commit_message: None,
+                    },
+                )
+                .await
+                .map_err(|err| github_error_to_activity_error("merge_pull_request_squash", err))?;
+
+            match merge_outcome {
+                SquashMergePullRequestOutcome::Merged { sha, .. } => {
+                    let mut companion_merged_prs = Vec::new();
+                    if !pr.head_ref.is_empty() {
+                        for comp in load_companion_working_repos(
+                            &self.cfg.state_dir,
+                            &input.project_id,
+                            &input.owner,
+                            &input.repo,
+                        ) {
+                            if let Ok(Some(comp_pr)) = self
+                                .cfg
+                                .github
+                                .find_open_pr_for_branch(&comp.owner, &comp.name, &pr.head_ref)
+                                .await
+                            {
+                                if comp_pr.draft
+                                    && let Ok(comp_detail) = self
+                                        .cfg
+                                        .github
+                                        .get_pull_request(&comp.owner, &comp.name, comp_pr.number)
+                                        .await
+                                    && !comp_detail.node_id.is_empty()
+                                {
+                                    let _ = self
+                                        .cfg
+                                        .github
+                                        .mark_pull_request_ready_for_review(
+                                            &comp.owner,
+                                            &comp.name,
+                                            &comp_detail.node_id,
+                                        )
+                                        .await;
+                                }
+                                if !comp_pr.head_sha.is_empty()
+                                    && let Ok(SquashMergePullRequestOutcome::Merged { .. }) = self
+                                        .cfg
+                                        .github
+                                        .merge_pull_request_squash(
+                                            &comp.owner,
+                                            &comp.name,
+                                            comp_pr.number,
+                                            &SquashMergePullRequestRequest {
+                                                sha: comp_pr.head_sha,
+                                                commit_title: None,
+                                                commit_message: None,
+                                            },
+                                        )
+                                        .await
+                                {
+                                    companion_merged_prs.push(comp_pr.number);
+                                }
+                            }
+                        }
+                    }
+
+                    let short_merge = &sha[..sha.len().min(12)];
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            &input.workitem_id,
+                            &format!(
+                                "All 3 automated Brakes passed (`tsf/check`, `tsf/adversarial-verify`, `tsf/automated-review`); PR #{} squash-merged autonomously at `{short_merge}` (`autonomous_squash`).",
+                                input.pr_number
+                            ),
+                        )
+                        .await
+                        .ok();
+
+                    let now_ms = current_unix_ms();
+                    let mut retro_watermark_dispatched = None;
+                    {
+                        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                        if let Ok(rollup) = guard.record_merged_delivery_pr(
+                            &input.project_id,
+                            &input.workitem_id,
+                            input.pr_number,
+                            true,
+                            now_ms,
+                        ) && should_trigger_watermark_retro(
+                            rollup.merged_delivery_prs,
+                            rollup.retro_watermark_pr_count,
+                            false,
+                        ) {
+                            retro_watermark_dispatched = Some(rollup.merged_delivery_prs);
+                        }
+                    }
+
+                    if let (Some(merged_count), Some(trigger)) =
+                        (retro_watermark_dispatched, &self.cfg.trigger_client)
+                    {
+                        let retro_wf_id =
+                            format!("sched/{}/retro-watermark-{merged_count}", input.project_id);
+                        let retro_input = ScheduledTriggerInput {
+                            schedule_name: format!("retro-watermark-{merged_count}"),
+                            project_id: input.project_id.clone(),
+                            task_kind: ScheduledTaskKind::Retro(ScheduledRetroInput {
+                                owner: input.owner.clone(),
+                                repo: input.repo.clone(),
+                                trigger_label: format!("watermark-{merged_count}"),
+                                prompt_file: None,
+                                pool: None,
+                                is_scheduled_tick: false,
+                                manual_trigger: false,
+                            }),
+                            timing: WorkflowTimingConfig::default(),
+                        };
+                        let _ = trigger
+                            .start_watermark_retro(retro_wf_id, retro_input)
+                            .await;
+                    }
+
+                    Ok(ExecuteAutonomousMergeOutput {
+                        run_id: input.run_id,
+                        disposition: AutonomousMergeDisposition::Merged {
+                            merge_commit_sha: sha,
+                            undrafted,
+                            companion_merged_prs,
+                            retro_watermark_dispatched,
+                        },
+                        pinned_comment_id: pinned_id,
+                    })
+                }
+
+                SquashMergePullRequestOutcome::HeadShaMismatch { .. } => {
+                    let observed = self
+                        .cfg
+                        .github
+                        .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                        .await
+                        .map(|p| p.head_sha)
+                        .unwrap_or_else(|_| pr.head_sha);
+                    Ok(ExecuteAutonomousMergeOutput {
+                        run_id: input.run_id,
+                        disposition: AutonomousMergeDisposition::SupersededHeadSha {
+                            observed_head_sha: observed,
+                        },
+                        pinned_comment_id: None,
+                    })
+                }
+
+                SquashMergePullRequestOutcome::NotMergeable { status, message } => {
+                    Ok(ExecuteAutonomousMergeOutput {
+                        run_id: input.run_id,
+                        disposition: AutonomousMergeDisposition::MergeConflict {
+                            base_branch: pr.base_ref,
+                            base_sha: pr.base_sha,
+                            detail: format!("HTTP {status}: {message}"),
+                        },
+                        pinned_comment_id: None,
+                    })
+                }
+            }
+        })
+    }
+}

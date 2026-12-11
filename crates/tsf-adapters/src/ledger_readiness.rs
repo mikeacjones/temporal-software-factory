@@ -9,7 +9,8 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use tsf_policy::evidence::FLAKE_SIGHTING_BLOCK_SCHEMA;
 use tsf_policy::readiness::{
-    ProjectReadinessMetrics, RetroFindingCandidate, RetroFindingSource,
+    AUTONOMY_CIRCUIT_BREAKER_WINDOW, ProjectReadinessMetrics, RetroFindingCandidate,
+    RetroFindingSource,
 };
 
 use crate::ledger::{LedgerError, ProjectRollupRow, RunsLedger};
@@ -19,6 +20,10 @@ pub const DELIVERY_MERGED_BLOCK_SCHEMA: &str = "delivery-merged@1";
 
 /// Typed `events.block_schema` recorded whenever a human revert commit lands on `base_branch`.
 pub const HUMAN_REVERT_BLOCK_SCHEMA: &str = "human-revert@1";
+
+/// Typed `events.block_schema` recorded whenever a Work item hits `ReworkCapReached` or
+/// post-eligibility failure for Rolling-5 Circuit-Breaker #3 auditing (`#52` AC 4).
+pub const AUTONOMY_OUTCOME_BLOCK_SCHEMA: &str = "autonomy-outcome@1";
 
 /// Maximum trailing outcome window retained in `project_rollups.rolling_outcomes_json` (`20`, Spec §3.4).
 pub const MAX_ROLLING_OUTCOMES_WINDOW: usize = 20;
@@ -38,6 +43,31 @@ impl RunsLedger {
         merged_at_ms: i64,
     ) -> Result<ProjectRollupRow, LedgerError> {
         let tx = self.conn.unchecked_transaction()?;
+
+        let already_recorded: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE project_id = ?1 AND workitem_id = ?2 AND block_schema = ?3",
+            params![project_id, workitem_id, DELIVERY_MERGED_BLOCK_SCHEMA],
+            |r| r.get(0),
+        )?;
+        if already_recorded > 0 {
+            tx.execute(
+                "UPDATE runs
+                 SET landed_at_ms = COALESCE(landed_at_ms, ?3)
+                 WHERE project_id = ?1 AND workitem_id = ?2",
+                params![project_id, workitem_id, merged_at_ms],
+            )?;
+            let existing = query_rollup_in_tx(&tx, project_id)?.unwrap_or(ProjectRollupRow {
+                project_id: project_id.to_string(),
+                merged_delivery_prs: 1,
+                retro_watermark_pr_count: 0,
+                last_post_merge_break_at_ms: None,
+                last_human_revert_at_ms: None,
+                rolling_outcomes_json: "[true]".into(),
+            });
+            tx.commit()?;
+            return Ok(existing);
+        }
 
         let existing = query_rollup_in_tx(&tx, project_id)?;
         let mut rolling = parse_rolling_outcomes_bools(
@@ -119,6 +149,112 @@ impl RunsLedger {
 
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Record a Work-item `ReworkCapReached` or post-eligibility failure in `events`
+    /// (`autonomy-outcome@1`) and return the chronological trailing `5` distinct Work-item
+    /// outcomes (`true` = merged, `false` = failed) for Circuit-Breaker #3 (`#52` AC 4).
+    pub fn record_autonomy_workitem_failure(
+        &self,
+        project_id: &str,
+        workitem_id: &str,
+        epoch_id: u32,
+        fault_code: &str,
+        detail: &str,
+        occurred_at_ms: i64,
+    ) -> Result<Vec<bool>, LedgerError> {
+        let thread_id = format!("{workitem_id}/epoch/{epoch_id}/{fault_code}");
+        let already_recorded: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE project_id = ?1 AND thread_id = ?2 AND block_schema = ?3",
+            params![project_id, thread_id, AUTONOMY_OUTCOME_BLOCK_SCHEMA],
+            |r| r.get(0),
+        )?;
+        if already_recorded == 0 {
+            let payload_json = json!({
+                "workitem_id": workitem_id,
+                "epoch_id": epoch_id,
+                "passed": false,
+                "fault_code": fault_code,
+                "detail": detail,
+                "occurred_at_ms": occurred_at_ms,
+            })
+            .to_string();
+            self.conn.execute(
+                "INSERT INTO events (
+                    project_id, channel_path, thread_id, workitem_id, run_ulid,
+                    block_schema, actionable, prompt_rev, issue_body_sha256, payload_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, 0, NULL, NULL, ?6, ?7)",
+                params![
+                    project_id,
+                    format!("{project_id}/prs"),
+                    thread_id,
+                    workitem_id,
+                    AUTONOMY_OUTCOME_BLOCK_SCHEMA,
+                    payload_json,
+                    occurred_at_ms,
+                ],
+            )?;
+        }
+        self.query_trailing_autonomy_workitem_outcomes(project_id, AUTONOMY_CIRCUIT_BREAKER_WINDOW)
+    }
+
+    /// Query chronological (`oldest -> newest`) boolean Work-item outcomes across up to `window`
+    /// distinct trailing `workitem_id`s on `project_id` (`true` = `delivery-merged@1`,
+    /// `false` = `autonomy-outcome@1` failure) (`#52` AC 4, Spec §2.3 Circuit-Breaker #3).
+    pub fn query_trailing_autonomy_workitem_outcomes(
+        &self,
+        project_id: &str,
+        window: usize,
+    ) -> Result<Vec<bool>, LedgerError> {
+        if window == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT workitem_id, block_schema, payload_json
+             FROM events
+             WHERE project_id = ?1
+               AND workitem_id IS NOT NULL
+               AND block_schema IN (?2, ?3)
+             ORDER BY created_at_ms DESC, cursor_id DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                project_id,
+                DELIVERY_MERGED_BLOCK_SCHEMA,
+                AUTONOMY_OUTCOME_BLOCK_SCHEMA
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+
+        let mut seen = BTreeSet::new();
+        let mut newest_first = Vec::new();
+        for item in rows {
+            let (wi, schema, payload_raw) = item?;
+            if wi.trim().is_empty() || !seen.insert(wi) {
+                continue;
+            }
+            let passed = if schema == DELIVERY_MERGED_BLOCK_SCHEMA {
+                true
+            } else {
+                serde_json::from_str::<Value>(&payload_raw)
+                    .ok()
+                    .and_then(|v| v.get("passed").and_then(Value::as_bool))
+                    .unwrap_or(false)
+            };
+            newest_first.push(passed);
+            if newest_first.len() >= window {
+                break;
+            }
+        }
+        newest_first.reverse();
+        Ok(newest_first)
     }
 
     /// Record a post-merge `base_branch` break timestamp on `project_rollups`.
@@ -319,10 +455,9 @@ impl RunsLedger {
              ORDER BY bm25(runs_fts) ASC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(
-            params![project_id, fts_query, limit.max(1) as i64],
-            |row| row.get::<_, String>(0),
-        )?;
+        let rows = stmt.query_map(params![project_id, fts_query, limit.max(1) as i64], |row| {
+            row.get::<_, String>(0)
+        })?;
 
         let mut issues = BTreeSet::new();
         for wi_res in rows {
@@ -442,7 +577,10 @@ impl RunsLedger {
         }
 
         // Also include any `ci_health` `flake` rows that had no matching `flake-sighting@1` event.
-        if out.iter().all(|c| c.source != RetroFindingSource::FlakeSighting) {
+        if out
+            .iter()
+            .all(|c| c.source != RetroFindingSource::FlakeSighting)
+        {
             let mut ci_stmt = self.conn.prepare(
                 "SELECT repo, step_name, COALESCE(failure_sig_hash, step_name)
                  FROM ci_health
@@ -762,10 +900,7 @@ impl RunsLedger {
         Ok((total, clean))
     }
 
-    fn query_trailing_adversarial_pass_streak(
-        &self,
-        project_id: &str,
-    ) -> Result<u64, LedgerError> {
+    fn query_trailing_adversarial_pass_streak(&self, project_id: &str) -> Result<u64, LedgerError> {
         // Order adversarial Runs newest-first; use each Work item's latest adversarial outcome so
         // a reworked PR that passed adversarial on its final SHA counts once for that PR, while any
         // PR whose latest adversarial outcome failed terminates the trailing streak.
