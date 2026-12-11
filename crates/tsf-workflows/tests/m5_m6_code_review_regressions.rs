@@ -713,6 +713,7 @@ async fn workitem_workflow_resolves_inception_ops_faults_standalone_pr_rework_re
                             owner: InceptionOwner::Mikeacjones,
                             visibility: InceptionVisibility::Private,
                             auto_accept_first: false,
+                            pool: RunnerPool::LinuxStandard,
                         }),
                         enable_explore_execution: false,
                         explore_auto_ready: false,

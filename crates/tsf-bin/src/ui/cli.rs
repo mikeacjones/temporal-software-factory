@@ -1,21 +1,24 @@
-//! `tsf ui open [--qr]` CLI command (`#43`, Spec §3.1, ADR-0012):
-//! - launches the authenticated local `:7334` session via an ephemeral `0600` redirect trampoline
-//!   inside `state_dir` so `#token` NEVER appears in `argv` (`ps aux`) or `stdout`, and
-//! - renders a scannable ISO/IEC 18004 terminal QR pairing block for iPhone WireGuard access.
+//! `tsf console pair [--qr]` CLI command (`#56`, Spec §3.1, ADR-0014):
+//! - loads (or provisions in `tsf.keychain-db` when absent) `tsf-ui-operator-secret`,
+//! - builds `tsf-console://pair?lan=<lan_ip>:<port>&local=127.0.0.1:<port>&token=<percent_encoded_secret>`
+//!   (never writing `.html` disk trampolines and never emitting `http://` browser URLs),
+//! - opens the `tsf-console://pair?...` deep link via LaunchServices (`/usr/bin/open`) locally
+//!   without `--qr`, or renders an ISO/IEC 18004 terminal Unicode QR code with `--qr`.
 
-use std::fs::{self, OpenOptions};
+use std::fmt::Write as _;
+use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use thiserror::Error;
-use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir, random_hex};
+use tsf_adapters::keychain::{
+    FactoryKeychain, KeychainError, SecretStore, default_state_dir, random_hex,
+};
 use tsf_policy::config::HostConfig;
 use tsf_policy::webhook::{CidrAllowlist, CidrRange};
 use zeroize::Zeroizing;
@@ -25,26 +28,19 @@ use crate::ui::qr::{QrError, encode_qr_matrix, render_qr_unicode};
 
 /// Default macOS LaunchServices opener binary (`/usr/bin/open`).
 pub const DEFAULT_MACOS_OPEN_BIN: &str = "/usr/bin/open";
-/// Default delay (`750ms`) before zero-shredding & unlinking the local `0600` trampoline HTML.
-pub const DEFAULT_TRAMPOLINE_CLEANUP_DELAY_MS: u64 = 750;
-/// Filename prefix for ephemeral `0600` local browser redirect files inside `state_dir`.
-const TRAMPOLINE_PREFIX: &str = ".ui-launch-";
 
 #[derive(Debug, Error)]
-pub enum UiCliError {
+pub enum ConsoleCliError {
     #[error("unable to resolve state directory: {0}")]
     StateDir(String),
 
-    #[error("keychain error reading '{DEFAULT_UI_SECRET_ACCOUNT}': {0}")]
+    #[error("keychain error accessing '{DEFAULT_UI_SECRET_ACCOUNT}': {0}")]
     Keychain(#[from] KeychainError),
-
-    #[error("operator UI secret '{DEFAULT_UI_SECRET_ACCOUNT}' is empty; run `tsf auth bootstrap --init-keychain`")]
-    EmptySecret,
 
     #[error("QR encoding failed: {0}")]
     Qr(#[from] QrError),
 
-    #[error("browser launch failed: {0}")]
+    #[error("failed to launch TSFConsole.app via `tsf-console://pair` ({0}); install TSFConsole.app or run `tsf console pair --qr` to pair iPhone/iPad via Camera")]
     Launch(String),
 
     #[error("I/O error: {0}")]
@@ -52,55 +48,51 @@ pub enum UiCliError {
 }
 
 #[derive(Debug, Args)]
-pub struct UiArgs {
+pub struct ConsoleArgs {
     #[command(subcommand)]
-    pub command: UiCommands,
+    pub command: ConsoleCommands,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum UiCommands {
-    /// Open the authenticated `:7334` `tsf ui` Board console locally or print a WireGuard QR pairing code.
-    Open(UiOpenArgs),
+pub enum ConsoleCommands {
+    /// Pair TSFConsole (native macOS / iOS / iPadOS Operator console) with `:7334`.
+    Pair(ConsolePairArgs),
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct UiOpenArgs {
-    /// Print a terminal QR pairing link for WireGuard / LAN mobile access instead of opening a local browser.
+pub struct ConsolePairArgs {
+    /// Render a terminal Unicode QR code for iPhone/iPad Camera pairing instead of invoking LaunchServices.
     #[arg(long)]
     pub qr: bool,
+
+    /// Explicit LAN/WireGuard IPv4 or host override (defaults to auto-detected `192.168.101.0/24` LAN IP).
+    #[arg(long)]
+    pub lan_host: Option<String>,
+
+    /// Explicit `:7334` Operator console API port override (defaults to `host.toml` `[ingress].ui_bind` port or `7334`).
+    #[arg(long)]
+    pub port: Option<u16>,
 
     /// Override host state directory (defaults to `~/Library/Application Support/tsf`).
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
 
-    /// Explicit target host/IP override (e.g. `192.168.3.1` for WireGuard `--qr` or `127.0.0.1` for local).
-    #[arg(long)]
-    pub host: Option<String>,
-
-    /// Explicit UI listener port override (defaults to `host.toml` `[ingress].ui_bind` port or `7334`).
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    /// Override browser launcher executable (defaults to `/usr/bin/open`).
+    /// Override URL-scheme launcher executable (defaults to `/usr/bin/open`).
     #[arg(long, hide = true)]
     pub opener: Option<PathBuf>,
-
-    /// Delay in milliseconds before shredding the temporary `0600` browser trampoline file.
-    #[arg(long, hide = true)]
-    pub cleanup_delay_ms: Option<u64>,
 }
 
-/// Trait seam for launching a local `0600` HTML trampoline file without leaking `#token` into `argv`.
-pub trait BrowserOpener: Send + Sync {
-    fn open_path(&self, trampoline_file: &Path) -> Result<(), std::io::Error>;
+/// Injectable seam for opening custom `tsf-console://` URL schemes via LaunchServices.
+pub trait UrlSchemeOpener: Send + Sync {
+    fn open_url(&self, url: &str) -> Result<(), std::io::Error>;
 }
 
-/// Production macOS `/usr/bin/open` launcher passing strictly the local `0600` trampoline path.
-pub struct CommandBrowserOpener {
+/// Production macOS `/usr/bin/open` URL-scheme launcher.
+pub struct CommandUrlSchemeOpener {
     program: PathBuf,
 }
 
-impl CommandBrowserOpener {
+impl CommandUrlSchemeOpener {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
@@ -108,62 +100,68 @@ impl CommandBrowserOpener {
     }
 }
 
-impl BrowserOpener for CommandBrowserOpener {
-    fn open_path(&self, trampoline_file: &Path) -> Result<(), std::io::Error> {
-        let status = Command::new(&self.program).arg(trampoline_file).status()?;
-        if !status.success() {
-            return Err(std::io::Error::other(format!(
-                "'{}' exited with status {status}",
-                self.program.display()
-            )));
+impl UrlSchemeOpener for CommandUrlSchemeOpener {
+    fn open_url(&self, url: &str) -> Result<(), std::io::Error> {
+        let output = Command::new(&self.program).arg(url).output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("'{}' exited with {}", self.program.display(), output.status)
+            } else {
+                format!(
+                    "'{}' exited with {}: {}",
+                    self.program.display(),
+                    output.status,
+                    stderr
+                )
+            };
+            return Err(std::io::Error::other(detail));
         }
         Ok(())
     }
 }
 
-/// Entrypoint dispatched by `tsf ui ...`.
-pub fn run_ui_command(args: UiArgs) -> Result<(), UiCliError> {
+/// Entrypoint dispatched by `tsf console ...`.
+pub fn run_console_command(args: ConsoleArgs) -> Result<(), ConsoleCliError> {
     match args.command {
-        UiCommands::Open(open_args) => {
-            let state_dir = match &open_args.state_dir {
+        ConsoleCommands::Pair(pair_args) => {
+            let state_dir = match &pair_args.state_dir {
                 Some(d) => d.clone(),
-                None => default_state_dir().map_err(|e| UiCliError::StateDir(e.to_string()))?,
+                None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
             };
-            let kc = FactoryKeychain::in_dir(&state_dir);
-            let opener_bin = open_args
+            let mut kc = FactoryKeychain::in_dir(&state_dir);
+            if let Ok(exe) = std::env::current_exe() {
+                kc = kc.with_trusted_bin(exe);
+            }
+            if !kc.keychain_path().exists() {
+                kc.init()?;
+            }
+            let opener_bin = pair_args
                 .opener
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_MACOS_OPEN_BIN));
-            let opener: Arc<dyn BrowserOpener> = Arc::new(CommandBrowserOpener::new(opener_bin));
+            let opener: Arc<dyn UrlSchemeOpener> = Arc::new(CommandUrlSchemeOpener::new(opener_bin));
             let mut stdout = std::io::stdout();
-            execute_ui_open_with_store(open_args, &kc, Some(opener), &mut stdout)
+            execute_console_pair_with_store(pair_args, &kc, Some(opener), &mut stdout)
         }
     }
 }
 
-/// Testable execution core for `tsf ui open [--qr]`.
-pub fn execute_ui_open_with_store(
-    args: UiOpenArgs,
+/// Testable execution core for `tsf console pair [--qr]`.
+pub fn execute_console_pair_with_store(
+    args: ConsolePairArgs,
     secret_store: &dyn SecretStore,
-    opener: Option<Arc<dyn BrowserOpener>>,
+    opener: Option<Arc<dyn UrlSchemeOpener>>,
     out: &mut dyn Write,
-) -> Result<(), UiCliError> {
+) -> Result<(), ConsoleCliError> {
     let state_dir = match &args.state_dir {
         Some(d) => d.clone(),
-        None => default_state_dir().map_err(|e| UiCliError::StateDir(e.to_string()))?,
+        None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
     };
     fs::create_dir_all(&state_dir)?;
     let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
 
-    let raw_secret = secret_store.read_secret(DEFAULT_UI_SECRET_ACCOUNT)?;
-    let token = Zeroizing::new(
-        String::from_utf8_lossy(raw_secret.as_slice())
-            .trim()
-            .to_string(),
-    );
-    if token.is_empty() {
-        return Err(UiCliError::EmptySecret);
-    }
+    let token = load_or_provision_operator_secret(secret_store)?;
 
     let host_cfg = fs::read_to_string(state_dir.join("host.toml"))
         .ok()
@@ -177,115 +175,98 @@ pub fn execute_ui_open_with_store(
         .or_else(|| parse_bind_port(ui_bind))
         .unwrap_or(7334);
 
-    if args.qr {
-        let cidrs = host_cfg
-            .as_ref()
-            .map(|c| c.ingress.ui_allowed_cidrs.clone())
-            .unwrap_or_else(|| {
-                vec![
-                    "127.0.0.0/8".into(),
-                    "192.168.3.0/24".into(),
-                    "192.168.101.0/24".into(),
-                ]
-            });
-        let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap_or_else(|_| {
-            CidrAllowlist::from_strings(&["127.0.0.0/8".into()]).expect("loopback CIDR")
+    let cidrs = host_cfg
+        .as_ref()
+        .map(|c| c.ingress.ui_allowed_cidrs.clone())
+        .unwrap_or_else(|| {
+            vec![
+                "127.0.0.0/8".into(),
+                "192.168.3.0/24".into(),
+                "192.168.101.0/24".into(),
+            ]
         });
-        let detected_ips = detect_active_ipv4_addrs();
-        let target_host =
-            select_mobile_pairing_host(args.host.as_deref(), ui_bind, &allowlist, &detected_ips);
-        let pairing_url = Zeroizing::new(format!(
-            "http://{}:{}/#token={}",
-            format_url_host(&target_host),
-            port,
-            token.as_str()
-        ));
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap_or_else(|_| {
+        CidrAllowlist::from_strings(&["127.0.0.0/8".into()]).expect("loopback CIDR")
+    });
+    let detected_ips = detect_active_ipv4_addrs();
+    let lan_host =
+        select_console_lan_host(args.lan_host.as_deref(), ui_bind, &allowlist, &detected_ips);
+    let formatted_lan = format_url_host(&lan_host);
+    let pair_uri = build_console_pair_uri(&lan_host, port, token.as_str());
 
-        let matrix = encode_qr_matrix(pairing_url.as_str())?;
+    if args.qr {
+        let matrix = encode_qr_matrix(pair_uri.as_str())?;
         let qr_art = render_qr_unicode(&matrix);
 
         writeln!(
             out,
-            "tsf ui WireGuard / LAN mobile pairing — http://{}:{}/",
-            format_url_host(&target_host),
-            port
+            "TSFConsole pairing QR (lan={formatted_lan}:{port}, local=127.0.0.1:{port})"
         )?;
         writeln!(
             out,
-            "Scan with iPhone Camera while connected to WireGuard (#token exchanges into HttpOnly cookie & scrubs URL):\n"
+            "Scan with iPhone or iPad Camera to pair TSFConsole over home Wi-Fi or WireGuard:\n"
         )?;
         write!(out, "{qr_art}")?;
         out.flush()?;
         return Ok(());
     }
 
-    // Local desktop open: use a 0600 redirect trampoline inside 0700 state_dir so `#token=...`
-    // NEVER appears in `argv` (`ps aux`) or terminal scrollback!
-    sweep_previous_trampolines(&state_dir);
-
-    let local_host = args
-        .host
-        .clone()
-        .unwrap_or_else(|| select_local_desktop_host(ui_bind));
-    let display_url = format!("http://{}:{}/", format_url_host(&local_host), port);
-    let target_url = Zeroizing::new(format!("{display_url}#token={}", token.as_str()));
-    let escaped_url_json = Zeroizing::new(
-        serde_json::to_string(target_url.as_str())
-            .map_err(|e| UiCliError::Launch(e.to_string()))?,
-    );
-
-    let nonce = random_hex(8)?;
-    let trampoline_path = state_dir.join(format!("{TRAMPOLINE_PREFIX}{}.html", nonce.as_str()));
-    let trampoline_html = Zeroizing::new(format!(
-        "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<title>tsf ui</title>\n<script>window.location.replace({});</script>\n",
-        escaped_url_json.as_str()
-    ));
-
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&trampoline_path)?;
-        f.write_all(trampoline_html.as_bytes())?;
-        f.sync_all()?;
+    let opener =
+        opener.ok_or_else(|| ConsoleCliError::Launch("no URL scheme opener configured".into()))?;
+    if let Err(err) = opener.open_url(pair_uri.as_str()) {
+        let encoded_tok = percent_encode_query_component(token.as_str());
+        let sanitized = err
+            .to_string()
+            .replace(token.as_str(), "<redacted>")
+            .replace(encoded_tok.as_str(), "<redacted>");
+        return Err(ConsoleCliError::Launch(sanitized));
     }
 
-    let opener = opener.ok_or_else(|| UiCliError::Launch("no browser opener configured".into()))?;
-    let launch_res = opener.open_path(&trampoline_path);
-    if let Err(err) = launch_res {
-        shred_and_remove(&trampoline_path);
-        return Err(UiCliError::Launch(err.to_string()));
-    }
-
-    writeln!(out, "Opened tsf ui at {display_url}")?;
+    writeln!(
+        out,
+        "Opened TSFConsole pairing deep link (lan={formatted_lan}:{port}, local=127.0.0.1:{port})"
+    )?;
     out.flush()?;
-
-    let delay_ms = args
-        .cleanup_delay_ms
-        .unwrap_or(DEFAULT_TRAMPOLINE_CLEANUP_DELAY_MS);
-    if delay_ms > 0 {
-        thread::sleep(Duration::from_millis(delay_ms));
-    }
-    shred_and_remove(&trampoline_path);
-
     Ok(())
 }
 
-/// Choose the optimal host/IP for `tsf ui open --qr`, prioritizing:
-/// 1. Explicit `--host` CLI override,
-/// 2. Non-wildcard non-loopback `ui_bind` IP in `host.toml`,
-/// 3. Active WireGuard interface IP (`192.168.3.0/24`) within `ui_allowed_cidrs`,
-/// 4. Active home LAN interface IP (`192.168.101.0/24`) within `ui_allowed_cidrs`,
+/// Build the canonical `tsf-console://pair?lan=<lan_ip>:<port>&local=127.0.0.1:<port>&token=<percent_encoded_secret>` URI.
+pub fn build_console_pair_uri(lan_host: &str, port: u16, raw_secret: &str) -> Zeroizing<String> {
+    let encoded_token = percent_encode_query_component(raw_secret);
+    Zeroizing::new(format!(
+        "tsf-console://pair?lan={}:{port}&local=127.0.0.1:{port}&token={}",
+        format_url_host(lan_host),
+        encoded_token.as_str()
+    ))
+}
+
+/// Percent-encode a query parameter value according to RFC 3986 §2.3 unreserved characters.
+pub fn percent_encode_query_component(raw: &str) -> Zeroizing<String> {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    Zeroizing::new(out)
+}
+
+/// Choose the optimal LAN host/IP for `tsf console pair`, prioritizing:
+/// 1. Explicit `--lan-host` CLI override,
+/// 2. Non-wildcard non-loopback `ui_bind` IP in `host.toml` within `ui_allowed_cidrs`,
+/// 3. Active home LAN interface IP (`192.168.101.0/24`, e.g. `192.168.101.201`) within `ui_allowed_cidrs`,
+/// 4. Active WireGuard interface IP (`192.168.3.0/24`) within `ui_allowed_cidrs`,
 /// 5. Any other active non-loopback IPv4 within `ui_allowed_cidrs`,
 /// 6. `"127.0.0.1"` fallback.
-pub fn select_mobile_pairing_host(
-    explicit_host: Option<&str>,
+pub fn select_console_lan_host(
+    explicit_lan_host: Option<&str>,
     ui_bind: &str,
     allowed_cidrs: &CidrAllowlist,
     detected_ipv4s: &[Ipv4Addr],
 ) -> String {
-    if let Some(h) = explicit_host.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(h) = explicit_lan_host.map(str::trim).filter(|s| !s.is_empty()) {
         return h.to_string();
     }
 
@@ -296,18 +277,18 @@ pub fn select_mobile_pairing_host(
         }
     }
 
-    let wg_cidr = CidrRange::parse("192.168.3.0/24").expect("valid WireGuard CIDR");
-    for &ip in detected_ipv4s {
-        let addr = IpAddr::V4(ip);
-        if wg_cidr.contains(addr) && allowed_cidrs.contains(addr) {
-            return ip.to_string();
-        }
-    }
-
     let lan_cidr = CidrRange::parse("192.168.101.0/24").expect("valid LAN CIDR");
     for &ip in detected_ipv4s {
         let addr = IpAddr::V4(ip);
         if lan_cidr.contains(addr) && allowed_cidrs.contains(addr) {
+            return ip.to_string();
+        }
+    }
+
+    let wg_cidr = CidrRange::parse("192.168.3.0/24").expect("valid WireGuard CIDR");
+    for &ip in detected_ipv4s {
+        let addr = IpAddr::V4(ip);
+        if wg_cidr.contains(addr) && allowed_cidrs.contains(addr) {
             return ip.to_string();
         }
     }
@@ -322,14 +303,27 @@ pub fn select_mobile_pairing_host(
     "127.0.0.1".to_string()
 }
 
-fn select_local_desktop_host(ui_bind: &str) -> String {
-    if let Ok(sock) = ui_bind.parse::<SocketAddr>() {
-        let ip = sock.ip();
-        if !ip.is_unspecified() {
-            return ip.to_string();
+fn load_or_provision_operator_secret(
+    secret_store: &dyn SecretStore,
+) -> Result<Zeroizing<String>, ConsoleCliError> {
+    match secret_store.read_secret(DEFAULT_UI_SECRET_ACCOUNT) {
+        Ok(raw) => {
+            let trimmed = Zeroizing::new(
+                String::from_utf8_lossy(raw.as_slice())
+                    .trim()
+                    .to_string(),
+            );
+            if !trimmed.is_empty() {
+                return Ok(trimmed);
+            }
         }
+        Err(KeychainError::NotFound(_)) => {}
+        Err(other) => return Err(ConsoleCliError::Keychain(other)),
     }
-    "127.0.0.1".to_string()
+
+    let generated = random_hex(32)?;
+    secret_store.set_secret(DEFAULT_UI_SECRET_ACCOUNT, generated.as_bytes())?;
+    Ok(generated)
 }
 
 fn parse_bind_port(ui_bind: &str) -> Option<u16> {
@@ -347,35 +341,6 @@ fn format_url_host(host: &str) -> String {
     } else {
         host.to_string()
     }
-}
-
-fn sweep_previous_trampolines(state_dir: &Path) {
-    let Ok(entries) = fs::read_dir(state_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(s) = name.to_str()
-            && s.starts_with(TRAMPOLINE_PREFIX)
-            && s.ends_with(".html")
-        {
-            shred_and_remove(&entry.path());
-        }
-    }
-}
-
-fn shred_and_remove(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        let len = meta.len() as usize;
-        if len > 0
-            && let Ok(mut f) = OpenOptions::new().write(true).open(path)
-        {
-            let zeros = vec![0u8; len];
-            let _ = f.write_all(&zeros);
-            let _ = f.sync_all();
-        }
-    }
-    let _ = fs::remove_file(path);
 }
 
 fn detect_active_ipv4_addrs() -> Vec<Ipv4Addr> {

@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
 
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
@@ -32,9 +34,10 @@ pub struct RepoConfig {
 }
 
 /// Execution pool tier for a disposable Runner (ADR-0005).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunnerPool {
+    #[default]
     LinuxStandard,
     LinuxHeavy,
     MacosXcode,
@@ -47,6 +50,27 @@ impl RunnerPool {
             Self::LinuxStandard => "linux-standard",
             Self::LinuxHeavy => "linux-heavy",
             Self::MacosXcode => "macos-xcode",
+        }
+    }
+}
+
+impl fmt::Display for RunnerPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RunnerPool {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "linux-standard" => Ok(Self::LinuxStandard),
+            "linux-heavy" => Ok(Self::LinuxHeavy),
+            "macos-xcode" => Ok(Self::MacosXcode),
+            other => Err(format!(
+                "unsupported runner pool '{other}'; expected 'linux-standard', 'linux-heavy', or 'macos-xcode'"
+            )),
         }
     }
 }

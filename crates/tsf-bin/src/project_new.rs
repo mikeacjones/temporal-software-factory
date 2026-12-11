@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use temporalio_client::{
     Client, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
 };
+use tsf_policy::config::RunnerPool;
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{
     InceptionOwner, InceptionVisibility, resolve_inception_slug_choice,
@@ -26,7 +27,7 @@ use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTi
 use crate::project::ProjectCliError;
 use crate::temporal::connect_temporal_client;
 
-/// Arguments for `tsf ctl project new "<idea>" [--owner mikeacjones|temporal-sa] [--visibility private|public] [--yes]`.
+/// Arguments for `tsf ctl project new "<idea>" [--owner mikeacjones|temporal-sa] [--visibility private|public] [--pool linux-standard|linux-heavy|macos-xcode] [--yes]`.
 #[derive(Debug, Clone, Args)]
 pub struct ProjectNewArgs {
     /// Raw project idea / prompt describing what to bootstrap.
@@ -39,6 +40,10 @@ pub struct ProjectNewArgs {
     /// Repository visibility (`private` or `public`).
     #[arg(long, default_value = "private")]
     pub visibility: InceptionVisibility,
+
+    /// Default Runner pool seeded in `.tsf.toml` (`linux-standard`, `linux-heavy`, or `macos-xcode`).
+    #[arg(long, default_value = "linux-standard")]
+    pub pool: RunnerPool,
 
     /// Automatically pick candidate `#1` without interactive prompt confirmation.
     #[arg(long)]
@@ -72,6 +77,8 @@ pub struct NewProjectReport {
     pub workflow_id: String,
     pub owner: InceptionOwner,
     pub visibility: InceptionVisibility,
+    #[serde(default)]
+    pub pool: RunnerPool,
     pub auto_accepted: bool,
     pub candidates: Vec<SlugOption>,
     pub selected_slug: String,
@@ -177,7 +184,7 @@ pub async fn run_project_new_with_io<R: BufRead, W: Write>(
         enable_implement_execution: false,
         enable_rework_execution: false,
         autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
-        default_pool: tsf_policy::config::RunnerPool::LinuxStandard,
+        default_pool: args.pool,
         max_project_workitems: 2,
         operator_login: "mikeacjones".into(),
         base_branch: "main".into(),
@@ -190,6 +197,7 @@ pub async fn run_project_new_with_io<R: BufRead, W: Write>(
             owner: args.owner,
             visibility: args.visibility,
             auto_accept_first: args.yes,
+            pool: args.pool,
         }),
         enable_explore_execution: false,
         explore_auto_ready: false,
@@ -344,6 +352,7 @@ pub async fn run_project_new_with_io<R: BufRead, W: Write>(
         workflow_id,
         owner: args.owner,
         visibility: args.visibility,
+        pool: args.pool,
         auto_accepted: args.yes,
         candidates: inc_final.candidates,
         selected_slug: prov.slug.clone(),
