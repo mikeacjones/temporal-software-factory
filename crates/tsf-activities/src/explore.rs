@@ -18,10 +18,11 @@ use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{HumanSurface, OpsFaultReport};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
+use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, ScheduledTicketPolicy};
 use tsf_policy::explore::{
-    EXPLORE_REPORT_BLOCK_SCHEMA, ExploreCommentRenderInput, ExploreDispositionInput,
-    ExplorePromptInput, build_explore_prompt_packet, build_explore_system_prompt,
-    evaluate_explore_disposition, has_explore_run_marker, render_explore_comment,
+    ExploreCommentRenderInput, ExploreDispositionInput, ExplorePromptInput, ExploreTriggerMode,
+    build_explore_prompt_packet, build_explore_system_prompt, evaluate_explore_disposition,
+    has_explore_run_marker, parse_explore_report_marker, render_explore_comment,
 };
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::{
@@ -31,7 +32,8 @@ use tsf_policy::mcp::ExploreOutcome;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 use tsf_workflows::activities::{
     BrokerContextItemDto, BrokerContextSnapshot, ExploreEffectKind, FetchExploreContextInput,
-    FetchExploreContextOutput, PublishExploreEffectsInput, PublishExploreEffectsOutput,
+    FetchExploreContextOutput, FetchScheduledExploreTargetInput,
+    FetchScheduledExploreTargetOutput, PublishExploreEffectsInput, PublishExploreEffectsOutput,
 };
 
 use crate::{OpsAlertSink, github_error_to_activity_error};
@@ -42,6 +44,34 @@ pub trait ExploreContextFetcher: Send + Sync {
         &'a self,
         input: FetchExploreContextInput,
     ) -> Pin<Box<dyn Future<Output = Result<FetchExploreContextOutput, ActivityError>> + Send + 'a>>;
+
+    fn fetch_scheduled_explore_target<'a>(
+        &'a self,
+        input: FetchScheduledExploreTargetInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<FetchScheduledExploreTargetOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(FetchScheduledExploreTargetOutput {
+                skip_reason: Some(format!(
+                    "scheduled Explore target fetcher not configured for '{}'",
+                    input.schedule_name
+                )),
+                target_issue_number: None,
+                explore_auto_ready: false,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                pool: input.pool,
+                timeout_minutes: 25,
+                max_project_workitems: 2,
+                operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
+                context: None,
+            })
+        })
+    }
 }
 
 /// Injectable execution seam for `OrchestratorActivities::publish_explore_effects`.
@@ -234,6 +264,234 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
             })
         })
     }
+
+    fn fetch_scheduled_explore_target<'a>(
+        &'a self,
+        input: FetchScheduledExploreTargetInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<FetchScheduledExploreTargetOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+            let projects_path = self.state_dir.join("projects.toml");
+            if !projects_path.exists() {
+                return Ok(FetchScheduledExploreTargetOutput {
+                    skip_reason: Some("projects.toml not found".into()),
+                    target_issue_number: None,
+                    explore_auto_ready: false,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    pool: input.pool,
+                    timeout_minutes: 25,
+                    max_project_workitems: 2,
+                    operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                    context: None,
+                });
+            }
+            let raw_projects = std::fs::read_to_string(&projects_path).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "failed to read '{}': {e}",
+                    projects_path.display()
+                ))))
+            })?;
+            let projects_cfg = ProjectsConfig::from_toml_str(&raw_projects).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "invalid projects.toml: {e}"
+                ))))
+            })?;
+            let Some(project) = projects_cfg
+                .projects
+                .iter()
+                .find(|p| p.project_id == input.project_id)
+            else {
+                return Ok(FetchScheduledExploreTargetOutput {
+                    skip_reason: Some(format!(
+                        "project '{}' not enrolled in projects.toml",
+                        input.project_id
+                    )),
+                    target_issue_number: None,
+                    explore_auto_ready: false,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    pool: input.pool,
+                    timeout_minutes: 25,
+                    max_project_workitems: 2,
+                    operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                    context: None,
+                });
+            };
+
+            if !project.enabled || (!project.schedules_enabled && !input.manual_trigger) {
+                return Ok(FetchScheduledExploreTargetOutput {
+                    skip_reason: Some(format!(
+                        "schedules disabled for project '{}'",
+                        project.project_id
+                    )),
+                    target_issue_number: None,
+                    explore_auto_ready: false,
+                    autonomy_mode: project.autonomy_mode,
+                    pool: input.pool,
+                    timeout_minutes: project.max_timeout_minutes,
+                    max_project_workitems: project.max_concurrent_workitems,
+                    operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                    context: None,
+                });
+            }
+
+            {
+                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                let runs_today = guard
+                    .count_scheduled_runs_since(&project.project_id, input.now_ms - DAY_MS)
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("count_scheduled_runs_since failed: {e}"),
+                        )))
+                    })?;
+                if runs_today >= project.max_scheduled_runs_per_day {
+                    return Ok(FetchScheduledExploreTargetOutput {
+                        skip_reason: Some(format!(
+                            "daily scheduled-run cap reached ({runs_today}/{})",
+                            project.max_scheduled_runs_per_day
+                        )),
+                        target_issue_number: None,
+                        explore_auto_ready: false,
+                        autonomy_mode: project.autonomy_mode,
+                        pool: input.pool,
+                        timeout_minutes: project.max_timeout_minutes,
+                        max_project_workitems: project.max_concurrent_workitems,
+                        operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                        context: None,
+                    });
+                }
+            }
+
+            let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+            let mut base_branch = "main".to_string();
+            let mut pool = input.pool;
+            let mut timeout_minutes = project.max_timeout_minutes;
+            let mut prompt_addon = String::new();
+            if let Ok(Some(bytes)) = mirrors.read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+                && let Ok(raw_toml) = String::from_utf8(bytes)
+                && let Ok(repo_cfg) = RepoConfig::from_toml_str(&raw_toml)
+            {
+                base_branch = repo_cfg.git.base_branch.clone();
+                timeout_minutes = repo_cfg
+                    .runner
+                    .timeout_minutes
+                    .min(project.max_timeout_minutes);
+                if let Some(&override_pool) = repo_cfg.runner.task_pools.get("explore") {
+                    pool = override_pool;
+                }
+            }
+            if !input.prompt_file.trim().is_empty()
+                && let Ok(Some(p_bytes)) =
+                    mirrors.read_blob(&input.owner, &input.repo, "HEAD", input.prompt_file.trim())
+                && let Ok(p_str) = String::from_utf8(p_bytes)
+                && !p_str.trim().is_empty()
+            {
+                prompt_addon = p_str;
+            }
+
+            let mut open_issues = self
+                .github
+                .list_repo_issues_detailed(&input.owner, &input.repo)
+                .await
+                .map_err(|err| {
+                    github_error_to_activity_error("list_repo_issues_detailed(scheduled_explore)", err)
+                })?;
+            open_issues.sort_by_key(|i| i.number);
+
+            let mut selected_issue: Option<u64> = None;
+            for cand in open_issues {
+                if !cand.state.eq_ignore_ascii_case("open") {
+                    continue;
+                }
+                let is_intake_or_explore = cand
+                    .labels
+                    .iter()
+                    .any(|l| l == "tsf:intake" || l == "tsf:explore");
+                let is_blocked_or_paused = cand.labels.iter().any(|l| {
+                    l == "needs-human" || l == "tsf:ready" || l.starts_with("tsf:paused")
+                });
+                if !is_intake_or_explore || is_blocked_or_paused {
+                    continue;
+                }
+                let comments = self
+                    .github
+                    .list_issue_comments(&input.owner, &input.repo, cand.number)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error(
+                            "list_issue_comments(scheduled_explore)",
+                            err,
+                        )
+                    })?;
+                let body_sha = tsf_policy::implement::compute_issue_body_sha256(&cand.body);
+                if comments.iter().any(|c| {
+                    parse_explore_report_marker(&c.body)
+                        .is_some_and(|m| m.issue_body_sha256 == body_sha)
+                }) {
+                    continue;
+                }
+                selected_issue = Some(cand.number);
+                break;
+            }
+
+            let Some(issue_number) = selected_issue else {
+                return Ok(FetchScheduledExploreTargetOutput {
+                    skip_reason: Some(
+                        "no untriaged tsf:intake or tsf:explore tickets awaiting Explore".into(),
+                    ),
+                    target_issue_number: None,
+                    explore_auto_ready: false,
+                    autonomy_mode: project.autonomy_mode,
+                    pool,
+                    timeout_minutes,
+                    max_project_workitems: project.max_concurrent_workitems,
+                    operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                    context: None,
+                });
+            };
+
+            let mut ctx_out = self
+                .fetch_explore_context(FetchExploreContextInput {
+                    workitem_id: format!("sched/{}/{}", project.project_id, input.schedule_name),
+                    project_id: project.project_id.clone(),
+                    owner: input.owner,
+                    repo: input.repo,
+                    issue_number,
+                    base_branch,
+                    mode: ExploreTriggerMode::IntakeTriage,
+                    operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                })
+                .await?;
+            if !prompt_addon.trim().is_empty() {
+                ctx_out.system_prompt.push_str("\n\n## Schedule Focus\n\n");
+                ctx_out.system_prompt.push_str(prompt_addon.trim());
+            }
+
+            let effective_policy = RepoConfig::effective_ticket_policy(
+                project.scheduled_ticket_policy,
+                input.schedule_ticket_policy,
+            );
+            let explore_auto_ready =
+                project.explore_auto_ready || effective_policy == ScheduledTicketPolicy::AutoReady;
+
+            Ok(FetchScheduledExploreTargetOutput {
+                skip_reason: None,
+                target_issue_number: Some(issue_number),
+                explore_auto_ready,
+                autonomy_mode: project.autonomy_mode,
+                pool,
+                timeout_minutes,
+                max_project_workitems: project.max_concurrent_workitems,
+                operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+                context: Some(ctx_out),
+            })
+        })
+    }
 }
 
 /// Configuration for [`LiveExploreEffectsPublisher`].
@@ -280,9 +538,7 @@ impl LiveExploreEffectsPublisher {
         let existing_event_id = guard.get_run(&run_id_str).ok().flatten().and_then(|det| {
             det.events
                 .iter()
-                .find(|e| {
-                    e.block_schema == EXPLORE_REPORT_BLOCK_SCHEMA || e.block_schema == "ops-fault@1"
-                })
+                .find(|e| e.block_schema == "ops-fault@1")
                 .map(|e| e.cursor_id)
         });
 
@@ -509,50 +765,20 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                         .await
                         .ok();
 
-                    // 4. Persist `runs` + `runs_fts` + `explore-report@1` event idempotently.
+                    // 4. Persist `runs` + `runs_fts` idempotently (no non-spec `events.block_schema` rows).
                     let stamped_contract_sha256 = plan
                         .stamped_contract
                         .as_ref()
                         .map(|c| c.contract_sha256.clone());
                     let stamped_contract = plan.stamped_contract.map(|c| c.contract);
 
-                    let outcome_str = match proposal.outcome {
-                        ExploreOutcome::ReadyWithFindings => "ready_with_findings",
-                        ExploreOutcome::NeedsClarification => "needs_clarification",
-                        ExploreOutcome::RecommendClose => "recommend_close",
-                    };
-                    let event = EventInsert {
-                        project_id: input.project_id.clone(),
-                        channel_path: format!("{}/tickets", input.project_id),
-                        thread_id: input.workitem_id.clone(),
-                        workitem_id: Some(input.workitem_id.clone()),
-                        run_ulid: Some(run_id_str),
-                        block_schema: EXPLORE_REPORT_BLOCK_SCHEMA.into(),
-                        actionable: plan.event_actionable,
-                        prompt_rev: plan.apply_needs_human.then_some(i64::from(*prompt_rev)),
-                        issue_body_sha256: Some(issue_body_sha256.clone()),
-                        payload_json: json!({
-                            "issue_number": input.issue_number,
-                            "mode": mode.as_str(),
-                            "outcome": outcome_str,
-                            "close_reason": proposal.close_reason,
-                            "repro_cmd": proposal.repro_cmd,
-                            "contract_sha256": stamped_contract_sha256,
-                            "promoted_to_ready": plan.promote_intake_to_ready,
-                            "proceed_to_implement": plan.proceed_to_implement,
-                            "discoveries_recorded": input.discoveries_recorded,
-                            "findings_md": proposal.findings_md,
-                        })
-                        .to_string(),
-                        created_at_ms: input.finished_at_ms,
-                    };
                     let event_id = self.record_ledger_run_and_event(
                         &input,
                         Some(base_sha.clone()),
                         plan.park_with_fault,
                         &status_msg,
                         &proposal.findings_md,
-                        Some(event),
+                        None,
                     )?;
 
                     Ok(PublishExploreEffectsOutput {

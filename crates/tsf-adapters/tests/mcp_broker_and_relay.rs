@@ -489,13 +489,7 @@ async fn host_mcp_broker_enforces_five_tools_cold_grants_discovery_artifacts_and
     let mut r2 = BufReader::new(r2);
     let _ = initialize_mcp(&mut w2, &mut r2, "2025-11-25").await;
 
-    for denied_stream in [
-        "discoveries",
-        "ci_health",
-        "pr_prose",
-        "prior_attempts",
-        "pr_threads",
-    ] {
+    for denied_stream in ["discoveries", "ci_health", "pr_threads"] {
         let resp = send_jsonrpc(
             &mut w2,
             &mut r2,
@@ -513,6 +507,28 @@ async fn host_mcp_broker_enforces_five_tools_cold_grants_discovery_artifacts_and
         assert!(
             resp.to_string().contains("PermissionDenied"),
             "cold review must deny {denied_stream}: {resp}"
+        );
+    }
+
+    // Non-spec stream kinds (`pr_prose`, `prior_attempts`) must be rejected on the MCP wire surface!
+    for non_spec_stream in ["pr_prose", "prior_attempts"] {
+        let resp = send_jsonrpc(
+            &mut w2,
+            &mut r2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_context",
+                    "arguments": { "kind": non_spec_stream }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            resp.get("error").is_some() || resp["result"]["isError"] == Value::Bool(true),
+            "get_context must reject non-spec stream '{non_spec_stream}': {resp}"
         );
     }
 

@@ -45,10 +45,10 @@ use tsf_workflows::activities::{
     ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
     FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
     FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchExploreContextInput,
-    FetchExploreContextOutput, FetchRetroContextInput,
-    FetchRetroContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
-    FetchReworkContextInput, FetchReworkContextOutput, FetchScoutContextInput,
-    FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
+    FetchExploreContextOutput, FetchRetroContextInput, FetchRetroContextOutput,
+    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
+    FetchReworkContextOutput, FetchScheduledExploreTargetInput, FetchScheduledExploreTargetOutput,
+    FetchScoutContextInput, FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
     FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput,
     FinalizeClimbCheckOutcomeOutput, FinalizePublicReleaseInput, FinalizePublicReleaseOutput,
     IngestPublicIssueInput, IngestPublicIssueOutput, LookupBaseCheckCacheInput,
@@ -1175,6 +1175,22 @@ impl OrchestratorActivitiesImpl {
         }
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchScheduledExploreTarget)]
+    pub async fn fetch_scheduled_explore_target(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchScheduledExploreTargetInput,
+    ) -> Result<FetchScheduledExploreTargetOutput, ActivityError> {
+        if let Some(fetcher) = &self.explore_context_fetcher {
+            return fetcher.fetch_scheduled_explore_target(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ExploreContextFetcher not configured on this worker",
+            ),
         )))
     }
 }

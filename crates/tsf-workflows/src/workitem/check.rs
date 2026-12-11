@@ -29,7 +29,7 @@ use crate::select::{RaceOutcome, race_biased};
 use super::agent_lifecycle::ActiveChildRun;
 use super::{
     FailedCheckContext, PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput,
-    allocate_deterministic_run_id, deterministic_workflow_time_ms,
+    allocate_deterministic_run_id, deterministic_workflow_time_ms, short_sha,
 };
 
 pub(crate) enum ChildCheckResult {
@@ -885,10 +885,6 @@ pub(crate) async fn run_check_with_six_gate_triage(
             }
         }
     }
-}
-
-fn short_sha(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
 }
 
 #[allow(clippy::too_many_arguments)]

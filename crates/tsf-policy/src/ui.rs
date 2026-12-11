@@ -35,16 +35,7 @@ pub const RELEASE_GATE_BLOCK_SCHEMA: &str = "release-gate@1";
 /// Typed `events.block_schema` for global `ops/` daemon and circuit-breaker faults (`Spec §1.6`).
 pub const OPS_FAULT_BLOCK_SCHEMA: &str = "ops-fault@1";
 
-/// Typed `events.block_schema` for HITL `NeedsClarification` prompts (`#44`).
-pub const CLARIFICATION_REQUEST_BLOCK_SCHEMA: &str = "clarification-request@1";
-/// Typed `events.block_schema` for read-only `Explore` findings & contract synthesis (`#47`).
-pub const EXPLORE_REPORT_BLOCK_SCHEMA: &str = "explore-report@1";
-/// Typed `events.block_schema` for `Decompose` sub-issue DAG plans (`#49`).
-pub const DECOMPOSE_PLAN_BLOCK_SCHEMA: &str = "decompose-plan@1";
-/// Typed `events.block_schema` for scheduled `Scout` digests (`#50`).
-pub const SCOUT_DIGEST_BLOCK_SCHEMA: &str = "scout-digest@1";
-
-/// Core 9 block schemas rendered as typed block cards in `tsf ui` (`#43`, Spec §1.6).
+/// Authoritative 9 `events.block_schema` types rendered as typed block cards in `tsf ui` (`Spec §1.6`).
 pub const CORE_UI_BLOCK_SCHEMAS: &[&str] = &[
     CHECK_FAILURE_BLOCK_SCHEMA,
     REVIEW_FINDING_BLOCK_SCHEMA,
@@ -57,29 +48,15 @@ pub const CORE_UI_BLOCK_SCHEMAS: &[&str] = &[
     OPS_FAULT_BLOCK_SCHEMA,
 ];
 
-/// Complete set of known Phase 2 `events.block_schema` identifiers.
-pub const ALL_KNOWN_UI_BLOCK_SCHEMAS: &[&str] = &[
-    CHECK_FAILURE_BLOCK_SCHEMA,
-    REVIEW_FINDING_BLOCK_SCHEMA,
-    ADVERSARIAL_PROOF_BLOCK_SCHEMA,
-    CLIMB_RESULT_BLOCK_SCHEMA,
-    DISCOVERY_BLOCK_SCHEMA,
-    FLAKE_SIGHTING_BLOCK_SCHEMA,
-    INCEPTION_OPTIONS_BLOCK_SCHEMA,
-    RELEASE_GATE_BLOCK_SCHEMA,
-    OPS_FAULT_BLOCK_SCHEMA,
-    CLARIFICATION_REQUEST_BLOCK_SCHEMA,
-    EXPLORE_REPORT_BLOCK_SCHEMA,
-    DECOMPOSE_PLAN_BLOCK_SCHEMA,
-    SCOUT_DIGEST_BLOCK_SCHEMA,
-];
+/// Complete set of known `events.block_schema` identifiers (`Spec §1.6`).
+pub const ALL_KNOWN_UI_BLOCK_SCHEMAS: &[&str] = CORE_UI_BLOCK_SCHEMAS;
 
 /// Global channel path for greenfield `Inception` events (`Spec §1.6`).
 pub const GLOBAL_INCEPTION_CHANNEL: &str = "inception/";
 /// Global channel path for factory `ops/` alerts (`Spec §1.6`).
 pub const GLOBAL_OPS_CHANNEL: &str = "ops/";
 
-/// Forward-compatible parsed `events.block_schema` discriminator.
+/// Forward-compatible parsed `events.block_schema` discriminator (strictly the 9 Spec §1.6 schemas).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiBlockSchema {
@@ -92,10 +69,6 @@ pub enum UiBlockSchema {
     InceptionOptionsV1,
     ReleaseGateV1,
     OpsFaultV1,
-    ClarificationRequestV1,
-    ExploreReportV1,
-    DecomposePlanV1,
-    ScoutDigestV1,
     Unknown(String),
 }
 
@@ -112,10 +85,6 @@ impl UiBlockSchema {
             INCEPTION_OPTIONS_BLOCK_SCHEMA => Self::InceptionOptionsV1,
             RELEASE_GATE_BLOCK_SCHEMA => Self::ReleaseGateV1,
             OPS_FAULT_BLOCK_SCHEMA => Self::OpsFaultV1,
-            CLARIFICATION_REQUEST_BLOCK_SCHEMA => Self::ClarificationRequestV1,
-            EXPLORE_REPORT_BLOCK_SCHEMA => Self::ExploreReportV1,
-            DECOMPOSE_PLAN_BLOCK_SCHEMA => Self::DecomposePlanV1,
-            SCOUT_DIGEST_BLOCK_SCHEMA => Self::ScoutDigestV1,
             other => Self::Unknown(other.to_string()),
         }
     }
@@ -132,15 +101,11 @@ impl UiBlockSchema {
             Self::InceptionOptionsV1 => INCEPTION_OPTIONS_BLOCK_SCHEMA,
             Self::ReleaseGateV1 => RELEASE_GATE_BLOCK_SCHEMA,
             Self::OpsFaultV1 => OPS_FAULT_BLOCK_SCHEMA,
-            Self::ClarificationRequestV1 => CLARIFICATION_REQUEST_BLOCK_SCHEMA,
-            Self::ExploreReportV1 => EXPLORE_REPORT_BLOCK_SCHEMA,
-            Self::DecomposePlanV1 => DECOMPOSE_PLAN_BLOCK_SCHEMA,
-            Self::ScoutDigestV1 => SCOUT_DIGEST_BLOCK_SCHEMA,
             Self::Unknown(raw) => raw.as_str(),
         }
     }
 
-    /// Return `true` if this schema matches one of the known factory schemas.
+    /// Return `true` if this schema matches one of the 9 authoritative Spec §1.6 schemas.
     pub const fn is_known(&self) -> bool {
         !matches!(self, Self::Unknown(_))
     }
@@ -157,10 +122,6 @@ impl UiBlockSchema {
             Self::InceptionOptionsV1 => "Inception Options",
             Self::ReleaseGateV1 => "Release Gate",
             Self::OpsFaultV1 => "Ops Fault",
-            Self::ClarificationRequestV1 => "Clarification Request",
-            Self::ExploreReportV1 => "Explore Report",
-            Self::DecomposePlanV1 => "Decompose Plan",
-            Self::ScoutDigestV1 => "Scout Digest",
             Self::Unknown(raw) => raw.as_str(),
         }
     }

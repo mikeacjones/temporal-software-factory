@@ -53,7 +53,6 @@ use tsf_policy::mcp::{
     AgentTaskRole, ChangeKind, ChildSpec, DecomposePlanProposal, RunProposal, WayfinderAction,
     WayfinderTurnProposal,
 };
-use tsf_policy::ui::{CLARIFICATION_REQUEST_BLOCK_SCHEMA, ProjectChannelKind};
 use tsf_policy::wayfinder::{
     WAYFINDER_DECISION_MARKER_PREFIX, WAYFINDER_RESEARCH_REPORT_MARKER_PREFIX, WayfinderChildKind,
     WayfinderTicketMode, infer_wayfinder_mode_from_prompt, is_wayfinder_destination_spec_ready,
@@ -1571,7 +1570,7 @@ async fn wayfinder_e2e_greenfield_inception_parallel_research_grilling_adr_and_d
             assert_eq!(map_snap_decomposed.decomposed_child_issues, vec![5, 6]);
 
             // Verify `runs-ledger.db` recorded Wayfinder runs (`task="wayfinder"`, `tier="heavy"`,
-            // `effort="high"`) and `clarification-request@1` events on `<project>/tickets`!
+            // `effort="high"`) and emitted zero non-spec `events.block_schema` rows!
             {
                 let guard = ledger.lock().unwrap();
                 let wf_runs = guard
@@ -1592,15 +1591,12 @@ async fn wayfinder_e2e_greenfield_inception_parallel_research_grilling_adr_and_d
                     assert_eq!(run.effort.as_deref(), Some("high"));
                 }
                 let events = guard.list_events_after(0, 50).unwrap();
-                let ask_events: Vec<_> = events
-                    .iter()
-                    .filter(|e| {
-                        e.channel_path == ProjectChannelKind::Tickets.channel_path("wayfinder-lab")
-                            && e.block_schema == CLARIFICATION_REQUEST_BLOCK_SCHEMA
-                    })
-                    .collect();
-                assert_eq!(ask_events.len(), 2);
-                assert!(ask_events.iter().all(|e| e.actionable));
+                assert!(
+                    events
+                        .iter()
+                        .all(|e| tsf_policy::ui::UiBlockSchema::parse(&e.block_schema).is_known()),
+                    "Wayfinder must emit strictly Spec §1.6 events.block_schema rows"
+                );
             }
 
             client

@@ -37,7 +37,7 @@ use tsf_policy::contract::{
     ContractCheck, VerificationContract, render_verification_contract_marker,
     resolve_workitem_verification_contract,
 };
-use tsf_policy::explore::{EXPLORE_REPORT_BLOCK_SCHEMA, ExploreTriggerMode};
+use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::harness::{RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::implement::{PINNED_STATUS_COMMENT_PREFIX, PromptCommentInput};
@@ -873,13 +873,14 @@ async fn explore_executes_read_only_at_base_branch_records_discoveries_stamps_co
         let detail = g.get_run(&run_id.to_string()).unwrap().expect("explore run row");
         assert_eq!(detail.run.task, "explore");
         assert_eq!(detail.run.head_sha, None);
-        let explore_events: Vec<_> = detail
-            .events
-            .iter()
-            .filter(|e| e.block_schema == EXPLORE_REPORT_BLOCK_SCHEMA)
-            .collect();
-        assert_eq!(explore_events.len(), 1, "retry must not duplicate explore-report@1 event");
-        assert!(explore_events[0].actionable);
+        assert!(
+            detail
+                .events
+                .iter()
+                .all(|e| e.block_schema == "discovery@1"),
+            "Explore must only emit spec block_schema rows (e.g. discovery@1), got: {:?}",
+            detail.events
+        );
     }
 
     // 5. Publish with `explore_auto_ready = true`: promotes `tsf:intake` -> `tsf:ready`!

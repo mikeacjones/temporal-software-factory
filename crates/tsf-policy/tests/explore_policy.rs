@@ -7,10 +7,10 @@ use tsf_policy::contract::{
     render_verification_contract_marker, resolve_workitem_verification_contract,
 };
 use tsf_policy::explore::{
-    EXPLORE_REPORT_BLOCK_SCHEMA, ExploreCommentRenderInput, ExploreDispositionInput,
-    ExplorePromptInput, ExploreTriggerMode, attach_synthesized_contract_to_prompt_packet,
-    build_explore_prompt_packet, build_explore_system_prompt, evaluate_explore_disposition,
-    has_explore_run_marker, render_explore_comment,
+    ExploreCommentRenderInput, ExploreDispositionInput, ExplorePromptInput, ExploreTriggerMode,
+    attach_synthesized_contract_to_prompt_packet, build_explore_prompt_packet,
+    build_explore_system_prompt, evaluate_explore_disposition, has_explore_run_marker,
+    render_explore_comment,
 };
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::{
@@ -312,8 +312,6 @@ fn explore_prompt_packet_fences_untrusted_public_issue_prose_and_ignores_smuggle
 #[test]
 fn explore_comment_stamping_supersedes_untouched_bot_contract_on_body_edit_but_preserves_operator_edited_contract()
  {
-    assert_eq!(EXPLORE_REPORT_BLOCK_SCHEMA, "explore-report@1");
-
     let body_v1 = "Fix off-by-one countdown underflow when sleep timer hits zero.";
     let body_v1_sha = compute_issue_body_sha256(body_v1);
     let c1 = sample_contract(ChangeKind::Bugfix, "cargo test sleep_timer_zero");

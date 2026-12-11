@@ -1277,3 +1277,432 @@ async fn three_instant_circuit_breakers_demote_projects_toml_restore_human_revie
         );
     }
 }
+
+type ScheduleReconcileCall = (String, String, String, Option<String>);
+
+#[derive(Default)]
+struct RecordingScheduleReconciler {
+    calls: Mutex<Vec<ScheduleReconcileCall>>,
+}
+
+impl tsf_activities::webhook::ProjectScheduleReconciler for RecordingScheduleReconciler {
+    fn reconcile_for_base_push<'a>(
+        &'a self,
+        project_id: &'a str,
+        owner: &'a str,
+        repo: &'a str,
+        after_sha: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.calls.lock().unwrap().push((
+            project_id.to_string(),
+            owner.to_string(),
+            repo.to_string(),
+            after_sha.map(str::to_string),
+        ));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn base_branch_push_under_human_merge_runs_post_merge_check_and_reconciles_schedules_on_tsf_toml_update() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let projects = Arc::new(tsf_activities::webhook::FileProjectsProvider::new(
+        state_dir.join("projects.toml"),
+    ));
+    let trigger = Arc::new(RecordingTriggerClient::default());
+    let sched_rec = Arc::new(RecordingScheduleReconciler::default());
+
+    let processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        projects,
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_state_dir(state_dir)
+    .with_schedule_reconciler(
+        Arc::clone(&sched_rec) as Arc<dyn tsf_activities::webhook::ProjectScheduleReconciler>,
+    );
+
+    // 1. Push on `main` under `human_merge` touching `.tsf.toml` -> starts post-merge base Check AND reconciles schedules!
+    let sha1 = "11223344556677889900aabbccddeeff00112233";
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-push-tsf-toml".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "push".into(),
+            received_at_ms: 1_780_100_000_000,
+            payload: json!({
+                "ref": "refs/heads/main",
+                "after": sha1,
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "commits": [
+                    {
+                        "id": sha1,
+                        "message": "Update schedules in .tsf.toml",
+                        "added": [],
+                        "modified": [".tsf.toml"],
+                        "removed": []
+                    }
+                ]
+            }),
+        })
+        .await
+        .unwrap();
+
+    {
+        let checks = trigger.base_checks.lock().unwrap();
+        assert_eq!(
+            checks.len(),
+            1,
+            "post-merge base_branch Check must run under human_merge too"
+        );
+        match &checks[0].1.task_kind {
+            tsf_workflows::scheduled::ScheduledTaskKind::PostMergeBaseCheck(chk) => {
+                assert_eq!(chk.base_sha, sha1);
+                assert_eq!(chk.autonomy_mode, AutonomyMode::HumanMerge);
+            }
+            other => panic!("expected PostMergeBaseCheck, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        sched_rec.calls.lock().unwrap().as_slice(),
+        &[(
+            "demo".to_string(),
+            "mikeacjones".to_string(),
+            "demo".to_string(),
+            Some(sha1.to_string())
+        )]
+    );
+
+    // 2. Push on `main` touching only `src/lib.rs` -> runs post-merge base Check, skips schedule reconciliation!
+    let sha2 = "aabbccddeeff00112233445566778899aabbccdd";
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-push-src-only".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "push".into(),
+            received_at_ms: 1_780_100_010_000,
+            payload: json!({
+                "ref": "refs/heads/main",
+                "after": sha2,
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "commits": [
+                    {
+                        "id": sha2,
+                        "message": "Refactor helper",
+                        "added": [],
+                        "modified": ["src/lib.rs"],
+                        "removed": []
+                    }
+                ]
+            }),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(trigger.base_checks.lock().unwrap().len(), 2);
+    assert_eq!(
+        sched_rec.calls.lock().unwrap().len(),
+        1,
+        "schedule reconciler must not fire when push did not touch .tsf.toml"
+    );
+}
+
+#[tokio::test]
+async fn merged_delivery_prs_compute_clean_human_merge_honestly_across_changes_requested_rework_and_manual_fixups()
+ {
+    use serde_json::json;
+    use tsf_adapters::ledger::RunRecord;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    {
+        let g = ledger.lock().unwrap();
+        for i in 1..=4_u64 {
+            g.upsert_run(
+                &RunRecord {
+                    run_ulid: format!("01JCLEANMERGEIMPL00000{:04}", i),
+                    workitem_id: format!("workitem/mikeacjones/demo/issue/{i}"),
+                    project_id: "demo".into(),
+                    repo: "mikeacjones/demo".into(),
+                    task: "implement".into(),
+                    tier: "standard".into(),
+                    runner_pool: "linux-standard".into(),
+                    harness: Some("agy".into()),
+                    model: Some("gemini-4-neon-high".into()),
+                    effort: Some("high".into()),
+                    epoch_id: 1,
+                    base_sha: Some("base0000".into()),
+                    head_sha: Some(format!("factory_sha_{i}")),
+                    failure_bucket: None,
+                    fault_code: None,
+                    failure_sig_hash: None,
+                    duration_ms: Some(1_000),
+                    turns: Some(3),
+                    input_tokens: Some(500),
+                    output_tokens: Some(200),
+                    cache_read_tokens: None,
+                    thinking_tokens: None,
+                    landed_at_ms: None,
+                    archive_pruned_stage: 0,
+                    started_at_ms: 1_780_200_000_000 + (i as i64) * 100,
+                    finished_at_ms: Some(1_780_200_001_000 + (i as i64) * 100),
+                },
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    let projects = Arc::new(tsf_activities::webhook::FileProjectsProvider::new(
+        state_dir.join("projects.toml"),
+    ));
+    let trigger = Arc::new(RecordingTriggerClient::default());
+    let processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        projects,
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_state_dir(state_dir);
+
+    // 1. PR #1 (`issue/1`): clean human merge at exact factory `head_sha` -> `clean_human_merge = true`.
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-clean-pr-1-merged".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            received_at_ms: 1_780_200_100_000,
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "pull_request": {
+                    "number": 101,
+                    "merged": true,
+                    "draft": false,
+                    "title": "feat: issue 1",
+                    "body": "Closes #1\n\n<!-- tsf-workitem: issue/1 -->",
+                    "head": { "ref": "tsf/issue-1", "sha": "factory_sha_1" },
+                    "base": { "ref": "main", "sha": "base0000" },
+                    "labels": []
+                }
+            }),
+        })
+        .await
+        .unwrap();
+
+    // 2. PR #2 (`issue/2`): human `changes_requested` review -> factory rework -> merge -> `clean_human_merge = false`.
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-pr-2-changes-requested".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request_review".into(),
+            received_at_ms: 1_780_200_110_000,
+            payload: json!({
+                "action": "submitted",
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "review": {
+                    "id": 9001,
+                    "state": "changes_requested",
+                    "body": "Please fix error propagation"
+                },
+                "pull_request": {
+                    "number": 102,
+                    "draft": false,
+                    "body": "Closes #2\n\n<!-- tsf-workitem: issue/2 -->",
+                    "head": { "ref": "tsf/issue-2", "sha": "factory_sha_2" },
+                    "base": { "ref": "main", "sha": "base0000" },
+                    "labels": []
+                }
+            }),
+        })
+        .await
+        .unwrap();
+    {
+        let g = ledger.lock().unwrap();
+        let mut rework_run = g
+            .get_run("01JCLEANMERGEIMPL000000002")
+            .unwrap()
+            .unwrap()
+            .run;
+        rework_run.run_ulid = "01JCLEANMERGEREWK000000002".into();
+        rework_run.task = "rework".into();
+        rework_run.epoch_id = 2;
+        rework_run.head_sha = Some("factory_sha_2_v2".into());
+        rework_run.started_at_ms = 1_780_200_115_000;
+        rework_run.finished_at_ms = Some(1_780_200_116_000);
+        g.upsert_run(&rework_run, None).unwrap();
+    }
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-pr-2-merged".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            received_at_ms: 1_780_200_120_000,
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "pull_request": {
+                    "number": 102,
+                    "merged": true,
+                    "draft": false,
+                    "title": "feat: issue 2",
+                    "body": "Closes #2\n\n<!-- tsf-workitem: issue/2 -->",
+                    "head": { "ref": "tsf/issue-2", "sha": "factory_sha_2_v2" },
+                    "base": { "ref": "main", "sha": "base0000" },
+                    "labels": []
+                }
+            }),
+        })
+        .await
+        .unwrap();
+
+    // 3. PR #3 (`issue/3`): operator `/tsf rework` slash command -> factory rework -> merge -> `clean_human_merge = false`.
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-pr-3-slash-rework".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            received_at_ms: 1_780_200_130_000,
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "issue": {
+                    "number": 3,
+                    "state": "open",
+                    "body": "Issue 3 body",
+                    "labels": [{ "name": "tsf:ready" }]
+                },
+                "comment": {
+                    "id": 7003,
+                    "body": "/tsf rework tighten retry backoff"
+                }
+            }),
+        })
+        .await
+        .unwrap();
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-pr-3-merged".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            received_at_ms: 1_780_200_140_000,
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "pull_request": {
+                    "number": 103,
+                    "merged": true,
+                    "draft": false,
+                    "title": "feat: issue 3",
+                    "body": "Closes #3\n\n<!-- tsf-workitem: issue/3 -->",
+                    "head": { "ref": "tsf/issue-3", "sha": "factory_sha_3" },
+                    "base": { "ref": "main", "sha": "base0000" },
+                    "labels": []
+                }
+            }),
+        })
+        .await
+        .unwrap();
+
+    // 4. PR #4 (`issue/4`): manual human fixup commit pushed (`head.sha` != factory `runs.head_sha`) -> `clean_human_merge = false`.
+    processor
+        .process_delivery(tsf_activities::webhook::IncomingWebhookDelivery {
+            delivery_guid: "guid-pr-4-merged-manual-fixup".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            received_at_ms: 1_780_200_150_000,
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo", "owner": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" },
+                "pull_request": {
+                    "number": 104,
+                    "merged": true,
+                    "draft": false,
+                    "title": "feat: issue 4",
+                    "body": "Closes #4\n\n<!-- tsf-workitem: issue/4 -->",
+                    "head": { "ref": "tsf/issue-4", "sha": "manual_human_fixup_sha_4" },
+                    "base": { "ref": "main", "sha": "base0000" },
+                    "labels": []
+                }
+            }),
+        })
+        .await
+        .unwrap();
+
+    let metrics = ledger
+        .lock()
+        .unwrap()
+        .query_project_readiness_metrics("demo", true, true, true)
+        .unwrap();
+    assert_eq!(metrics.merged_delivery_prs, 4);
+    assert_eq!(metrics.trailing_ready_for_review_prs, 4);
+    assert_eq!(
+        metrics.clean_human_merge_accepted_prs, 1,
+        "only PR #1 merged cleanly without human changes_requested, /tsf rework, or manual fixup commits"
+    );
+}

@@ -22,9 +22,6 @@ use crate::implement::{
 use crate::mcp::{AgentTaskRole, ExploreCloseReason, ExploreOutcome, ExploreProposal};
 use crate::truncate_utf8_bytes;
 
-/// Canonical `events.block_schema` identifier emitted by `PublishExploreEffects` (`Spec §1.6`).
-pub const EXPLORE_REPORT_BLOCK_SCHEMA: &str = "explore-report@1";
-
 /// Hidden HTML comment marker stamping `Explore` provenance (`run_id`, `issue_body_sha256`, and
 /// optional `contract_sha256`) for idempotent comment retries and stale-contract supersession.
 pub const EXPLORE_REPORT_MARKER_PREFIX: &str = "<!-- tsf-explore-report:";

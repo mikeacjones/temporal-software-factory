@@ -2,9 +2,9 @@
 //! (Spec §1.4, §2.1 #5, §2.1 #12, §3.1, ADR-0004, ADR-0011, `#45`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -900,24 +900,9 @@ pub(crate) fn write_projects_config_atomic(
     cfg: &ProjectsConfig,
 ) -> Result<(), ProjectCliError> {
     cfg.validate()?;
-    fs::create_dir_all(state_dir)?;
-    fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))?;
-
-    let rendered =
-        toml::to_string_pretty(cfg).map_err(|e| ProjectCliError::Serialize(e.to_string()))?;
-    let path = state_dir.join("projects.toml");
-    let tmp = state_dir.join(format!(".projects.toml.tmp.{}", std::process::id()));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(rendered.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    tsf_adapters::github_inception::write_projects_toml_atomic(state_dir, cfg)
+        .map(|_| ())
+        .map_err(ProjectCliError::Serialize)
 }
 
 /// Resolve HTTPS git credentials for `tsf ctl project onboard` mirror sync (Spec §1.4, #28).
