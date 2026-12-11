@@ -6,7 +6,7 @@
 //! Every integer field exposed via `schemars::JsonSchema` uses signed `i64` so `claude`
 //! emits zero `unknown format "uint64"` stderr warnings.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::RepoConfig;
 use crate::contract::VerificationContract;
+use crate::wayfinder::WayfinderChildKind;
 
 /// Maximum UTF-8 byte length of a `record_discovery` summary (`1 KiB`, Spec §1.5).
 pub const MAX_DISCOVERY_SUMMARY_BYTES: usize = 1024;
@@ -75,8 +76,8 @@ impl AgentTaskRole {
         matches!(self, Self::AutomatedReview | Self::AdversarialVerify)
     }
 
-    /// Return `true` for coding Tasks whose committed git output should be extracted as a
-    /// `workspace-<repo>.bundle` (read-only / cold-Brake Tasks discard any dirty edits on exit).
+    /// Return `true` for coding Tasks whose committed git output is mandatory on `CodeChange`
+    /// (read-only / cold-Brake Tasks discard any dirty edits on exit).
     pub const fn requires_git_commits(self) -> bool {
         matches!(
             self,
@@ -86,6 +87,13 @@ impl AgentTaskRole {
                 | Self::Retro
                 | Self::PublicRelease
         )
+    }
+
+    /// Return `true` for Tasks whose committed git output (mandatory or optional) must be extracted
+    /// as `workspace-<repo>.bundle` before disposable Runner teardown (`Wayfinder` may optionally
+    /// commit `GLOSSARY.md`/ADR/spec updates or `research/<slug>` reports on `resolve_ticket`, `#48`).
+    pub const fn extracts_git_bundle(self) -> bool {
+        self.requires_git_commits() || matches!(self, Self::Wayfinder)
     }
 }
 
@@ -503,6 +511,13 @@ pub struct WayfinderTurnProposal {
     pub markdown_body: String,
     #[serde(default)]
     pub new_tickets: Vec<ChildSpec>,
+    /// Optional explicit per-child classification (`child.id -> "grilling" | "research" | "implementation"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_modes: BTreeMap<String, WayfinderChildKind>,
+    /// True when a `wayfinder:map` `resolve_ticket` turn produces a complete, self-contained
+    /// destination specification ready for `tsf:decompose` / `/tsf decompose` (`#48` AC 4).
+    #[serde(default)]
+    pub map_ready_for_decompose: bool,
 }
 
 /// Tagged union of all structured agent Run proposals accepted by `submit_proposal` (Spec §1.5).
@@ -817,8 +832,8 @@ pub fn validate_proposal_structure(
             }
         }
         RunProposal::WayfinderTurn(turn) => {
-            if turn.markdown_body.trim().is_empty() {
-                errors.push("WayfinderTurn.markdown_body must not be empty".into());
+            if let Err(wf_errs) = crate::wayfinder::order_wayfinder_children(turn) {
+                errors.extend(wf_errs);
             }
         }
     }

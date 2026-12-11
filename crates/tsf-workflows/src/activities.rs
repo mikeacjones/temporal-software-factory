@@ -20,10 +20,11 @@ use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{
     AgentTaskRole, ChangeKind, CodeChangeProposal, DecomposePlanProposal, ReviewFinding,
-    ReviewVerdictProposal, RunProposal,
+    ReviewVerdictProposal, RunProposal, WayfinderTurnProposal,
 };
 use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
+use tsf_policy::wayfinder::{ReconciledWayfinderChildSummary, WayfinderTicketMode};
 use tsf_policy::workitem::{BlockerCloseReason, WorkItemKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
@@ -1127,6 +1128,27 @@ impl OrchestratorActivities {
     pub fn approve_decompose_plan(input: ApproveDecomposePlanInput) -> ApproveDecomposePlanOutput {
         unimplemented!()
     }
+
+    // --- #48: Stateless per-turn Wayfinder planning & parallel AFK research ---
+    /// Fetch Wayfinder ticket (`wayfinder:{map,grilling,research}`), existing sub-issues,
+    /// `GLOSSARY.md`, `docs/adr/` summaries, operator/research comments, and `<project>/discoveries` (`<= 32 KiB`).
+    #[activity(name = "fetch_wayfinder_context")]
+    pub fn fetch_wayfinder_context(
+        input: FetchWayfinderContextInput,
+    ) -> FetchWayfinderContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of one stateless `Wayfinder` turn (`ask_round` frontier questions stamped
+    /// with `(prompt_rev, issue_body_sha256)`, `resolve_ticket` `Verified` `GLOSSARY.md`/ADR/spec
+    /// commits or `research/<slug>` throwaway branch push, sub-issue spawning & parallel AFK research
+    /// kickoff, resolved grilling/research ticket closing, and self-contained destination spec update).
+    #[activity(name = "publish_wayfinder_effects")]
+    pub fn publish_wayfinder_effects(
+        input: PublishWayfinderEffectsInput,
+    ) -> PublishWayfinderEffectsOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -1665,4 +1687,147 @@ pub struct ApproveDecomposePlanOutput {
     pub blocked_issue_numbers: Vec<u64>,
     #[serde(default)]
     pub pinned_comment_id: Option<u64>,
+}
+
+// --- #48: Stateless per-turn Wayfinder planning (`wayfinder:{map,grilling,research}`) ---
+
+/// Input to `OrchestratorActivities::fetch_wayfinder_context` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWayfinderContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    #[serde(default)]
+    pub mode_hint: Option<WayfinderTicketMode>,
+    #[serde(default)]
+    pub prompt_rev: u32,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+}
+
+/// Output from `OrchestratorActivities::fetch_wayfinder_context` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWayfinderContextOutput {
+    pub issue_number: u64,
+    pub issue_title: String,
+    pub mode: WayfinderTicketMode,
+    #[serde(default)]
+    pub parent_issue_number: Option<u64>,
+    pub issue_body_sha256: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub existing_sub_issues_count: usize,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_wayfinder_effects` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WayfinderEffectKind {
+    Turn {
+        mode: WayfinderTicketMode,
+        #[serde(default)]
+        parent_issue_number: Option<u64>,
+        issue_title: String,
+        turn: WayfinderTurnProposal,
+        #[serde(default = "default_main_branch")]
+        base_branch: String,
+        base_sha: String,
+        #[serde(default)]
+        bundle_path: Option<String>,
+        #[serde(default = "default_autonomy_mode")]
+        autonomy_mode: AutonomyMode,
+        #[serde(default = "default_decompose_max_workitems")]
+        max_project_workitems: u32,
+        #[serde(default = "default_linux_standard")]
+        default_pool: RunnerPool,
+        #[serde(default = "default_tsf_branch_prefix")]
+        branch_prefix: String,
+        operator_login: String,
+        #[serde(default)]
+        prompt_rev: u32,
+        #[serde(default)]
+        issue_body_sha256: String,
+    },
+    QuotaPaused {
+        mode: WayfinderTicketMode,
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    Fault {
+        mode: WayfinderTicketMode,
+        fault_code: FaultCode,
+        message: String,
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+/// Input to retryable `OrchestratorActivities::publish_wayfinder_effects` (`#48`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishWayfinderEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: WayfinderEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_wayfinder_effects` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishWayfinderEffectsOutput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub committed_branch: Option<String>,
+    #[serde(default)]
+    pub committed_head_sha: Option<String>,
+    #[serde(default)]
+    pub docs_pr_number: Option<u64>,
+    #[serde(default)]
+    pub reconciled_children: Vec<ReconciledWayfinderChildSummary>,
+    #[serde(default)]
+    pub started_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub ticket_closed: bool,
+    #[serde(default)]
+    pub ready_for_decompose: bool,
+    #[serde(default)]
+    pub updated_issue_body_sha256: Option<String>,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub fault_detail: Option<String>,
 }
