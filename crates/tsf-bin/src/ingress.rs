@@ -7,9 +7,11 @@
 //!    owner App secrets before JSON deserialization (`401`), deduplicates `X-GitHub-Delivery`
 //!    in `runs-ledger.db` (`7d` TTL), drops unenrolled/paused repos quietly, and dispatches
 //!    Temporal `signal_with_start` (`202`).
-//! 2. **Operator UI & health listener (`:7334`)**: Enforces `ConnectInfo<SocketAddr>` subnet
-//!    allowlisting (`ui_allowed_cidrs` → `403` otherwise), serves `GET /ui/health` (`200`),
-//!    and returns `404` on `/webhooks/*`.
+//! 2. **Headless Operator console API & health listener (`:7334`)**: Enforces
+//!    `ConnectInfo<SocketAddr>` subnet allowlisting (`ui_allowed_cidrs` → `403` otherwise),
+//!    rejects any browser `Origin` or `Sec-Fetch-*` header (`403`), serves `GET /ui/health` (`200`)
+//!    and stateless Bearer-authenticated `/api/v1/*` JSON endpoints, and returns `404` on `/`,
+//!    `/ui/app.*`, `/ui/api/*`, and `/webhooks/*` (ADR-0014).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -48,7 +50,8 @@ use zeroize::Zeroizing;
 
 use crate::temporal::connect_temporal_client;
 use crate::ui::{
-    TemporalUiOrchestratorClient, UiConsoleConfig, UiConsoleState, build_console_router,
+    TemporalUiOrchestratorClient, TemporalUiScheduleClient, UiConsoleConfig, UiConsoleState,
+    build_console_router,
 };
 use crate::worker::spawn_unix_shutdown_listener;
 
@@ -376,8 +379,10 @@ pub async fn run_ingress_daemon(
             host_cfg.github.app_ids_by_owner(),
         ),
     );
-    let mut sched_reconciler =
-        crate::schedule::TemporalProjectScheduleReconciler::new(temporal_client, state_dir.clone());
+    let mut sched_reconciler = crate::schedule::TemporalProjectScheduleReconciler::new(
+        temporal_client.clone(),
+        state_dir.clone(),
+    );
     if let Some(gh) = &gh_client {
         sched_reconciler = sched_reconciler.with_github(Arc::clone(gh));
     }
@@ -399,20 +404,33 @@ pub async fn run_ingress_daemon(
     let processor = Arc::new(processor_builder);
 
     let ui_allowed_cidrs_parsed = CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
-    let ui_console = Arc::new(
-        UiConsoleState::new(UiConsoleConfig {
-            ledger,
-            projects: projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
-            secret_store,
-            ui_allowed_cidrs: ui_allowed_cidrs_parsed,
-            quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
-            poll_interval_ms: 200,
-            default_long_poll_timeout_ms: 25_000,
-        })
-        .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
-        .with_webhook_processor(Arc::clone(&processor))
-        .with_orchestrator(ui_orchestrator),
-    );
+    let mut ui_console_builder = UiConsoleState::new(UiConsoleConfig {
+        ledger,
+        projects: projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+        secret_store,
+        ui_allowed_cidrs: ui_allowed_cidrs_parsed,
+        quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
+        poll_interval_ms: 200,
+        default_long_poll_timeout_ms: 25_000,
+    })
+    .with_state_dir(state_dir.clone())
+    .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
+    .with_webhook_processor(Arc::clone(&processor))
+    .with_orchestrator(ui_orchestrator)
+    .with_ruleset_reconciler(Arc::new(
+        tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
+    ))
+    .with_app_ids_by_owner(host_cfg.github.app_ids_by_owner())
+    .with_schedules(Arc::new(TemporalUiScheduleClient::new(
+        temporal_client,
+        state_dir,
+    )));
+    if let Some(gh) = &gh_client {
+        ui_console_builder = ui_console_builder.with_pr_github(
+            Arc::clone(gh) as Arc<dyn tsf_adapters::pr_inspect::PrInspectionGitHubSource>
+        );
+    }
+    let ui_console = Arc::new(ui_console_builder);
 
     let startup_replayer = match (!args.skip_startup_replay, gh_client) {
         (true, Some(gh_client)) => {
@@ -483,22 +501,30 @@ async fn enforce_ui_cidr(
         tracing::warn!(peer_ip = %peer.ip(), "rejected :7334 request outside ui_allowed_cidrs");
         return StatusCode::FORBIDDEN.into_response();
     }
-    if req.headers().contains_key(axum::http::header::HOST)
-        || req.headers().contains_key(axum::http::header::ORIGIN)
+    if let Err(err) =
+        tsf_policy::ui::validate_anti_browser_headers(req.headers().keys().map(|k| k.as_str()))
     {
+        tracing::warn!(peer_ip = %peer.ip(), error = %err, "rejected :7334 request carrying browser header");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    if req.headers().contains_key(axum::http::header::HOST) {
         let host = req
             .headers()
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok());
-        let origin = req
-            .headers()
-            .get(axum::http::header::ORIGIN)
-            .and_then(|v| v.to_str().ok());
         if let Err(err) =
-            tsf_policy::ui::validate_ui_origin_header(origin, host, false, &state.ui_allowed_cidrs)
+            tsf_policy::ui::validate_ui_host_header(host, &state.ui_allowed_cidrs)
         {
-            tracing::warn!(peer_ip = %peer.ip(), error = %err, "rejected :7334 request failing Host/Origin check");
-            return StatusCode::FORBIDDEN.into_response();
+            tracing::warn!(peer_ip = %peer.ip(), error = %err, "rejected :7334 request failing Host check");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
         }
     }
     next.run(req).await

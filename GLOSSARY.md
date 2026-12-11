@@ -58,6 +58,10 @@ _Avoid_: code host, forge, repo
 The durable execution component that receives **Triggers**, starts **Runs** on **Runners**, and serves as the sole authoritative record of which **Runs** are queued, in flight, or finished.
 _Avoid_: dispatcher, scheduler, control plane
 
+**Operator console**:
+A stateless client over the **Orchestrator**, **Ticket tracker**, and **Git host** where the operator triages **Work items** awaiting human input, inspects **Runs** and the **Evidence blackboard**, and executes human decisions without owning authoritative state of its own.
+_Avoid_: dashboard, web UI, portal, control panel
+
 **Observability platform**:
 The optional service where logs, agent traces, and status from **Runs** are sent so the operator can inspect what happened inside each **Run**.
 _Avoid_: observability, logs, monitoring, dashboard

@@ -27,8 +27,8 @@ use tsf_bin::ingress::{
     build_webhook_router, run_ingress_servers_with_ui,
 };
 use tsf_bin::ui::actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
-use tsf_bin::ui::{UI_CSRF_HEADER_NAME, UiConsoleConfig, UiConsoleState};
-use tsf_policy::config::ProjectsConfig;
+use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
+use tsf_policy::config::{ProjectsConfig, RunnerPool};
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::ui::{CHECK_FAILURE_BLOCK_SCHEMA, INCEPTION_OPTIONS_BLOCK_SCHEMA};
@@ -77,47 +77,6 @@ fn req_with_peer(
     req.extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(ip, 52345)));
     req
-}
-
-async fn login_session(
-    router: &axum::Router,
-    peer_ip: &str,
-    host: &str,
-    token: &str,
-) -> (String, String) {
-    let origin = format!("http://{host}");
-    let resp = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/ui/api/session",
-            peer_ip,
-            &[
-                ("host", host),
-                ("origin", &origin),
-                ("content-type", "application/json"),
-            ],
-            serde_json::to_vec(&json!({ "token": token })).unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let set_cookie = resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
-    let csrf = resp
-        .headers()
-        .get(UI_CSRF_HEADER_NAME)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    (cookie_pair, csrf)
 }
 
 #[derive(Default)]
@@ -327,70 +286,38 @@ async fn attention_inbox_triage_syncs_read_unread_and_early_wake_snooze_across_d
         })
         .unwrap();
 
-    // Create two independent authenticated HTTP sessions (Desktop + Mobile session)
+    // Create two independent stateless native clients (Desktop + Mobile) authenticating via Keychain Bearer token
     let desktop = reqwest::Client::new();
     let mobile = reqwest::Client::new();
 
-    let d_resp = desktop
-        .post(format!("{base_url}/ui/api/session"))
-        .header("Origin", &base_url)
-        .json(&json!({ "token": token }))
-        .send()
-        .await
-        .unwrap();
-    let d_cookie = d_resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let d_login: Value = d_resp.json().await.unwrap();
-    let d_csrf = d_login["csrf_token"].as_str().unwrap().to_string();
-
-    let m_resp = mobile
-        .post(format!("{base_url}/ui/api/session"))
-        .header("Origin", &base_url)
-        .json(&json!({ "token": token }))
-        .send()
-        .await
-        .unwrap();
-    let m_cookie = m_resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let m_login: Value = m_resp.json().await.unwrap();
-    let _m_csrf = m_login["csrf_token"].as_str().unwrap().to_string();
-
-    // Missing CSRF on state-changing inbox POST returns 403 Forbidden
-    let no_csrf = desktop
-        .post(format!("{base_url}/ui/api/inbox"))
-        .header("Origin", &base_url)
-        .header("Cookie", &d_cookie)
+    // Missing Bearer on state-changing inbox POST returns 401 Unauthorized; browser Origin returns 403 Forbidden
+    let no_auth = desktop
+        .post(format!("{base_url}/api/v1/inbox"))
         .json(&json!({ "action": "mark_read", "thread_id": thread }))
         .send()
         .await
         .unwrap();
-    assert_eq!(no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let browser_origin = desktop
+        .post(format!("{base_url}/api/v1/inbox"))
+        .header("Origin", &base_url)
+        .bearer_auth(token)
+        .json(&json!({ "action": "mark_read", "thread_id": thread }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browser_origin.status(), reqwest::StatusCode::FORBIDDEN);
 
     // Mobile starts long-poll at current cursor `c1`; Desktop marks thread read -> Mobile wakes immediately with empty inbox!
-    let mobile_poll_url = format!("{base_url}/ui/api/events?after={c1}&timeout_ms=4000");
+    let mobile_poll_url = format!("{base_url}/api/v1/events?after={c1}&timeout_ms=4000");
     let mobile_poll = tokio::spawn({
         let mobile = mobile.clone();
-        let m_cookie = m_cookie.clone();
+        let m_tok = token.to_string();
         async move {
             mobile
                 .get(mobile_poll_url)
-                .header("Cookie", &m_cookie)
+                .bearer_auth(m_tok)
                 .send()
                 .await
                 .unwrap()
@@ -402,10 +329,8 @@ async fn attention_inbox_triage_syncs_read_unread_and_early_wake_snooze_across_d
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     let read_resp = desktop
-        .post(format!("{base_url}/ui/api/inbox"))
-        .header("Origin", &base_url)
-        .header("Cookie", &d_cookie)
-        .header(UI_CSRF_HEADER_NAME, &d_csrf)
+        .post(format!("{base_url}/api/v1/inbox"))
+        .bearer_auth(token)
         .json(&json!({
             "action": "mark_read",
             "thread_id": thread,
@@ -423,15 +348,13 @@ async fn attention_inbox_triage_syncs_read_unread_and_early_wake_snooze_across_d
     assert_eq!(
         mobile_delta["attention_inbox"].as_array().unwrap().len(),
         0,
-        "mobile session must immediately reflect desktop mark_read"
+        "mobile client must immediately reflect desktop mark_read"
     );
 
     // Desktop marks unread -> reappears; Desktop snoozes for 1h -> disappears; newer actionable event wakes snooze early!
     let unread_resp: Value = desktop
-        .post(format!("{base_url}/ui/api/inbox"))
-        .header("Origin", &base_url)
-        .header("Cookie", &d_cookie)
-        .header(UI_CSRF_HEADER_NAME, &d_csrf)
+        .post(format!("{base_url}/api/v1/inbox"))
+        .bearer_auth(token)
         .json(&json!({
             "action": "mark_unread",
             "thread_id": thread,
@@ -445,10 +368,8 @@ async fn attention_inbox_triage_syncs_read_unread_and_early_wake_snooze_across_d
     assert_eq!(unread_resp["attention_inbox"].as_array().unwrap().len(), 1);
 
     let snooze_resp: Value = desktop
-        .post(format!("{base_url}/ui/api/inbox"))
-        .header("Origin", &base_url)
-        .header("Cookie", &d_cookie)
-        .header(UI_CSRF_HEADER_NAME, &d_csrf)
+        .post(format!("{base_url}/api/v1/inbox"))
+        .bearer_auth(token)
         .json(&json!({
             "action": "snooze",
             "thread_id": thread,
@@ -482,8 +403,8 @@ async fn attention_inbox_triage_syncs_read_unread_and_early_wake_snooze_across_d
         .unwrap();
 
     let m_snap: Value = mobile
-        .get(format!("{base_url}/ui/api/snapshot"))
-        .header("Cookie", &m_cookie)
+        .get(format!("{base_url}/api/v1/snapshot"))
+        .bearer_auth(token)
         .send()
         .await
         .unwrap()
@@ -604,12 +525,11 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
         processor: Arc::clone(&processor),
     }));
 
-    let (cookie, csrf) = login_session(&ui_router, "192.168.3.10", "192.168.3.1:7334", op_token).await;
+    let bearer_header = format!("Bearer {op_token}");
 
     let post_ui = |uri: &str, payload: Value| {
         let router = ui_router.clone();
-        let cookie = cookie.clone();
-        let csrf = csrf.clone();
+        let bearer = bearer_header.clone();
         let uri = uri.to_string();
         async move {
             let resp = router
@@ -619,9 +539,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
                     "192.168.3.10",
                     &[
                         ("host", "192.168.3.1:7334"),
-                        ("origin", "http://192.168.3.1:7334"),
-                        ("cookie", &cookie),
-                        (UI_CSRF_HEADER_NAME, &csrf),
+                        ("authorization", &bearer),
                         ("content-type", "application/json"),
                     ],
                     serde_json::to_vec(&payload).unwrap(),
@@ -671,7 +589,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
 
     // 1. Stale prompt_rev on NeedsClarification -> 409 Conflict, zero gh comments, zero signals!
     let (st_stale_rev, body_stale_rev) = post_ui(
-        "/ui/api/actions/clarification",
+        "/api/v1/actions/clarification",
         json!({
             "project_id": "temporal-sdk-zig",
             "issue_number": 44,
@@ -690,7 +608,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     // 2. Live GitHub issue body edited externally -> 409 Conflict on mismatched `issue_body_sha256`!
     fs::write(&body_file, "Edited ticket body v2 on GitHub").unwrap();
     let (st_stale_sha, body_stale_sha) = post_ui(
-        "/ui/api/actions/clarification",
+        "/api/v1/actions/clarification",
         json!({
             "project_id": "temporal-sdk-zig",
             "issue_number": 44,
@@ -709,7 +627,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     // Restore body v1 and submit valid NeedsClarification answer -> 200 OK, stamped comment via gh, 1 signal, webhook echo deduplicated!
     fs::write(&body_file, "Initial ticket body v1").unwrap();
     let (st_clarify, clarify_json) = post_ui(
-        "/ui/api/actions/clarification",
+        "/api/v1/actions/clarification",
         json!({
             "project_id": "temporal-sdk-zig",
             "issue_number": 44,
@@ -762,7 +680,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
 
     // 3. Promote `tsf:intake` -> `tsf:ready` + webhook echo deduplication
     let (st_promo, promo_json) = post_ui(
-        "/ui/api/actions/promote-intake",
+        "/api/v1/actions/promote-intake",
         json!({
             "project_id": "temporal-sdk-zig",
             "issue_number": 44,
@@ -802,10 +720,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     ] {
         let before = orch.workitem_signals.lock().unwrap().len();
         let (st_cmd, cmd_json) = post_ui(
-            "/tsf"
-                .strip_prefix("/tsf")
-                .map(|_| "/ui/api/actions/slash-command")
-                .unwrap(),
+            "/api/v1/actions/slash-command",
             json!({
                 "project_id": "temporal-sdk-zig",
                 "target_number": 88,
@@ -842,7 +757,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     // 5. PR review (`approve` & `request_changes`) and PR merge (`squash` with `expected_head_sha` guard)
     let before_rev = orch.workitem_signals.lock().unwrap().len();
     let (st_rev, rev_json) = post_ui(
-        "/ui/api/actions/pr/review",
+        "/api/v1/actions/pr/review",
         json!({
             "project_id": "temporal-sdk-zig",
             "pr_number": 88,
@@ -877,7 +792,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     assert_eq!(orch.workitem_signals.lock().unwrap().len(), before_rev + 1);
 
     let (st_stale_merge, _) = post_ui(
-        "/ui/api/actions/pr/merge",
+        "/api/v1/actions/pr/merge",
         json!({
             "project_id": "temporal-sdk-zig",
             "pr_number": 88,
@@ -890,7 +805,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
 
     let before_merge = orch.workitem_signals.lock().unwrap().len();
     let (st_merge, merge_json) = post_ui(
-        "/ui/api/actions/pr/merge",
+        "/api/v1/actions/pr/merge",
         json!({
             "project_id": "temporal-sdk-zig",
             "pr_number": 88,
@@ -931,9 +846,9 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
         before_merge + 1
     );
 
-    // 6. Greenfield `New Project` composer & Stage-1 inception slug selection
+    // 6. Greenfield `New Project` composer (default linux-standard + explicit macos-xcode pool) & Stage-1 inception slug selection
     let (st_new_proj, new_proj_json) = post_ui(
-        "/ui/api/actions/inception/new",
+        "/api/v1/actions/inception/new",
         json!({
             "idea": "Deterministic Zig replay debugger for Temporal histories",
             "owner": "mikeacjones",
@@ -944,16 +859,44 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     .await;
     assert_eq!(st_new_proj, StatusCode::ACCEPTED, "new proj: {new_proj_json}");
     assert_eq!(new_proj_json["actor"], "mikeacjones");
+    assert_eq!(new_proj_json["pool"], "linux-standard");
     assert!(
         new_proj_json["workflow_id"]
             .as_str()
             .unwrap()
             .starts_with("workitem/inception/")
     );
-    assert_eq!(orch.started_inceptions.lock().unwrap().len(), 1);
+
+    let (st_macos_proj, macos_proj_json) = post_ui(
+        "/api/v1/actions/inception/new",
+        json!({
+            "idea": "Dedicated multiplatform SwiftUI Operator console for TSF",
+            "owner": "mikeacjones",
+            "visibility": "private",
+            "auto_accept_first": false,
+            "pool": "macos-xcode",
+        }),
+    )
+    .await;
+    assert_eq!(st_macos_proj, StatusCode::ACCEPTED, "macos proj: {macos_proj_json}");
+    assert_eq!(macos_proj_json["pool"], "macos-xcode");
+    {
+        let started = orch.started_inceptions.lock().unwrap();
+        assert_eq!(started.len(), 2);
+        assert_eq!(
+            started[0].inception.as_ref().unwrap().pool,
+            RunnerPool::LinuxStandard
+        );
+        assert_eq!(started[0].default_pool, RunnerPool::LinuxStandard);
+        assert_eq!(
+            started[1].inception.as_ref().unwrap().pool,
+            RunnerPool::MacosXcode
+        );
+        assert_eq!(started[1].default_pool, RunnerPool::MacosXcode);
+    }
 
     let (st_bad_slug, _) = post_ui(
-        "/ui/api/actions/inception/pick",
+        "/api/v1/actions/inception/pick",
         json!({
             "workflow_id": inception_wf_id,
             "choice": "nonexistent-slug",
@@ -963,7 +906,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     assert_eq!(st_bad_slug, StatusCode::BAD_REQUEST);
 
     let (st_pick_slug, pick_json) = post_ui(
-        "/ui/api/actions/inception/pick",
+        "/api/v1/actions/inception/pick",
         json!({
             "workflow_id": inception_wf_id,
             "thread_id": inception_wf_id,
@@ -1244,54 +1187,28 @@ async fn ui_reads_and_write_through_actions_remain_operational_during_40m_tsf_wo
         let http = reqwest::Client::new();
 
         let t0 = tokio::time::Instant::now();
-        let login_resp = http
-            .post(format!("{ui_url}/ui/api/session"))
-            .header("Origin", &ui_url)
-            .json(&json!({ "token": op_tok }))
-            .send()
-            .await
-            .unwrap();
-        let drain_cookie = login_resp
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-        let login: Value = login_resp.json().await.unwrap();
-        let csrf = login["csrf_token"].as_str().unwrap().to_string();
 
-        // 1. Read snapshot + check frontend keyboard triage & New Project composer assets under strict CSP
+        // 1. Read snapshot via stateless Bearer auth & confirm legacy web assets return 404
         let snap_resp = http
-            .get(format!("{ui_url}/ui/api/snapshot"))
-            .header("Cookie", &drain_cookie)
+            .get(format!("{ui_url}/api/v1/snapshot"))
+            .bearer_auth(op_tok)
             .send()
             .await
             .unwrap();
         assert_eq!(snap_resp.status(), reqwest::StatusCode::OK);
         let _: Value = snap_resp.json().await.unwrap();
 
-        let js_text = http
+        let legacy_js = http
             .get(format!("{ui_url}/ui/app.js"))
             .send()
             .await
-            .unwrap()
-            .text()
-            .await
             .unwrap();
-        assert!(js_text.contains("ArrowRight") && js_text.contains("ArrowLeft"));
-        assert!(js_text.contains("/ui/api/inbox"));
-        assert!(js_text.contains("/ui/api/actions/inception/new"));
+        assert_eq!(legacy_js.status(), reqwest::StatusCode::NOT_FOUND);
 
         // 2. Write-through `/tsf pause` executes via host `gh` and signals live `WorkItemWorkflow` while draining!
         let cmd_resp = http
-            .post(format!("{ui_url}/ui/api/actions/slash-command"))
-            .header("Origin", &ui_url)
-            .header("Cookie", &drain_cookie)
-            .header(UI_CSRF_HEADER_NAME, &csrf)
+            .post(format!("{ui_url}/api/v1/actions/slash-command"))
+            .bearer_auth(op_tok)
             .json(&json!({
                 "project_id": "temporal-sdk-zig",
                 "target_number": 44,
@@ -1306,15 +1223,14 @@ async fn ui_reads_and_write_through_actions_remain_operational_during_40m_tsf_wo
 
         // 3. `New Project` composer starts `workitem/inception/<ulid>` in `< 1s` without waiting on drained Runner leases!
         let new_resp = http
-            .post(format!("{ui_url}/ui/api/actions/inception/new"))
-            .header("Origin", &ui_url)
-            .header("Cookie", &drain_cookie)
-            .header(UI_CSRF_HEADER_NAME, &csrf)
+            .post(format!("{ui_url}/api/v1/actions/inception/new"))
+            .bearer_auth(op_tok)
             .json(&json!({
                 "idea": "Live drain-time greenfield project",
                 "owner": "mikeacjones",
                 "visibility": "private",
                 "auto_accept_first": false,
+                "pool": "macos-xcode",
             }))
             .send()
             .await

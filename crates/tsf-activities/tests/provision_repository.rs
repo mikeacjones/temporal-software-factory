@@ -15,14 +15,36 @@ use tokio::net::TcpListener;
 use tsf_activities::inception::{
     LiveProvisionRepositoryConfig, LiveProvisionRepositoryExecutor, ProvisionRepositoryExecutor,
 };
+use tsf_activities::webhook::WebhookTriggerClient;
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::github::HumanSurface;
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::signing::generate_ed25519_signing_key;
-use tsf_policy::config::{AutonomyMode, GitHubAppConfig, ProjectsConfig, RepoConfig};
+use tsf_policy::config::{
+    AutonomyMode, GitHubAppConfig, ProjectsConfig, RepoConfig, RunnerCache, RunnerPool,
+};
 use tsf_policy::inception::{INCEPTION_WAYFINDER_LABEL, InceptionOwner, InceptionVisibility};
 use tsf_workflows::activities::ProvisionRepositoryInput;
+use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
+
+#[derive(Default)]
+struct RecordingTriggerClient {
+    dispatches: Mutex<Vec<(WorkItemWorkflowInput, WorkItemSignal)>>,
+}
+
+impl WebhookTriggerClient for RecordingTriggerClient {
+    fn signal_with_start_workitem<'a>(
+        &'a self,
+        input: WorkItemWorkflowInput,
+        signal: WorkItemSignal,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.dispatches.lock().unwrap().push((input, signal));
+            Ok(())
+        })
+    }
+}
 
 fn generate_test_rsa_pem() -> Vec<u8> {
     let dir = TempDir::new().unwrap();
@@ -397,6 +419,7 @@ async fn provision_repository_is_idempotent_across_partial_failures_verifies_ssh
             .with_api_base_url(format!("http://{addr}")),
     );
 
+    let trigger = Arc::new(RecordingTriggerClient::default());
     let executor = LiveProvisionRepositoryExecutor::new(LiveProvisionRepositoryConfig {
         state_dir: state_dir.clone(),
         github: gh_client as Arc<dyn HumanSurface>,
@@ -407,7 +430,8 @@ async fn provision_repository_is_idempotent_across_partial_failures_verifies_ssh
         gh_bin: Some(fake_gh),
         git_remote_base_url: Some(remotes_dir.display().to_string()),
         app_integration_id: None,
-    });
+    })
+    .with_trigger_client(Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>);
 
     let input = ProvisionRepositoryInput {
         inception_id: "01JFG8K3N4P5Q6R7S8T9V0WXYZ".into(),
@@ -417,6 +441,7 @@ async fn provision_repository_is_idempotent_across_partial_failures_verifies_ssh
         rationale: "Highlights durable event-sourced factory chronicles.".into(),
         visibility: InceptionVisibility::Private,
         idea: "Build a local-first durable event chronicle CLI in Rust.".into(),
+        pool: RunnerPool::LinuxStandard,
     };
 
     // Attempt 1: Reserves `(mikeacjones, temporal-chronicle)`, runs `gh repo create --private`,
@@ -600,6 +625,79 @@ async fn provision_repository_is_idempotent_across_partial_failures_verifies_ssh
     assert_eq!(proj.project_id, "temporal-chronicle");
     assert_eq!(proj.autonomy_mode, AutonomyMode::HumanMerge);
     assert_eq!(repo_entry.full_name(), "mikeacjones/temporal-chronicle");
+
+    // Verify `pool = macos-xcode` seeds a valid `macos-xcode` `.tsf.toml` and dispatches Issue #1
+    // Wayfinder with `default_pool == RunnerPool::MacosXcode`!
+    let macos_out = executor
+        .provision_repository(ProvisionRepositoryInput {
+            inception_id: "01JMACOSCONSOLE00000000056".into(),
+            workitem_id: "workitem/inception/01JMACOSCONSOLE00000000056".into(),
+            owner: InceptionOwner::Mikeacjones,
+            slug: "tsf-console".into(),
+            rationale: "Dedicated multiplatform SwiftUI Operator console.".into(),
+            visibility: InceptionVisibility::Private,
+            idea: "Build TSFConsole native macOS and iOS Operator console.".into(),
+            pool: RunnerPool::MacosXcode,
+        })
+        .await
+        .expect("provision macos-xcode repository");
+    assert_eq!(macos_out.slug, "tsf-console");
+
+    let macos_toml = String::from_utf8(
+        mirrors
+            .read_blob(
+                "mikeacjones",
+                "tsf-console",
+                &macos_out.seed_commit_sha,
+                ".tsf.toml",
+            )
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let macos_cfg = RepoConfig::from_toml_str(&macos_toml).expect("valid seeded macos-xcode .tsf.toml");
+    assert_eq!(macos_cfg.runner.pool, RunnerPool::MacosXcode);
+    assert_eq!(macos_cfg.runner.timeout_minutes, 35);
+    assert_eq!(macos_cfg.runner.caches, vec![RunnerCache::Swiftpm]);
+    let preflight = macos_cfg.preflight.expect("macos-xcode preflight");
+    assert_eq!(
+        preflight.require_bins,
+        vec!["xcodebuild", "xcrun", "xcodegen"]
+    );
+
+    let dispatches = trigger.dispatches.lock().unwrap();
+    let macos_dispatch = dispatches
+        .iter()
+        .find(|(wf_in, _)| wf_in.repo == "tsf-console")
+        .expect("dispatched Wayfinder workflow for tsf-console");
+    assert_eq!(macos_dispatch.0.default_pool, RunnerPool::MacosXcode);
+
+    // Backwards-compatible serde default for pre-#56 InceptionWorkflowSpec & ProvisionRepositoryInput histories
+    let legacy_spec: tsf_workflows::workitem::InceptionWorkflowSpec = serde_json::from_str(
+        r#"{
+            "inception_id": "01JLEGACY00000000000000001",
+            "idea": "Legacy history payload",
+            "owner": "mikeacjones",
+            "visibility": "private",
+            "auto_accept_first": true
+        }"#,
+    )
+    .expect("deserialize legacy InceptionWorkflowSpec");
+    assert_eq!(legacy_spec.pool, RunnerPool::LinuxStandard);
+
+    let legacy_prov: ProvisionRepositoryInput = serde_json::from_str(
+        r#"{
+            "inception_id": "01JLEGACY00000000000000001",
+            "workitem_id": "workitem/inception/01JLEGACY00000000000000001",
+            "owner": "mikeacjones",
+            "slug": "legacy-slug",
+            "rationale": "Legacy history activity input",
+            "visibility": "private",
+            "idea": "Legacy history payload"
+        }"#,
+    )
+    .expect("deserialize legacy ProvisionRepositoryInput");
+    assert_eq!(legacy_prov.pool, RunnerPool::LinuxStandard);
 
     server_handle.abort();
 }

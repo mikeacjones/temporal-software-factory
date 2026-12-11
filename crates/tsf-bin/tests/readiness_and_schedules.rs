@@ -16,7 +16,8 @@ use tokio::task::LocalSet;
 use tsf_activities::{OrchestratorActivitiesImpl, RunnerActivitiesImpl};
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::ledger::{CiHealthRow, RunRecord, RunsLedger, TicketDedupeRow};
-use tsf_bin::schedule::reconcile_project_schedules;
+use tsf_bin::schedule::{list_schedules_entries, reconcile_project_schedules};
+use tsf_bin::ui::{TemporalUiScheduleClient, UiScheduleClient};
 use tsf_bin::worker::ensure_webhook_replay_schedule;
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::readiness::SCOUT_DEDUPE_SOURCE_KIND;
@@ -804,6 +805,82 @@ pool = "linux-standard"
         listed_arr
             .iter()
             .any(|e| e["schedule_id"] == ratchet_sched_id && e["paused"] == false)
+    );
+    assert!(
+        listed_arr.iter().any(|e| {
+            e["schedule_id"] == WEBHOOK_REPLAY_SCHEDULE_ID
+                && e["project_id"] == "_factory"
+                && e["schedule_name"] == "webhook-replay"
+        }),
+        "sched/_factory/webhook-replay must list with project_id=_factory and schedule_name=webhook-replay: {listed_arr:?}"
+    );
+
+    // `_factory` filter + pause/resume via `_factory <name>` shorthand + missing `_factory` returns NotFound.
+    let factory_entries = list_schedules_entries(&client, Some("_factory")).await.unwrap();
+    assert_eq!(factory_entries.len(), 1);
+    assert_eq!(factory_entries[0].schedule_id, WEBHOOK_REPLAY_SCHEDULE_ID);
+
+    let ui_sched = TemporalUiScheduleClient::new(client.clone(), state_dir.clone());
+    let paused_factory = ui_sched
+        .pause_schedule("_factory".into(), "webhook-replay".into())
+        .await
+        .unwrap();
+    assert_eq!(paused_factory.schedule_id, WEBHOOK_REPLAY_SCHEDULE_ID);
+    assert_eq!(paused_factory.paused, Some(true));
+    let resumed_factory = ui_sched
+        .resume_schedule("_factory".into(), "webhook-replay".into())
+        .await
+        .unwrap();
+    assert_eq!(resumed_factory.schedule_id, WEBHOOK_REPLAY_SCHEDULE_ID);
+    assert_eq!(resumed_factory.paused, Some(false));
+    assert!(
+        ui_sched
+            .pause_schedule("_factory".into(), "does-not-exist".into())
+            .await
+            .is_err(),
+        "unknown _factory schedule must return NotFound"
+    );
+
+    // `sync_project_schedules(project, false)` guarantees existing Temporal Schedules for that project pause.
+    ui_sched
+        .sync_project_schedules("temporal-sdk-zig".into(), false)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .get_schedule_handle(scout_sched_id)
+            .describe(Default::default())
+            .await
+            .unwrap()
+            .raw()
+            .schedule
+            .as_ref()
+            .unwrap()
+            .state
+            .as_ref()
+            .unwrap()
+            .paused,
+        "sync_project_schedules(_, false) must pause existing project schedules"
+    );
+    ui_sched
+        .sync_project_schedules("temporal-sdk-zig".into(), true)
+        .await
+        .unwrap();
+    assert!(
+        !client
+            .get_schedule_handle(scout_sched_id)
+            .describe(Default::default())
+            .await
+            .unwrap()
+            .raw()
+            .schedule
+            .as_ref()
+            .unwrap()
+            .state
+            .as_ref()
+            .unwrap()
+            .paused,
+        "sync_project_schedules(_, true) must reconcile back to unpaused when enabled"
     );
 
     // Pause via `<project> <name>` shorthand

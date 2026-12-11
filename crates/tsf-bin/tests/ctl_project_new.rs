@@ -36,7 +36,9 @@ use tsf_adapters::stage_home::{AgyUsageRunner, CLAUDE_OAUTH_KEYCHAIN_ACCOUNT};
 use tsf_bin::project::NewProjectReport;
 use tsf_bin::relay_assets::EMBEDDED_LINUX_MUSL_RELAY;
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::{AutonomyMode, GitHubAppConfig, ProjectsConfig, RepoConfig};
+use tsf_policy::config::{
+    AutonomyMode, GitHubAppConfig, ProjectsConfig, RepoConfig, RunnerCache, RunnerPool,
+};
 use tsf_policy::inception::INCEPTION_WAYFINDER_LABEL;
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -652,6 +654,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         "mikeacjones",
                         "--visibility",
                         "private",
+                        "--pool",
+                        "macos-xcode",
                         "--yes",
                         "--address",
                         &addr2,
@@ -660,20 +664,21 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         "--json",
                     ])
                     .output()
-                    .expect("run tsf ctl project new --yes")
+                    .expect("run tsf ctl project new --pool macos-xcode --yes")
             })
             .await
             .unwrap();
 
             assert!(
                 auto_yes_out.status.success(),
-                "tsf ctl project new --yes failed:\nstdout={}\nstderr={}",
+                "tsf ctl project new --pool macos-xcode --yes failed:\nstdout={}\nstderr={}",
                 String::from_utf8_lossy(&auto_yes_out.stdout),
                 String::from_utf8_lossy(&auto_yes_out.stderr)
             );
             let report2: NewProjectReport =
                 serde_json::from_slice(&auto_yes_out.stdout).expect("parse JSON report 2");
             assert_eq!(report2.selected_slug, "pilot3-alpha");
+            assert_eq!(report2.pool, RunnerPool::MacosXcode);
             assert_eq!(report2.wayfinder_issue_number, 1);
             assert!(report2.auto_accepted);
             coord_handle
@@ -726,7 +731,7 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
         .unwrap();
     assert!(verify_out.status.success());
 
-    // 2. Seeded `.tsf.toml` v1, `README.md`, and `AGENTS.md` exist in mirror.
+    // 2. Seeded `.tsf.toml` v1, `README.md`, and `AGENTS.md` exist in mirror (default linux-standard on pilot3-beta, macos-xcode on pilot3-alpha).
     let raw_toml = String::from_utf8(
         mirrors
             .read_blob("mikeacjones", "pilot3-beta", &head_sha, ".tsf.toml")
@@ -734,7 +739,27 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
             .unwrap(),
     )
     .unwrap();
-    assert!(RepoConfig::from_toml_str(&raw_toml).is_ok());
+    let beta_cfg = RepoConfig::from_toml_str(&raw_toml).unwrap();
+    assert_eq!(beta_cfg.runner.pool, RunnerPool::LinuxStandard);
+
+    let alpha_sha = mirrors
+        .resolve_commit_sha("mikeacjones", "pilot3-alpha", "refs/heads/main")
+        .unwrap();
+    let alpha_toml = String::from_utf8(
+        mirrors
+            .read_blob("mikeacjones", "pilot3-alpha", &alpha_sha, ".tsf.toml")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let alpha_cfg = RepoConfig::from_toml_str(&alpha_toml).unwrap();
+    assert_eq!(alpha_cfg.runner.pool, RunnerPool::MacosXcode);
+    assert_eq!(alpha_cfg.runner.timeout_minutes, 35);
+    assert_eq!(alpha_cfg.runner.caches, vec![RunnerCache::Swiftpm]);
+    assert_eq!(
+        alpha_cfg.preflight.unwrap().require_bins,
+        vec!["xcodebuild", "xcrun", "xcodegen"]
+    );
 
     // 3. All 3 default immutability protections enforced (`tsf-default-branch`, `tsf-immutable-tags`, `immutable_releases`).
     let gh_final: Value =

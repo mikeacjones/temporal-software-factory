@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    AutonomyMode, ProjectEntry, ProjectRepoEntry, RepoRole, ScheduledTicketPolicy,
+    AutonomyMode, ProjectEntry, ProjectRepoEntry, RepoRole, RunnerPool, ScheduledTicketPolicy,
 };
 use crate::mcp::SlugOption;
 
@@ -199,6 +199,8 @@ pub struct InceptionSeedSpec {
     pub slug: String,
     pub idea: String,
     pub rationale: String,
+    #[serde(default)]
+    pub pool: RunnerPool,
 }
 
 /// Render deterministic starter `README.md`, `AGENTS.md`, and `.tsf.toml` v1 files for the seed commit.
@@ -221,20 +223,54 @@ pub fn render_inception_seed_files(spec: &InceptionSeedSpec) -> BTreeMap<String,
         owner = spec.owner.as_str(),
     );
 
-    let tsf_toml = concat!(
-        "version = 1\n\n",
-        "[runner]\n",
-        "pool = \"linux-standard\"\n",
-        "timeout_minutes = 25\n\n",
-        "[git]\n",
-        "base_branch = \"main\"\n",
-        "branch_prefix = \"tsf/\"\n\n",
-        "[[checks]]\n",
-        "name = \"bootstrap-verify\"\n",
-        "tier = \"hermetic\"\n",
-        "cmd = \"test -f README.md && test -f AGENTS.md && test -f .tsf.toml\"\n",
-    )
-    .to_string();
+    let tsf_toml = match spec.pool {
+        RunnerPool::LinuxStandard => concat!(
+            "version = 1\n\n",
+            "[runner]\n",
+            "pool = \"linux-standard\"\n",
+            "timeout_minutes = 25\n\n",
+            "[git]\n",
+            "base_branch = \"main\"\n",
+            "branch_prefix = \"tsf/\"\n\n",
+            "[[checks]]\n",
+            "name = \"bootstrap-verify\"\n",
+            "tier = \"hermetic\"\n",
+            "cmd = \"test -f README.md && test -f AGENTS.md && test -f .tsf.toml\"\n",
+        )
+        .to_string(),
+        RunnerPool::LinuxHeavy => concat!(
+            "version = 1\n\n",
+            "[runner]\n",
+            "pool = \"linux-heavy\"\n",
+            "timeout_minutes = 35\n\n",
+            "[git]\n",
+            "base_branch = \"main\"\n",
+            "branch_prefix = \"tsf/\"\n\n",
+            "[[checks]]\n",
+            "name = \"bootstrap-verify\"\n",
+            "tier = \"hermetic\"\n",
+            "cmd = \"test -f README.md && test -f AGENTS.md && test -f .tsf.toml\"\n",
+        )
+        .to_string(),
+        RunnerPool::MacosXcode => concat!(
+            "version = 1\n\n",
+            "[runner]\n",
+            "pool = \"macos-xcode\"\n",
+            "timeout_minutes = 35\n",
+            "caches = [\"swiftpm\"]\n\n",
+            "[git]\n",
+            "base_branch = \"main\"\n",
+            "branch_prefix = \"tsf/\"\n\n",
+            "[preflight]\n",
+            "require_bins = [\"xcodebuild\", \"xcrun\", \"xcodegen\"]\n",
+            "commands = [\"xcodebuild -version\", \"xcodegen --version\"]\n\n",
+            "[[checks]]\n",
+            "name = \"bootstrap-verify\"\n",
+            "tier = \"hermetic\"\n",
+            "cmd = \"test -f README.md && test -f AGENTS.md && test -f .tsf.toml\"\n",
+        )
+        .to_string(),
+    };
 
     files.insert("README.md".into(), readme);
     files.insert("AGENTS.md".into(), agents_md);

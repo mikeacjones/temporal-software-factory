@@ -1848,6 +1848,7 @@ async fn webhook_processor_tags_companion_source_repo_and_provision_repository_r
             rationale: "Clean test slug".into(),
             visibility: InceptionVisibility::Private,
             idea: "Test idea".into(),
+            pool: RunnerPool::LinuxStandard,
         })
         .await
         .expect_err("provision_repository must fail when gh repo create fails");
