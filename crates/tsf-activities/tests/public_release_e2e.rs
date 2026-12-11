@@ -802,6 +802,7 @@ async fn public_release_two_step_pipeline_extracts_whitelist_enforces_public_own
                     force_human_merge: false,
                     policy_floor_relaxations: Vec::new(),
                     forbidden_path_failure: None,
+                    climb_measurement: None,
                 })
             })
         }

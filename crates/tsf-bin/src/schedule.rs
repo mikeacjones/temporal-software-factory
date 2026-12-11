@@ -40,8 +40,8 @@ use tsf_policy::readiness::{
     project_schedule_id,
 };
 use tsf_workflows::scheduled::{
-    ScheduledRetroInput, ScheduledScoutInput, ScheduledTaskKind, ScheduledTriggerInput,
-    ScheduledTriggerWorkflow,
+    ScheduledRatchetInput, ScheduledRetroInput, ScheduledScoutInput, ScheduledTaskKind,
+    ScheduledTriggerInput, ScheduledTriggerWorkflow,
 };
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -280,11 +280,11 @@ pub async fn reconcile_project_schedules(
                 let d =
                     DesiredProjectSchedule::from_configs(project, &repo.owner, &repo.name, sched);
                 match sched.task {
-                    ScheduleTask::Scout | ScheduleTask::Retro => {
+                    ScheduleTask::Scout | ScheduleTask::Retro | ScheduleTask::Ratchet => {
                         ticket_policy_overrides.insert(d.schedule_id.clone(), sched.ticket_policy);
                         desired.push(d);
                     }
-                    ScheduleTask::Explore | ScheduleTask::Ratchet => {
+                    ScheduleTask::Explore => {
                         skipped_unsupported.push(d.schedule_id);
                     }
                 }
@@ -422,6 +422,18 @@ fn build_scheduled_trigger_input(
             prompt_file: (!item.prompt_file.is_empty()).then(|| item.prompt_file.clone()),
             pool: Some(item.pool),
             is_scheduled_tick: true,
+            manual_trigger: false,
+        }),
+        ScheduleTask::Ratchet => ScheduledTaskKind::Ratchet(ScheduledRatchetInput {
+            owner: item.owner.clone(),
+            repo: item.repo_name.clone(),
+            climb_name: if item.climb.trim().is_empty() {
+                item.schedule_name.clone()
+            } else {
+                item.climb.clone()
+            },
+            prompt_file: (!item.prompt_file.is_empty()).then(|| item.prompt_file.clone()),
+            pool: Some(item.pool),
             manual_trigger: false,
         }),
         other => {

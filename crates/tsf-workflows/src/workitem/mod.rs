@@ -7,6 +7,7 @@
 mod adversarial;
 mod agent_lifecycle;
 mod check;
+pub mod climb;
 mod decompose;
 mod implement;
 pub mod inception;
@@ -51,6 +52,7 @@ use crate::select::{RaceOutcome, race_biased};
 use adversarial::{run_adversarial_stage1_task, run_skip_verify_task};
 use agent_lifecycle::ActiveChildRun;
 use check::run_check_with_six_gate_triage;
+use climb::run_climb_issue_task;
 use decompose::{run_approve_plan_task, run_decompose_task};
 use implement::{publish_implement_effects, run_implement_task};
 pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
@@ -304,6 +306,14 @@ pub struct WorkItemCarryOverState {
     #[serde(default)]
     pub decomposed_child_issues: Vec<u64>,
     #[serde(default)]
+    pub pending_climb: Option<PendingClimb>,
+    #[serde(default)]
+    pub active_climb_name: Option<String>,
+    #[serde(default)]
+    pub active_climb_hypothesis: Option<String>,
+    #[serde(default)]
+    pub active_climb_changed_paths: Vec<String>,
+    #[serde(default)]
     pub wayfinder_mode: Option<WayfinderTicketMode>,
     #[serde(default)]
     pub pending_wayfinder: Option<PendingWayfinder>,
@@ -406,6 +416,15 @@ pub struct WorkItemSignal {
     /// True when the issue carries `tsf:decompose` (`issues.{opened,reopened,labeled}`, `#49`).
     #[serde(default)]
     pub has_tsf_decompose_label: Option<bool>,
+    /// Parsed `<name>` when an issue carries `tsf:climb:<name>` or a PR belongs to `tsf/climb-<name>-*` (`#51`).
+    #[serde(default)]
+    pub climb_name: Option<String>,
+    /// Hypothesis extracted from `<!-- tsf-climb: ... -->` on a climb PR webhook (`#51`).
+    #[serde(default)]
+    pub climb_hypothesis: Option<String>,
+    /// Candidate changed paths extracted from `<!-- tsf-climb: ... -->` on a climb PR webhook (`#51`).
+    #[serde(default)]
+    pub climb_changed_paths: Vec<String>,
     /// Active `wayfinder:{map,grilling,research}` ticket classification (`#48`).
     #[serde(default)]
     pub wayfinder_mode: Option<WayfinderTicketMode>,
@@ -487,6 +506,8 @@ pub struct WorkItemWorkflowSnapshot {
     pub completed_decompose_runs: u64,
     #[serde(default)]
     pub decomposed_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub active_climb_name: Option<String>,
     #[serde(default)]
     pub wayfinder_mode: Option<WayfinderTicketMode>,
     #[serde(default)]
@@ -697,6 +718,12 @@ pub enum PendingLifecycleEffect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingClimb {
+    pub issue_number: u64,
+    pub climb_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedClarificationNotice {
     pub issue_number: u64,
     pub expected_prompt_rev: u32,
@@ -795,6 +822,11 @@ pub struct WorkItemWorkflow {
     pub(crate) last_halted_decompose: bool,
     pub(crate) completed_decompose_runs: u64,
     pub(crate) decomposed_child_issues: Vec<u64>,
+    // Hill-Climbing Ratchet lifecycle state (#51)
+    pub(crate) pending_climb: Option<PendingClimb>,
+    pub(crate) active_climb_name: Option<String>,
+    pub(crate) active_climb_hypothesis: Option<String>,
+    pub(crate) active_climb_changed_paths: Vec<String>,
     // Stateless per-turn Wayfinder planning & parallel AFK research lifecycle state (#48)
     pub(crate) wayfinder_mode: Option<WayfinderTicketMode>,
     pub(crate) pending_wayfinder: Option<PendingWayfinder>,
@@ -907,6 +939,10 @@ impl WorkItemWorkflow {
         self.last_halted_decompose = carried.last_halted_decompose;
         self.completed_decompose_runs = carried.completed_decompose_runs;
         self.decomposed_child_issues = carried.decomposed_child_issues;
+        self.pending_climb = carried.pending_climb;
+        self.active_climb_name = carried.active_climb_name;
+        self.active_climb_hypothesis = carried.active_climb_hypothesis;
+        self.active_climb_changed_paths = carried.active_climb_changed_paths;
         self.wayfinder_mode = carried.wayfinder_mode;
         self.pending_wayfinder = carried.pending_wayfinder;
         self.awaiting_wayfinder_reply = carried.awaiting_wayfinder_reply;
@@ -995,6 +1031,10 @@ impl WorkItemWorkflow {
             last_halted_decompose: self.last_halted_decompose,
             completed_decompose_runs: self.completed_decompose_runs,
             decomposed_child_issues: self.decomposed_child_issues.clone(),
+            pending_climb: self.pending_climb.clone(),
+            active_climb_name: self.active_climb_name.clone(),
+            active_climb_hypothesis: self.active_climb_hypothesis.clone(),
+            active_climb_changed_paths: self.active_climb_changed_paths.clone(),
             wayfinder_mode: self.wayfinder_mode,
             pending_wayfinder: self.pending_wayfinder.clone(),
             awaiting_wayfinder_reply: self.awaiting_wayfinder_reply,
@@ -1070,6 +1110,7 @@ impl WorkItemWorkflow {
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
             completed_decompose_runs: self.completed_decompose_runs,
             decomposed_child_issues: self.decomposed_child_issues.clone(),
+            active_climb_name: self.active_climb_name.clone(),
             wayfinder_mode: self.wayfinder_mode,
             completed_wayfinder_runs: self.completed_wayfinder_runs,
             wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
@@ -1153,6 +1194,7 @@ impl WorkItemWorkflow {
                     || s.pending_implement.is_some()
                     || s.pending_decompose.is_some()
                     || s.pending_approve_plan.is_some()
+                    || s.pending_climb.is_some()
                     || s.pending_wayfinder.is_some()
                     || s.pending_clarification_resumed.is_some()
                     || s.pending_rejected_clarification.is_some()
@@ -1179,6 +1221,7 @@ impl WorkItemWorkflow {
                             || s.pending_implement.is_some()
                             || s.pending_decompose.is_some()
                             || s.pending_approve_plan.is_some()
+                            || s.pending_climb.is_some()
                             || s.pending_wayfinder.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
@@ -1279,6 +1322,7 @@ impl WorkItemWorkflow {
                             || s.pending_implement.is_some()
                             || s.pending_decompose.is_some()
                             || s.pending_approve_plan.is_some()
+                            || s.pending_climb.is_some()
                             || s.pending_wayfinder.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
@@ -1501,7 +1545,8 @@ impl WorkItemWorkflow {
                                             let require_adv = p2b_adversarial
                                                 && (s.adversarial_enabled
                                                     || input.autonomy_mode
-                                                        == AutonomyMode::AutonomousSquash);
+                                                        == AutonomyMode::AutonomousSquash
+                                                    || s.active_climb_name.is_some());
                                             let adv_key = scoped_adversarial_idempotency_key(
                                                 checked_target_owner.as_deref(),
                                                 checked_target_repo.as_deref(),
@@ -1891,6 +1936,18 @@ impl WorkItemWorkflow {
                 if !ctx.state(|s| s.paused) {
                     ctx.state_mut(|s| s.stall_deadline_ms = None);
                     run_wayfinder_task(ctx, &input, pending_wf).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5e. Execute serialized ticket-triggered `Ratchet` (`tsf:climb:<name>`, P3 lease, `#51`).
+            if let Some(pending_climb) = ctx.state_mut(|s| s.pending_climb.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_climb_issue_task(ctx, &input, pending_climb).await?;
                     if ctx.state(|s| s.closed) {
                         break;
                     }

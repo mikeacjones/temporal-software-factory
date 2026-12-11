@@ -5,6 +5,7 @@
 
 pub mod adversarial;
 pub mod capacity;
+pub mod climb;
 pub mod config;
 pub mod contract;
 pub mod decompose;

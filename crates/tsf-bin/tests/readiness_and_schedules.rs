@@ -593,6 +593,14 @@ name = "zig-test"
 cmd = "zig build test"
 tier = "hermetic"
 
+[[climbs]]
+name = "p95-latency"
+metric_cmd = "sh bench/score.sh"
+direction = "minimize"
+samples = 3
+min_delta = 5.0
+immutable_globs = [".tsf.toml", "bench/score.sh"]
+
 [[schedules]]
 name = "weekly-sdk-core-drift"
 cron = "0 9 * * MON"
@@ -601,12 +609,24 @@ task = "scout"
 prompt_file = ".tsf/scouts/sdk-core-drift.md"
 pool = "linux-standard"
 ticket_policy = "intake"
+
+[[schedules]]
+name = "nightly-p95-ratchet"
+cron = "0 2 * * *"
+timezone = "America/New_York"
+task = "ratchet"
+climb = "p95-latency"
+prompt_file = ".tsf/climbs/p95.md"
+pool = "linux-standard"
 "#,
     );
 
     let report2 = reconcile_project_schedules(&client, &state_dir, None)
         .await
         .unwrap();
+    let ratchet_sched_id = "tsf-sched/temporal-sdk-zig/temporal-sdk-zig/nightly-p95-ratchet";
+    assert_eq!(report2.created, vec![ratchet_sched_id.to_string()]);
+    assert!(report2.skipped_unsupported.is_empty());
     assert_eq!(report2.updated, vec![scout_sched_id.to_string()]);
     assert_eq!(report2.deleted, vec![retro_sched_id.to_string()]);
 
@@ -676,6 +696,11 @@ ticket_policy = "intake"
         listed_arr
             .iter()
             .any(|e| e["schedule_id"] == scout_sched_id && e["paused"] == false)
+    );
+    assert!(
+        listed_arr
+            .iter()
+            .any(|e| e["schedule_id"] == ratchet_sched_id && e["paused"] == false)
     );
 
     // Pause via `<project> <name>` shorthand

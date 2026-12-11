@@ -67,6 +67,7 @@ pub async fn execute_scheduled_scout(
             opened_pr_number: None,
             created_issue_numbers: Vec::new(),
             force_human_merge: false,
+            fault_code: None,
         });
     }
 
@@ -175,5 +176,6 @@ pub async fn execute_scheduled_scout(
         opened_pr_number: None,
         created_issue_numbers: pub_out.created_issue_numbers,
         force_human_merge: false,
+        fault_code: pub_out.fault_code,
     })
 }
