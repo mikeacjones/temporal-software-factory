@@ -868,7 +868,9 @@ fn read_origin_url(git_dir: &Path) -> Result<String, GitMirrorError> {
 
 fn git_command(auth: &GitAuth, allow_file_protocol: bool) -> Command {
     let mut cmd = Command::new("git");
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "20");
     if allow_file_protocol {
         cmd.args(["-c", "protocol.file.allow=always"]);
     }

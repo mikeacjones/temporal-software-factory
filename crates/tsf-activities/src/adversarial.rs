@@ -154,6 +154,11 @@ impl RunnerAdversarialStage1Executor {
         ctx_and_drain: Option<(ActivityContext, Arc<AtomicBool>)>,
     ) -> Result<ExecuteAdversarialStage1Output, ActivityError> {
         let started_at_ms = current_unix_ms();
+        let mut hb_guard = crate::runner_common::ActivityHeartbeatGuard::spawn(
+            ctx_and_drain.as_ref(),
+            self.cfg.heartbeat_interval,
+            "running-adversarial-stage1",
+        );
         let evaluated_change_kind = input
             .verification_contract
             .as_ref()
@@ -533,18 +538,6 @@ impl RunnerAdversarialStage1Executor {
             ));
         }
 
-        let hb_task = ctx_and_drain.as_ref().map(|(ctx, _)| {
-            let hb_ctx = ctx.clone();
-            let hb_interval = self.cfg.heartbeat_interval;
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(hb_interval);
-                loop {
-                    tick.tick().await;
-                    let _ = hb_ctx.record_heartbeat("running-adversarial-stage1").await;
-                }
-            })
-        });
-
         let workspace_root = self.cfg.runner.guest_workspace_root().to_string();
         let workdir = format!("{workspace_root}/{}", input.repo);
         let mut full_log = String::new();
@@ -874,9 +867,7 @@ impl RunnerAdversarialStage1Executor {
             }
         }
 
-        if let Some(t) = hb_task {
-            t.abort();
-        }
+        hb_guard.stop();
 
         // 8. ALWAYS destroy disposable Runner and wipe `active-runs/<ulid>/`!
         let _ = self.cfg.runner.remove_container(&container_name).await;
