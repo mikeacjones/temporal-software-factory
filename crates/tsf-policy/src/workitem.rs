@@ -221,13 +221,23 @@ pub fn parse_slash_command(comment_body: &str) -> Result<SlashCommand, SlashComm
     }
 }
 
-/// Lifecycle kind of a tracked Work item (Spec §2.1).
+/// Lifecycle kind of a tracked Work item (Spec §1.2, §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkItemKind {
     Delivery,
     PrReview,
     Inception,
+    PublicRelease,
+    Planning,
+}
+
+impl WorkItemKind {
+    /// Returns `true` for issue/ticket-driven Work items (`Delivery` and `Planning`) that share
+    /// the single-writer `workitem/<owner>/<repo>/issue/<n>` lifecycle.
+    pub const fn is_ticket_workitem(self) -> bool {
+        matches!(self, Self::Delivery | Self::Planning)
+    }
 }
 
 /// Factory Task currently executing or scheduled on a Work item.
@@ -502,7 +512,7 @@ pub struct WorkItemState {
 impl WorkItemState {
     /// Initialize a new Work item state machine in `Idle` at epoch `1`.
     pub fn new(config: WorkItemPolicyConfig, issue_body_sha256: String) -> Self {
-        let pr_is_draft = config.kind == WorkItemKind::Delivery;
+        let pr_is_draft = config.kind.is_ticket_workitem();
         Self {
             config,
             phase: WorkItemPhase::Idle,
@@ -647,7 +657,7 @@ impl WorkItemState {
                     self.active_run_seq = None;
                 }
 
-                if by_human && self.config.kind == WorkItemKind::Delivery {
+                if by_human && self.config.kind.is_ticket_workitem() {
                     self.reset_epoch(&mut effects);
                 }
 
@@ -1177,7 +1187,7 @@ impl WorkItemState {
 
     fn advance_after_check_passed(&mut self, effects: &mut Vec<WorkItemEffect>) {
         match self.config.kind {
-            WorkItemKind::Delivery => {
+            WorkItemKind::Delivery | WorkItemKind::Planning => {
                 if self.config.adversarial_enabled {
                     self.start_task(WorkItemTask::AdversarialVerify, None, effects);
                 } else {
@@ -1202,7 +1212,7 @@ impl WorkItemState {
                     });
                 }
             }
-            WorkItemKind::Inception => {}
+            WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
         }
     }
 
@@ -1339,13 +1349,13 @@ impl WorkItemState {
         let head_sha = self.head_sha.clone().unwrap_or_default();
 
         match self.config.kind {
-            WorkItemKind::Inception => {}
+            WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
             WorkItemKind::PrReview => {
                 self.phase = WorkItemPhase::ReportOnlyIdle {
                     last_reviewed_sha: Some(head_sha),
                 };
             }
-            WorkItemKind::Delivery => match self.config.autonomy_mode {
+            WorkItemKind::Delivery | WorkItemKind::Planning => match self.config.autonomy_mode {
                 AutonomyMode::HumanMerge => {
                     // Ordering invariant (Spec §2.1 & ADR-0009):
                     // GraphQL markPullRequestReadyForReview MUST run BEFORE requesting review.

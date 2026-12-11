@@ -98,6 +98,11 @@ impl ScriptedEpochReworkActivities {
                 archive_path: None,
                 started_at_ms: 100,
                 finished_at_ms: 105,
+                adversarial_enabled: false,
+                force_human_merge: false,
+                policy_floor_relaxations: Vec::new(),
+                forbidden_path_failure: None,
+                climb_measurement: None,
             });
         }
 
@@ -124,6 +129,11 @@ impl ScriptedEpochReworkActivities {
             archive_path: None,
             started_at_ms: 1000,
             finished_at_ms: 1010,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: None,
         })
     }
 
@@ -249,6 +259,8 @@ impl ScriptedEpochReworkActivities {
             included_discoveries: 0,
             stripped_bot_comments: 0,
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -280,6 +292,8 @@ impl ScriptedEpochReworkActivities {
             included_prior_attempts: 1,
             included_discoveries: 0,
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -315,6 +329,7 @@ impl ScriptedEpochReworkActivities {
                         fault_detail: Some("ParentTipMismatch".into()),
                         observed_remote_head_sha: Some(human_sha),
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     });
                 }
                 let next_sha = st
@@ -335,6 +350,7 @@ impl ScriptedEpochReworkActivities {
                     fault_detail: None,
                     observed_remote_head_sha: None,
                     published_repos: Vec::new(),
+                    force_human_merge: false,
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -350,6 +366,7 @@ impl ScriptedEpochReworkActivities {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             }),
         }
     }
@@ -380,6 +397,8 @@ impl ScriptedEpochReworkActivities {
             has_tsf_toml_diff: false,
             prompt_packet_md: "# Cold Review\n".into(),
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -654,6 +673,8 @@ async fn epoch_rework_enforces_3_strike_cap_active_failure_packets_slash_command
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     ready,
@@ -1054,6 +1075,8 @@ async fn proactive_continue_as_new_at_real_500_history_events_preserves_epoch_an
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     ready,

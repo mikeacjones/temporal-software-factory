@@ -14,9 +14,10 @@ use tsf_policy::fault::{
 use tsf_policy::harness::{ModelFamily, RoutingTier, UsageStats, preferred_cli_slot};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{AgentTaskRole, RunProposal};
-use tsf_policy::workitem::{
-    QuietHoursConfig, WorkItemKind, compute_waking_deadline_for_budget_ms,
+use tsf_policy::readiness::{
+    AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge, is_retro_branch_or_pr,
 };
+use tsf_policy::workitem::{QuietHoursConfig, WorkItemKind, compute_waking_deadline_for_budget_ms};
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
@@ -27,9 +28,10 @@ use crate::run::RunAgentTaskInput;
 
 use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::{
-    CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingLifecycleEffect, PendingReview,
-    PendingSkipReview, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
-    deterministic_workflow_time_ms, scoped_review_idempotency_key,
+    CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingAutonomousMerge,
+    PendingLifecycleEffect, PendingReview, PendingSkipReview, WorkItemWorkflow,
+    WorkItemWorkflowInput, allocate_deterministic_run_id, deterministic_workflow_time_ms,
+    scoped_review_idempotency_key,
 };
 
 /// Compute the quiet-hours-aware review stall deadline (`8` waking hours skipping
@@ -137,13 +139,14 @@ pub(crate) async fn run_automated_review_task(
         ctx.state_mut(|s| {
             if is_companion {
                 let comp_key = format!("{eff_owner}/{eff_repo}");
-                let entry = s.companion_repos.entry(comp_key).or_insert_with(|| {
-                    CompanionWorkItemState {
-                        owner: eff_owner.clone(),
-                        repo: eff_repo.clone(),
-                        ..Default::default()
-                    }
-                });
+                let entry =
+                    s.companion_repos
+                        .entry(comp_key)
+                        .or_insert_with(|| CompanionWorkItemState {
+                            owner: eff_owner.clone(),
+                            repo: eff_repo.clone(),
+                            ..Default::default()
+                        });
                 entry.pr_number = Some(context.pr_number);
                 entry.active_head_sha = Some(context.head_sha.clone());
                 entry.base_sha = Some(context.base_sha.clone());
@@ -197,11 +200,7 @@ against the specification, human clarifications, and repository standards (`AGEN
 Scrutinize any `.tsf.toml` changes for weakened gates. Do not commit or rely on dirty working-tree edits. \
 Finish by calling `submit_proposal(ReviewVerdict)` separating `blocking` defects from non-blocking `judgement_calls`, \
 anchoring every finding `(repo, path, start_line, end_line)` to changed lines in `git diff --merge-base`.",
-        context.pr_number,
-        context.base_sha,
-        context.head_sha,
-        context.base_sha,
-        context.head_sha
+        context.pr_number, context.base_sha, context.head_sha, context.base_sha, context.head_sha
     );
     let user_prompt = format!(
         "Cold Automated Review for PR #{}: {}\n\nContext packet staged at /run/context/workitem.md and inline below:\n\n{}",
@@ -232,6 +231,9 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         broker_context: Box::new(context.broker_context.clone()),
         priority: LeasePriority::P2,
         max_project_workitems: input.max_project_workitems,
+        verification_contract: context.verification_contract.clone(),
+        contract_sha256: context.contract_sha256.clone(),
+        autonomy_mode: input.autonomy_mode,
     };
 
     let mut agent_out = match execute_child_agent_run(
@@ -257,9 +259,12 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         match proposal {
             RunProposal::ReviewVerdict(verdict) => {
                 let is_clean = verdict.blocking.is_empty();
-                let is_paused = ctx.state(|s| s.paused);
-                let handoff_to_human_review = input.kind == WorkItemKind::Delivery
-                    && input.autonomy_mode == AutonomyMode::HumanMerge
+                let (is_paused, force_human_merge) = ctx.state(|s| (s.paused, s.force_human_merge));
+                let is_retro = is_retro_branch_or_pr(Some(&context.head_branch), None);
+                let handoff_to_human_review = input.kind.is_ticket_workitem()
+                    && (input.autonomy_mode == AutonomyMode::HumanMerge
+                        || force_human_merge
+                        || is_retro)
                     && is_clean
                     && !is_paused;
 
@@ -298,6 +303,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 } else {
                     CheckRunConclusion::Failure
                 });
+                let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
                 let now_ms = deterministic_workflow_time_ms(ctx);
 
                 ctx.state_mut(|s| {
@@ -321,7 +327,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             s.phase_label = "report_only_idle".into();
                             s.stall_deadline_ms = None;
                         }
-                        WorkItemKind::Delivery => {
+                        WorkItemKind::Delivery | WorkItemKind::Planning => {
                             if is_clean {
                                 s.halted = false;
                                 s.last_fault_code = None;
@@ -345,7 +351,34 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     s.stall_reminded = false;
                                 } else {
                                     if !is_companion {
-                                        s.pr_is_draft = false;
+                                        let eligible = p2d_automerge
+                                            && is_eligible_for_autonomous_squash_merge(
+                                                &AutonomousMergeEligibilityInput {
+                                                    autonomy_mode: input.autonomy_mode,
+                                                    kind: input.kind,
+                                                    force_human_merge: s.force_human_merge,
+                                                    head_branch: Some(&context.head_branch),
+                                                    pr_body: None,
+                                                    paused: s.paused,
+                                                    halted: s.halted,
+                                                    check_conclusion: s.last_check_conclusion,
+                                                    adversarial_conclusion: s
+                                                        .last_adversarial_conclusion,
+                                                    review_conclusion: Some(conclusion),
+                                                },
+                                            );
+                                        if eligible {
+                                            s.pending_automerge = Some(PendingAutonomousMerge {
+                                                pr_number: context.pr_number,
+                                                head_sha: context.head_sha.clone(),
+                                                base_sha: Some(context.base_sha.clone()),
+                                                issue_number: pending
+                                                    .issue_number
+                                                    .or_else(|| s.resolve_issue_number(None)),
+                                            });
+                                        } else {
+                                            s.pr_is_draft = false;
+                                        }
                                     }
                                     s.phase_label = "ready_to_autonomous_merge".into();
                                     s.stall_deadline_ms = None;
@@ -365,7 +398,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                 }
                             }
                         }
-                        WorkItemKind::Inception => {}
+                        WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
                     }
                 });
                 return Ok(());
@@ -556,7 +589,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     s.phase_label = "report_only_idle".into();
                     s.stall_deadline_ms = None;
                 }
-                WorkItemKind::Delivery => {
+                WorkItemKind::Delivery | WorkItemKind::Planning => {
                     if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
                         s.halted = true;
                         s.phase_label = "halted".into();
@@ -565,14 +598,15 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             .issue_number
                             .or_else(|| s.resolve_issue_number(None))
                             .unwrap_or(context.pr_number);
-                        s.pending_lifecycle_effects
-                            .push(PendingLifecycleEffect::ReworkCapReached {
+                        s.pending_lifecycle_effects.push(
+                            PendingLifecycleEffect::ReworkCapReached {
                                 issue_number: target_issue,
                                 pr_number: Some(context.pr_number),
                                 triggering_fault: fault_code,
                                 attempts: s.rework_attempts_in_epoch,
                                 max_attempts: MAX_REWORK_ATTEMPTS_PER_EPOCH,
-                            });
+                            },
+                        );
                     } else {
                         s.rework_attempts_in_epoch = s.rework_attempts_in_epoch.saturating_add(1);
                         s.phase_label = "retrying_automated_review".into();
@@ -582,7 +616,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         });
                     }
                 }
-                WorkItemKind::Inception => {}
+                WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
             }
         });
         return Ok(());
@@ -642,7 +676,7 @@ pub(crate) async fn run_skip_review_task(
     input: &WorkItemWorkflowInput,
     skip: PendingSkipReview,
 ) -> WorkflowResult<()> {
-    if input.autonomy_mode != AutonomyMode::HumanMerge {
+    if input.autonomy_mode != AutonomyMode::HumanMerge && !ctx.state(|s| s.force_human_merge) {
         return Ok(());
     }
     let eff_owner = skip
@@ -662,7 +696,7 @@ pub(crate) async fn run_skip_review_task(
             s.paused,
         )
     });
-    let handoff = input.kind == WorkItemKind::Delivery && check_passed && !is_paused;
+    let handoff = input.kind.is_ticket_workitem() && check_passed && !is_paused;
 
     publish_review_effects(
         ctx,

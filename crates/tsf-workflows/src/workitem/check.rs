@@ -19,8 +19,9 @@ use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    CiHealthKind, ExecuteCheckRunOutput, LookupBaseCheckCacheInput, OrchestratorActivities,
-    PublishCheckEffectsInput,
+    CiHealthKind, ClimbBaseScoreSnapshot, ExecuteCheckRunOutput, FinalizeClimbCheckOutcomeInput,
+    LookupBaseCheckCacheInput, LookupClimbBaseScoreInput, OrchestratorActivities,
+    PublishCheckEffectsInput, RecordClimbBaseScoreInput,
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
@@ -28,7 +29,7 @@ use crate::select::{RaceOutcome, race_biased};
 use super::agent_lifecycle::ActiveChildRun;
 use super::{
     FailedCheckContext, PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput,
-    allocate_deterministic_run_id,
+    allocate_deterministic_run_id, deterministic_workflow_time_ms, short_sha,
 };
 
 pub(crate) enum ChildCheckResult {
@@ -45,6 +46,7 @@ pub(crate) struct ChildCheckRequest<'a> {
     pub pr_number: Option<u64>,
     pub is_base_check: bool,
     pub watch_head_sha: &'a str,
+    pub climb_name: Option<String>,
 }
 
 async fn execute_child_check_run(
@@ -63,6 +65,12 @@ async fn execute_child_check_run(
         extra_refspecs.push(format!("+refs/pull/{pr}/head:refs/pull/{pr}/head"));
     }
 
+    let verification_contract = if req.is_base_check {
+        None
+    } else {
+        ctx.state(|s| s.verification_contract.clone())
+    };
+
     let child_input = RunWorkflowInput {
         run_id,
         workitem_id: Some(input.workitem_id.clone()),
@@ -79,6 +87,9 @@ async fn execute_child_check_run(
             extra_refspecs,
             priority: LeasePriority::P1,
             max_project_workitems: input.max_project_workitems,
+            verification_contract,
+            autonomy_mode: input.autonomy_mode,
+            climb_name: req.climb_name,
         }),
         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
         timing: input.timing,
@@ -206,9 +217,11 @@ pub(crate) async fn run_check_with_six_gate_triage(
         .clone()
         .unwrap_or_else(|| input.repo.clone());
     let repo_slug = format!("{eff_owner}/{eff_repo}");
+    let active_climb_name = ctx.state(|s| s.active_climb_name.clone());
     let mut flaky_rerun_outcome: Option<FlakyRerunOutcome> = None;
     let mut base_check_cache: Option<BaseCheckResult> = None;
     let mut current_output: Option<ExecuteCheckRunOutput> = None;
+    let mut last_flaky_passed_output: Option<ExecuteCheckRunOutput> = None;
 
     loop {
         let check_out = match current_output.take() {
@@ -224,6 +237,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     pr_number: pending.pr_number,
                     is_base_check: false,
                     watch_head_sha: &pending.head_sha,
+                    climb_name: active_climb_name.clone(),
                 },
             )
             .await?
@@ -234,9 +248,85 @@ pub(crate) async fn run_check_with_six_gate_triage(
         };
 
         let epoch_id = ctx.state(|s| s.epoch_id);
+        ctx.state_mut(|s| {
+            s.force_human_merge |= check_out.force_human_merge;
+            s.adversarial_enabled = check_out.adversarial_enabled;
+        });
+
+        // Base-anchored `.tsf.toml` policy floor relaxation under `autonomous_squash` ->
+        // `PolicyStop:ForbiddenPath` (`0` strikes, loud escalation, `ActionRequired`, `#46` AC 2).
+        if let Some(ref forbidden_msg) = check_out.forbidden_path_failure {
+            let reason = forbidden_msg.clone();
+            publish_check_effects(
+                ctx,
+                PublishCheckEffectsInput {
+                    run_id: check_out.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: eff_owner.clone(),
+                    repo: eff_repo.clone(),
+                    pr_number: pending.pr_number,
+                    issue_number: pending.issue_number,
+                    head_sha: pending.head_sha.clone(),
+                    base_sha: pending.base_sha.clone(),
+                    epoch_id,
+                    pool: input.default_pool,
+                    check_config_sha: check_out.check_config_sha.clone(),
+                    is_base_check: false,
+                    publish_github_check: true,
+                    conclusion: CheckRunConclusion::ActionRequired,
+                    ci_health_kind: CiHealthKind::Refused,
+                    fault_code: Some(FaultCode::ForbiddenPath),
+                    failing_step: check_out.failing_step.clone(),
+                    failure_sig_hash: None,
+                    title: "tsf/check halted (ForbiddenPath)".into(),
+                    summary: reason.clone(),
+                    excerpt: check_out.raw_excerpt.clone(),
+                    duration_ms: check_out.duration_ms,
+                    started_at_ms: check_out.started_at_ms,
+                    finished_at_ms: check_out.finished_at_ms,
+                    pinned_status_message: Some(format!(
+                        "`tsf/check` halted on `{}` (`ForbiddenPath`): {reason}",
+                        short_sha(&pending.head_sha)
+                    )),
+                    loud_escalation_message: Some(format!(
+                        "@{DEFAULT_OPERATOR_LOGIN} `tsf/check` halted (`ForbiddenPath`): {reason}\n\n`0` rework strikes consumed."
+                    )),
+                    add_labels: vec!["needs-human".into(), "tsf:fault".into()],
+                    trigger_global_ops: false,
+                    step_results: check_out.step_results.clone(),
+                },
+            )
+            .await?;
+
+            ctx.state_mut(|s| {
+                s.halted = true;
+                s.phase_label = "halted".into();
+                s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
+                s.last_fault_code = Some(FaultCode::ForbiddenPath);
+                s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+            });
+            return Ok(());
+        }
 
         // Happy path: all deterministic checks passed!
         if check_out.passed {
+            if let Some(ref climb_name) = active_climb_name
+                && ctx.patched("p2c-climb-check-pareto-gate")
+            {
+                return finalize_climb_check_flow(
+                    ctx,
+                    input,
+                    &pending,
+                    &eff_owner,
+                    &eff_repo,
+                    &repo_slug,
+                    climb_name,
+                    check_out,
+                    None,
+                )
+                .await;
+            }
             publish_check_effects(
                 ctx,
                 PublishCheckEffectsInput {
@@ -277,6 +367,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     loud_escalation_message: None,
                     add_labels: Vec::new(),
                     trigger_global_ops: false,
+                    step_results: check_out.step_results.clone(),
                 },
             )
             .await?;
@@ -331,6 +422,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     loud_escalation_message: None,
                     add_labels: vec!["tsf:paused-ops".into()],
                     trigger_global_ops: true,
+                    step_results: check_out.step_results.clone(),
                 },
             )
             .await?;
@@ -401,6 +493,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         pr_number: pending.pr_number,
                         is_base_check: false,
                         watch_head_sha: &pending.head_sha,
+                        climb_name: active_climb_name.clone(),
                     },
                 )
                 .await?
@@ -409,6 +502,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     ChildCheckResult::Completed(rerun_out) => {
                         if rerun_out.passed {
                             flaky_rerun_outcome = Some(FlakyRerunOutcome::Passed);
+                            last_flaky_passed_output = Some(*rerun_out);
                             current_output = Some(check_out);
                         } else {
                             flaky_rerun_outcome = Some(FlakyRerunOutcome::Failed);
@@ -421,6 +515,23 @@ pub(crate) async fn run_check_with_six_gate_triage(
             TriageDecision::ResolvedAsFlake {
                 failure_sig_hash, ..
             } => {
+                if let Some(ref climb_name) = active_climb_name
+                    && let Some(passed_out) = last_flaky_passed_output.take()
+                    && ctx.patched("p2c-climb-check-pareto-gate")
+                {
+                    return finalize_climb_check_flow(
+                        ctx,
+                        input,
+                        &pending,
+                        &eff_owner,
+                        &eff_repo,
+                        &repo_slug,
+                        climb_name,
+                        passed_out,
+                        Some(failure_sig_hash),
+                    )
+                    .await;
+                }
                 // Gate 4 passed on rerun -> mark tsf/check success, record flake-sighting@1 & ci_health=flake!
                 publish_check_effects(
                     ctx,
@@ -461,6 +572,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         loud_escalation_message: None,
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
+                        step_results: check_out.step_results.clone(),
                     },
                 )
                 .await?;
@@ -504,6 +616,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         pr_number: pending.pr_number,
                         is_base_check: true,
                         watch_head_sha: &pending.head_sha,
+                        climb_name: None,
                     },
                 )
                 .await?
@@ -580,6 +693,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                                 loud_escalation_message: None,
                                 add_labels: Vec::new(),
                                 trigger_global_ops: false,
+                                step_results: base_out.step_results.clone(),
                             },
                         )
                         .await?;
@@ -667,6 +781,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         add_labels: labels,
                         trigger_global_ops: policy.global_ops.file_tsf_ops_ticket
                             || triggers_autonomy_demotion,
+                        step_results: check_out.step_results.clone(),
                     },
                 )
                 .await?;
@@ -684,6 +799,22 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 fault,
                 failure_sig_hash,
             } => {
+                if let Some(ref climb_name) = active_climb_name
+                    && ctx.patched("p2c-climb-check-pareto-gate")
+                {
+                    return finalize_climb_check_flow(
+                        ctx,
+                        input,
+                        &pending,
+                        &eff_owner,
+                        &eff_repo,
+                        &repo_slug,
+                        climb_name,
+                        check_out,
+                        Some(failure_sig_hash),
+                    )
+                    .await;
+                }
                 // Survived all 6 gates: real, reproducible, newly introduced, non-duplicate code failure.
                 publish_check_effects(
                     ctx,
@@ -728,6 +859,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         loud_escalation_message: None,
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
+                        step_results: check_out.step_results.clone(),
                     },
                 )
                 .await?;
@@ -755,6 +887,241 @@ pub(crate) async fn run_check_with_six_gate_triage(
     }
 }
 
-fn short_sha(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
+#[allow(clippy::too_many_arguments)]
+async fn finalize_climb_check_flow(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    pending: &PendingCheck,
+    eff_owner: &str,
+    eff_repo: &str,
+    repo_slug: &str,
+    climb_name: &str,
+    check_out: ExecuteCheckRunOutput,
+    _failure_sig_hash: Option<String>,
+) -> WorkflowResult<()> {
+    let orch_short = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let epoch_id = ctx.state(|s| s.epoch_id);
+
+    let mut base_score_snapshot = if let Some(ref base_sha) = pending.base_sha {
+        ctx.execute_activity(
+            OrchestratorActivities::lookup_climb_base_score,
+            LookupClimbBaseScoreInput {
+                repo: repo_slug.to_string(),
+                base_sha: base_sha.clone(),
+                climb_name: climb_name.to_string(),
+                check_config_sha: check_out.check_config_sha.clone(),
+            },
+            orch_short.clone(),
+        )
+        .await?
+    } else {
+        None
+    };
+
+    // Only execute base clean-room multi-sample `metric_cmd` when the candidate's deterministic
+    // `[[checks]]` passed and `climb_score_cache` missed for `(repo, base_sha, climb_name, check_config_sha)`.
+    if check_out.passed
+        && base_score_snapshot.is_none()
+        && let Some(ref base_sha) = pending.base_sha
+    {
+        match execute_child_check_run(
+            ctx,
+            input,
+            ChildCheckRequest {
+                owner: eff_owner,
+                repo: eff_repo,
+                target_sha: base_sha,
+                base_sha: None,
+                pr_number: pending.pr_number,
+                is_base_check: true,
+                watch_head_sha: &pending.head_sha,
+                climb_name: Some(climb_name.to_string()),
+            },
+        )
+        .await?
+        {
+            ChildCheckResult::Cancelled => return Ok(()),
+            ChildCheckResult::Completed(base_out) => {
+                if !base_out.passed || base_out.climb_measurement.is_none() {
+                    let reason = if let Some(ref f) = base_out.forbidden_path_failure {
+                        f.clone()
+                    } else if !base_out.passed {
+                        format!(
+                            "Base branch `{}` failed deterministic checks during climb baseline (`{}`).",
+                            short_sha(base_sha),
+                            base_out.failing_step.as_deref().unwrap_or("check"),
+                        )
+                    } else {
+                        format!(
+                            "Base branch `{}` did not produce metric_cmd samples for climb `{climb_name}`.",
+                            short_sha(base_sha),
+                        )
+                    };
+                    publish_check_effects(
+                        ctx,
+                        PublishCheckEffectsInput {
+                            run_id: base_out.run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: eff_owner.to_string(),
+                            repo: eff_repo.to_string(),
+                            pr_number: pending.pr_number,
+                            issue_number: pending.issue_number,
+                            head_sha: base_sha.clone(),
+                            base_sha: Some(base_sha.clone()),
+                            epoch_id,
+                            pool: input.default_pool,
+                            check_config_sha: if base_out.check_config_sha.is_empty() {
+                                check_out.check_config_sha.clone()
+                            } else {
+                                base_out.check_config_sha.clone()
+                            },
+                            is_base_check: true,
+                            publish_github_check: true,
+                            conclusion: CheckRunConclusion::ActionRequired,
+                            ci_health_kind: CiHealthKind::Fail,
+                            fault_code: Some(FaultCode::BaseBranchBroken),
+                            failing_step: base_out.failing_step.clone(),
+                            failure_sig_hash: None,
+                            title: format!("tsf/check halted (BaseBranchBroken) for climb `{climb_name}`"),
+                            summary: reason.clone(),
+                            excerpt: base_out.raw_excerpt.clone(),
+                            duration_ms: base_out.duration_ms,
+                            started_at_ms: base_out.started_at_ms,
+                            finished_at_ms: base_out.finished_at_ms,
+                            pinned_status_message: Some(format!(
+                                "`tsf/check` halted on `{}` (`BaseBranchBroken`): {reason}",
+                                short_sha(&pending.head_sha)
+                            )),
+                            loud_escalation_message: Some(format!(
+                                "@{DEFAULT_OPERATOR_LOGIN} `tsf/check` halted (`BaseBranchBroken`): {reason}\n\n`0` rework strikes consumed."
+                            )),
+                            add_labels: vec!["needs-human".into(), "tsf:fault".into()],
+                            trigger_global_ops: false,
+                            step_results: base_out.step_results.clone(),
+                        },
+                    )
+                    .await?;
+
+                    ctx.state_mut(|s| {
+                        s.halted = true;
+                        s.phase_label = "halted".into();
+                        s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
+                        s.last_fault_code = Some(FaultCode::BaseBranchBroken);
+                        s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                    });
+                    return Ok(());
+                }
+
+                if let Some(ref measurement) = base_out.climb_measurement {
+                    let config_sha = if base_out.check_config_sha.is_empty() {
+                        check_out.check_config_sha.clone()
+                    } else {
+                        base_out.check_config_sha.clone()
+                    };
+                    let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+                    ctx.execute_activity(
+                        OrchestratorActivities::record_climb_base_score,
+                        RecordClimbBaseScoreInput {
+                            run_id: base_out.run_id,
+                            project_id: input.project_id.clone(),
+                            repo: repo_slug.to_string(),
+                            base_sha: base_sha.clone(),
+                            climb_name: climb_name.to_string(),
+                            check_config_sha: config_sha,
+                            measurement: measurement.clone(),
+                            now_ms,
+                        },
+                        orch_short.clone(),
+                    )
+                    .await?;
+                    base_score_snapshot = Some(ClimbBaseScoreSnapshot {
+                        median_score: measurement.median_score,
+                        unit: measurement.unit.clone(),
+                        samples: measurement.samples.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let (branch_name, hypothesis, changed_paths) = ctx.state(|s| {
+        (
+            s.branch_name.clone(),
+            s.active_climb_hypothesis.clone(),
+            s.active_climb_changed_paths.clone(),
+        )
+    });
+    let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+
+    let fin = ctx
+        .execute_activity(
+            OrchestratorActivities::finalize_climb_check_outcome,
+            FinalizeClimbCheckOutcomeInput {
+                run_id: check_out.run_id,
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                owner: eff_owner.to_string(),
+                repo: eff_repo.to_string(),
+                pr_number: pending.pr_number,
+                issue_number: pending.issue_number,
+                branch_name,
+                head_sha: pending.head_sha.clone(),
+                base_sha: pending.base_sha.clone(),
+                epoch_id,
+                pool: input.default_pool,
+                climb_name: climb_name.to_string(),
+                hypothesis,
+                changed_paths,
+                check_outcome: Box::new(check_out),
+                base_score_snapshot,
+                now_ms,
+            },
+            orch_short,
+        )
+        .await?;
+
+    let pr_scoped_workitem = input.workitem_id.contains("/pr/");
+    if fin.accepted {
+        ctx.state_mut(|s| {
+            s.consecutive_runner_faults = 0;
+            s.halted = false;
+            s.phase_label = "idle".into();
+            s.last_check_conclusion = Some(CheckRunConclusion::Success);
+            s.last_fault_code = None;
+            s.last_failed_check = None;
+            s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+        });
+    } else {
+        ctx.state_mut(|s| {
+            s.consecutive_runner_faults = 0;
+            s.halted = false;
+            s.last_check_conclusion = Some(CheckRunConclusion::Failure);
+            s.last_fault_code = None;
+            s.last_failed_check = None;
+            s.pending_check = None;
+            s.pending_adversarial = None;
+            s.pending_review = None;
+            s.pending_rework = None;
+            s.pending_pr_rework = None;
+            s.active_climb_name = None;
+            s.active_climb_hypothesis = None;
+            s.active_climb_changed_paths.clear();
+            s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+            if pr_scoped_workitem {
+                s.closed = true;
+                s.phase_label = "closed".into();
+            } else {
+                s.last_pr_number = None;
+                s.branch_name = None;
+                s.active_head_sha = None;
+                s.pr_is_draft = false;
+                s.phase_label = "climb_discarded".into();
+            }
+        });
+    }
+
+    Ok(())
 }

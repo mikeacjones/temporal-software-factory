@@ -12,9 +12,7 @@ use tempfile::TempDir;
 use temporalio_client::{ClientOptions, WorkflowStartOptions};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
-use temporalio_sdk::testing::{
-    EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
-};
+use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tsf_activities::agent::{
     AgentRunExecutor, DeadlineYieldOutcome, RunnerAgentRunConfig, RunnerAgentRunExecutor,
@@ -199,6 +197,9 @@ async fn execute_agent_run_maximum_attempts_one_routes_crash_to_reap_and_classif
                     broker_context: Default::default(),
                     priority: tsf_policy::capacity::LeasePriority::P3,
                     max_project_workitems: 2,
+                    verification_contract: None,
+                    contract_sha256: None,
+                    autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                 }),
                 coordinator_workflow_id: None,
                 timing: WorkflowTimingConfig::fast_test(),
@@ -275,7 +276,8 @@ async fn deadline_yield_sends_sigint_with_grace_before_sigterm() {
 }
 
 #[tokio::test]
-async fn execute_agent_run_returns_quota_exhausted_without_starting_container_when_all_pools_below_reserve() {
+async fn execute_agent_run_returns_quota_exhausted_without_starting_container_when_all_pools_below_reserve()
+ {
     let tmp = TempDir::new().unwrap();
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
     // Mark claude:max as rejected in ledger so ALL 3 candidates (agy:gemini 10% < 15%, claude:max rejected, agy:3p 0%) are exhausted!
@@ -331,6 +333,9 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -395,7 +400,8 @@ cmd = "test -f README.md"
 }
 
 #[tokio::test]
-async fn orbstack_streams_musl_relay_runs_mcp_roundtrip_and_extracts_clean_bundle_zero_agents_leak() {
+async fn orbstack_streams_musl_relay_runs_mcp_roundtrip_and_extracts_clean_bundle_zero_agents_leak()
+{
     if !docker_available() {
         eprintln!("skipping OrbStack host integration test: docker unavailable");
         return;
@@ -413,12 +419,18 @@ async fn orbstack_streams_musl_relay_runs_mcp_roundtrip_and_extracts_clean_bundl
     fs::create_dir_all(host_home.join(".gemini").join("config").join("skills")).unwrap();
     fs::create_dir_all(state_dir.join("auth").join("agy-runner")).unwrap();
     fs::write(
-        state_dir.join("auth").join("agy-runner").join("antigravity-oauth-token"),
+        state_dir
+            .join("auth")
+            .join("agy-runner")
+            .join("antigravity-oauth-token"),
         "dummy-oauth",
     )
     .unwrap();
     fs::write(
-        state_dir.join("auth").join("agy-runner").join("credential-user-scope"),
+        state_dir
+            .join("auth")
+            .join("agy-runner")
+            .join("credential-user-scope"),
         "dummy-scope",
     )
     .unwrap();
@@ -456,8 +468,7 @@ async fn orbstack_streams_musl_relay_runs_mcp_roundtrip_and_extracts_clean_bundl
     // git bundle extraction, and atomic host fsync!
     let synthetic_cli_script = r#"set -e
 # Confirm .agents/mcp_config.json and .agents/hooks.json exist before wipe (for agy hygiene check)
-mkdir -p .agents
-echo '{"temp":true}' > .agents/extra-temp.json
+test -f .agents/mcp_config.json && test -f .agents/hooks.json
 
 # 1. Create a real committed code change inside /workspace/agent-smoke
 echo "hello from mcp agent" > feature.txt
@@ -583,6 +594,9 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -621,13 +635,23 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     // Verify extracted git bundle has `feature.txt` AND ZERO `.agents/*` leakage!
     let verify_repo = tmp.path().join("verify-bundle");
     let clone_out = Command::new("git")
-        .args(["clone", origin_dir.to_str().unwrap(), verify_repo.to_str().unwrap()])
+        .args([
+            "clone",
+            origin_dir.to_str().unwrap(),
+            verify_repo.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(clone_out.status.success());
 
     let fetch_bundle = Command::new("git")
-        .args(["-C", verify_repo.to_str().unwrap(), "fetch", bundle_path, "HEAD:refs/heads/agent-out"])
+        .args([
+            "-C",
+            verify_repo.to_str().unwrap(),
+            "fetch",
+            bundle_path,
+            "HEAD:refs/heads/agent-out",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -637,11 +661,21 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
     );
 
     let files_list = Command::new("git")
-        .args(["-C", verify_repo.to_str().unwrap(), "ls-tree", "-r", "--name-only", "refs/heads/agent-out"])
+        .args([
+            "-C",
+            verify_repo.to_str().unwrap(),
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "refs/heads/agent-out",
+        ])
         .output()
         .unwrap();
     let tree_files = String::from_utf8_lossy(&files_list.stdout);
-    assert!(tree_files.contains("feature.txt"), "bundle missing feature.txt:\n{tree_files}");
+    assert!(
+        tree_files.contains("feature.txt"),
+        "bundle missing feature.txt:\n{tree_files}"
+    );
     assert!(
         !tree_files.contains(".agents"),
         "bundle MUST NOT leak .agents/* files:\n{tree_files}"
@@ -649,11 +683,21 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
 
     // Verify ephemeral active-runs/<ulid>/ credentials were wiped immediately and container removed!
     assert!(
-        !cache_dir.join("active-runs").join(run_id.to_string()).exists(),
+        !cache_dir
+            .join("active-runs")
+            .join(run_id.to_string())
+            .exists(),
         "active-runs/<ulid> must be wiped on exit"
     );
     let ps = Command::new("docker")
-        .args(["ps", "-a", "--filter", &format!("name={}", run_id.runner_name()), "--format", "{{.Names}}"])
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            &format!("name={}", run_id.runner_name()),
+            "--format",
+            "{{.Names}}",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -711,7 +755,9 @@ impl AgyUsageRunner for HealthyAgyUsageRunner {
 #[tokio::test]
 async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code_change() {
     if std::env::var("TSF_LIVE_CLI_TEST").as_deref() != Ok("1") {
-        eprintln!("skipping live LLM CLI test (set TSF_LIVE_CLI_TEST=1 to run against real claude/agy)");
+        eprintln!(
+            "skipping live LLM CLI test (set TSF_LIVE_CLI_TEST=1 to run against real claude/agy)"
+        );
         return;
     }
     if !docker_available() {
@@ -726,7 +772,9 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
 
     let state_dir = tmp.path().join("state");
     let cache_dir = tmp.path().join("cache");
-    let real_home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap();
+    let real_home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap();
     let real_state_dir = real_home
         .join("Library")
         .join("Application Support")
@@ -760,7 +808,10 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
         .expect("sync mirror");
 
     let docker = DockerRunner::new(DockerRunnerConfig::default());
-    docker.reconcile_egress_guard().await.expect("reconcile DOCKER-USER");
+    docker
+        .reconcile_egress_guard()
+        .await
+        .expect("reconcile DOCKER-USER");
 
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
     let mut cfg = RunnerAgentRunConfig::new(
@@ -801,6 +852,9 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -808,33 +862,63 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
         .expect("live execute agent run");
 
     assert!(out.succeeded, "live CLI run failed: {out:?}");
-    assert!(out.discoveries_recorded >= 1, "expected record_discovery call");
+    assert!(
+        out.discoveries_recorded >= 1,
+        "expected record_discovery call"
+    );
     assert!(matches!(out.proposal, Some(RunProposal::CodeChange(_))));
 
     let bundle_path = out.bundle_path.as_ref().expect("bundle_path");
     let verify_repo = tmp.path().join("verify-live-bundle");
-    assert!(Command::new("git")
-        .args(["clone", origin_dir.to_str().unwrap(), verify_repo.to_str().unwrap()])
-        .output()
-        .unwrap()
-        .status
-        .success());
-    assert!(Command::new("git")
-        .args(["-C", verify_repo.to_str().unwrap(), "fetch", bundle_path, "HEAD:refs/heads/live-out"])
-        .output()
-        .unwrap()
-        .status
-        .success());
+    assert!(
+        Command::new("git")
+            .args([
+                "clone",
+                origin_dir.to_str().unwrap(),
+                verify_repo.to_str().unwrap()
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "-C",
+                verify_repo.to_str().unwrap(),
+                "fetch",
+                bundle_path,
+                "HEAD:refs/heads/live-out"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let tree = String::from_utf8_lossy(
         &Command::new("git")
-            .args(["-C", verify_repo.to_str().unwrap(), "ls-tree", "-r", "--name-only", "refs/heads/live-out"])
+            .args([
+                "-C",
+                verify_repo.to_str().unwrap(),
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "refs/heads/live-out",
+            ])
             .output()
             .unwrap()
             .stdout,
     )
     .to_string();
-    assert!(tree.contains("hello_tsf.txt"), "bundle missing hello_tsf.txt:\n{tree}");
-    assert!(!tree.contains(".agents"), "bundle MUST NOT leak .agents/*:\n{tree}");
+    assert!(
+        tree.contains("hello_tsf.txt"),
+        "bundle missing hello_tsf.txt:\n{tree}"
+    );
+    assert!(
+        !tree.contains(".agents"),
+        "bundle MUST NOT leak .agents/*:\n{tree}"
+    );
     let _ = BTreeMap::<String, String>::new();
 }
 
@@ -948,12 +1032,20 @@ fn build_broker_context_data_hydrates_input_slices_prior_attempts_and_archived_c
             }],
             pr_prose: vec![],
             check_logs: BTreeMap::new(),
+            ..Default::default()
         },
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
     };
 
     let hydrated = build_broker_context_data(&input, &ledger, &state_dir);
     assert_eq!(hydrated.issue_comments.len(), 1);
-    assert!(hydrated.issue_comments[0].summary.contains("backwards compatibility"));
+    assert!(
+        hydrated.issue_comments[0]
+            .summary
+            .contains("backwards compatibility")
+    );
     assert_eq!(hydrated.pr_threads.len(), 1);
     assert!(hydrated.pr_threads[0].unresolved);
     assert_eq!(hydrated.commits.len(), 1);
@@ -970,14 +1062,17 @@ fn build_broker_context_data_hydrates_input_slices_prior_attempts_and_archived_c
 }
 
 #[tokio::test]
-async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_never_writes_worker_pid() {
+async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_never_writes_worker_pid()
+ {
     use std::path::PathBuf;
-    use tsf_adapters::mcp_broker::{HostMcpBroker, McpRelaySession, RelayError, locate_or_build_native_relay_binary};
+    use tsf_adapters::mcp_broker::{
+        HostMcpBroker, McpRelaySession, RelayError, locate_or_build_native_relay_binary,
+    };
     use tsf_adapters::process::OnSpawnCallback;
     use tsf_adapters::reaper::ActiveRunLease;
     use tsf_adapters::runner::{
-        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
-        RunnerCliExecRequest, RunnerError,
+        ContainerExecOutput, DockerOomInspect, EgressGuardStatus, Runner, RunnerCliExecRequest,
+        RunnerContainerSpec, RunnerError,
     };
 
     struct SpawnFailMockRunner {
@@ -996,7 +1091,8 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
         }
         fn verify_egress_guard<'a>(
             &'a self,
-        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>>
+        {
             Box::pin(async { Ok(EgressGuardStatus::Verified) })
         }
         fn start_container<'a>(
@@ -1058,7 +1154,8 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
             _container_name: &'a str,
             _workdir: Option<&'a str>,
             _script: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
             Box::pin(async {
                 Ok(ContainerExecOutput {
                     exit_code: Some(0),
@@ -1072,7 +1169,8 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
             _workdir: Option<&'a str>,
             _script: &'a str,
             _on_spawn: Option<OnSpawnCallback>,
-        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
             Box::pin(async {
                 Ok(ContainerExecOutput {
                     exit_code: Some(0),
@@ -1084,7 +1182,8 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
             &'a self,
             _req: RunnerCliExecRequest<'a>,
             _on_spawn: Option<OnSpawnCallback>,
-        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>>
+        {
             Box::pin(async {
                 Err(RunnerError::Io(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -1099,7 +1198,8 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
             _relay_guest_path: &'a str,
             _sock_path: &'a str,
             broker: HostMcpBroker,
-        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>>
+        {
             let sock = self.cache_dir.join("mock-relay.sock");
             Box::pin(async move {
                 let relay_bin = locate_or_build_native_relay_binary()?;
@@ -1111,7 +1211,8 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
         fn inspect_oom<'a>(
             &'a self,
             _container_name: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>>
+        {
             Box::pin(async {
                 Ok(DockerOomInspect {
                     oom_killed: false,
@@ -1187,13 +1288,7 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
         observed_lease: Arc::clone(&observed_lease),
     });
 
-    let mut cfg = RunnerAgentRunConfig::new(
-        state_dir,
-        cache_dir,
-        host_home,
-        mock_runner,
-        ledger,
-    );
+    let mut cfg = RunnerAgentRunConfig::new(state_dir, cache_dir, host_home, mock_runner, ledger);
     cfg.free_ssd_floor_gib = 0;
     cfg.verify_egress_guard = false;
     cfg.sync_mirror_before_checkout = false;
@@ -1225,6 +1320,9 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
                 claude_in_flight: 0,
                 granted_cli_slot: None,
                 broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
             None,
         )
@@ -1242,13 +1340,16 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
         .unwrap()
         .clone()
         .expect("initial lease.json must have been written");
-    assert_eq!(lease.pgid, 0, "initial lease.json must have pgid == 0 (never worker PID)");
+    assert_eq!(
+        lease.pgid, 0,
+        "initial lease.json must have pgid == 0 (never worker PID)"
+    );
     assert_ne!(lease.pgid, std::process::id() as i32);
 }
 
-
 #[tokio::test]
-async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbidden_broker_context() {
+async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbidden_broker_context()
+ {
     use std::path::PathBuf;
     use tsf_activities::agent::build_broker_context_data;
     use tsf_adapters::keychain::SecretStore;
@@ -1258,8 +1359,8 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
     };
     use tsf_adapters::process::OnSpawnCallback;
     use tsf_adapters::runner::{
-        ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
-        RunnerCliExecRequest, RunnerError,
+        ContainerExecOutput, DockerOomInspect, EgressGuardStatus, Runner, RunnerCliExecRequest,
+        RunnerContainerSpec, RunnerError,
     };
     use tsf_policy::harness::ModelFamily;
     use tsf_workflows::activities::{BrokerContextItemDto, BrokerContextSnapshot};
@@ -1280,7 +1381,8 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
         }
         fn verify_egress_guard<'a>(
             &'a self,
-        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>>
+        {
             Box::pin(async { Ok(EgressGuardStatus::Verified) })
         }
         fn start_container<'a>(
@@ -1324,9 +1426,7 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
             _mode: &'a str,
             _owner: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
-            let mapped = self
-                .guest_root
-                .join(guest_path.trim_start_matches('/'));
+            let mapped = self.guest_root.join(guest_path.trim_start_matches('/'));
             let content = bytes.to_vec();
             Box::pin(async move {
                 if let Some(parent) = mapped.parent() {
@@ -1351,9 +1451,7 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
             guest_path: &'a str,
             _max_bytes: usize,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
-            let mapped = self
-                .guest_root
-                .join(guest_path.trim_start_matches('/'));
+            let mapped = self.guest_root.join(guest_path.trim_start_matches('/'));
             Box::pin(async move { std::fs::read(&mapped).map_err(RunnerError::Io) })
         }
         fn exec_shell<'a>(
@@ -1361,7 +1459,8 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
             _container_name: &'a str,
             workdir: Option<&'a str>,
             script: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
             let cwd = workdir
                 .map(|w| self.guest_root.join(w.trim_start_matches('/')))
                 .unwrap_or_else(|| self.guest_root.clone());
@@ -1387,14 +1486,16 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
             workdir: Option<&'a str>,
             script: &'a str,
             _on_spawn: Option<OnSpawnCallback>,
-        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
             self.exec_shell(container_name, workdir, script)
         }
         fn exec_cli_with_deadline<'a>(
             &'a self,
             req: RunnerCliExecRequest<'a>,
             _on_spawn: Option<OnSpawnCallback>,
-        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>>
+        {
             let cwd = self.guest_root.join(req.workdir.trim_start_matches('/'));
             Box::pin(async move {
                 // Simulate cold reviewer dirtying tracked files, adding untracked files, AND making a stray commit!
@@ -1446,7 +1547,8 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
             _relay_guest_path: &'a str,
             _sock_path: &'a str,
             broker: HostMcpBroker,
-        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>>
+        {
             let sock = self.cache_dir.join("cold-review-relay.sock");
             Box::pin(async move {
                 let relay_bin = locate_or_build_native_relay_binary()?;
@@ -1458,7 +1560,8 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
         fn inspect_oom<'a>(
             &'a self,
             _container_name: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>>
+        {
             Box::pin(async {
                 Ok(DockerOomInspect {
                     oom_killed: false,
@@ -1632,7 +1735,11 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
                 unresolved: false,
             }],
             check_logs: BTreeMap::from([("check".into(), "log leak".into())]),
+            ..Default::default()
         },
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
     };
 
     // 1. Defense-in-depth check on `build_broker_context_data`: cold roles scrub forbidden streams!
@@ -1665,7 +1772,10 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
     // 3. Guest working tree had dirty edits & stray commit discarded back to exact `head_sha`!
     let guest_repo = guest_root.join("workspace").join("cold-repo");
     let final_sha = run_git(&guest_repo, &["rev-parse", "HEAD"]);
-    assert_eq!(final_sha, head_sha, "stray commit must be reset to head_sha");
+    assert_eq!(
+        final_sha, head_sha,
+        "stray commit must be reset to head_sha"
+    );
     assert_eq!(
         std::fs::read_to_string(guest_repo.join("a.txt")).unwrap(),
         "pr-head\n",

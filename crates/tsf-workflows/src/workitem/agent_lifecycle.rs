@@ -42,7 +42,13 @@ pub(crate) enum ActiveChildRun<'a> {
         repo: &'a str,
         head_sha: &'a str,
     },
+    Adversarial {
+        owner: &'a str,
+        repo: &'a str,
+        head_sha: &'a str,
+    },
     Coding,
+    Explore,
     Review {
         owner: &'a str,
         repo: &'a str,
@@ -155,6 +161,11 @@ fn record_cancelled_agent_run(
         AgentTaskRole::Rework => {
             ctx.state_mut(|s| {
                 s.cancelled_rework_runs = s.cancelled_rework_runs.saturating_add(1);
+            });
+        }
+        AgentTaskRole::Explore => {
+            ctx.state_mut(|s| {
+                s.cancelled_explore_runs = s.cancelled_explore_runs.saturating_add(1);
             });
         }
         _ => {}

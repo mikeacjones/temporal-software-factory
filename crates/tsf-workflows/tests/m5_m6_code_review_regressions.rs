@@ -186,6 +186,11 @@ impl RegressionActivities {
             archive_path: None,
             started_at_ms: 1,
             finished_at_ms: 6,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: None,
         })
     }
 
@@ -224,6 +229,8 @@ impl RegressionActivities {
             included_discoveries: 1,
             stripped_bot_comments: 0,
             broker_context: BrokerContextSnapshot::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -259,6 +266,8 @@ impl RegressionActivities {
                 check_logs: logs,
                 ..Default::default()
             },
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -288,6 +297,8 @@ impl RegressionActivities {
             has_tsf_toml_diff: false,
             prompt_packet_md: "# Cold Review".into(),
             broker_context: BrokerContextSnapshot::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -521,6 +532,7 @@ impl RegressionActivities {
                             base_sha: "comp-base-000".into(),
                             branch_name: branch_name.clone(),
                         }],
+                        force_human_merge: false,
                     })
                 } else {
                     Ok(PublishImplementEffectsOutput {
@@ -547,6 +559,7 @@ impl RegressionActivities {
                             base_sha: base_sha.clone(),
                             branch_name: branch_name.clone(),
                         }],
+                        force_human_merge: false,
                     })
                 }
             }
@@ -563,6 +576,7 @@ impl RegressionActivities {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             }),
         }
     }
@@ -700,6 +714,8 @@ async fn workitem_workflow_resolves_inception_ops_faults_standalone_pr_rework_re
                             visibility: InceptionVisibility::Private,
                             auto_accept_first: false,
                         }),
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, inc_wf_id).build(),
                 )
@@ -745,6 +761,8 @@ async fn workitem_workflow_resolves_inception_ops_faults_standalone_pr_rework_re
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {
@@ -903,6 +921,8 @@ async fn workitem_workflow_resolves_inception_ops_faults_standalone_pr_rework_re
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {

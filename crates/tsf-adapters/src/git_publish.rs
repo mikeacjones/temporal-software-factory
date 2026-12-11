@@ -258,6 +258,79 @@ pub fn inspect_bundle_changed_paths(
     validate_staged_diff_and_tree(mirror_path, commit_walk_base, &staging_ref, immutable_globs)
 }
 
+/// Cumulative `base_sha..HEAD` changed paths and `.tsf.toml` blob inspected from a Run bundle
+/// prior to remote push (`#46` AC 1 & AC 2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleBaseInspection {
+    pub cumulative_changed_paths: Vec<String>,
+    pub head_tsf_toml: Option<String>,
+}
+
+/// Inspect cumulative `base_sha..HEAD` modified paths and `HEAD:.tsf.toml` from `bundle_path`
+/// inside `mirror_path` without pushing any remote branch.
+pub fn inspect_bundle_against_base(
+    mirror_path: &Path,
+    bundle_path: &Path,
+    run_id: RunId,
+    base_sha: &str,
+) -> Result<BundleBaseInspection, GitPublishError> {
+    if !mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
+    }
+    if !bundle_path.exists() {
+        return Err(GitPublishError::BundleNotFound(bundle_path.to_path_buf()));
+    }
+
+    let staging_ref = format!("refs/tsf-staging/{run_id}-contract-preflight");
+    let _guard = StagingRefGuard {
+        mirror_path: mirror_path.to_path_buf(),
+        ref_name: staging_ref.clone(),
+    };
+
+    let mut fetch_cmd = git_cmd(&GitAuth::None, true);
+    fetch_cmd
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["fetch", "--quiet", "--no-tags", "--force"])
+        .arg(bundle_path)
+        .arg(format!("HEAD:{staging_ref}"));
+    run_git_checked(fetch_cmd, "fetch bundle into contract preflight staging ref")?;
+
+    let diff_names_out = {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["diff", "--name-only", &format!("{base_sha}..{staging_ref}")]);
+        run_git_checked(cmd, "diff --name-only base_sha..staging")?
+    };
+    let cumulative_changed_paths: Vec<String> = diff_names_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let head_tsf_toml = if cumulative_changed_paths.iter().any(|p| p == ".tsf.toml") {
+        match read_blob_from_git_dir(mirror_path, &staging_ref, ".tsf.toml")
+            .map_err(|e| GitPublishError::InvalidTsfToml(e.to_string()))?
+        {
+            Some(bytes) => Some(
+                String::from_utf8(bytes).map_err(|e| {
+                    GitPublishError::InvalidTsfToml(format!("non-UTF8 .tsf.toml: {e}"))
+                })?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(BundleBaseInspection {
+        cumulative_changed_paths,
+        head_tsf_toml,
+    })
+}
+
 /// Unbundle `req.bundle_path` into the host bare mirror, enforce host-side `ForbiddenPath`
 /// (`.github/workflows/**`, `.agents/**`, `immutable_globs`) and non-empty `.tsf.toml` `[[checks]]`,
 /// re-author and Ed25519-sign every commit in memory via [`SshCommitSigner`], and push
@@ -827,6 +900,141 @@ pub fn publish_signed_seed_commit(
 
     Ok(SeedCommitPublishResult {
         commit_sha,
+        pushed: true,
+    })
+}
+
+/// Request to author and push a single `Verified` SSH-signed file commit parented on `base_sha`
+/// onto `refs/heads/<branch_name>` directly from the host bare mirror (used by AFK
+/// `wayfinder:research` Runs when synthesizing a `research/<slug>` report branch, `#48` AC 3).
+#[derive(Debug, Clone)]
+pub struct SignedFileCommitRequest {
+    pub mirror_path: PathBuf,
+    pub base_sha: String,
+    pub branch_name: String,
+    pub file_path: String,
+    pub content: Vec<u8>,
+    pub commit_message: String,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub timestamp_secs: i64,
+    pub remote_url: String,
+    pub auth: GitAuth,
+}
+
+/// Outcome of pushing a signed file commit onto `refs/heads/<branch_name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedFileCommitResult {
+    pub commit_sha: String,
+    pub branch_name: String,
+    pub pushed: bool,
+}
+
+/// Author a single file commit parented on `req.base_sha` inside `req.mirror_path` using an
+/// ephemeral `GIT_INDEX_FILE` (zero host `git worktree`s), sign it in memory via [`SshCommitSigner`],
+/// and push `refs/heads/<branch_name>` idempotently.
+pub fn publish_signed_file_commit_on_base(
+    req: &SignedFileCommitRequest,
+    signer: &SshCommitSigner,
+) -> Result<SignedFileCommitResult, GitPublishError> {
+    if !req.mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
+    }
+    let clean_path = req.file_path.trim().trim_start_matches("./");
+    validate_changed_paths(&[clean_path.to_string()], &[])
+        .map_err(GitPublishError::ForbiddenPath)?;
+
+    let target_ref = format!(
+        "refs/heads/{}",
+        req.branch_name.trim_start_matches("refs/heads/")
+    );
+    let is_local = is_local_git_url(&req.remote_url);
+    let existing_remote =
+        ls_remote_ref(&req.mirror_path, &req.remote_url, &target_ref, &req.auth, is_local)?;
+
+    let temp = tempfile::TempDir::new()?;
+    let temp_index = temp.path().join("wayfinder.index");
+
+    {
+        let mut read_tree = git_cmd(&GitAuth::None, false);
+        read_tree
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["read-tree", &req.base_sha]);
+        run_git_checked(read_tree, "read-tree base_sha")?;
+    }
+
+    let blob_sha = write_blob_to_git_dir(&req.mirror_path, &req.content)?;
+
+    {
+        let mut update_idx = git_cmd(&GitAuth::None, false);
+        update_idx
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob_sha},{clean_path}"),
+            ]);
+        run_git_checked(update_idx, "update-index --add")?;
+    }
+
+    let tree_sha = {
+        let mut write_tree = git_cmd(&GitAuth::None, false);
+        write_tree
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .arg("write-tree");
+        run_git_checked(write_tree, "write-tree")?.trim().to_string()
+    };
+
+    let message = if req.commit_message.ends_with('\n') {
+        req.commit_message.clone()
+    } else {
+        format!("{}\n", req.commit_message)
+    };
+    let meta = CommitMetadata {
+        tree: tree_sha,
+        parents: vec![req.base_sha.clone()],
+        author_name: req.committer_name.clone(),
+        author_email: req.committer_email.clone(),
+        author_timestamp_secs: req.timestamp_secs,
+        author_tz: "+0000".into(),
+        committer_name: req.committer_name.clone(),
+        committer_email: req.committer_email.clone(),
+        committer_timestamp_secs: req.timestamp_secs,
+        committer_tz: "+0000".into(),
+        message,
+    };
+    let commit_sha = signer.write_signed_commit(&req.mirror_path, &meta)?;
+
+    if existing_remote.as_deref() == Some(commit_sha.as_str()) {
+        return Ok(SignedFileCommitResult {
+            commit_sha,
+            branch_name: req.branch_name.clone(),
+            pushed: false,
+        });
+    }
+
+    let lease_arg = match &existing_remote {
+        Some(prev) => format!("--force-with-lease={target_ref}:{prev}"),
+        None => format!("--force-with-lease={target_ref}:"),
+    };
+    let refspec = format!("{commit_sha}:{target_ref}");
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args(["push", "--quiet", &lease_arg, &req.remote_url, &refspec]);
+    run_git_checked(push_cmd, "push signed file commit")?;
+
+    Ok(SignedFileCommitResult {
+        commit_sha,
+        branch_name: req.branch_name.clone(),
         pushed: true,
     })
 }

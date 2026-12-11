@@ -254,6 +254,18 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     ActiveFailurePacket::AutomatedReviewBlocking { findings }
                 }
 
+                ReworkTriggerSpec::AdversarialFailed {
+                    stage,
+                    summary,
+                    failure_reasons,
+                    excerpt,
+                } => ActiveFailurePacket::AdversarialFailed {
+                    stage,
+                    summary,
+                    failure_reasons,
+                    excerpt,
+                },
+
                 ReworkTriggerSpec::HumanChangesRequested {
                     review_id,
                     reviewer,
@@ -368,7 +380,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
 
             // 4. Fetch originating ticket spec + human comments (bot status stripped) for Delivery Work items.
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
-                (WorkItemKind::Delivery, Some(issue_num)) => {
+                (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
                     let issue = self
                         .github
                         .get_issue(&input.owner, &input.repo, issue_num)
@@ -477,7 +489,10 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
                     commits: broker_commits,
                     pr_prose: Vec::new(),
                     check_logs,
+                    ..Default::default()
                 },
+                contract_sha256: packet.contract_sha256,
+                verification_contract: packet.verification_contract,
             })
         })
     }

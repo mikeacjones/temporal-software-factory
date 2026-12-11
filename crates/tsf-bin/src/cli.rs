@@ -49,9 +49,11 @@ use crate::replay::{
     ReplayVerifyError, collect_history_files, verify_live_running_workflows, verify_replay_files,
 };
 use crate::runs::{RunsArgs, RunsCliError, run_ctl_runs};
+use crate::schedule::{ScheduleArgs, ScheduleCliError, run_ctl_schedule};
 use crate::temporal::{TemporalConnectError, connect_temporal_client};
+use crate::ui::cli::{UiArgs, UiCliError, run_ui_command};
 use crate::worker::{
-    WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor,
+    WorkerSupervisorConfig, WorkerSupervisorError, run_worker_supervisor_with_telemetry,
     spawn_unix_shutdown_listener,
 };
 
@@ -94,6 +96,12 @@ pub enum CliError {
     Project(#[from] ProjectCliError),
 
     #[error("{0}")]
+    Schedule(#[from] ScheduleCliError),
+
+    #[error("{0}")]
+    Ui(#[from] UiCliError),
+
+    #[error("{0}")]
     Unsupported(String),
 }
 
@@ -127,6 +135,9 @@ pub enum Commands {
     /// Verify host readiness (Keychain, softnet SUID, SSD floor, GitHub App, gh CLI),
     /// dual-CLI wire contracts, and CLI binary upgrades.
     Doctor(DoctorArgs),
+
+    /// Open the pure-Rust :7334 `tsf ui` Board console locally or print a WireGuard QR pairing link.
+    Ui(UiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -194,8 +205,11 @@ pub enum CtlCommands {
     /// Inspect and full-text search persisted Runs in `runs-ledger.db` (`list`, `show`, `search`).
     Runs(RunsArgs),
 
-    /// Onboard, list, pause, and resume enrolled Projects (`onboard`, `list`, `pause`, `resume`).
+    /// Onboard, list, pause, resume, and check readiness of enrolled Projects (`onboard`, `list`, `pause`, `resume`, `readiness`).
     Project(ProjectArgs),
+
+    /// Inspect, trigger, pause, and resume Temporal Schedules (`list`, `trigger`, `pause`, `resume`).
+    Schedule(ScheduleArgs),
 
     /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
     Deploy(DeployArgs),
@@ -259,10 +273,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Worker(args) => run_worker(args).await,
         Commands::Ingress(args) => {
-            let state_dir = args
-                .state_dir
-                .clone()
-                .or_else(|| default_state_dir().ok());
+            let state_dir = args.state_dir.clone().or_else(|| default_state_dir().ok());
             let ops_sink = state_dir.as_deref().and_then(build_ops_alert_sink);
             Ok(run_ingress_daemon(args, ops_sink).await?)
         }
@@ -271,6 +282,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
         },
         Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
+        Commands::Ui(args) => Ok(run_ui_command(args)?),
     }
 }
 
@@ -328,10 +340,10 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     let cache_dir = default_cache_dir().unwrap_or_else(|_| state_dir.join("cache"));
 
     let ops_sink = build_ops_alert_sink(&state_dir);
-    let webhook_replayer =
-        build_webhook_replayer(&state_dir, client.clone(), ops_sink.clone());
+    let webhook_replayer = build_webhook_replayer(&state_dir, client.clone(), ops_sink.clone());
 
-    let mut cfg = WorkerSupervisorConfig::production(build_id, namespace.clone(), state_dir.clone());
+    let mut cfg =
+        WorkerSupervisorConfig::production(build_id, namespace.clone(), state_dir.clone());
     cfg.cache_dir = cache_dir.clone();
     if let Some(hc) = &host_cfg {
         cfg.coordinator_budget = CapacityBudget::from(&hc.capacity);
@@ -350,7 +362,9 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             return None;
         }
         let kc = Arc::new(FactoryKeychain::in_dir(&state_dir));
-        GitHubAppClient::new(hc.github.apps.clone(), kc).ok().map(Arc::new)
+        GitHubAppClient::new(hc.github.apps.clone(), kc)
+            .ok()
+            .map(Arc::new)
     });
 
     let shared_ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))
@@ -360,13 +374,23 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     let docker = DockerRunner::new(DockerRunnerConfig::default());
     let mut check_cfg =
         RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), docker.clone());
+    let mut adv_cfg = tsf_activities::adversarial::RunnerAdversarialStage1Config::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        docker.clone(),
+    );
     if let Some(hc) = &host_cfg {
         check_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+        adv_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
     }
     check_cfg.github_client = gh_client.clone();
+    adv_cfg.github_client = gh_client.clone();
 
     let mut runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
         .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)))
+        .with_adversarial_executor(Arc::new(
+            tsf_activities::adversarial::RunnerAdversarialStage1Executor::new(adv_cfg),
+        ))
         .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
             docker.clone(),
             cache_dir.clone(),
@@ -384,13 +408,23 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     let tart = tsf_adapters::tart_runner::TartRunner::new(tart_cfg);
     let mut macos_check_cfg =
         RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), tart.clone());
+    let mut macos_adv_cfg = tsf_activities::adversarial::RunnerAdversarialStage1Config::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        tart.clone(),
+    );
     if let Some(hc) = &host_cfg {
         macos_check_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
+        macos_adv_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
     }
     macos_check_cfg.github_client = gh_client.clone();
+    macos_adv_cfg.github_client = gh_client.clone();
     let mut macos_runner_impl =
         RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
             .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(macos_check_cfg)))
+            .with_adversarial_executor(Arc::new(
+                tsf_activities::adversarial::RunnerAdversarialStage1Executor::new(macos_adv_cfg),
+            ))
             .with_reap_executor(Arc::new(RunnerReapOrphanExecutor::new(
                 tart.clone(),
                 cache_dir.clone(),
@@ -404,7 +438,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             state_dir.clone(),
             cache_dir.clone(),
             host_home.clone(),
-            docker,
+            docker.clone(),
             Arc::clone(ledger),
         );
         if let Some(hc) = &host_cfg {
@@ -417,15 +451,14 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
         agent_cfg.embedded_linux_musl_relay =
             Some(Arc::from(crate::relay_assets::EMBEDDED_LINUX_MUSL_RELAY));
-        runner_impl = runner_impl.with_agent_executor(Arc::new(RunnerAgentRunExecutor::new(
-            agent_cfg,
-        )));
+        runner_impl =
+            runner_impl.with_agent_executor(Arc::new(RunnerAgentRunExecutor::new(agent_cfg)));
 
         let mut macos_agent_cfg = RunnerAgentRunConfig::new(
             state_dir.clone(),
             cache_dir.clone(),
             host_home,
-            tart,
+            tart.clone(),
             Arc::clone(ledger),
         );
         if let Some(hc) = &host_cfg {
@@ -438,9 +471,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         macos_agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
         macos_agent_cfg.embedded_macos_darwin_relay =
             Some(Arc::from(crate::relay_assets::EMBEDDED_MACOS_DARWIN_RELAY));
-        macos_runner_impl = macos_runner_impl.with_agent_executor(Arc::new(
-            RunnerAgentRunExecutor::new(macos_agent_cfg),
-        ));
+        macos_runner_impl = macos_runner_impl
+            .with_agent_executor(Arc::new(RunnerAgentRunExecutor::new(macos_agent_cfg)));
     }
     cfg.macos_runner_activities = Some(macos_runner_impl);
 
@@ -469,13 +501,43 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         }
         cache_pruner = Some(Arc::new(pruner));
 
+        let app_ids_for_breaker = host_cfg
+            .as_ref()
+            .map(|hc| hc.github.app_ids_by_owner())
+            .unwrap_or_default();
+        let circuit_breaker = Arc::new(
+            tsf_activities::automerge::AutonomyCircuitBreakerController::new(
+                state_dir.clone(),
+                Arc::clone(&ledger),
+                Arc::new(tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default()),
+                ops_sink.clone(),
+                app_ids_for_breaker,
+            ),
+        );
+
         let gh_surface: Option<Arc<dyn CheckPublishSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn CheckPublishSurface>);
-        orch_impl = orch_impl.with_check_publisher(Arc::new(
-            LiveCheckEffectsPublisher::new(Arc::clone(&ledger), gh_surface, ops_sink.clone())
+        orch_impl = orch_impl
+            .with_check_publisher(Arc::new(
+                LiveCheckEffectsPublisher::new(
+                    Arc::clone(&ledger),
+                    gh_surface.clone(),
+                    ops_sink.clone(),
+                )
+                .with_state_dir(state_dir.clone())
+                .with_circuit_breaker(Arc::clone(&circuit_breaker)),
+            ))
+            .with_adversarial_publisher(Arc::new(
+                tsf_activities::adversarial::LiveAdversarialEffectsPublisher::new(
+                    tsf_activities::adversarial::AdversarialPublisherConfig {
+                        ledger: Arc::clone(&ledger),
+                        github: gh_surface,
+                        ops_sink: ops_sink.clone(),
+                    },
+                )
                 .with_state_dir(state_dir.clone()),
-        ));
+            ));
 
         if let Some(gh) = gh_client {
             let human_surface: Arc<dyn HumanSurface> = Arc::clone(&gh) as Arc<dyn HumanSurface>;
@@ -494,6 +556,26 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     LiveReviewContextFetcher::new(state_dir.clone(), Arc::clone(&human_surface))
                         .with_github_app_client(Arc::clone(&gh)),
                 ))
+                .with_adversarial_stage2_context_fetcher(Arc::new(
+                    tsf_activities::adversarial::LiveAdversarialStage2ContextFetcher::new(
+                        state_dir.clone(),
+                        Arc::clone(&human_surface),
+                    )
+                    .with_github_app_client(Arc::clone(&gh)),
+                ))
+                .with_autonomous_merge_executor(Arc::new(
+                    tsf_activities::automerge::LiveAutonomousMergeExecutor::new(
+                        tsf_activities::automerge::LiveAutonomousMergeExecutorConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            trigger_client: Some(Arc::new(
+                                tsf_activities::webhook::TemporalTriggerClient::new(client.clone())
+                                    .with_coordinator(tsf_workflows::COORDINATOR_WORKFLOW_ID),
+                            )),
+                        },
+                    ),
+                ))
                 .with_review_publisher(Arc::new(LiveReviewEffectsPublisher::new(
                     ReviewPublisherConfig {
                         state_dir: state_dir.clone(),
@@ -503,23 +585,50 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     },
                 )));
 
-            orch_impl = orch_impl.with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
-                state_dir.clone(),
-                Arc::clone(&ledger),
-                Arc::clone(&human_surface),
-            )));
+            let trigger_client: Arc<dyn tsf_activities::webhook::WebhookTriggerClient> =
+                Arc::new(
+                    TemporalTriggerClient::new(client.clone())
+                        .with_coordinator(COORDINATOR_WORKFLOW_ID),
+                );
+            orch_impl = orch_impl
+                .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
+                    state_dir.clone(),
+                    Arc::clone(&ledger),
+                    Arc::clone(&human_surface),
+                )))
+                .with_explore_context_fetcher(Arc::new(
+                    tsf_activities::explore::LiveExploreContextFetcher::new(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        Arc::clone(&human_surface),
+                    ),
+                ))
+                .with_explore_publisher(Arc::new(
+                    tsf_activities::explore::LiveExploreEffectsPublisher::new(
+                        tsf_activities::explore::ExplorePublisherConfig {
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
+                ))
+                .with_decompose_executor(Arc::new(
+                    tsf_activities::decompose::LiveDecomposeExecutor::new(
+                        tsf_activities::decompose::LiveDecomposeConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            trigger_client: Some(Arc::clone(&trigger_client)),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
+                ));
             if let Some(hc) = &host_cfg {
-                let app_ids_by_owner = hc
-                    .github
-                    .apps
-                    .iter()
-                    .filter(|(_, a)| a.app_id > 0)
-                    .map(|(owner, a)| (owner.clone(), a.app_id))
-                    .collect();
+                let app_ids_by_owner = hc.github.app_ids_by_owner();
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(
                     LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
                         state_dir: state_dir.clone(),
-                        ledger,
+                        ledger: Arc::clone(&ledger),
                         github: Arc::clone(&human_surface),
                         secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                         signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
@@ -528,13 +637,14 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         git_remote_base_url: None,
                         raw_artifact_url_base: None,
                         ops_sink: ops_sink.clone(),
-                    }),
+                    })
+                    .with_circuit_breaker(Arc::clone(&circuit_breaker)),
                 ));
                 orch_impl = orch_impl.with_provision_repository(Arc::new(
                     tsf_activities::inception::LiveProvisionRepositoryExecutor::new(
                         tsf_activities::inception::LiveProvisionRepositoryConfig {
                             state_dir: state_dir.clone(),
-                            github: human_surface,
+                            github: Arc::clone(&human_surface),
                             secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                             signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
                             committer_name: hc.signing.committer_name.clone(),
@@ -544,7 +654,74 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             app_integration_id: None,
                         },
                     )
-                    .with_app_ids_by_owner(app_ids_by_owner),
+                    .with_app_ids_by_owner(app_ids_by_owner)
+                    .with_trigger_client(Arc::clone(&trigger_client)),
+                ));
+                orch_impl = orch_impl.with_wayfinder_executor(Arc::new(
+                    tsf_activities::wayfinder::LiveWayfinderExecutor::new(
+                        tsf_activities::wayfinder::LiveWayfinderConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                            trigger_client: Some(trigger_client),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
+                ));
+                orch_impl = orch_impl.with_public_release_executor(Arc::new(
+                    tsf_activities::public_release::LivePublicReleaseExecutor::new(
+                        tsf_activities::public_release::LivePublicReleaseConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            gh_bin: None,
+                            git_remote_base_url: None,
+                            git_host_override: None,
+                        },
+                    ),
+                ));
+                orch_impl = orch_impl.with_scout_retro_executor(Arc::new(
+                    tsf_activities::scout_retro::LiveScoutRetroExecutor::new(
+                        tsf_activities::scout_retro::LiveScoutRetroConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                            sweep_runner: Some(Arc::new(
+                                tsf_activities::scout_retro::DisposableRunnerRetroBaseSweep::new(
+                                    Arc::new(docker.clone()),
+                                )
+                                .with_macos_runner(Arc::new(tart.clone())),
+                            )),
+                        },
+                    ),
+                ));
+                orch_impl = orch_impl.with_climb_executor(Arc::new(
+                    tsf_activities::climb::LiveClimbExecutor::new(
+                        tsf_activities::climb::LiveClimbConfig {
+                            state_dir: state_dir.clone(),
+                            ledger,
+                            github: human_surface,
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                        },
+                    ),
                 ));
             }
         }
@@ -568,13 +745,15 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
         maint_impl = maint_impl.with_cache_pruner(pruner);
     }
 
+    let otlp_exporter = crate::telemetry::init_host_otlp_exporter(host_cfg.as_ref(), &cfg.build_id);
     let shutdown_rx = spawn_unix_shutdown_listener();
-    let report = run_worker_supervisor(
+    let report = run_worker_supervisor_with_telemetry(
         client,
         cfg,
         orch_impl,
         maint_impl,
         runner_impl,
+        otlp_exporter,
         None,
         shutdown_rx,
     )
@@ -605,15 +784,24 @@ fn build_webhook_replayer(
         RunsLedger::open(state_dir.join("runs-ledger.db")).ok()?,
     ));
     let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
-    let trigger_client = Arc::new(
-        TemporalTriggerClient::new(client).with_coordinator(COORDINATOR_WORKFLOW_ID),
+    let sched_reconciler = Arc::new(
+        crate::schedule::TemporalProjectScheduleReconciler::new(
+            client.clone(),
+            state_dir.to_path_buf(),
+        )
+        .with_github(Arc::clone(&gh)),
     );
+    let trigger_client =
+        Arc::new(TemporalTriggerClient::new(client).with_coordinator(COORDINATOR_WORKFLOW_ID));
+    let gh_surface: Arc<dyn HumanSurface> = Arc::clone(&gh) as Arc<dyn HumanSurface>;
     let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
-        Arc::clone(&gh) as Arc<dyn HumanSurface>,
+        Arc::clone(&gh_surface),
     ));
     let processor = Arc::new(
         WebhookProcessor::new(ledger, projects, trigger_client)
             .with_dependency_resolver(resolver)
+            .with_github_surface(gh_surface)
+            .with_schedule_reconciler(sched_reconciler)
             .with_state_dir(state_dir.to_path_buf()),
     );
     let mut replayer = GitHubWebhookReplayer::new(gh, processor);
@@ -683,6 +871,7 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
         }
         CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
         CtlCommands::Project(args) => Ok(run_ctl_project(args).await?),
+        CtlCommands::Schedule(args) => Ok(run_ctl_schedule(args).await?),
         CtlCommands::Deploy(args) => {
             let report = run_ctl_deploy(args)?;
             println!(

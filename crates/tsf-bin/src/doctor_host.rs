@@ -1,6 +1,7 @@
 //! Host readiness doctor checks (`tsf doctor`) separated cleanly from CLI contract
 //! verification (`--verify-contracts`, ticket #24).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use tsf_adapters::host_checks::{
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::time::current_unix_secs;
-use tsf_policy::config::{ConfigError, HostConfig};
+use tsf_policy::config::{ConfigError, HostConfig, ProjectsConfig};
 
 use crate::auth::DEFAULT_SSH_SIGNING_ACCOUNT;
 
@@ -93,6 +94,7 @@ pub async fn collect_host_checks(
     };
 
     let host_cfg = load_host_config_if_present(&state_dir)?;
+    let projects_cfg = load_projects_config_if_present(&state_dir)?;
     let ssh_account = host_cfg
         .as_ref()
         .map(|c| c.signing.ssh_signing_keychain_account.as_str())
@@ -162,54 +164,104 @@ pub async fn collect_host_checks(
 
     if args.verify_live {
         let now_secs = current_unix_secs();
+        let active_owners = collect_active_github_owners(host_cfg.as_ref(), projects_cfg.as_ref());
 
-        match &host_cfg {
-            Some(cfg) if !cfg.github.apps.is_empty() => {
-                let mut configured_any = false;
-                let store = Arc::new(kc.clone());
-                match GitHubAppClient::new(cfg.github.apps.clone(), store) {
-                    Ok(mut client) => {
-                        if let Some(base_url) = &args.github_api_base_url {
-                            client = client.with_api_base_url(base_url.clone());
-                        }
-                        for (owner, app) in &cfg.github.apps {
-                            if app.app_id == 0 || app.installation_id == 0 {
-                                results.push(HostCheckResult {
-                                    name: format!("github_app:{owner}"),
-                                    status: CheckStatus::Fail,
-                                    detail: format!(
-                                        "github.apps.{owner} has placeholder app_id={} or installation_id={}",
-                                        app.app_id, app.installation_id
-                                    ),
-                                });
-                            } else {
-                                configured_any = true;
-                                results.push(check_github_app_health(&client, owner, now_secs).await);
-                            }
-                        }
-                        if !configured_any && results.iter().all(|r| !r.name.starts_with("github_app:")) {
-                            results.push(HostCheckResult {
-                                name: "github_app".into(),
-                                status: CheckStatus::Fail,
-                                detail: "no GitHub Apps configured with non-zero app_id/installation_id".into(),
-                            });
-                        }
-                    }
-                    Err(err) => results.push(HostCheckResult {
-                        name: "github_app".into(),
-                        status: CheckStatus::Fail,
-                        detail: format!("failed to construct GitHubAppClient: {err}"),
-                    }),
-                }
-            }
-            _ => results.push(HostCheckResult {
+        if active_owners.is_empty() {
+            results.push(HostCheckResult {
                 name: "github_app".into(),
                 status: CheckStatus::Fail,
                 detail: format!(
                     "no [github.apps.<owner>] entries found in '{}'",
                     state_dir.join("host.toml").display()
                 ),
-            }),
+            });
+        } else {
+            let client_res = host_cfg.as_ref().map(|cfg| {
+                let store = Arc::new(kc.clone());
+                GitHubAppClient::new(cfg.github.apps.clone(), store).map(|mut client| {
+                    if let Some(base_url) = &args.github_api_base_url {
+                        client = client.with_api_base_url(base_url.clone());
+                    }
+                    client
+                })
+            });
+
+            match client_res {
+                Some(Err(err)) => results.push(HostCheckResult {
+                    name: "github_app".into(),
+                    status: CheckStatus::Fail,
+                    detail: format!("failed to construct GitHubAppClient: {err}"),
+                }),
+                client_opt => {
+                    let client = client_opt.and_then(Result::ok);
+                    for owner in active_owners {
+                        let Some(app) = host_cfg
+                            .as_ref()
+                            .and_then(|cfg| cfg.github.app_for_owner(&owner))
+                        else {
+                            results.push(HostCheckResult {
+                                name: format!("github_app:{owner}"),
+                                status: CheckStatus::Fail,
+                                detail: format!(
+                                    "active owner '{owner}' in projects.toml has no [github.apps.{owner}] entry in '{}'",
+                                    state_dir.join("host.toml").display()
+                                ),
+                            });
+                            continue;
+                        };
+
+                        if app.app_id == 0 || app.installation_id == 0 {
+                            results.push(HostCheckResult {
+                                name: format!("github_app:{owner}"),
+                                status: CheckStatus::Fail,
+                                detail: format!(
+                                    "github.apps.{owner} has placeholder app_id={} or installation_id={}",
+                                    app.app_id, app.installation_id
+                                ),
+                            });
+                            continue;
+                        }
+
+                        match kc.read_generic_password(&app.webhook_secret_keychain_account) {
+                            Ok(secret) if !secret.is_empty() => {}
+                            Ok(_) => {
+                                results.push(HostCheckResult {
+                                    name: format!("github_app:{owner}"),
+                                    status: CheckStatus::Fail,
+                                    detail: format!(
+                                        "keychain webhook secret '{}' for '{owner}' is empty",
+                                        app.webhook_secret_keychain_account
+                                    ),
+                                });
+                                continue;
+                            }
+                            Err(err) => {
+                                results.push(HostCheckResult {
+                                    name: format!("github_app:{owner}"),
+                                    status: CheckStatus::Fail,
+                                    detail: format!(
+                                        "failed to read keychain webhook secret '{}' for '{owner}': {err}",
+                                        app.webhook_secret_keychain_account
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
+
+                        if let Some(gh) = &client {
+                            results.push(check_github_app_health(gh, &owner, now_secs).await);
+                        } else {
+                            results.push(HostCheckResult {
+                                name: format!("github_app:{owner}"),
+                                status: CheckStatus::Fail,
+                                detail: format!(
+                                    "missing host.toml while verifying active owner '{owner}'"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         results.push(
@@ -220,6 +272,34 @@ pub async fn collect_host_checks(
     Ok(results)
 }
 
+/// Return sorted lowercase GitHub owners across `host.toml` `[github.apps.<owner>]` and
+/// every enabled Project's working repositories (`primary` + `companion_working`) in `projects.toml`.
+pub fn collect_active_github_owners(
+    host_cfg: Option<&HostConfig>,
+    projects_cfg: Option<&ProjectsConfig>,
+) -> BTreeSet<String> {
+    let mut owners = BTreeSet::new();
+    if let Some(cfg) = host_cfg {
+        for owner in cfg.github.apps.keys() {
+            let norm = owner.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                owners.insert(norm);
+            }
+        }
+    }
+    if let Some(projects) = projects_cfg {
+        for project in projects.projects.iter().filter(|p| p.enabled) {
+            for repo in project.working_repos() {
+                let norm = repo.owner.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    owners.insert(norm);
+                }
+            }
+        }
+    }
+    owners
+}
+
 fn load_host_config_if_present(state_dir: &Path) -> Result<Option<HostConfig>, DoctorHostError> {
     let path = state_dir.join("host.toml");
     if !path.exists() {
@@ -227,6 +307,17 @@ fn load_host_config_if_present(state_dir: &Path) -> Result<Option<HostConfig>, D
     }
     let raw = fs::read_to_string(&path)?;
     Ok(Some(HostConfig::from_toml_str(&raw)?))
+}
+
+fn load_projects_config_if_present(
+    state_dir: &Path,
+) -> Result<Option<ProjectsConfig>, DoctorHostError> {
+    let path = state_dir.join("projects.toml");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)?;
+    Ok(Some(ProjectsConfig::from_toml_str(&raw)?))
 }
 
 fn resolve_temporal_address(

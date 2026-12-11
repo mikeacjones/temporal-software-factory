@@ -23,6 +23,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
+use tsf_policy::config::{AutonomyMode, RepoConfig};
+use tsf_policy::contract::{
+    VerificationContract, evaluate_base_anchored_repo_config, validate_code_change_against_contract,
+};
+use tsf_policy::evidence::{
+    DISCOVERY_TTL_MS, compute_discovery_anchor_hash, discovery_id_from_anchor_hash,
+    normalize_discovery_paths,
+};
+use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{
     AgentTaskRole, ContextFilter, ContextStreamKind, GetCheckLogParams, GetContextParams,
@@ -48,9 +57,6 @@ pub const GUEST_RELAY_BIN_PATH: &str = "/usr/local/bin/tsf-mcp-relay";
 
 /// Default guest Unix socket path inside `--tmpfs /tmp`.
 pub const GUEST_RELAY_SOCK_PATH: &str = "/tmp/tsf-mcp.sock";
-
-/// Discovery TTL in milliseconds (`30 days`, Spec §1.6).
-const DISCOVERY_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Environment variable overriding the static `aarch64-unknown-linux-musl` relay binary path.
 pub const RELAY_LINUX_BIN_ENV: &str = "TSF_MCP_RELAY_LINUX_BIN";
@@ -580,12 +586,17 @@ struct BrokerMutableState {
 struct BrokerInner {
     run_id: RunId,
     project_id: String,
+    workitem_id: Mutex<Option<String>>,
     role: AgentTaskRole,
     state_dir: PathBuf,
     max_screenshots: usize,
     immutable_globs: Vec<String>,
+    allowed_write_globs: Mutex<Vec<String>>,
     require_pr_screenshots_on_globs: Mutex<Vec<String>>,
     companion_policies: Mutex<BTreeMap<String, CompanionRepoBrokerPolicy>>,
+    verification_contract: Mutex<Option<VerificationContract>>,
+    base_repo_policy: Mutex<(Option<RepoConfig>, AutonomyMode)>,
+    wayfinder_mode: Mutex<Option<tsf_policy::wayfinder::WayfinderTicketMode>>,
     ledger: Arc<Mutex<RunsLedger>>,
     context_data: BrokerContextData,
     guest_files: Arc<dyn GuestFileReader>,
@@ -608,12 +619,17 @@ impl HostMcpBroker {
             inner: Arc::new(BrokerInner {
                 run_id: cfg.run_id,
                 project_id: cfg.project_id,
+                workitem_id: Mutex::new(None),
                 role: cfg.role,
                 state_dir: cfg.state_dir,
                 max_screenshots: cfg.max_screenshots,
                 immutable_globs: cfg.immutable_globs,
+                allowed_write_globs: Mutex::new(Vec::new()),
                 require_pr_screenshots_on_globs: Mutex::new(Vec::new()),
                 companion_policies: Mutex::new(BTreeMap::new()),
+                verification_contract: Mutex::new(None),
+                base_repo_policy: Mutex::new((None, AutonomyMode::HumanMerge)),
+                wayfinder_mode: Mutex::new(None),
                 ledger: cfg.ledger,
                 context_data: cfg.context_data,
                 guest_files: cfg.guest_files,
@@ -623,6 +639,27 @@ impl HostMcpBroker {
             }),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Attach the owning `workitem_id` so `discovery@1` ledger events link back to the Work item (`#42`).
+    pub fn with_workitem_id(self, workitem_id: Option<String>) -> Self {
+        *self
+            .inner
+            .workitem_id
+            .lock()
+            .expect("poisoned workitem_id lock") = workitem_id;
+        self
+    }
+
+    /// Restrict `submit_proposal` git commits strictly to `globs` (used by
+    /// `AgentTaskRole::PublicRelease` to confine doc updates to `public_owned_paths`, `#45` AC 2).
+    pub fn with_allowed_write_globs(self, globs: Vec<String>) -> Self {
+        *self
+            .inner
+            .allowed_write_globs
+            .lock()
+            .expect("poisoned allowed write globs lock") = globs;
+        self
     }
 
     /// Enforce `.tsf.toml` `[evidence].require_pr_screenshots_on_globs` synchronously inside
@@ -647,6 +684,48 @@ impl HostMcpBroker {
             .companion_policies
             .lock()
             .expect("poisoned companion policies lock") = policies;
+        self
+    }
+
+    /// Bind an immutable per-Work-item [`VerificationContract`] so `submit_proposal(CodeChange)`
+    /// synchronously enforces `expected_change_kind`, `must_touch_globs`, and `must_not_modify_globs`
+    /// in-turn (`#46` AC 1).
+    pub fn with_verification_contract(self, contract: Option<VerificationContract>) -> Self {
+        *self
+            .inner
+            .verification_contract
+            .lock()
+            .expect("poisoned verification contract lock") = contract;
+        self
+    }
+
+    /// Bind `base_sha`'s `.tsf.toml` policy floor and Project [`AutonomyMode`] so gate relaxations
+    /// under `autonomous_squash` are rejected synchronously with `ForbiddenPath` (`#46` AC 2).
+    pub fn with_base_repo_policy(
+        self,
+        base_repo_cfg: Option<RepoConfig>,
+        autonomy_mode: AutonomyMode,
+    ) -> Self {
+        *self
+            .inner
+            .base_repo_policy
+            .lock()
+            .expect("poisoned base repo policy lock") = (base_repo_cfg, autonomy_mode);
+        self
+    }
+
+    /// Bind the active [`WayfinderTicketMode`] (`wayfinder:{map,grilling,research}`) so
+    /// `submit_proposal(WayfinderTurn)` synchronously enforces AFK research constraints and
+    /// domain-doc / ADR / research commit path boundaries in-turn (`#48` AC 2 & AC 3).
+    pub fn with_wayfinder_mode(
+        self,
+        mode: Option<tsf_policy::wayfinder::WayfinderTicketMode>,
+    ) -> Self {
+        *self
+            .inner
+            .wayfinder_mode
+            .lock()
+            .expect("poisoned wayfinder mode lock") = mode;
         self
     }
 
@@ -739,13 +818,11 @@ impl HostMcpBroker {
                 _ => self.inner.context_data.pr_threads.clone(),
             },
             ContextStreamKind::Commits => self.inner.context_data.commits.clone(),
-            ContextStreamKind::PrProse => self.inner.context_data.pr_prose.clone(),
-            ContextStreamKind::PriorAttempts => self.inner.context_data.prior_attempts.clone(),
             ContextStreamKind::Discoveries => {
                 let now_ms = now_unix_ms();
                 let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
                 let rows = guard
-                    .list_active_discoveries(&self.inner.project_id, now_ms, 100)
+                    .list_active_discoveries(&self.inner.project_id, now_ms, 500)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 rows.into_iter()
                     .map(|r| ContextItem {
@@ -756,14 +833,11 @@ impl HostMcpBroker {
                     .collect()
             }
             ContextStreamKind::CiHealth => {
+                let now_ms = now_unix_ms();
                 let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
-                // Fetch across all repos of project by listing runs/ci_health; if context_data has repo hints use them, else query directly.
-                let mut rows = Vec::new();
-                for repo in discover_project_repos(&guard, &self.inner.project_id) {
-                    if let Ok(mut list) = guard.list_ci_health(&self.inner.project_id, &repo, 50) {
-                        rows.append(&mut list);
-                    }
-                }
+                let rows = guard
+                    .list_rolling_ci_health(&self.inner.project_id, None, now_ms, 500)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 rows.into_iter()
                     .map(|r| ContextItem {
                         id: format!("ci-{}", r.sighting_id),
@@ -909,18 +983,29 @@ impl HostMcpBroker {
             ))]));
         }
 
+        let normalized_paths = normalize_discovery_paths(&params.paths);
+        if normalized_paths.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "record_discovery.paths must contain at least one repository-relative path",
+            )]));
+        }
+
         let now_ms = now_unix_ms();
-        let paths_json = serde_json::to_string(&params.paths).unwrap_or_else(|_| "[]".into());
-        let anchor_seed = format!(
-            "{}|{}|{}|{}|{}",
-            self.inner.project_id,
+        let clean_symbol = params
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let paths_json = serde_json::to_string(&normalized_paths).unwrap_or_else(|_| "[]".into());
+        let anchor_hash = compute_discovery_anchor_hash(
+            &self.inner.project_id,
             params.repo.trim(),
-            params.kind.as_str(),
-            paths_json,
-            params.symbol.as_deref().unwrap_or("")
+            params.kind,
+            &normalized_paths,
+            clean_symbol.as_deref(),
         );
-        let anchor_hash = sha256_hex(anchor_seed.as_bytes());
-        let discovery_id = format!("disc-{}", &anchor_hash[..16]);
+        let discovery_id = discovery_id_from_anchor_hash(&anchor_hash);
 
         let row = DiscoveryRow {
             discovery_id: discovery_id.clone(),
@@ -929,7 +1014,7 @@ impl HostMcpBroker {
             kind: params.kind.as_str().to_string(),
             anchor_hash,
             paths_json,
-            symbol: params.symbol.clone(),
+            symbol: clean_symbol,
             summary: summary.to_string(),
             status: "active".into(),
             source_run_ulid: self.inner.run_id.to_string(),
@@ -937,10 +1022,16 @@ impl HostMcpBroker {
             expires_at_ms: now_ms.saturating_add(DISCOVERY_TTL_MS),
         };
 
+        let workitem_id = self
+            .inner
+            .workitem_id
+            .lock()
+            .expect("poisoned workitem_id lock")
+            .clone();
         {
             let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
             guard
-                .upsert_discovery(&row)
+                .record_discovery_with_event(&row, workitem_id.as_deref())
                 .map_err(|e| McpError::internal_error(format!("ledger write failed: {e}"), None))?;
         }
         {
@@ -1145,18 +1236,56 @@ impl HostMcpBroker {
                 );
             }
 
+            let code_change_opt = match &proposal {
+                RunProposal::CodeChange(cc) => Some(cc),
+                RunProposal::ClimbOutcome(climb) => climb.code_change.as_ref(),
+                _ => None,
+            };
+
             if !git_state.changed_paths.is_empty() {
                 if let Err(path_errs) =
                     validate_changed_paths(&git_state.changed_paths, &self.inner.immutable_globs)
                 {
                     git_errors.extend(path_errs);
                 }
-                if let Some(raw_toml) = &git_state.modified_tsf_toml
-                    && let Err(toml_err) = validate_tsf_toml_update(raw_toml)
+                let allowed_globs = self
+                    .inner
+                    .allowed_write_globs
+                    .lock()
+                    .expect("poisoned allowed write globs lock")
+                    .clone();
+                if !allowed_globs.is_empty()
+                    && let Err(write_errs) = tsf_policy::public_release::validate_allowed_write_paths(
+                        &git_state.changed_paths,
+                        &allowed_globs,
+                    )
                 {
-                    git_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+                    git_errors.extend(write_errs);
                 }
-                if let RunProposal::CodeChange(cc) = &proposal {
+                if let Some(raw_toml) = &git_state.modified_tsf_toml {
+                    if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
+                        git_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+                    } else if let Ok(head_cfg) = RepoConfig::from_toml_str(raw_toml) {
+                        let (base_cfg_opt, autonomy_mode) = self
+                            .inner
+                            .base_repo_policy
+                            .lock()
+                            .expect("poisoned base repo policy lock")
+                            .clone();
+                        let floor = evaluate_base_anchored_repo_config(
+                            base_cfg_opt.as_ref(),
+                            &head_cfg,
+                            autonomy_mode,
+                        );
+                        if floor.rejected_fault == Some(FaultCode::ForbiddenPath) {
+                            git_errors.push(format!(
+                                "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                floor.relaxations.join("; ")
+                            ));
+                        }
+                    }
+                }
+                if let Some(cc) = code_change_opt {
                     let primary_screen_globs = self
                         .inner
                         .require_pr_screenshots_on_globs
@@ -1207,7 +1336,7 @@ impl HostMcpBroker {
                         comp.repo
                     ));
                 }
-                if let RunProposal::CodeChange(cc) = &proposal
+                if let Some(cc) = code_change_opt
                     && let Err(screen_errs) = validate_required_screenshots(
                         &comp.git.changed_paths,
                         &pol.require_pr_screenshots_on_globs,
@@ -1220,6 +1349,29 @@ impl HostMcpBroker {
                             .into_iter()
                             .map(|e| format!("[{}] {e}", comp.repo)),
                     );
+                }
+            }
+
+            if let Some(cc) = code_change_opt {
+                let contract_opt = self
+                    .inner
+                    .verification_contract
+                    .lock()
+                    .expect("poisoned verification contract lock")
+                    .clone();
+                if let Some(contract) = &contract_opt {
+                    let mut all_changed_paths = git_state.changed_paths.clone();
+                    for comp in &companion_states {
+                        for p in &comp.git.changed_paths {
+                            all_changed_paths.push(p.clone());
+                            all_changed_paths.push(format!("{}/{p}", comp.repo));
+                        }
+                    }
+                    if let Err(failure) =
+                        validate_code_change_against_contract(cc, &all_changed_paths, contract)
+                    {
+                        git_errors.extend(failure.errors);
+                    }
                 }
             }
 
@@ -1272,6 +1424,59 @@ impl HostMcpBroker {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "inception slug availability check failed — replace colliding slugs and call submit_proposal again: {}",
                     slug_errors.join("; ")
+                ))]));
+            }
+        }
+
+        if let RunProposal::WayfinderTurn(turn) = &proposal {
+            let mut wf_errors = Vec::new();
+            let active_mode = *self
+                .inner
+                .wayfinder_mode
+                .lock()
+                .expect("poisoned wayfinder mode lock");
+            if let Some(mode) = active_mode
+                && let Err(mode_errs) =
+                    tsf_policy::wayfinder::validate_wayfinder_turn_for_mode(mode, turn)
+            {
+                wf_errors.extend(mode_errs);
+            }
+
+            if let Ok(git_state) = self.inner.proposal_validator.validate_git_state().await {
+                if !git_state.working_tree_clean {
+                    wf_errors.push(format!(
+                        "working tree is not clean (commit or discard changes before submit_proposal): {}",
+                        git_state.dirty_files.join(", ")
+                    ));
+                }
+                if turn.action == tsf_policy::mcp::WayfinderAction::AskRound {
+                    if git_state.has_commits_ahead_of_base {
+                        wf_errors.push(
+                            "Wayfinder ask_round turns must not create git commits; reset to base_sha or submit action=resolve_ticket"
+                                .into(),
+                        );
+                    }
+                } else if git_state.has_commits_ahead_of_base
+                    && !git_state.changed_paths.is_empty()
+                {
+                    let mode_for_paths =
+                        active_mode.unwrap_or(tsf_policy::wayfinder::WayfinderTicketMode::Map);
+                    if let Err(path_errs) =
+                        tsf_policy::wayfinder::validate_wayfinder_committed_paths(
+                            mode_for_paths,
+                            &git_state.changed_paths,
+                            &self.inner.immutable_globs,
+                        )
+                    {
+                        wf_errors.extend(path_errs);
+                    }
+                }
+            }
+
+            if !wf_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "wayfinder proposal validation failed — fix and call submit_proposal again: {}",
+                    wf_errors.join("; ")
                 ))]));
             }
         }
@@ -1736,25 +1941,6 @@ fn matches_log_filter(line: &str, pattern: &str) -> bool {
         let p = part.trim();
         !p.is_empty() && line.contains(p)
     })
-}
-
-fn discover_project_repos(ledger: &RunsLedger, project_id: &str) -> Vec<String> {
-    let mut repos = BTreeSet::new();
-    if let Ok(runs) = ledger.list_runs(&crate::ledger::RunListFilter {
-        project_id: Some(project_id.to_string()),
-        limit: Some(100),
-        ..Default::default()
-    }) {
-        for r in runs {
-            repos.insert(r.repo);
-        }
-    }
-    if repos.is_empty() {
-        // Fallback: check common slug `mikeacjones/<project_id>` and `<project_id>`
-        repos.insert(format!("mikeacjones/{project_id}"));
-        repos.insert(project_id.to_string());
-    }
-    repos.into_iter().collect()
 }
 
 fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) -> bool {

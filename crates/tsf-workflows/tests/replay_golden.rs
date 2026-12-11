@@ -238,6 +238,9 @@ mod main_v1_workitem_fixture {
                             broker_context: Box::new(context.broker_context.clone()),
                             priority: LeasePriority::P3,
                             max_project_workitems: input.max_project_workitems,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,
@@ -289,6 +292,9 @@ mod main_v1_workitem_fixture {
                             task_role: Some(AgentTaskRole::Implement),
                             pr_number_hint: None,
                             allow_force_with_lease_rebase: false,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
                         },
                     },
                     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(90))
@@ -322,6 +328,9 @@ mod main_v1_workitem_fixture {
                             )],
                             priority: LeasePriority::P1,
                             max_project_workitems: input.max_project_workitems,
+                            verification_contract: None,
+                            autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+                            climb_name: None,
                         }),
                         coordinator_workflow_id: input.coordinator_workflow_id.clone(),
                         timing: input.timing,
@@ -374,6 +383,7 @@ mod main_v1_workitem_fixture {
                         loud_escalation_message: None,
                         add_labels: Vec::new(),
                         trigger_global_ops: false,
+                        step_results: Vec::new(),
                     },
                     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
                         .task_queue(ORCHESTRATOR_TASK_QUEUE)
@@ -454,6 +464,22 @@ mod main_v1_workitem_fixture {
                 completed_rework_runs: 0,
                 cancelled_rework_runs: 0,
                 inception: None,
+                contract_sha256: None,
+                force_human_merge: false,
+                last_adversarial_conclusion: None,
+                completed_adversarial_runs: 0,
+                cancelled_adversarial_runs: 0,
+                completed_explore_runs: 0,
+                cancelled_explore_runs: 0,
+                completed_decompose_runs: 0,
+                decomposed_child_issues: Vec::new(),
+                merged_commit_sha: None,
+                active_climb_name: None,
+                wayfinder_mode: None,
+                completed_wayfinder_runs: 0,
+                wayfinder_spawned_issues: Vec::new(),
+                wayfinder_research_branch: None,
+                wayfinder_ready_for_decompose: false,
             })
         }
 
@@ -493,6 +519,8 @@ mod main_v1_workitem_fixture {
                 included_discoveries: 0,
                 stripped_bot_comments: 0,
                 broker_context: Default::default(),
+                contract_sha256: None,
+                verification_contract: None,
             })
         }
 
@@ -568,6 +596,7 @@ mod main_v1_workitem_fixture {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             })
         }
 
@@ -602,6 +631,11 @@ mod main_v1_workitem_fixture {
                 archive_path: None,
                 started_at_ms: 1,
                 finished_at_ms: 6,
+                adversarial_enabled: false,
+                force_human_merge: false,
+                policy_floor_relaxations: Vec::new(),
+                forbidden_path_failure: None,
+                climb_measurement: None,
             })
         }
 
@@ -705,6 +739,8 @@ mod main_v1_workitem_fixture {
                             continue_as_new_event_threshold: None,
                             carried_state: None,
                             inception: None,
+                            enable_explore_execution: false,
+                            explore_auto_ready: false,
                         },
                         MainV1WorkItemWorkflow::on_trigger,
                         WorkItemSignal {
@@ -776,8 +812,7 @@ async fn main_v1_unpatched_workitem_history_replays_cleanly_under_m5_m6_auto_upg
         .build();
     let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
 
-    replayer
-        .replay_workflow(history)
-        .await
-        .expect("Standards S1: unpatched main WorkItemWorkflow history MUST replay without [TMPRL1100]!");
+    replayer.replay_workflow(history).await.expect(
+        "Standards S1: unpatched main WorkItemWorkflow history MUST replay without [TMPRL1100]!",
+    );
 }

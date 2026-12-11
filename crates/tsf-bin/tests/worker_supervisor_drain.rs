@@ -552,6 +552,11 @@ impl tsf_activities::check::CheckRunExecutor for HeartbeatingCheckExecutor {
                 archive_path: None,
                 started_at_ms: 0,
                 finished_at_ms: 10,
+                adversarial_enabled: false,
+                force_human_merge: false,
+                policy_floor_relaxations: Vec::new(),
+                forbidden_path_failure: None,
+                climb_measurement: None,
             })
         })
     }
@@ -637,6 +642,8 @@ async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
                     continue_as_new_event_threshold: None,
                     carried_state: None,
                     inception: None,
+                    enable_explore_execution: false,
+                    explore_auto_ready: false,
                 },
                 tsf_workflows::workitem::WorkItemWorkflow::on_trigger,
                 tsf_workflows::workitem::WorkItemSignal {

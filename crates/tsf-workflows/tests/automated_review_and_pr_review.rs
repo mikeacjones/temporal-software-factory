@@ -110,6 +110,11 @@ impl ScriptedReviewWorkflowActivities {
             archive_path: None,
             started_at_ms: 1000,
             finished_at_ms: 1010,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: None,
         })
     }
 
@@ -243,6 +248,8 @@ impl ScriptedReviewWorkflowActivities {
             included_discoveries: 0,
             stripped_bot_comments: 0,
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -284,6 +291,7 @@ impl ScriptedReviewWorkflowActivities {
                     fault_detail: None,
                     observed_remote_head_sha: None,
                     published_repos: Vec::new(),
+                    force_human_merge: false,
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -299,6 +307,7 @@ impl ScriptedReviewWorkflowActivities {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             }),
         }
     }
@@ -334,6 +343,8 @@ impl ScriptedReviewWorkflowActivities {
             included_prior_attempts: 0,
             included_discoveries: 0,
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -369,6 +380,8 @@ impl ScriptedReviewWorkflowActivities {
             has_tsf_toml_diff: true,
             prompt_packet_md: "# Cold Automated Review\n\n## Security & Brake Integrity Alert: `.tsf.toml` Modified\n".into(),
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -527,6 +540,8 @@ fn make_workitem_input(
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: None,
+        enable_explore_execution: false,
+        explore_auto_ready: false,
     }
 }
 

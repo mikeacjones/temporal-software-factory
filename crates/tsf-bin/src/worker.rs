@@ -30,9 +30,11 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::task::LocalSet;
 use tsf_activities::reaper::LiveOrphanReconcileExecutor;
+use tsf_activities::telemetry::{TsfActivityTracingInterceptor, TsfWorkflowTracingInterceptor};
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
 };
+use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::github::OpsFaultReport;
 use tsf_adapters::harness::contracts::{
     CliVersionDriftStatus, VerifiedCliVersions, check_cli_version_drift, detect_cli_version,
@@ -593,6 +595,35 @@ pub async fn run_worker_supervisor(
     ready_tx: Option<oneshot::Sender<()>>,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<WorkerShutdownReport, WorkerSupervisorError> {
+    run_worker_supervisor_with_telemetry(
+        client,
+        cfg,
+        orch_activities,
+        maintenance_activities,
+        runner_activities,
+        None,
+        ready_tx,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Run the single-process `LocalSet` multi-worker supervisor with an optional host-side
+/// [`OtlpExporter`] (`TSF_OTLP_ENDPOINT` / `host.toml` `[observability].otlp_endpoint`, `#53`).
+///
+/// When `otlp_exporter` is `None`, zero workflow/activity tracing interceptors or background tasks
+/// are registered.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_supervisor_with_telemetry(
+    client: Client,
+    cfg: WorkerSupervisorConfig,
+    orch_activities: OrchestratorActivitiesImpl,
+    maintenance_activities: MaintenanceActivitiesImpl,
+    runner_activities: RunnerActivitiesImpl,
+    otlp_exporter: Option<Arc<OtlpExporter>>,
+    ready_tx: Option<oneshot::Sender<()>>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<WorkerShutdownReport, WorkerSupervisorError> {
     // 1. Check CLI binary version drift and verify golden contracts if needed.
     let cli_contracts_reverified = if cfg.verify_cli_contracts_on_startup {
         verify_cli_contracts_if_drifted(
@@ -631,7 +662,9 @@ pub async fn run_worker_supervisor(
         .build_id(cfg.build_id.clone())
         .build();
 
-    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+    let runner_activities = runner_activities.with_optional_telemetry(otlp_exporter.clone());
+
+    let mut orch_builder = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
         .deployment_options(
             WorkerDeploymentOptions::new(deployment_version.clone())
                 .use_worker_versioning(true)
@@ -651,8 +684,15 @@ pub async fn run_worker_supervisor(
         .register_workflow::<WorkItemWorkflow>()
         .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
         .register_activities(orch_activities)
-        .register_activities(maintenance_activities)
-        .build();
+        .register_activities(maintenance_activities);
+    if let Some(ref exporter) = otlp_exporter {
+        orch_builder = orch_builder
+            .workflow_interceptor(TsfWorkflowTracingInterceptor::constructor(Arc::clone(
+                exporter,
+            )))
+            .activity_inbound_interceptor(TsfActivityTracingInterceptor::new(Arc::clone(exporter)));
+    }
+    let orch_opts = orch_builder.build();
 
     // Give the SDK's graceful_shutdown_period a tiny cushion beyond our Stage-A deadline timer
     // so `drain_deadline_expired` is guaranteed to flip `true` BEFORE `WorkerShutdown` cancels activities.
@@ -660,7 +700,7 @@ pub async fn run_worker_supervisor(
         .runner_graceful_shutdown_period
         .saturating_add(Duration::from_millis(25));
 
-    let linux_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+    let mut linux_builder = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
         .deployment_options(
             WorkerDeploymentOptions::new(deployment_version.clone())
                 .use_worker_versioning(false)
@@ -668,8 +708,12 @@ pub async fn run_worker_supervisor(
         )
         .max_heartbeat_throttle_interval(Duration::from_millis(500))
         .graceful_shutdown_period(sdk_runner_graceful)
-        .register_activities(runner_activities.clone())
-        .build();
+        .register_activities(runner_activities.clone());
+    if let Some(ref exporter) = otlp_exporter {
+        linux_builder = linux_builder
+            .activity_inbound_interceptor(TsfActivityTracingInterceptor::new(Arc::clone(exporter)));
+    }
+    let linux_opts = linux_builder.build();
 
     let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts)
         .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
@@ -680,8 +724,11 @@ pub async fn run_worker_supervisor(
     let linux_shutdown = linux_worker.shutdown_handle();
 
     let macos_worker_pair = if cfg.enable_runner_macos {
-        let macos_activities = cfg.macos_runner_activities.unwrap_or(runner_activities);
-        let macos_opts = WorkerOptions::new(RUNNER_MACOS_TASK_QUEUE)
+        let macos_activities = cfg
+            .macos_runner_activities
+            .unwrap_or(runner_activities)
+            .with_optional_telemetry(otlp_exporter.clone());
+        let mut macos_builder = WorkerOptions::new(RUNNER_MACOS_TASK_QUEUE)
             .deployment_options(
                 WorkerDeploymentOptions::new(deployment_version)
                     .use_worker_versioning(false)
@@ -689,8 +736,13 @@ pub async fn run_worker_supervisor(
             )
             .max_heartbeat_throttle_interval(Duration::from_millis(500))
             .graceful_shutdown_period(sdk_runner_graceful)
-            .register_activities(macos_activities)
-            .build();
+            .register_activities(macos_activities);
+        if let Some(ref exporter) = otlp_exporter {
+            macos_builder = macos_builder.activity_inbound_interceptor(
+                TsfActivityTracingInterceptor::new(Arc::clone(exporter)),
+            );
+        }
+        let macos_opts = macos_builder.build();
         let w = Worker::new(&runtime, client.clone(), macos_opts)
             .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
         let sh = w.shutdown_handle();
@@ -803,6 +855,29 @@ pub async fn run_worker_supervisor(
                 ensure_prune_caches_schedule(&client, &cfg.state_dir).await?;
             }
 
+            // 6b. Atomically reconcile enrolled Project `.tsf.toml` `[[schedules]]` (`#50` AC 2).
+            match crate::schedule::reconcile_project_schedules(&client, &cfg.state_dir, None).await {
+                Ok(report) => {
+                    if !report.created.is_empty()
+                        || !report.updated.is_empty()
+                        || !report.deleted.is_empty()
+                    {
+                        tracing::info!(
+                            created = report.created.len(),
+                            updated = report.updated.len(),
+                            deleted = report.deleted.len(),
+                            "reconciled Project Temporal Schedules on worker startup"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "startup Project Temporal Schedule reconciliation failed"
+                    );
+                }
+            }
+
             if let Some(tx) = ready_tx {
                 let _ = tx.send(());
             }
@@ -895,6 +970,10 @@ pub async fn run_worker_supervisor(
                 &mut orch_task,
             )
             .await;
+
+            if let Some(exporter) = otlp_exporter {
+                exporter.shutdown().await;
+            }
 
             Ok(WorkerShutdownReport {
                 promoted_build_id: cfg.build_id,

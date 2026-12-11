@@ -6,10 +6,10 @@ use tsf_policy::mcp::{
     CodeChangeProposal, ContextStreamKind, DecomposePlanProposal, GetCheckLogParams,
     GetContextParams, McpToolKind, ProposedTicket, RecordDiscoveryParams, ReviewFinding,
     ReviewVerdictProposal, RunProposal, ScoutReportProposal, ScoutStatus, StageArtifactParams,
-    SubmitProposalParams, can_call_tool, can_read_context_stream, detect_artifact_format,
-    extract_tsf_artifact_refs, has_uint64_format, is_proposal_allowed_for_role,
-    validate_changed_paths, validate_decompose_dag, validate_proposal_structure,
-    validate_tsf_toml_update,
+    SubmitProposalParams, can_call_tool, can_read_agent_pr_prose, can_read_context_stream,
+    can_read_prior_attempts, detect_artifact_format, extract_tsf_artifact_refs, has_uint64_format,
+    is_proposal_allowed_for_role, validate_changed_paths, validate_decompose_dag,
+    validate_proposal_structure, validate_tsf_toml_update,
 };
 
 #[test]
@@ -43,14 +43,8 @@ fn role_read_write_grant_matrix_enforces_cold_brake_isolation() {
             cold_role,
             ContextStreamKind::CiHealth
         ));
-        assert!(!can_read_context_stream(
-            cold_role,
-            ContextStreamKind::PrProse
-        ));
-        assert!(!can_read_context_stream(
-            cold_role,
-            ContextStreamKind::PriorAttempts
-        ));
+        assert!(!can_read_agent_pr_prose(cold_role));
+        assert!(!can_read_prior_attempts(cold_role));
 
         assert!(can_call_tool(cold_role, McpToolKind::GetContext));
         assert!(can_call_tool(cold_role, McpToolKind::SubmitProposal));
@@ -72,7 +66,33 @@ fn role_read_write_grant_matrix_enforces_cold_brake_isolation() {
         assert!(can_call_tool(dev_role, McpToolKind::GetCheckLog));
         assert!(can_call_tool(dev_role, McpToolKind::RecordDiscovery));
         assert!(can_call_tool(dev_role, McpToolKind::StageArtifact));
+        assert!(can_read_agent_pr_prose(dev_role));
+        assert!(can_read_prior_attempts(dev_role));
     }
+
+    //MCP get_context wire surface strictly exposes ONLY the 5 Spec §1.5 stream kinds.
+    for valid_kind in [
+        "issue_comments",
+        "pr_threads",
+        "commits",
+        "discoveries",
+        "ci_health",
+    ] {
+        let parsed: Result<GetContextParams, _> =
+            serde_json::from_value(serde_json::json!({ "kind": valid_kind }));
+        assert!(parsed.is_ok(), "get_context must accept '{valid_kind}'");
+    }
+    for non_spec_kind in ["pr_prose", "prior_attempts"] {
+        let parsed: Result<GetContextParams, _> =
+            serde_json::from_value(serde_json::json!({ "kind": non_spec_kind }));
+        assert!(
+            parsed.is_err(),
+            "get_context wire surface must reject non-spec kind '{non_spec_kind}'"
+        );
+    }
+    let schema_json = serde_json::to_string(&schema_for!(GetContextParams)).unwrap();
+    assert!(!schema_json.contains("pr_prose"));
+    assert!(!schema_json.contains("prior_attempts"));
 
     // Scout, Ratchet, Retro: can read ci_health; record_discovery allowed for Scout & Ratchet (not Retro).
     for ops_role in [
@@ -182,6 +202,7 @@ fn proposal_role_lock_and_code_change_validation() {
         close_reason: None,
         findings_md: "explore".into(),
         repro_cmd: None,
+        contract: None,
     });
     assert!(!is_proposal_allowed_for_role(
         AgentTaskRole::Retro,
@@ -225,37 +246,56 @@ fn proposal_role_lock_and_code_change_validation() {
 
 #[test]
 fn decompose_dag_cycle_and_scout_report_validation() {
+    let sample_contract = tsf_policy::contract::VerificationContract {
+        expected_change_kind: ChangeKind::NewFeature,
+        verifications: vec![tsf_policy::contract::ContractCheck {
+            name: "unit".into(),
+            cmd: "cargo test".into(),
+            tier: tsf_policy::config::CheckTier::Hermetic,
+            expect_fail_on_base: false,
+        }],
+        must_touch_globs: vec![],
+        must_not_modify_globs: vec![],
+        behavioral_criteria: vec![],
+    };
+
     let cyclic = DecomposePlanProposal {
+        rationale_md: None,
         children: vec![
             ChildSpec {
                 id: "a".into(),
                 title: "A".into(),
                 body_md: "body".into(),
                 depends_on: vec!["b".into()],
+                contract: Some(sample_contract.clone()),
             },
             ChildSpec {
                 id: "b".into(),
                 title: "B".into(),
                 body_md: "body".into(),
                 depends_on: vec!["a".into()],
+                contract: Some(sample_contract.clone()),
             },
         ],
     };
     assert!(validate_decompose_dag(&cyclic).is_err());
 
     let acyclic = DecomposePlanProposal {
+        rationale_md: None,
         children: vec![
             ChildSpec {
                 id: "a".into(),
                 title: "A".into(),
                 body_md: "body".into(),
                 depends_on: vec![],
+                contract: Some(sample_contract.clone()),
             },
             ChildSpec {
                 id: "b".into(),
                 title: "B".into(),
                 body_md: "body".into(),
                 depends_on: vec!["a".into()],
+                contract: Some(sample_contract),
             },
         ],
     };
@@ -270,6 +310,13 @@ fn decompose_dag_cycle_and_scout_report_validation() {
                 title: format!("T {i}"),
                 body_md: "body".into(),
                 labels: vec![],
+                contract: tsf_policy::contract::VerificationContract {
+                    expected_change_kind: ChangeKind::Bugfix,
+                    verifications: vec![],
+                    must_touch_globs: vec![],
+                    must_not_modify_globs: vec![],
+                    behavioral_criteria: vec![],
+                },
             })
             .collect(),
         next_cursor_json: None,

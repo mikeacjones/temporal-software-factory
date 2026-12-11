@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>tsf ui — Temporal Software Factory</title>
+  <link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="drawer-toggle" class="icon-btn mobile-only" type="button" aria-label="Toggle channel drawer" aria-expanded="false">
+          <span class="hamburger-bars" aria-hidden="true">☰</span>
+        </button>
+        <div class="brand">
+          <span class="brand-mark">TSF</span>
+          <span class="brand-title">Board Console</span>
+        </div>
+        <span id="conn-pill" class="conn-pill conn-connecting" aria-live="polite">CONNECTING</span>
+      </div>
+
+      <div id="quota-gauges" class="quota-strip" aria-label="Subscription CLI Quota Pools"></div>
+
+      <div class="topbar-right">
+        <button id="new-project-btn" class="ghost-btn hidden" type="button" title="Launch greenfield Project inception">+ New Project</button>
+        <button id="cmdk-trigger" class="cmdk-btn" type="button" aria-label="Quick Switcher (Cmd+K)">
+          <span>Jump to…</span>
+          <kbd class="kbd-hint">⌘K</kbd>
+        </button>
+        <button id="logout-btn" class="ghost-btn hidden" type="button" title="Sign out session">Sign out</button>
+      </div>
+    </header>
+
+    <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+    <div class="workspace-grid">
+      <aside id="channel-drawer" class="sidebar" aria-label="Project Channels">
+        <div class="sidebar-section">
+          <div class="sidebar-heading">Operator Views</div>
+          <nav id="primary-nav" class="nav-list"></nav>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-heading-row">
+            <span class="sidebar-heading">Projects</span>
+            <button id="toggle-idle-btn" class="tiny-btn" type="button" title="Show or fold idle channels">Show idle</button>
+          </div>
+          <div id="projects-tree" class="projects-tree"></div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-heading">Factory Global</div>
+          <nav id="global-channels" class="nav-list"></nav>
+        </div>
+      </aside>
+
+      <main id="main-pane" class="main-pane" role="main">
+        <div class="pane-header">
+          <div>
+            <h1 id="view-title" class="view-title">Attention Inbox</h1>
+            <p id="view-subtitle" class="view-subtitle">Actionable brakes, clarifications, release gates, and ops alerts</p>
+          </div>
+          <div id="cursor-badge" class="cursor-badge">cursor #0</div>
+        </div>
+
+        <section id="auth-gate" class="auth-card hidden" aria-label="Operator Authentication">
+          <h2>Operator Session Required</h2>
+          <p>Run <code>tsf ui open</code> on the Mac Studio (or scan <code>tsf ui open --qr</code> over WireGuard on iPhone), or paste the Keychain operator token below.</p>
+          <form id="auth-form" class="auth-form">
+            <input id="auth-token-input" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="Keychain operator bootstrap token">
+            <button class="primary-btn" type="submit">Authenticate</button>
+          </form>
+          <p id="auth-error" class="auth-error hidden" role="alert"></p>
+        </section>
+
+        <div id="action-banner" class="action-banner hidden" role="status" aria-live="polite"></div>
+
+        <div id="feed-container" class="feed-container"></div>
+      </main>
+    </div>
+  </div>
+
+  <div id="new-project-backdrop" class="cmdk-backdrop hidden" role="dialog" aria-modal="true" aria-label="New Project Greenfield Inception">
+    <div class="cmdk-modal composer-modal">
+      <div class="composer-header">
+        <h2>New Project (Greenfield Inception)</h2>
+        <button id="new-project-close" class="tiny-btn" type="button">ESC</button>
+      </div>
+      <form id="new-project-form" class="composer-form">
+        <label class="composer-field">
+          <span>Project Idea &amp; Goals</span>
+          <textarea id="new-project-idea" class="text-input composer-textarea" rows="4" required placeholder="Describe the software project to bootstrap…"></textarea>
+        </label>
+        <div class="composer-row">
+          <label class="composer-field">
+            <span>GitHub Owner</span>
+            <select id="new-project-owner" class="text-input">
+              <option value="mikeacjones">mikeacjones</option>
+              <option value="temporal-sa">temporal-sa</option>
+            </select>
+          </label>
+          <label class="composer-field">
+            <span>Visibility</span>
+            <select id="new-project-visibility" class="text-input">
+              <option value="private">private</option>
+              <option value="public">public</option>
+            </select>
+          </label>
+        </div>
+        <label class="composer-check">
+          <input id="new-project-auto" type="checkbox">
+          <span>Auto-pick candidate #1 without pausing at Stage-1 slug gate</span>
+        </label>
+        <div class="composer-actions">
+          <button id="new-project-cancel" class="ghost-btn" type="button">Cancel</button>
+          <button class="primary-btn" type="submit">Launch Inception</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="cmdk-backdrop" class="cmdk-backdrop hidden" role="dialog" aria-modal="true" aria-label="Quick Switcher">
+    <div class="cmdk-modal">
+      <div class="cmdk-input-wrap">
+        <input id="cmdk-input" class="cmdk-input" type="text" autocomplete="off" spellcheck="false" placeholder="Jump to project, channel, blackboard, or work item…">
+        <kbd class="kbd-hint">ESC</kbd>
+      </div>
+      <ul id="cmdk-results" class="cmdk-results" role="listbox"></ul>
+    </div>
+  </div>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>
