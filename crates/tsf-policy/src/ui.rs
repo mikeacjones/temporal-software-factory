@@ -1,8 +1,10 @@
-//! Pure, deterministic Board UI policy for `:7334` **`tsf ui`** (`#43`, `#44`, Spec §1.2, §1.6, ADR-0012):
+//! Pure, deterministic Operator console policy for the headless `:7334` Bearer JSON API
+//! (`#56`, Spec §1.2, §1.6, ADR-0014):
 //! - typed `events.block_schema` constants & forward-compatible classifier,
 //! - compacted per-**Project** channel tree (`tickets`, `prs`, `schedules`, `climbs`, `blackboard`)
 //!   plus global `inception/` and `ops/` channels,
-//! - DNS-rebinding `Host` and cross-site `Origin` request validation against `ui_allowed_cidrs`, and
+//! - DNS-rebinding `Host` allowlist validation, anti-browser (`Origin` / `Sec-Fetch-*`) header
+//!   rejection, and stateless `Authorization: Bearer <token>` parsing, and
 //! - `(prompt_rev, issue_body_sha256)` optimistic HITL concurrency checks.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -351,7 +353,11 @@ pub fn build_compacted_channel_tree(
     }
 }
 
-/// Errors returned when validating `:7334` HTTP `Host` and `Origin` security headers.
+/// Case-insensitive HTTP header prefix sent by browser Fetch Metadata (`Sec-Fetch-Mode`,
+/// `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Sec-Fetch-User`, etc.), forbidden on `:7334` (ADR-0014).
+pub const SEC_FETCH_HEADER_PREFIX: &str = "sec-fetch-";
+
+/// Errors returned when validating `:7334` HTTP `Host` and anti-browser security headers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UiSecurityError {
     #[error("missing Host header")]
@@ -363,17 +369,11 @@ pub enum UiSecurityError {
     #[error("Host '{host}' is not permitted on :7334")]
     DisallowedHost { host: String },
 
-    #[error("missing Origin header on state-changing request")]
-    MissingOrigin,
+    #[error("browser Origin header is forbidden on headless :7334 API")]
+    BrowserOriginRejected,
 
-    #[error("malformed Origin header '{origin}'")]
-    MalformedOrigin { origin: String },
-
-    #[error("Origin '{origin}' is not permitted on :7334")]
-    DisallowedOrigin { origin: String },
-
-    #[error("Origin '{origin}' does not match Host '{host}'")]
-    OriginHostMismatch { origin: String, host: String },
+    #[error("browser '{header}' header is forbidden on headless :7334 API")]
+    BrowserSecFetchRejected { header: String },
 }
 
 /// Parsed and normalized HTTP authority (`host` + optional explicit `port`).
@@ -381,6 +381,38 @@ pub enum UiSecurityError {
 pub struct ValidatedAuthority {
     pub host: String,
     pub port: Option<u16>,
+}
+
+/// Return `true` when an HTTP header name is a browser-originated `Origin` or `Sec-Fetch-*`
+/// header that must be rejected (`403 Forbidden`) on `:7334` (ADR-0014).
+pub fn is_forbidden_browser_header_name(header_name: &str) -> bool {
+    let trimmed = header_name.trim();
+    trimmed.eq_ignore_ascii_case("origin")
+        || trimmed
+            .get(..SEC_FETCH_HEADER_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SEC_FETCH_HEADER_PREFIX))
+}
+
+/// Reject any request carrying a browser `Origin` or `Sec-Fetch-*` header (`403 Forbidden`, ADR-0014).
+pub fn validate_anti_browser_headers<'a, I>(header_names: I) -> Result<(), UiSecurityError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    for raw_name in header_names {
+        let trimmed = raw_name.trim();
+        if trimmed.eq_ignore_ascii_case("origin") {
+            return Err(UiSecurityError::BrowserOriginRejected);
+        }
+        if trimmed
+            .get(..SEC_FETCH_HEADER_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SEC_FETCH_HEADER_PREFIX))
+        {
+            return Err(UiSecurityError::BrowserSecFetchRejected {
+                header: trimmed.to_ascii_lowercase(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Validate an incoming `:7334` `Host` header against `allowed_cidrs` to defeat DNS rebinding:
@@ -413,65 +445,33 @@ pub fn validate_ui_host_header(
     Ok(authority)
 }
 
-/// Validate an incoming `:7334` `Origin` header against `Host` and `allowed_cidrs`:
-/// - requires `Origin` on all state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`),
-/// - validates `Origin` whenever present on read-only methods (`GET`, `HEAD`) as well,
-/// - rejects `Origin: null`, non-`http(s)` schemes, paths/queries in `Origin`, disallowed hosts,
-///   and any mismatch between `Origin` authority and `Host` authority.
-pub fn validate_ui_origin_header(
-    origin_header: Option<&str>,
+/// Validate an incoming `:7334` `/api/v1/*` request's header names (`Origin` / `Sec-Fetch-*`
+/// forbidden) and `Host` authority against `allowed_cidrs` (ADR-0014).
+pub fn validate_headless_api_request_headers<'a, I>(
     host_header: Option<&str>,
-    is_state_changing: bool,
+    header_names: I,
     allowed_cidrs: &CidrAllowlist,
-) -> Result<(), UiSecurityError> {
-    let host_auth = validate_ui_host_header(host_header, allowed_cidrs)?;
+) -> Result<ValidatedAuthority, UiSecurityError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    validate_anti_browser_headers(header_names)?;
+    validate_ui_host_header(host_header, allowed_cidrs)
+}
 
-    let Some(raw_origin) = origin_header else {
-        return if is_state_changing {
-            Err(UiSecurityError::MissingOrigin)
-        } else {
-            Ok(())
-        };
-    };
-
-    let trimmed = raw_origin.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-        return Err(UiSecurityError::MalformedOrigin {
-            origin: trimmed.to_string(),
-        });
+/// Parse an HTTP `Authorization: Bearer <token>` header value, returning the trimmed `<token>`
+/// slice when well-formed (`Bearer` scheme case-insensitive, single non-empty token without whitespace).
+pub fn extract_bearer_token(authorization_header: &str) -> Option<&str> {
+    let trimmed = authorization_header.trim();
+    let (scheme, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
     }
-
-    let (default_port, authority_str) = if let Some(rest) = trimmed.strip_prefix("http://") {
-        (80u16, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("https://") {
-        (443u16, rest)
-    } else {
-        return Err(UiSecurityError::MalformedOrigin {
-            origin: trimmed.to_string(),
-        });
-    };
-
-    let origin_auth =
-        parse_authority(authority_str).ok_or_else(|| UiSecurityError::MalformedOrigin {
-            origin: trimmed.to_string(),
-        })?;
-
-    if !is_authority_host_allowed(&origin_auth.host, allowed_cidrs) {
-        return Err(UiSecurityError::DisallowedOrigin {
-            origin: trimmed.to_string(),
-        });
+    let token = rest.trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
     }
-
-    let origin_port = origin_auth.port.unwrap_or(default_port);
-    let host_port = host_auth.port.unwrap_or(default_port);
-    if origin_auth.host != host_auth.host || origin_port != host_port {
-        return Err(UiSecurityError::OriginHostMismatch {
-            origin: trimmed.to_string(),
-            host: host_header.unwrap_or_default().trim().to_string(),
-        });
-    }
-
-    Ok(())
+    Some(token)
 }
 
 fn parse_authority(raw: &str) -> Option<ValidatedAuthority> {

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tower::ServiceExt as _;
@@ -19,7 +19,7 @@ use tsf_bin::ingress::{
     IngressRuntimeConfig, UiListenerState, build_ui_router_with_console,
     run_ingress_servers_with_ui,
 };
-use tsf_bin::ui::{UI_CSRF_HEADER_NAME, UI_SESSION_COOKIE_NAME, UiConsoleConfig, UiConsoleState};
+use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
 use tsf_policy::config::ProjectsConfig;
 use tsf_policy::evidence::DISCOVERY_TTL_MS;
 use tsf_policy::harness::QuotaReserves;
@@ -87,7 +87,7 @@ fn req_with_peer(
 }
 
 #[tokio::test]
-async fn ui_security_enforces_cidr_host_origin_webhook_404_and_keychain_session_csrf_exchange() {
+async fn headless_api_enforces_cidr_host_anti_browser_403_legacy_404_and_stateless_bearer_auth() {
     let cidrs = vec![
         "127.0.0.0/8".to_string(),
         "192.168.3.0/24".to_string(),
@@ -117,6 +117,7 @@ async fn ui_security_enforces_cidr_host_origin_webhook_404_and_keychain_session_
         }),
         Some(console),
     );
+    let bearer_header = format!("Bearer {operator_secret}");
 
     // 1. Container bridges and WAN IPs are rejected with 403 Forbidden
     for denied_ip in ["192.168.138.4", "172.17.0.2", "203.0.113.10"] {
@@ -124,9 +125,12 @@ async fn ui_security_enforces_cidr_host_origin_webhook_404_and_keychain_session_
             .clone()
             .oneshot(req_with_peer(
                 Method::GET,
-                "/",
+                "/api/v1/snapshot",
                 denied_ip,
-                &[("host", "127.0.0.1:7334")],
+                &[
+                    ("host", "127.0.0.1:7334"),
+                    ("authorization", &bearer_header),
+                ],
                 vec![],
             ))
             .await
@@ -134,203 +138,201 @@ async fn ui_security_enforces_cidr_host_origin_webhook_404_and_keychain_session_
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "peer {denied_ip}");
     }
 
-    // 2. DNS-rebinding Host headers and cross-site / missing Origin headers return 403
+    // 2. DNS-rebinding or missing Host headers on /api/v1/* return 403 Forbidden
     let rebind_resp = router
         .clone()
         .oneshot(req_with_peer(
             Method::GET,
-            "/",
+            "/api/v1/snapshot",
             "127.0.0.1",
-            &[("host", "evil-rebind.example:7334")],
+            &[
+                ("host", "evil-rebind.example:7334"),
+                ("authorization", &bearer_header),
+            ],
             vec![],
         ))
         .await
         .unwrap();
     assert_eq!(rebind_resp.status(), StatusCode::FORBIDDEN);
 
-    let missing_origin_post = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/ui/api/session",
-            "127.0.0.1",
-            &[
-                ("host", "127.0.0.1:7334"),
-                ("content-type", "application/json"),
-            ],
-            serde_json::to_vec(&json!({ "token": operator_secret })).unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(missing_origin_post.status(), StatusCode::FORBIDDEN);
-
-    let mismatched_origin_post = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/ui/api/session",
-            "192.168.3.14",
-            &[
-                ("host", "192.168.3.1:7334"),
-                ("origin", "https://attacker.example"),
-                ("content-type", "application/json"),
-            ],
-            serde_json::to_vec(&json!({ "token": operator_secret })).unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(mismatched_origin_post.status(), StatusCode::FORBIDDEN);
-
-    // 3. /webhooks/* returns 404 even on authenticated/allowlisted peers
-    let wh_resp = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/webhooks/github",
-            "127.0.0.1",
-            &[
-                ("host", "127.0.0.1:7334"),
-                ("origin", "http://127.0.0.1:7334"),
-            ],
-            b"{}".to_vec(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(wh_resp.status(), StatusCode::NOT_FOUND);
-
-    // 4. Unauthenticated API calls return 401; wrong bootstrap token returns 401
-    let unauth_snap = router
+    let missing_host_resp = router
         .clone()
         .oneshot(req_with_peer(
             Method::GET,
-            "/ui/api/snapshot",
-            "192.168.3.14",
-            &[("host", "192.168.3.1:7334")],
+            "/api/v1/snapshot",
+            "127.0.0.1",
+            &[("authorization", &bearer_header)],
             vec![],
         ))
         .await
         .unwrap();
-    assert_eq!(unauth_snap.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(missing_host_resp.status(), StatusCode::FORBIDDEN);
 
-    let wrong_tok_resp = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/ui/api/session",
-            "192.168.3.14",
-            &[
-                ("host", "192.168.3.1:7334"),
-                ("origin", "http://192.168.3.1:7334"),
-                ("content-type", "application/json"),
-            ],
-            serde_json::to_vec(&json!({ "token": "wrong-token" })).unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(wrong_tok_resp.status(), StatusCode::UNAUTHORIZED);
+    // 3. Anti-browser guard: ANY request carrying Origin or Sec-Fetch-* returns 403 Forbidden
+    //    even with a valid peer CIDR, valid Host, and valid Authorization: Bearer!
+    for (hdr_name, hdr_val) in [
+        ("origin", "http://127.0.0.1:7334"),
+        ("Origin", "https://attacker.example"),
+        ("ORIGIN", "null"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("sec-fetch-site", "same-origin"),
+        ("SEC-FETCH-DEST", "empty"),
+        ("Sec-Fetch-User", "?1"),
+    ] {
+        for path in ["/ui/health", "/api/v1/snapshot", "/"] {
+            let resp = router
+                .clone()
+                .oneshot(req_with_peer(
+                    Method::GET,
+                    path,
+                    "127.0.0.1",
+                    &[
+                        ("host", "127.0.0.1:7334"),
+                        ("authorization", &bearer_header),
+                        (hdr_name, hdr_val),
+                    ],
+                    vec![],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "header ({hdr_name}: {hdr_val}) on {path} must be rejected with 403"
+            );
+        }
+    }
 
-    // 5. Valid Keychain #token exchanges into HttpOnly; SameSite=Strict cookie + x-tsf-csrf token
-    let login_resp = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/ui/api/session",
-            "192.168.3.14",
-            &[
-                ("host", "192.168.3.1:7334"),
-                ("origin", "http://192.168.3.1:7334"),
-                ("content-type", "application/json"),
-            ],
-            serde_json::to_vec(&json!({ "token": operator_secret })).unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(login_resp.status(), StatusCode::OK);
-
-    let set_cookie = login_resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(set_cookie.contains(&format!("{UI_SESSION_COOKIE_NAME}=")));
-    assert!(set_cookie.contains("HttpOnly"));
-    assert!(set_cookie.contains("SameSite=Strict"));
-    assert!(set_cookie.contains("Path=/"));
-
-    let csrf_header = login_resp
-        .headers()
-        .get(UI_CSRF_HEADER_NAME)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(csrf_header.len(), 64);
-
-    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
-
-    // Authenticated GET /ui/api/snapshot now succeeds with 200 OK
-    let snap_resp = router
+    // 4. GET /ui/health stays unauthenticated behind CIDR + Host + anti-browser check
+    let health_resp = router
         .clone()
         .oneshot(req_with_peer(
             Method::GET,
-            "/ui/api/snapshot",
+            "/ui/health",
+            "192.168.101.201",
+            &[("host", "192.168.101.201:7334")],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    // 5. Eradicated browser assets, session/logout endpoints, /ui/api/*, and /webhooks/* ALL return 404
+    for (method, legacy_path) in [
+        (Method::GET, "/"),
+        (Method::GET, "/ui/app.css"),
+        (Method::GET, "/ui/app.js"),
+        (Method::GET, "/ui/api/session"),
+        (Method::POST, "/ui/api/session"),
+        (Method::POST, "/ui/api/logout"),
+        (Method::GET, "/ui/api/snapshot"),
+        (Method::GET, "/ui/api/events"),
+        (Method::POST, "/webhooks/github"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(req_with_peer(
+                method,
+                legacy_path,
+                "127.0.0.1",
+                &[
+                    ("host", "127.0.0.1:7334"),
+                    ("authorization", &bearer_header),
+                ],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "legacy path {legacy_path} must return 404"
+        );
+    }
+
+    // 6. Unauthenticated, malformed, cookie-only, or wrong-token /api/v1/* calls return 401 + WWW-Authenticate: Bearer
+    for bad_headers in [
+        vec![("host", "192.168.3.1:7334")],
+        vec![
+            ("host", "192.168.3.1:7334"),
+            ("cookie", "tsf_ui_session=legacy-cookie-ignored"),
+        ],
+        vec![("host", "192.168.3.1:7334"), ("authorization", "Basic dXNlcjpwYXNz")],
+        vec![("host", "192.168.3.1:7334"), ("authorization", "Bearer ")],
+        vec![
+            ("host", "192.168.3.1:7334"),
+            ("authorization", "Bearer wrong-operator-secret"),
+        ],
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(req_with_peer(
+                Method::GET,
+                "/api/v1/snapshot",
+                "192.168.3.14",
+                &bad_headers,
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "headers {bad_headers:?} must return 401"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer"),
+            "401 response must include WWW-Authenticate: Bearer"
+        );
+    }
+
+    // Unauthenticated POST /api/v1/inbox with empty body also returns 401 before JSON extraction
+    let unauth_post = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/inbox",
+            "192.168.101.201",
+            &[("host", "192.168.101.201:7334")],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_post
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+
+    // 7. Valid stateless Authorization: Bearer <secret> succeeds with zero cookies or CSRF headers
+    let snap_resp = router
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/snapshot",
             "192.168.3.14",
-            &[("host", "192.168.3.1:7334"), ("cookie", &cookie_pair)],
+            &[
+                ("host", "192.168.3.1:7334"),
+                ("authorization", &bearer_header),
+            ],
             vec![],
         ))
         .await
         .unwrap();
     assert_eq!(snap_resp.status(), StatusCode::OK);
-
-    // State-changing POST /ui/api/logout without x-tsf-csrf is rejected with 403; with x-tsf-csrf succeeds and invalidates cookie
-    let logout_no_csrf = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/ui/api/logout",
-            "192.168.3.14",
-            &[
-                ("host", "192.168.3.1:7334"),
-                ("origin", "http://192.168.3.1:7334"),
-                ("cookie", &cookie_pair),
-            ],
-            vec![],
-        ))
-        .await
-        .unwrap();
-    assert_eq!(logout_no_csrf.status(), StatusCode::FORBIDDEN);
-
-    let logout_ok = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::POST,
-            "/ui/api/logout",
-            "192.168.3.14",
-            &[
-                ("host", "192.168.3.1:7334"),
-                ("origin", "http://192.168.3.1:7334"),
-                ("cookie", &cookie_pair),
-                (UI_CSRF_HEADER_NAME, &csrf_header),
-            ],
-            vec![],
-        ))
-        .await
-        .unwrap();
-    assert_eq!(logout_ok.status(), StatusCode::OK);
-
-    let snap_after_logout = router
-        .oneshot(req_with_peer(
-            Method::GET,
-            "/ui/api/snapshot",
-            "192.168.3.14",
-            &[("host", "192.168.3.1:7334"), ("cookie", &cookie_pair)],
-            vec![],
-        ))
-        .await
-        .unwrap();
-    assert_eq!(snap_after_logout.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        snap_resp.headers().get("set-cookie").is_none(),
+        "headless API must never emit Set-Cookie"
+    );
+    assert!(
+        snap_resp.headers().get("x-tsf-csrf").is_none(),
+        "headless API must never emit x-tsf-csrf"
+    );
 }
 
 #[tokio::test]
@@ -387,34 +389,12 @@ async fn live_long_polling_streams_monotonic_events_workitems_quotas_and_blackbo
     .unwrap();
 
     let base_url = format!("http://{}", bound.ui_addr);
-    let host_authority = bound.ui_addr.to_string();
-    let origin = format!("http://{host_authority}");
     let http = reqwest::Client::new();
 
-    // Exchange #token for session cookie
-    let login = http
-        .post(format!("{base_url}/ui/api/session"))
-        .header("Origin", &origin)
-        .json(&json!({ "token": token }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login.status(), 200);
-    let cookie_pair = login
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
-    // Initial snapshot at cursor 0 returns immediately without waiting on tsf worker
+    // Initial snapshot at cursor 0 returns immediately via stateless Bearer auth without waiting on tsf worker
     let snap0: Value = http
-        .get(format!("{base_url}/ui/api/snapshot"))
-        .header("Cookie", &cookie_pair)
+        .get(format!("{base_url}/api/v1/snapshot"))
+        .bearer_auth(token)
         .send()
         .await
         .unwrap()
@@ -423,14 +403,14 @@ async fn live_long_polling_streams_monotonic_events_workitems_quotas_and_blackbo
         .unwrap();
     assert_eq!(snap0["cursor"].as_i64(), Some(0));
 
-    // Spawn long-polling client waiting on ?after=0&timeout_ms=3000
+    // Spawn long-polling client waiting on /api/v1/events?after=0&timeout_ms=3000
     let poll_http = http.clone();
-    let poll_url = format!("{base_url}/ui/api/events?after=0&timeout_ms=3000");
-    let poll_cookie = cookie_pair.clone();
+    let poll_url = format!("{base_url}/api/v1/events?after=0&timeout_ms=3000");
+    let poll_token = token.to_string();
     let poll_handle = tokio::spawn(async move {
         let resp = poll_http
             .get(poll_url)
-            .header("Cookie", poll_cookie)
+            .bearer_auth(poll_token)
             .send()
             .await
             .unwrap();
@@ -550,9 +530,9 @@ async fn live_long_polling_streams_monotonic_events_workitems_quotas_and_blackbo
     if returned_cursor < c2 {
         let follow: Value = http
             .get(format!(
-                "{base_url}/ui/api/events?after={returned_cursor}&timeout_ms=500"
+                "{base_url}/api/v1/events?after={returned_cursor}&timeout_ms=500"
             ))
-            .header("Cookie", &cookie_pair)
+            .bearer_auth(token)
             .send()
             .await
             .unwrap()
@@ -574,8 +554,8 @@ async fn live_long_polling_streams_monotonic_events_workitems_quotas_and_blackbo
 
     // Verify workitems, quota gauges, and blackboard views streamed alongside events
     let final_snap: Value = http
-        .get(format!("{base_url}/ui/api/events?after={c2}&timeout_ms=0"))
-        .header("Cookie", &cookie_pair)
+        .get(format!("{base_url}/api/v1/events?after={c2}&timeout_ms=0"))
+        .bearer_auth(token)
         .send()
         .await
         .unwrap()
@@ -607,6 +587,66 @@ async fn live_long_polling_streams_monotonic_events_workitems_quotas_and_blackbo
         1
     );
 
+    // Verify GET /api/v1/channel, GET /api/v1/thread, GET /api/v1/blackboard, and GET /api/v1/inbox
+    let chan_view: Value = http
+        .get(format!(
+            "{base_url}/api/v1/channel?path=temporal-sdk-zig/prs&limit=10"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        chan_view["channel_path"].as_str(),
+        Some("temporal-sdk-zig/prs")
+    );
+    assert_eq!(chan_view["events"].as_array().unwrap().len(), 1);
+
+    let thread_view: Value = http
+        .get(format!(
+            "{base_url}/api/v1/thread?id=workitem/mikeacjones/temporal-sdk-zig/issue/12&limit=10"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        thread_view["thread_id"].as_str(),
+        Some("workitem/mikeacjones/temporal-sdk-zig/issue/12")
+    );
+    assert_eq!(thread_view["events"].as_array().unwrap().len(), 1);
+
+    let bb_view: Value = http
+        .get(format!(
+            "{base_url}/api/v1/blackboard?project=temporal-sdk-zig"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bb_view["active_discoveries"].as_array().unwrap().len(), 1);
+    assert_eq!(bb_view["ci_health_rollups"].as_array().unwrap().len(), 1);
+
+    let inbox_view: Value = http
+        .get(format!("{base_url}/api/v1/inbox?limit=10"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_view["attention_inbox"].as_array().unwrap().len(), 1);
+
     let _ = (
         CHECK_FAILURE_BLOCK_SCHEMA,
         ADVERSARIAL_PROOF_BLOCK_SCHEMA,
@@ -616,124 +656,6 @@ async fn live_long_polling_streams_monotonic_events_workitems_quotas_and_blackbo
 
     let _ = shutdown_tx.send(());
     let _ = bound.server_task.await;
-}
-
-#[tokio::test]
-async fn browser_console_assets_enforce_strict_csp_and_ship_channel_tree_all_9_block_cards_cmd_k_and_ios_drawer()
-{
-    let cidrs = vec![
-        "127.0.0.0/8".to_string(),
-        "192.168.3.0/24".to_string(),
-        "192.168.101.0/24".to_string(),
-    ];
-    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
-    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
-    let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
-    let secrets = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(DEFAULT_UI_SECRET_ACCOUNT, b"secret-token-123")
-        .unwrap();
-
-    let console = Arc::new(UiConsoleState::new(UiConsoleConfig {
-        ledger,
-        projects,
-        secret_store: secrets,
-        ui_allowed_cidrs: allowlist.clone(),
-        quota_reserves: QuotaReserves::default(),
-        poll_interval_ms: 50,
-        default_long_poll_timeout_ms: 1_000,
-    }));
-    let router = build_ui_router_with_console(
-        Arc::new(UiListenerState {
-            ui_allowed_cidrs: allowlist,
-        }),
-        Some(console),
-    );
-
-    // 1. GET / serves self-contained HTML shell with strict CSP (zero 'unsafe-inline') and mobile viewport-fit=cover
-    let html_resp = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::GET,
-            "/",
-            "192.168.3.25",
-            &[("host", "192.168.3.1:7334")],
-            vec![],
-        ))
-        .await
-        .unwrap();
-    assert_eq!(html_resp.status(), StatusCode::OK);
-    let csp = html_resp
-        .headers()
-        .get("content-security-policy")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(csp.contains("default-src 'self'"));
-    assert!(csp.contains("script-src 'self'"));
-    assert!(!csp.contains("unsafe-inline"));
-
-    let html_bytes = axum::body::to_bytes(html_resp.into_body(), 256 * 1024)
-        .await
-        .unwrap();
-    let html = String::from_utf8(html_bytes.to_vec()).unwrap();
-    assert!(html.contains("viewport-fit=cover"));
-    assert!(html.contains("id=\"channel-drawer\""));
-    assert!(html.contains("id=\"cmdk-backdrop\""));
-    assert!(html.contains("id=\"quota-gauges\""));
-    assert!(html.contains("id=\"auth-gate\""));
-
-    // 2. GET /ui/app.css ships desktop + iOS Safari WireGuard responsive drawer rules (100dvh, safe-area-inset)
-    let css_resp = router
-        .clone()
-        .oneshot(req_with_peer(
-            Method::GET,
-            "/ui/app.css",
-            "192.168.3.25",
-            &[("host", "192.168.3.1:7334")],
-            vec![],
-        ))
-        .await
-        .unwrap();
-    assert_eq!(css_resp.status(), StatusCode::OK);
-    let css_bytes = axum::body::to_bytes(css_resp.into_body(), 256 * 1024)
-        .await
-        .unwrap();
-    let css = String::from_utf8(css_bytes.to_vec()).unwrap();
-    assert!(css.contains("100dvh"));
-    assert!(css.contains("safe-area-inset"));
-    assert!(css.contains("@media (max-width: 900px)"));
-
-    // 3. GET /ui/app.js implements #token fragment exchange + URL scrubbing, monotonic long-polling,
-    //    Cmd+K palette, Blackboard view, and dedicated renderers for all 9 core block schemas.
-    let js_resp = router
-        .oneshot(req_with_peer(
-            Method::GET,
-            "/ui/app.js",
-            "192.168.3.25",
-            &[("host", "192.168.3.1:7334")],
-            vec![],
-        ))
-        .await
-        .unwrap();
-    assert_eq!(js_resp.status(), StatusCode::OK);
-    let js_bytes = axum::body::to_bytes(js_resp.into_body(), 512 * 1024)
-        .await
-        .unwrap();
-    let js = String::from_utf8(js_bytes.to_vec()).unwrap();
-
-    assert!(js.contains("history.replaceState"));
-    assert!(js.contains("/ui/api/session"));
-    assert!(js.contains("/ui/api/snapshot"));
-    assert!(js.contains("/ui/api/events?after="));
-    assert!(js.contains("x-tsf-csrf"));
-    for schema in tsf_policy::ui::CORE_UI_BLOCK_SCHEMAS {
-        assert!(
-            js.contains(schema),
-            "app.js must include typed block card renderer for {schema}"
-        );
-    }
 }
 
 struct BlockingDrainActivity {
@@ -921,29 +843,10 @@ async fn ui_console_remains_subsecond_responsive_while_tsf_worker_is_mid_phased_
         .await
         .unwrap();
 
-        // Assert sub-second auth + snapshot + monotonic long-poll while worker is mid-drain!
+        // Assert sub-second stateless Bearer auth + snapshot + monotonic long-poll while worker is mid-drain!
         let t0 = tokio::time::Instant::now();
         let base_url = format!("http://{}", bound.ui_addr);
-        let origin = base_url.clone();
         let http = reqwest::Client::new();
-        let sess = http
-            .post(format!("{base_url}/ui/api/session"))
-            .header("Origin", &origin)
-            .json(&json!({ "token": token }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(sess.status(), 200);
-        let cookie = sess
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
 
         {
             let guard = driver_ledger.lock().unwrap();
@@ -965,8 +868,8 @@ async fn ui_console_remains_subsecond_responsive_while_tsf_worker_is_mid_phased_
         }
 
         let poll_resp: Value = http
-            .get(format!("{base_url}/ui/api/events?after=0&timeout_ms=1000"))
-            .header("Cookie", &cookie)
+            .get(format!("{base_url}/api/v1/events?after=0&timeout_ms=1000"))
+            .bearer_auth(token)
             .send()
             .await
             .unwrap()
@@ -976,7 +879,7 @@ async fn ui_console_remains_subsecond_responsive_while_tsf_worker_is_mid_phased_
         assert_eq!(poll_resp["events"].as_array().unwrap().len(), 1);
         assert!(
             t0.elapsed() < Duration::from_secs(1),
-            ":7334 UI must respond sub-second while tsf worker is draining (took {:?})",
+            ":7334 Operator console API must respond sub-second while tsf worker is draining (took {:?})",
             t0.elapsed()
         );
 

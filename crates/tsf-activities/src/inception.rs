@@ -21,7 +21,7 @@ use tsf_adapters::github_inception::{
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::signing::SshCommitSigner;
 use tsf_adapters::time::current_unix_secs;
-use tsf_policy::config::{AutonomyMode, RepoRole, RunnerPool};
+use tsf_policy::config::{AutonomyMode, RepoRole};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::inception::{
@@ -346,6 +346,7 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     slug: input.slug.clone(),
                     idea: input.idea.clone(),
                     rationale: input.rationale.clone(),
+                    pool: input.pool,
                 });
                 let files: BTreeMap<String, Vec<u8>> = seed_strings
                     .into_iter()
@@ -559,7 +560,7 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     enable_implement_execution: true,
                     enable_rework_execution: true,
                     autonomy_mode: AutonomyMode::HumanMerge,
-                    default_pool: RunnerPool::LinuxStandard,
+                    default_pool: input.pool,
                     max_project_workitems: 2,
                     operator_login: self.operator_login.clone(),
                     base_branch: "main".into(),

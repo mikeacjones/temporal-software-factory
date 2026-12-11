@@ -304,6 +304,33 @@ async fn ui_listener_enforces_subnet_allowlist_serves_health_and_returns_404_on_
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+
+    // Browser Origin and Sec-Fetch-* headers are rejected with 403 even on /ui/health
+    for browser_hdr in [
+        ("Origin", "http://127.0.0.1:7334"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("sec-fetch-site", "same-origin"),
+        ("Sec-Fetch-Dest", "empty"),
+        ("Sec-Fetch-User", "?1"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(req_with_peer(
+                Method::GET,
+                "/ui/health",
+                "127.0.0.1",
+                &[("host", "127.0.0.1:7334"), browser_hdr],
+                vec![],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "browser header {:?} must return 403",
+            browser_hdr
+        );
+    }
 }
 
 struct StaticReplaySource {

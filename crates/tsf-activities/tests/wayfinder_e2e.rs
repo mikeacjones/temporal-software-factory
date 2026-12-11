@@ -1290,6 +1290,7 @@ async fn wayfinder_e2e_greenfield_inception_parallel_research_grilling_adr_and_d
                     idea: "Build a durable SQLite WAL + Temporal workflow service".into(),
                     rationale: "Focused single-node durability experiment".into(),
                     visibility: InceptionVisibility::Private,
+                    pool: tsf_policy::config::RunnerPool::LinuxStandard,
                 })
                 .await
                 .expect("greenfield provision_repository succeeds");
