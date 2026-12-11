@@ -19,6 +19,7 @@ use crate::implement::{compute_issue_body_sha256, is_bot_status_comment};
 use crate::public_release::{
     SemverReleaseTag, workitem_public_intake_workflow_id, workitem_release_workflow_id,
 };
+use crate::readiness::is_retro_branch_or_pr;
 use crate::workitem::{
     BlockerCloseReason, SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command,
 };
@@ -299,6 +300,8 @@ pub enum RoutedWebhookDetail {
         #[serde(default)]
         has_tsf_intake_label: bool,
         #[serde(default)]
+        has_tsf_decompose_label: bool,
+        #[serde(default)]
         issue_body_sha256: Option<String>,
         #[serde(default)]
         contract_sha256: Option<String>,
@@ -563,12 +566,14 @@ pub fn route_github_webhook_with_base_branch_override(
                         })
                     })
             };
-            let has_tsf_ready_label =
-                issue_has_label("tsf:ready") || (act == "labeled" && label.as_deref() == Some("tsf:ready"));
+            let has_tsf_ready_label = issue_has_label("tsf:ready")
+                || (act == "labeled" && label.as_deref() == Some("tsf:ready"));
             let has_tsf_explore_label = issue_has_label("tsf:explore")
                 || (act == "labeled" && label.as_deref() == Some("tsf:explore"));
             let has_tsf_intake_label = issue_has_label("tsf:intake")
                 || (act == "labeled" && label.as_deref() == Some("tsf:intake"));
+            let has_tsf_decompose_label = issue_has_label("tsf:decompose")
+                || (act == "labeled" && label.as_deref() == Some("tsf:decompose"));
             let raw_issue_body = payload
                 .get("issue")
                 .and_then(|i| i.get("body"))
@@ -596,6 +601,7 @@ pub fn route_github_webhook_with_base_branch_override(
                 has_tsf_ready_label,
                 has_tsf_explore_label,
                 has_tsf_intake_label,
+                has_tsf_decompose_label,
                 issue_body_sha256,
                 contract_sha256,
                 close_reason,
@@ -692,11 +698,16 @@ pub fn route_github_webhook_with_base_branch_override(
                         &enrolled_repo.name,
                         pr_number,
                     );
+                    let kind = if is_retro_branch_or_pr(head_branch.as_deref(), pr_body) {
+                        WorkItemKind::Delivery
+                    } else {
+                        WorkItemKind::PrReview
+                    };
                     (
                         enrolled_repo.owner.clone(),
                         enrolled_repo.name.clone(),
                         wf_id,
-                        WorkItemKind::PrReview,
+                        kind,
                     )
                 }
             };
@@ -776,11 +787,16 @@ pub fn route_github_webhook_with_base_branch_override(
                         &enrolled_repo.name,
                         pr_number,
                     );
+                    let kind = if is_retro_branch_or_pr(head_branch, pr_body) {
+                        WorkItemKind::Delivery
+                    } else {
+                        WorkItemKind::PrReview
+                    };
                     (
                         enrolled_repo.owner.clone(),
                         enrolled_repo.name.clone(),
                         wf_id,
-                        WorkItemKind::PrReview,
+                        kind,
                     )
                 }
             };
@@ -925,12 +941,17 @@ pub fn route_github_webhook_with_base_branch_override(
                             &enrolled_repo.name,
                             issue_number,
                         );
+                        let kind = if is_retro_branch_or_pr(pr_head_ref, issue_body) {
+                            WorkItemKind::Delivery
+                        } else {
+                            WorkItemKind::PrReview
+                        };
                         (
                             None,
                             enrolled_repo.owner.clone(),
                             enrolled_repo.name.clone(),
                             wf_id,
-                            WorkItemKind::PrReview,
+                            kind,
                         )
                     }
                 }
@@ -1089,11 +1110,16 @@ pub fn route_github_webhook_with_base_branch_override(
             } else if let Some(pr_num) = pr_number {
                 let wf_id =
                     workitem_pr_workflow_id(&enrolled_repo.owner, &enrolled_repo.name, pr_num);
+                let kind = if is_retro_branch_or_pr(head_branch.as_deref().or(pr_head_ref), None) {
+                    WorkItemKind::Delivery
+                } else {
+                    WorkItemKind::PrReview
+                };
                 (
                     enrolled_repo.owner.clone(),
                     enrolled_repo.name.clone(),
                     wf_id,
-                    WorkItemKind::PrReview,
+                    kind,
                 )
             } else {
                 return Ok(WebhookRouteDecision::Drop {

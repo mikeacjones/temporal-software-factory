@@ -292,6 +292,9 @@ impl WorkItemWorkflow {
                 if let Some(branch) = &sig.head_branch
                     && !branch.is_empty()
                 {
+                    if tsf_policy::readiness::is_retro_branch_or_pr(Some(branch), None) {
+                        self.force_human_merge = true;
+                    }
                     self.branch_name = Some(branch.clone());
                 }
                 if let Some(draft) = sig.is_draft {
@@ -314,7 +317,7 @@ impl WorkItemWorkflow {
             if companion.is_none()
                 && sig.event_type == "pull_request"
                 && action == "closed"
-                && self.kind == Some(WorkItemKind::PrReview)
+                && (self.kind == Some(WorkItemKind::PrReview) || self.last_issue_number.is_none())
             {
                 self.closed = true;
                 self.phase_label = "completed".into();
@@ -444,6 +447,11 @@ impl WorkItemWorkflow {
                             && sig.label.as_deref() == Some("tsf:ready"))
                             || (matches!(action, "opened" | "reopened")
                                 && sig.has_tsf_ready_label == Some(true));
+                        let is_decompose_trigger = !self.paused
+                            && ((action == "labeled"
+                                && sig.label.as_deref() == Some("tsf:decompose"))
+                                || (matches!(action, "opened" | "reopened")
+                                    && sig.has_tsf_decompose_label == Some(true)));
                         let is_explore_trigger = explore_enabled
                             && ((action == "labeled"
                                 && sig.label.as_deref() == Some("tsf:explore"))
@@ -455,7 +463,20 @@ impl WorkItemWorkflow {
                                 || (matches!(action, "opened" | "reopened")
                                     && sig.has_tsf_intake_label == Some(true)));
 
-                        if is_ready_trigger {
+                        if is_decompose_trigger {
+                            if let Some(sha) = &sig.issue_body_sha256 {
+                                self.issue_body_sha256 = Some(sha.clone());
+                            }
+                            if !running_coding
+                                && let Some(issue_num) =
+                                    self.resolve_issue_number(sig.issue_number)
+                            {
+                                self.halted = false;
+                                self.last_halted_decompose = false;
+                                self.consecutive_runner_faults = 0;
+                                self.pending_decompose = Some(issue_num);
+                            }
+                        } else if is_ready_trigger {
                             let is_human_ready = sig.by_human.unwrap_or(true);
                             if let Some(sha) = &sig.issue_body_sha256 {
                                 if self.issue_body_sha256.as_deref() != Some(sha.as_str()) {
@@ -472,11 +493,12 @@ impl WorkItemWorkflow {
                                 && is_human_ready
                                 && (self.halted
                                     || self.paused
-                                    || self.completed_implement_runs > 0
-                                    || self.completed_rework_runs > 0
-                                    || self.completed_check_runs > 0
-                                    || !self.seen_signatures_in_epoch.is_empty()
-                                    || self.rework_attempts_in_epoch > 0);
+                                    || (sig.by_human != Some(false)
+                                        && (self.completed_implement_runs > 0
+                                            || self.completed_rework_runs > 0
+                                            || self.completed_check_runs > 0
+                                            || !self.seen_signatures_in_epoch.is_empty()
+                                            || self.rework_attempts_in_epoch > 0)));
                             let halted_rework = self.last_halted_rework.take();
                             if is_reapplied_ready {
                                 self.reset_epoch_with_effects(rework_enabled);
@@ -659,6 +681,8 @@ impl WorkItemWorkflow {
                                     self.pending_pr_rework = None;
                                     self.pending_explore = None;
                                     self.pending_implement = None;
+                                    self.pending_decompose = None;
+                                    self.pending_approve_plan = None;
                                     if cancel_non_coding(active_run) {
                                         cancel_active = true;
                                     }
@@ -676,10 +700,18 @@ impl WorkItemWorkflow {
                                 }
                                 Ok(SlashCommand::Retry) if is_operator => {
                                     let halted_rework = self.last_halted_rework.take();
+                                    let halted_decompose = self.last_halted_decompose;
+                                    self.last_halted_decompose = false;
                                     self.reset_epoch_with_effects(rework_enabled);
                                     if rework_enabled && let Some(mut rw) = halted_rework {
                                         rw.attempt_in_epoch = 0;
                                         self.pending_rework = Some(rw);
+                                    } else if halted_decompose {
+                                        if let Some(issue_num) =
+                                            self.resolve_issue_number(sig.issue_number)
+                                        {
+                                            self.pending_decompose = Some(issue_num);
+                                        }
                                     } else if self.last_pr_number.is_none() {
                                         if let Some(issue_num) =
                                             self.resolve_issue_number(sig.issue_number)
@@ -885,6 +917,24 @@ impl WorkItemWorkflow {
                                             mode: ExploreTriggerMode::ExplicitExplore,
                                             proceed_to_implement_if_ready: false,
                                         });
+                                    }
+                                }
+                                Ok(SlashCommand::Decompose) if is_operator && !self.paused => {
+                                    if !running_coding
+                                        && let Some(issue_num) =
+                                            self.resolve_issue_number(sig.issue_number)
+                                    {
+                                        self.halted = false;
+                                        self.last_halted_decompose = false;
+                                        self.consecutive_runner_faults = 0;
+                                        self.pending_decompose = Some(issue_num);
+                                    }
+                                }
+                                Ok(SlashCommand::ApprovePlan) if is_operator && !self.paused => {
+                                    if let Some(issue_num) =
+                                        self.resolve_issue_number(sig.issue_number)
+                                    {
+                                        self.pending_approve_plan = Some(issue_num);
                                     }
                                 }
                                 _ if !self.paused && self.awaiting_clarification && is_operator => {

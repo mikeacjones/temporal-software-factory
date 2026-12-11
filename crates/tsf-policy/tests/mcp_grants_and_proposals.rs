@@ -226,37 +226,56 @@ fn proposal_role_lock_and_code_change_validation() {
 
 #[test]
 fn decompose_dag_cycle_and_scout_report_validation() {
+    let sample_contract = tsf_policy::contract::VerificationContract {
+        expected_change_kind: ChangeKind::NewFeature,
+        verifications: vec![tsf_policy::contract::ContractCheck {
+            name: "unit".into(),
+            cmd: "cargo test".into(),
+            tier: tsf_policy::config::CheckTier::Hermetic,
+            expect_fail_on_base: false,
+        }],
+        must_touch_globs: vec![],
+        must_not_modify_globs: vec![],
+        behavioral_criteria: vec![],
+    };
+
     let cyclic = DecomposePlanProposal {
+        rationale_md: None,
         children: vec![
             ChildSpec {
                 id: "a".into(),
                 title: "A".into(),
                 body_md: "body".into(),
                 depends_on: vec!["b".into()],
+                contract: Some(sample_contract.clone()),
             },
             ChildSpec {
                 id: "b".into(),
                 title: "B".into(),
                 body_md: "body".into(),
                 depends_on: vec!["a".into()],
+                contract: Some(sample_contract.clone()),
             },
         ],
     };
     assert!(validate_decompose_dag(&cyclic).is_err());
 
     let acyclic = DecomposePlanProposal {
+        rationale_md: None,
         children: vec![
             ChildSpec {
                 id: "a".into(),
                 title: "A".into(),
                 body_md: "body".into(),
                 depends_on: vec![],
+                contract: Some(sample_contract.clone()),
             },
             ChildSpec {
                 id: "b".into(),
                 title: "B".into(),
                 body_md: "body".into(),
                 depends_on: vec!["a".into()],
+                contract: Some(sample_contract),
             },
         ],
     };
@@ -271,6 +290,13 @@ fn decompose_dag_cycle_and_scout_report_validation() {
                 title: format!("T {i}"),
                 body_md: "body".into(),
                 labels: vec![],
+                contract: tsf_policy::contract::VerificationContract {
+                    expected_change_kind: ChangeKind::Bugfix,
+                    verifications: vec![],
+                    must_touch_globs: vec![],
+                    must_not_modify_globs: vec![],
+                    behavioral_criteria: vec![],
+                },
             })
             .collect(),
         next_cursor_json: None,

@@ -36,6 +36,9 @@ use tsf_workflows::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTi
 use crate::temporal::connect_temporal_client;
 
 pub use crate::project_new::{NewProjectReport, ProjectNewArgs, run_project_new_with_io};
+pub use crate::project_readiness::{
+    ProjectReadinessArgs, evaluate_enrolled_project_readiness, run_ctl_project_readiness,
+};
 
 #[derive(Debug, Error)]
 pub enum ProjectCliError {
@@ -109,6 +112,9 @@ pub enum ProjectCommands {
 
     /// Resume a paused Project (`enabled = true` in `projects.toml`).
     Resume(ProjectToggleArgs),
+
+    /// Evaluate Rung 1, Rung 2, and Rung 3 SQL graduation criteria from `runs-ledger.db` + `.tsf.toml` (`#50`).
+    Readiness(ProjectReadinessArgs),
 
     /// Trigger the two-step zero-bot `Public Release` pipeline (`workitem/<owner>/<primary>/release/<vX.Y.Z>`)
     /// for an enrolled paired `primary` ↔ `public_release` Project (`#45`).
@@ -349,6 +355,9 @@ pub async fn run_ctl_project(args: ProjectArgs) -> Result<(), ProjectCliError> {
         ProjectCommands::Resume(toggle_args) => {
             let report = toggle_project(&state_dir, &toggle_args.project_id, true)?;
             emit_toggle_report(&report, toggle_args.json)
+        }
+        ProjectCommands::Readiness(readiness_args) => {
+            run_ctl_project_readiness(&state_dir, readiness_args)
         }
         ProjectCommands::PublishPublic(pub_args) => {
             let emit_json = pub_args.json;
