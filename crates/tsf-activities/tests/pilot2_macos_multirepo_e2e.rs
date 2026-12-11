@@ -1608,7 +1608,8 @@ fi
                 Arc::new(
                     TemporalTriggerClient::new(client.clone())
                         .with_timing(fast_timing)
-                        .with_coordinator(COORDINATOR_WORKFLOW_ID),
+                        .with_coordinator(COORDINATOR_WORKFLOW_ID)
+                        .with_explore_execution(false),
                 ),
             )
             .with_state_dir(state_dir.clone());

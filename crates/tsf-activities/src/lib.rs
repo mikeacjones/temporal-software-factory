@@ -7,6 +7,7 @@ pub mod automerge;
 pub mod check;
 pub mod climb;
 pub mod decompose;
+pub mod explore;
 pub mod implement;
 pub mod inception;
 pub mod prune;
@@ -43,7 +44,8 @@ use tsf_workflows::activities::{
     ExecuteAgentRunOutput, ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput,
     ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
     FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
-    FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchRetroContextInput,
+    FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchExploreContextInput,
+    FetchExploreContextOutput, FetchRetroContextInput,
     FetchRetroContextOutput, FetchReviewContextInput, FetchReviewContextOutput,
     FetchReworkContextInput, FetchReworkContextOutput, FetchScoutContextInput,
     FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
@@ -55,6 +57,7 @@ use tsf_workflows::activities::{
     PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
     PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishClimbEffectsInput,
     PublishClimbEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
+    PublishExploreEffectsInput, PublishExploreEffectsOutput,
     PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
     PublishPublicReleasePrOutput, PublishRetroEffectsInput, PublishRetroEffectsOutput,
     PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
@@ -74,6 +77,7 @@ use crate::automerge::AutonomousMergeExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::climb::ClimbExecutor;
 use crate::decompose::DecomposeExecutor;
+use crate::explore::{ExploreContextFetcher, ExploreEffectsPublisher};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
 use crate::prune::CacheArchivePruneExecutor;
@@ -470,6 +474,8 @@ pub struct OrchestratorActivitiesImpl {
     review_context_fetcher: Option<Arc<dyn ReviewContextFetcher>>,
     review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
     rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
+    explore_context_fetcher: Option<Arc<dyn ExploreContextFetcher>>,
+    explore_publisher: Option<Arc<dyn ExploreEffectsPublisher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
     public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
     decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
@@ -538,6 +544,19 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_rework_context_fetcher(mut self, fetcher: Arc<dyn ReworkContextFetcher>) -> Self {
         self.rework_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_explore_context_fetcher(
+        mut self,
+        fetcher: Arc<dyn ExploreContextFetcher>,
+    ) -> Self {
+        self.explore_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_explore_publisher(mut self, publisher: Arc<dyn ExploreEffectsPublisher>) -> Self {
+        self.explore_publisher = Some(publisher);
         self
     }
 
@@ -893,6 +912,39 @@ impl OrchestratorActivitiesImpl {
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
                 "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    // --- #47: Read-only Explore Task & pre-code VerificationContract synthesis ---
+    #[activity(definition = tsf_workflows::activities::FetchExploreContext)]
+    pub async fn fetch_explore_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchExploreContextInput,
+    ) -> Result<FetchExploreContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.explore_context_fetcher {
+            return fetcher.fetch_explore_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "FetchExploreContext fetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishExploreEffects)]
+    pub async fn publish_explore_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishExploreEffectsInput,
+    ) -> Result<PublishExploreEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.explore_publisher {
+            return pub_impl.publish_explore_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublishExploreEffects publisher not configured on this worker",
             ),
         )))
     }

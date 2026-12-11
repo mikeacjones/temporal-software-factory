@@ -666,6 +666,8 @@ async fn stage2_cold_ui_counterexample_wakes_rework_then_survived_and_clean_revi
                 continue_as_new_event_threshold: None,
                 carried_state: None,
                 inception: None,
+                enable_explore_execution: false,
+                explore_auto_ready: false,
             };
             let ready_sig = WorkItemSignal {
                 delivery_id: "del-52-1".into(),
@@ -898,6 +900,8 @@ async fn autonomous_squash_caps_pre_merge_conflict_rework_at_1_per_epoch_and_exc
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {
@@ -1003,6 +1007,8 @@ async fn autonomous_squash_caps_pre_merge_conflict_rework_at_1_per_epoch_and_exc
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {

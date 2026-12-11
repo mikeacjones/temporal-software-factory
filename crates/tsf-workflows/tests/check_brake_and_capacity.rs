@@ -453,6 +453,8 @@ async fn check_brake_superseded_cancel_six_gate_triage_and_coordinator_priority_
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     pr_signal("d-1", "opened", "sha-slow-1", "sha-green-base"),

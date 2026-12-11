@@ -410,6 +410,8 @@ pub struct ExploreProposal {
     pub findings_md: String,
     #[serde(default)]
     pub repro_cmd: Option<String>,
+    #[serde(default)]
+    pub contract: Option<crate::contract::VerificationContract>,
 }
 
 /// One node in a `DecomposePlan` sub-issue dependency DAG (`1..=25` nodes).
@@ -733,10 +735,50 @@ pub fn validate_proposal_structure(
             if exp.findings_md.trim().is_empty() {
                 errors.push("ExploreProposal.findings_md must not be empty".into());
             }
-            if exp.outcome == ExploreOutcome::RecommendClose && exp.close_reason.is_none() {
-                errors.push(
-                    "ExploreProposal with outcome=recommend_close requires close_reason".into(),
-                );
+            match exp.outcome {
+                ExploreOutcome::RecommendClose => {
+                    if exp.close_reason.is_none() {
+                        errors.push(
+                            "ExploreProposal with outcome=recommend_close requires close_reason"
+                                .into(),
+                        );
+                    }
+                }
+                ExploreOutcome::ReadyWithFindings => match &exp.contract {
+                    None => errors.push(
+                        "ExploreProposal with outcome=ready_with_findings requires contract (VerificationContract)"
+                            .into(),
+                    ),
+                    Some(contract) => {
+                        if let Err(c_errs) = contract.validate() {
+                            errors.extend(c_errs);
+                        }
+                        if contract.verifications.is_empty() {
+                            errors.push(
+                                "ExploreProposal VerificationContract.verifications must contain at least 1 executable ContractCheck"
+                                    .into(),
+                            );
+                        }
+                        if contract.behavioral_criteria.is_empty()
+                            || contract
+                                .behavioral_criteria
+                                .iter()
+                                .all(|c| c.trim().is_empty())
+                        {
+                            errors.push(
+                                "ExploreProposal VerificationContract.behavioral_criteria must contain at least 1 non-empty criterion"
+                                    .into(),
+                            );
+                        }
+                    }
+                },
+                ExploreOutcome::NeedsClarification => {
+                    if let Some(contract) = &exp.contract
+                        && let Err(c_errs) = contract.validate()
+                    {
+                        errors.extend(c_errs);
+                    }
+                }
             }
         }
         RunProposal::DecomposePlan(plan) => {

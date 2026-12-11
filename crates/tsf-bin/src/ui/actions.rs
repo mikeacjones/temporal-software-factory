@@ -1100,6 +1100,8 @@ pub async fn handle_start_inception(
             visibility: req.visibility,
             auto_accept_first: req.auto_accept_first,
         }),
+        enable_explore_execution: false,
+        explore_auto_ready: false,
     };
 
     match orchestrator.start_inception_workflow(wf_input).await {

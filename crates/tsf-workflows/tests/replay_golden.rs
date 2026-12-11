@@ -469,6 +469,8 @@ mod main_v1_workitem_fixture {
                 last_adversarial_conclusion: None,
                 completed_adversarial_runs: 0,
                 cancelled_adversarial_runs: 0,
+                completed_explore_runs: 0,
+                cancelled_explore_runs: 0,
                 completed_decompose_runs: 0,
                 decomposed_child_issues: Vec::new(),
                 merged_commit_sha: None,
@@ -737,6 +739,8 @@ mod main_v1_workitem_fixture {
                             continue_as_new_event_threshold: None,
                             carried_state: None,
                             inception: None,
+                            enable_explore_execution: false,
+                            explore_auto_ready: false,
                         },
                         MainV1WorkItemWorkflow::on_trigger,
                         WorkItemSignal {
