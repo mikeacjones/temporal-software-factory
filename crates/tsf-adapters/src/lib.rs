@@ -4,6 +4,7 @@
 
 pub mod backup;
 pub mod crypto;
+pub mod gh_operator;
 pub mod gh_rulesets;
 pub mod git_mirror;
 pub mod git_publish;
@@ -18,6 +19,7 @@ pub mod keychain;
 pub mod launchd;
 pub mod ledger;
 pub mod ledger_evidence;
+pub mod ledger_readiness;
 pub mod ledger_ui;
 pub mod mcp_broker;
 pub mod process;

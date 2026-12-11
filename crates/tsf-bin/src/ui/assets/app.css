@@ -684,6 +684,118 @@ html, body {
   z-index: 35;
 }
 
+.inbox-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.block-card.inbox-focused {
+  outline: 2px solid var(--accent-blue, #4ea1ff);
+  outline-offset: 1px;
+}
+
+.action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.inline-input {
+  flex: 1;
+  min-width: 180px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.action-banner {
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+
+.action-banner-conflict {
+  border-color: #f87171;
+  color: #fecaca;
+}
+
+.action-banner-ok {
+  border-color: #34d399;
+  color: #d1fae5;
+}
+
+.composer-modal {
+  padding: 16px;
+}
+
+.composer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.composer-header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.composer-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.composer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex: 1;
+}
+
+.composer-textarea {
+  resize: vertical;
+  min-height: 84px;
+  font-family: inherit;
+}
+
+.composer-row {
+  display: flex;
+  gap: 10px;
+}
+
+.composer-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 @media (max-width: 900px) {
   .mobile-only {
     display: inline-flex;

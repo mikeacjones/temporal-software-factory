@@ -11,7 +11,7 @@ use tsf_policy::adversarial::{
     AddedSkipFinding, DeletedAssertionFinding, ExpectFailOnBaseResult, RedOnBaseFailureKind,
 };
 use tsf_policy::capacity::CliSlotKind;
-use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
@@ -23,6 +23,7 @@ use tsf_policy::mcp::{
     ReviewVerdictProposal, RunProposal, WayfinderTurnProposal,
 };
 use tsf_policy::public_release::PublicIssueDedupeDecision;
+use tsf_policy::readiness::RecurringRetroClass;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
 use tsf_policy::wayfinder::{ReconciledWayfinderChildSummary, WayfinderTicketMode};
 use tsf_policy::workitem::{BlockerCloseReason, WorkItemKind};
@@ -1149,6 +1150,40 @@ impl OrchestratorActivities {
     ) -> PublishWayfinderEffectsOutput {
         unimplemented!()
     }
+
+    // --- #50: Scheduled Scout & 1-in-10 Retro ---
+    /// Preflight `projects.toml` (`schedules_enabled`, `max_scheduled_runs_per_day`), load
+    /// `scout_cursors`, `<project>/discoveries`, `<project>/ci-health`, `.tsf/scouts/<prompt>.md`,
+    /// and open primary tickets to assemble a bounded `<= 32 KiB` `Scout` prompt packet (`#50` AC 2 & AC 3).
+    #[activity(name = "fetch_scout_context")]
+    pub fn fetch_scout_context(input: FetchScoutContextInput) -> FetchScoutContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of scheduled `Scout` outcomes: updates `scout_cursors`, writes zero
+    /// GitHub activity on `ScoutReport::Noop`, and enforces 2-layer `ticket_dedupe` + downward
+    /// `scheduled_ticket_policy` clamping on `<= 3` contract-stamped tickets (`#50` AC 3).
+    #[activity(name = "publish_scout_effects")]
+    pub fn publish_scout_effects(input: PublishScoutEffectsInput) -> PublishScoutEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Preflight single-open-`tsf/retro-*`-PR suppression, daily scheduled-run budget, and
+    /// `runs-ledger.db` recurring (`>= 2`) `review-finding@1` / `flake-sighting@1` classes to
+    /// assemble a bounded `<= 32 KiB` `Retro` (`heavy` tier) prompt packet (`#50` AC 4).
+    #[activity(name = "fetch_retro_context")]
+    pub fn fetch_retro_context(input: FetchRetroContextInput) -> FetchRetroContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of `Retro` outcomes: validates executable check retirement, sweeps
+    /// `base_branch` with newly authored checks, files any `<!-- tsf-retro-latent-ticket -->`
+    /// follow-up tickets, advances `retro_watermark_pr_count`, and opens at most one SSH-signed
+    /// `tsf/retro-<ulid8>` Draft PR locked to `force_human_merge = true` (`#50` AC 4, ADR-0013).
+    #[activity(name = "publish_retro_effects")]
+    pub fn publish_retro_effects(input: PublishRetroEffectsInput) -> PublishRetroEffectsOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -1830,4 +1865,192 @@ pub struct PublishWayfinderEffectsOutput {
     pub fault_code: Option<FaultCode>,
     #[serde(default)]
     pub fault_detail: Option<String>,
+}
+
+// --- #50: Scheduled Scout & 1-in-10 Retro ---
+
+/// Input to `OrchestratorActivities::fetch_scout_context` (`#50` AC 2 & AC 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchScoutContextInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub prompt_file: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub schedule_ticket_policy: Option<ScheduledTicketPolicy>,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::fetch_scout_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchScoutContextOutput {
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: u32,
+    #[serde(default = "default_intake_ticket_policy")]
+    pub effective_ticket_policy: ScheduledTicketPolicy,
+    #[serde(default)]
+    pub max_project_workitems: u32,
+    #[serde(default)]
+    pub previous_cursor_json: Option<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub prompt_packet_md: String,
+}
+
+const fn default_intake_ticket_policy() -> ScheduledTicketPolicy {
+    ScheduledTicketPolicy::Intake
+}
+
+/// Input to retryable `OrchestratorActivities::publish_scout_effects` (`#50` AC 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishScoutEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub schedule_ticket_policy: Option<ScheduledTicketPolicy>,
+    #[serde(default)]
+    pub previous_cursor_json: Option<String>,
+    #[serde(default)]
+    pub base_sha: String,
+    pub agent_outcome: Box<ExecuteAgentRunOutput>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::publish_scout_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishScoutEffectsOutput {
+    pub run_id: RunId,
+    pub outcome: String,
+    pub cursor_updated: bool,
+    #[serde(default)]
+    pub created_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub supplemented_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub skipped_dedupe_keys: Vec<String>,
+    #[serde(default)]
+    pub downgraded_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    pub summary: String,
+}
+
+/// Input to `OrchestratorActivities::fetch_retro_context` (`#50` AC 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchRetroContextInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub trigger_label: String,
+    #[serde(default)]
+    pub prompt_file: Option<String>,
+    #[serde(default)]
+    pub pool: Option<RunnerPool>,
+    #[serde(default)]
+    pub is_scheduled_tick: bool,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::fetch_retro_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchRetroContextOutput {
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub watermark_advanced_on_noop: bool,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: u32,
+    #[serde(default)]
+    pub max_project_workitems: u32,
+    #[serde(default)]
+    pub merged_delivery_prs: i64,
+    #[serde(default)]
+    pub retro_watermark_pr_count: i64,
+    #[serde(default)]
+    pub recurring_classes: Vec<RecurringRetroClass>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub prompt_packet_md: String,
+}
+
+/// Input to retryable `OrchestratorActivities::publish_retro_effects` (`#50` AC 4, ADR-0013).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishRetroEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub trigger_label: String,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub merged_delivery_prs: i64,
+    pub agent_outcome: Box<ExecuteAgentRunOutput>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::publish_retro_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishRetroEffectsOutput {
+    pub run_id: RunId,
+    pub outcome: String,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    #[serde(default)]
+    pub watermark_updated_to: i64,
+    #[serde(default)]
+    pub filed_latent_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub base_branch_sweep_passed: bool,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    pub summary: String,
 }
