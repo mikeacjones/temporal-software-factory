@@ -537,11 +537,28 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     },
                 )));
 
-            orch_impl = orch_impl.with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
-                state_dir.clone(),
-                Arc::clone(&ledger),
-                Arc::clone(&human_surface),
-            )));
+            orch_impl = orch_impl
+                .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
+                    state_dir.clone(),
+                    Arc::clone(&ledger),
+                    Arc::clone(&human_surface),
+                )))
+                .with_explore_context_fetcher(Arc::new(
+                    tsf_activities::explore::LiveExploreContextFetcher::new(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        Arc::clone(&human_surface),
+                    ),
+                ))
+                .with_explore_publisher(Arc::new(
+                    tsf_activities::explore::LiveExploreEffectsPublisher::new(
+                        tsf_activities::explore::ExplorePublisherConfig {
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
+                ));
             if let Some(hc) = &host_cfg {
                 let app_ids_by_owner = hc.github.app_ids_by_owner();
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(

@@ -7,6 +7,7 @@
 mod adversarial;
 mod agent_lifecycle;
 mod check;
+mod explore;
 mod implement;
 pub mod inception;
 mod mailbox;
@@ -27,6 +28,7 @@ use tsf_policy::adversarial::adversarial_idempotency_key;
 use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
+use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
@@ -46,6 +48,7 @@ use crate::select::{RaceOutcome, race_biased};
 use adversarial::{run_adversarial_stage1_task, run_skip_verify_task};
 use agent_lifecycle::ActiveChildRun;
 use check::run_check_with_six_gate_triage;
+use explore::run_explore_task;
 use implement::{publish_implement_effects, run_implement_task};
 pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
 use review::{
@@ -118,6 +121,16 @@ pub struct WorkItemWorkflowInput {
     /// Optional greenfield Project inception specification (`WorkItemKind::Inception`, #35).
     #[serde(default)]
     pub inception: Option<InceptionWorkflowSpec>,
+    /// When `true` (set by production `TemporalTriggerClient` and `#47` tests), `tsf:explore`,
+    /// `/tsf explore`, `tsf:intake` triage, and pre-code `VerificationContract` synthesis on
+    /// prose `tsf:ready` tickets actively run `FetchExploreContext` -> `ExecuteAgentRun(Explore)`
+    /// -> `PublishExploreEffects`.
+    #[serde(default)]
+    pub enable_explore_execution: bool,
+    /// Mirrors `ProjectEntry::explore_auto_ready` (default `false`): only when `true` may
+    /// automatic `Explore` on `tsf:intake` promote `tsf:intake` -> `tsf:ready`.
+    #[serde(default)]
+    pub explore_auto_ready: bool,
 }
 
 const fn default_autonomy_mode() -> AutonomyMode {
@@ -283,6 +296,18 @@ pub struct WorkItemCarryOverState {
     pub completed_adversarial_runs: u64,
     #[serde(default)]
     pub cancelled_adversarial_runs: u64,
+    #[serde(default)]
+    pub has_tsf_ready_label: bool,
+    #[serde(default)]
+    pub pending_explore: Option<PendingExplore>,
+    #[serde(default)]
+    pub quota_resume_explore: Option<PendingExplore>,
+    #[serde(default)]
+    pub last_explored_body_sha256: Option<String>,
+    #[serde(default)]
+    pub completed_explore_runs: u64,
+    #[serde(default)]
+    pub cancelled_explore_runs: u64,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -363,6 +388,12 @@ pub struct WorkItemSignal {
     /// Optional delivery receipt timestamp (`ms` since Unix epoch) forwarded by `WebhookProcessor`.
     #[serde(default)]
     pub received_at_ms: Option<i64>,
+    #[serde(default)]
+    pub has_tsf_explore_label: Option<bool>,
+    #[serde(default)]
+    pub has_tsf_intake_label: Option<bool>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
 }
 
 /// Queryable snapshot of a `WorkItemWorkflow`'s mailbox, active Check Brake state, and lifecycle status.
@@ -437,6 +468,10 @@ pub struct WorkItemWorkflowSnapshot {
     pub completed_adversarial_runs: u64,
     #[serde(default)]
     pub cancelled_adversarial_runs: u64,
+    #[serde(default)]
+    pub completed_explore_runs: u64,
+    #[serde(default)]
+    pub cancelled_explore_runs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +558,14 @@ impl PendingAdversarial {
         let repo = self.target_repo.as_deref().unwrap_or(primary_repo);
         !owner.eq_ignore_ascii_case(primary_owner) || !repo.eq_ignore_ascii_case(primary_repo)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExplore {
+    pub issue_number: u64,
+    pub mode: ExploreTriggerMode,
+    #[serde(default)]
+    pub proceed_to_implement_if_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -728,6 +771,14 @@ pub struct WorkItemWorkflow {
     pub(crate) last_adversarial_conclusion: Option<CheckRunConclusion>,
     pub(crate) completed_adversarial_runs: u64,
     pub(crate) cancelled_adversarial_runs: u64,
+    // Read-only Explore & pre-code VerificationContract synthesis lifecycle state (#47)
+    pub(crate) explore_enabled: bool,
+    pub(crate) has_tsf_ready_label: bool,
+    pub(crate) pending_explore: Option<PendingExplore>,
+    pub(crate) quota_resume_explore: Option<PendingExplore>,
+    pub(crate) last_explored_body_sha256: Option<String>,
+    pub(crate) completed_explore_runs: u64,
+    pub(crate) cancelled_explore_runs: u64,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -823,6 +874,12 @@ impl WorkItemWorkflow {
         self.last_adversarial_conclusion = carried.last_adversarial_conclusion;
         self.completed_adversarial_runs = carried.completed_adversarial_runs;
         self.cancelled_adversarial_runs = carried.cancelled_adversarial_runs;
+        self.has_tsf_ready_label = carried.has_tsf_ready_label;
+        self.pending_explore = carried.pending_explore;
+        self.quota_resume_explore = carried.quota_resume_explore;
+        self.last_explored_body_sha256 = carried.last_explored_body_sha256;
+        self.completed_explore_runs = carried.completed_explore_runs;
+        self.cancelled_explore_runs = carried.cancelled_explore_runs;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -895,6 +952,12 @@ impl WorkItemWorkflow {
             last_adversarial_conclusion: self.last_adversarial_conclusion,
             completed_adversarial_runs: self.completed_adversarial_runs,
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            has_tsf_ready_label: self.has_tsf_ready_label,
+            pending_explore: self.pending_explore.clone(),
+            quota_resume_explore: self.quota_resume_explore.clone(),
+            last_explored_body_sha256: self.last_explored_body_sha256.clone(),
+            completed_explore_runs: self.completed_explore_runs,
+            cancelled_explore_runs: self.cancelled_explore_runs,
         }
     }
 
@@ -958,6 +1021,8 @@ impl WorkItemWorkflow {
             last_adversarial_conclusion: self.last_adversarial_conclusion,
             completed_adversarial_runs: self.completed_adversarial_runs,
             cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            completed_explore_runs: self.completed_explore_runs,
+            cancelled_explore_runs: self.cancelled_explore_runs,
         }
     }
 }
@@ -991,6 +1056,7 @@ impl WorkItemWorkflow {
             s.primary_owner = input.owner.clone();
             s.primary_repo = input.repo.clone();
             s.kind = Some(initial_kind);
+            s.explore_enabled = input.enable_explore_execution;
             s.pr_is_draft = initial_kind == WorkItemKind::Delivery;
             s.operator_login = if input.operator_login.is_empty() {
                 DEFAULT_OPERATOR_LOGIN.into()
@@ -1033,6 +1099,7 @@ impl WorkItemWorkflow {
                     || s.pending_skip_review.is_some()
                     || s.pending_rework.is_some()
                     || s.pending_pr_rework.is_some()
+                    || s.pending_explore.is_some()
                     || s.pending_implement.is_some()
                     || s.pending_clarification_resumed.is_some()
                     || s.pending_rejected_clarification.is_some()
@@ -1056,6 +1123,7 @@ impl WorkItemWorkflow {
                             || s.pending_skip_review.is_some()
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
+                            || s.pending_explore.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
@@ -1153,6 +1221,7 @@ impl WorkItemWorkflow {
                             || s.pending_skip_review.is_some()
                             || s.pending_rework.is_some()
                             || s.pending_pr_rework.is_some()
+                            || s.pending_explore.is_some()
                             || s.pending_implement.is_some()
                             || s.pending_clarification_resumed.is_some()
                             || s.pending_rejected_clarification.is_some()
@@ -1575,6 +1644,7 @@ impl WorkItemWorkflow {
             if let Some(resume_at_ms) = ctx.state(|s| s.quota_resume_at_ms)
                 && ctx.state(|s| {
                     s.pending_implement.is_none()
+                        && s.pending_explore.is_none()
                         && s.pending_review.is_none()
                         && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
@@ -1587,21 +1657,24 @@ impl WorkItemWorkflow {
 
                 match race_biased(timer_fut, wakeup_fut).await {
                     RaceOutcome::First(_) => {
-                        let (issue_num, resume_review) = ctx.state_mut(|s| {
+                        let (issue_num, resume_review, resume_explore) = ctx.state_mut(|s| {
                             s.quota_resume_at_ms = None;
                             let rev = s.quota_resume_review.take();
                             let rw = s.quota_resume_rework.take();
+                            let exp = s.quota_resume_explore.take();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
                             if let Some(r) = rev.clone() {
                                 s.pending_review = Some(r);
                             } else if let Some(rework_task) = rw {
                                 s.pending_rework = Some(rework_task);
+                            } else if let Some(explore_task) = exp.clone() {
+                                s.pending_explore = Some(explore_task);
                             } else if iss > 0 {
                                 s.pending_implement = Some(iss);
                             }
-                            (iss, rev)
+                            (iss, rev, exp)
                         });
-                        if resume_review.is_none() && issue_num > 0 {
+                        if resume_review.is_none() && resume_explore.is_none() && issue_num > 0 {
                             let run_id = allocate_deterministic_run_id(ctx);
                             let epoch_id = ctx.state(|s| s.epoch_id);
                             publish_implement_effects(
@@ -1642,6 +1715,7 @@ impl WorkItemWorkflow {
                         }
                         if ctx.state(|s| {
                             s.pending_implement.is_some()
+                                || s.pending_explore.is_some()
                                 || s.pending_review.is_some()
                                 || s.pending_rework.is_some()
                                 || s.pending_pr_rework.is_some()
@@ -1653,6 +1727,7 @@ impl WorkItemWorkflow {
                                 s.quota_resume_at_ms = None;
                                 s.quota_resume_review = None;
                                 s.quota_resume_rework = None;
+                                s.quota_resume_explore = None;
                             });
                             if issue_num > 0 {
                                 let run_id = allocate_deterministic_run_id(ctx);
@@ -1682,6 +1757,16 @@ impl WorkItemWorkflow {
                             }
                         }
                     }
+                }
+                continue;
+            }
+
+            // 4a. Execute serialized read-only `Explore` Task (`tsf:explore`, `/tsf explore`, `tsf:intake`).
+            if let Some(pending_exp) = ctx.state_mut(|s| s.pending_explore.take()) {
+                ctx.state_mut(|s| s.stall_deadline_ms = None);
+                run_explore_task(ctx, &input, pending_exp).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
                 }
                 continue;
             }

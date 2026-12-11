@@ -141,6 +141,7 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                 input.enable_check_execution = true;
                 input.enable_implement_execution = true;
                 input.enable_rework_execution = true;
+                input.enable_explore_execution = true;
             }
             let workflow_id = input.workitem_id.clone();
             self.client
@@ -453,12 +454,16 @@ impl WebhookProcessor {
                 let max_project_workitems = project_entry
                     .map(|p| p.max_concurrent_workitems)
                     .unwrap_or(2);
+                let explore_auto_ready = project_entry.is_some_and(|p| p.explore_auto_ready);
 
                 let mut close_reason_opt: Option<BlockerCloseReason> = None;
                 let mut mergeable_opt: Option<bool> = None;
                 let mut review_id_opt: Option<u64> = None;
                 let mut review_state_opt: Option<String> = None;
                 let mut review_body_opt: Option<String> = None;
+                let mut has_tsf_explore_label_opt: Option<bool> = None;
+                let mut has_tsf_intake_label_opt: Option<bool> = None;
+                let mut contract_sha256_opt: Option<String> = None;
 
                 let (
                     pr_number,
@@ -477,10 +482,16 @@ impl WebhookProcessor {
                         issue_number,
                         label,
                         has_tsf_ready_label,
+                        has_tsf_explore_label,
+                        has_tsf_intake_label,
                         issue_body_sha256,
+                        contract_sha256,
                         close_reason,
                     } => {
                         close_reason_opt = *close_reason;
+                        has_tsf_explore_label_opt = Some(*has_tsf_explore_label);
+                        has_tsf_intake_label_opt = Some(*has_tsf_intake_label);
+                        contract_sha256_opt = contract_sha256.clone();
                         (
                             None,
                             Some(*issue_number),
@@ -552,21 +563,30 @@ impl WebhookProcessor {
                         is_pr_comment,
                         linked_issue,
                         issue_body_sha256,
+                        contract_sha256,
+                        has_tsf_ready_label,
+                        has_tsf_explore_label,
+                        has_tsf_intake_label,
                         comment_body,
                         ..
-                    } => (
-                        is_pr_comment.then_some(*issue_number),
-                        linked_issue.or((!is_pr_comment).then_some(*issue_number)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        issue_body_sha256.clone(),
-                        comment_body.clone(),
-                    ),
+                    } => {
+                        has_tsf_explore_label_opt = Some(*has_tsf_explore_label);
+                        has_tsf_intake_label_opt = Some(*has_tsf_intake_label);
+                        contract_sha256_opt = contract_sha256.clone();
+                        (
+                            is_pr_comment.then_some(*issue_number),
+                            linked_issue.or((!is_pr_comment).then_some(*issue_number)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(*has_tsf_ready_label),
+                            issue_body_sha256.clone(),
+                            comment_body.clone(),
+                        )
+                    }
                     RoutedWebhookDetail::CheckRerequested {
                         check_name,
                         head_branch,
@@ -671,6 +691,8 @@ impl WebhookProcessor {
                     continue_as_new_event_threshold: None,
                     carried_state: None,
                     inception: None,
+                    enable_explore_execution: false,
+                    explore_auto_ready,
                 };
                 let signal = WorkItemSignal {
                     delivery_id: delivery.delivery_guid.clone(),
@@ -700,6 +722,9 @@ impl WebhookProcessor {
                     source_owner: Some(routed.source_owner),
                     source_repo: Some(routed.source_repo_name),
                     received_at_ms: Some(delivery.received_at_ms),
+                    has_tsf_explore_label: has_tsf_explore_label_opt,
+                    has_tsf_intake_label: has_tsf_intake_label_opt,
+                    contract_sha256: contract_sha256_opt,
                 };
 
                 if is_issue_closed
@@ -774,6 +799,8 @@ impl WebhookProcessor {
                                     continue_as_new_event_threshold: None,
                                     carried_state: None,
                                     inception: None,
+                                    enable_explore_execution: false,
+                                    explore_auto_ready,
                                 };
                                 let dep_signal = WorkItemSignal {
                                     delivery_id: format!(

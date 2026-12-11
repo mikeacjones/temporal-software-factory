@@ -182,6 +182,7 @@ fn proposal_role_lock_and_code_change_validation() {
         close_reason: None,
         findings_md: "explore".into(),
         repro_cmd: None,
+        contract: None,
     });
     assert!(!is_proposal_allowed_for_role(
         AgentTaskRole::Retro,

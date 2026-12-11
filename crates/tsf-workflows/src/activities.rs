@@ -13,13 +13,14 @@ use tsf_policy::adversarial::{
 use tsf_policy::capacity::CliSlotKind;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
+use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal,
-    RunProposal,
+    AgentTaskRole, ChangeKind, CodeChangeProposal, ExploreProposal, ReviewFinding,
+    ReviewVerdictProposal, RunProposal,
 };
 use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
@@ -1100,6 +1101,26 @@ impl OrchestratorActivities {
     ) -> FinalizePublicReleaseOutput {
         unimplemented!()
     }
+
+    // --- #47: Read-only Explore Task & pre-code VerificationContract synthesis ---
+    /// Fetch ticket prose (fencing `<untrusted_public_issue>` spans safely and stripping smuggled
+    /// contracts), comments, active `<= 8 KiB` `<project>/discoveries`, and `base_sha` on
+    /// `base_branch` for a disposable read-only `Explore` Run (`#47` AC 1 & AC 3).
+    #[activity(name = "fetch_explore_context")]
+    pub fn fetch_explore_context(input: FetchExploreContextInput) -> FetchExploreContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of read-only `Explore` outcomes: idempotent `<!-- tsf-explore-report -->`
+    /// + `<!-- tsf-verification-contract -->` comment stamping, `explore_auto_ready`-gated
+    /// `tsf:intake` -> `tsf:ready` promotion, `needs-human` application without auto-closing, and
+    /// `runs` + `explore-report@1` ledger persistence (`#47` AC 1–3).
+    #[activity(name = "publish_explore_effects")]
+    pub fn publish_explore_effects(
+        input: PublishExploreEffectsInput,
+    ) -> PublishExploreEffectsOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -1483,4 +1504,146 @@ pub struct FinalizePublicReleaseOutput {
     pub tagged_sha: String,
     pub release_url: String,
     pub verified_pages_urls: Vec<String>,
+}
+
+// --- #47: Read-only Explore Task & pre-code VerificationContract synthesis ---
+
+/// Input to `OrchestratorActivities::fetch_explore_context` (`orchestrator` Task Queue, `#47`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchExploreContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    pub mode: ExploreTriggerMode,
+    #[serde(default)]
+    pub operator_login: String,
+}
+
+/// Output from `OrchestratorActivities::fetch_explore_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchExploreContextOutput {
+    pub issue_number: u64,
+    pub issue_title: String,
+    pub issue_body_sha256: String,
+    #[serde(default)]
+    pub has_tsf_intake_label: bool,
+    #[serde(default)]
+    pub has_tsf_ready_label: bool,
+    #[serde(default)]
+    pub has_tsf_explore_label: bool,
+    #[serde(default)]
+    pub has_untrusted_public_content: bool,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub system_prompt: String,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub stripped_bot_comments: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+    #[serde(default)]
+    pub existing_contract_sha256: Option<String>,
+    #[serde(default)]
+    pub existing_verification_contract: Option<VerificationContract>,
+}
+
+/// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_explore_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExploreEffectKind {
+    Proposal {
+        proposal: Box<ExploreProposal>,
+        mode: ExploreTriggerMode,
+        #[serde(default)]
+        explore_auto_ready: bool,
+        #[serde(default)]
+        has_tsf_intake_label: bool,
+        #[serde(default)]
+        has_tsf_ready_label: bool,
+        #[serde(default)]
+        prompt_rev: u32,
+        issue_body_sha256: String,
+        base_sha: String,
+        operator_login: String,
+    },
+    QuotaPaused {
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        #[serde(default)]
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    Fault {
+        fault_code: FaultCode,
+        message: String,
+        #[serde(default)]
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+/// Input to retryable `OrchestratorActivities::publish_explore_effects` (`orchestrator` Task Queue).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishExploreEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub discoveries_recorded: u32,
+    #[serde(default)]
+    pub num_turns: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: ExploreEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_explore_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishExploreEffectsOutput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub comment_id: Option<u64>,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
+    #[serde(default)]
+    pub stamped_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub stamped_contract_sha256: Option<String>,
+    #[serde(default)]
+    pub promoted_to_ready: bool,
+    #[serde(default)]
+    pub proceed_to_implement: bool,
+    #[serde(default)]
+    pub applied_needs_human: bool,
+    #[serde(default)]
+    pub ledger_recorded: bool,
+    #[serde(default)]
+    pub event_id: Option<i64>,
 }
