@@ -712,9 +712,41 @@ async fn publish_implement_effects_records_pool_and_rework_task_avoids_nonspec_e
         .await
         .unwrap();
 
+    // 5. Loud Implement Fault with trigger_global_ops=false MUST still emit an actionable
+    //    `ops-fault@1` event on `ops/` so it surfaces in the Operator console Attention Inbox (#61)!
+    let r_loud_local_fault = RunId::from_parts(1_765_600_050_000, 6);
+    publisher
+        .publish_implement_effects(PublishImplementEffectsInput {
+            run_id: r_loud_local_fault,
+            workitem_id: "workitem/mikeacjones/app/issue/13".into(),
+            project_id: "app".into(),
+            owner: "mikeacjones".into(),
+            repo: "app".into(),
+            issue_number: 13,
+            epoch_id: 1,
+            pool: RunnerPool::MacosXcode,
+            task_role: Some(AgentTaskRole::Rework),
+            harness: Some(HarnessKind::Claude),
+            model: Some("opus".into()),
+            duration_ms: 150,
+            started_at_ms: 1_765_600_050_000,
+            finished_at_ms: 1_765_600_050_150,
+            usage: UsageStats::default(),
+            effect: ImplementEffectKind::Fault {
+                fault_code: FaultCode::ReworkCapReached,
+                message: "Implement exhausted 3/3 in-epoch retries".into(),
+                loud_escalation: true,
+                operator_login: "mikeacjones".into(),
+                add_labels: vec!["needs-human".into()],
+                trigger_global_ops: false,
+            },
+        })
+        .await
+        .unwrap();
+
     {
         let guard = ledger.lock().unwrap();
-        for rid in [r_clarify, r_quota, r_fault, r_cap] {
+        for rid in [r_clarify, r_quota, r_fault, r_cap, r_loud_local_fault] {
             let det = guard.get_run(&rid.to_string()).unwrap().unwrap();
             assert_eq!(det.run.task, "rework", "expected task='rework' for {rid}");
             assert_eq!(
@@ -733,11 +765,28 @@ async fn publish_implement_effects_records_pool_and_rework_task_avoids_nonspec_e
         let fault_det = guard.get_run(&r_fault.to_string()).unwrap().unwrap();
         assert_eq!(fault_det.events.len(), 1);
         assert_eq!(fault_det.events[0].block_schema, "ops-fault@1");
+
+        let loud_local_det = guard
+            .get_run(&r_loud_local_fault.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loud_local_det.events.len(), 1);
+        assert_eq!(loud_local_det.events[0].block_schema, "ops-fault@1");
+        assert!(loud_local_det.events[0].actionable);
+        let inbox = guard
+            .list_attention_inbox_items(1_765_600_060_000, 20)
+            .unwrap();
+        assert!(
+            inbox
+                .iter()
+                .any(|item| item.thread_id == "workitem/mikeacjones/app/issue/13"),
+            "loud ImplementEffectKind::Fault must appear in Attention Inbox: {inbox:?}"
+        );
     }
 
     {
         let g = gh_state.lock().unwrap();
-        let cap_labels = &g.added_labels.last().expect("ReworkCapReached labels").2;
+        let cap_labels = &g.added_labels[g.added_labels.len() - 2].2;
         assert_eq!(
             cap_labels,
             &vec!["needs-human".to_string()],

@@ -1786,3 +1786,295 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
         "untracked scratch file must be cleaned"
     );
 }
+
+#[tokio::test]
+async fn execute_agent_run_streams_guest_gitconfig_and_sets_submit_proposal_env_for_claude() {
+    use tsf_adapters::keychain::SecretStore;
+    use tsf_adapters::mcp_broker::{
+        HostMcpBroker, McpRelaySession, RelayError, locate_or_build_native_relay_binary,
+    };
+    use tsf_adapters::process::OnSpawnCallback;
+    use tsf_adapters::runner::{
+        ContainerExecOutput, DockerOomInspect, EgressGuardStatus, Runner, RunnerCliExecRequest,
+        RunnerContainerSpec, RunnerError,
+    };
+
+    #[derive(Default)]
+    struct CapturedRunnerState {
+        streamed_files: BTreeMap<String, (Vec<u8>, String)>,
+        cli_env: BTreeMap<String, String>,
+    }
+
+    struct InspectingMockRunner {
+        cache_dir: std::path::PathBuf,
+        captured: Arc<Mutex<CapturedRunnerState>>,
+    }
+
+    impl Runner for InspectingMockRunner {
+        fn image(&self) -> &str {
+            "mock-gitconfig"
+        }
+        fn reconcile_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn verify_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(EgressGuardStatus::Verified) })
+        }
+        fn start_container<'a>(
+            &'a self,
+            spec: &'a RunnerContainerSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+            let name = spec.run_id.runner_name();
+            Box::pin(async move { Ok(name) })
+        }
+        fn stream_tar_to_workspace<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _tar_bytes: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_tar_to_path<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _dest_dir: &'a str,
+            _tar_bytes: &'a [u8],
+            _chown_owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stream_file_to_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            guest_path: &'a str,
+            content: &'a [u8],
+            mode: &'a str,
+            _chown_owner: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            let captured = Arc::clone(&self.captured);
+            let path = guest_path.to_string();
+            let bytes = content.to_vec();
+            let mode = mode.to_string();
+            Box::pin(async move {
+                captured
+                    .lock()
+                    .unwrap()
+                    .streamed_files
+                    .insert(path, (bytes, mode));
+                Ok(())
+            })
+        }
+        fn read_file_from_guest<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_path: &'a str,
+            _max_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn exec_shell<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _workdir: Option<&'a str>,
+            _shell_cmd: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Ok(ContainerExecOutput {
+                    exit_code: Some(0),
+                    combined_output: String::new(),
+                })
+            })
+        }
+        fn exec_shell_isolated<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _workdir: Option<&'a str>,
+            _script: &'a str,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Ok(ContainerExecOutput {
+                    exit_code: Some(0),
+                    combined_output: String::new(),
+                })
+            })
+        }
+        fn inspect_oom<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Ok(DockerOomInspect {
+                    oom_killed: false,
+                    exit_code: Some(0),
+                })
+            })
+        }
+        fn remove_container<'a>(
+            &'a self,
+            _container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn spawn_mcp_relay<'a>(
+            &'a self,
+            _container_name: &'a str,
+            _guest_user: Option<&'a str>,
+            _relay_bin_path: &'a str,
+            _relay_sock_path: &'a str,
+            broker: HostMcpBroker,
+        ) -> Pin<Box<dyn Future<Output = Result<McpRelaySession, RelayError>> + Send + 'a>> {
+            let sock = self.cache_dir.join("mock-gitconfig-relay.sock");
+            Box::pin(async move {
+                let relay_bin = locate_or_build_native_relay_binary()?;
+                let mut cmd = tokio::process::Command::new(relay_bin);
+                cmd.arg("serve").arg(&sock);
+                McpRelaySession::spawn_command(cmd, broker).await
+            })
+        }
+        fn exec_cli_with_deadline<'a>(
+            &'a self,
+            req: RunnerCliExecRequest<'a>,
+            _on_spawn: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>>
+        {
+            let captured = Arc::clone(&self.captured);
+            let env_map = req.cmd_spec.env_set.clone();
+            Box::pin(async move {
+                captured.lock().unwrap().cli_env = env_map;
+                Err(RunnerError::Io(std::io::Error::other(
+                    "intentional stop after capturing streamed files and CLI env",
+                )))
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let host_home = tmp.path().join("host-home");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&host_home).unwrap();
+
+    // Seed bare mirror with 1 commit.
+    let origin_dir = tmp.path().join("origin.git");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&work_dir, &["init", "--initial-branch=main"]);
+    fs::write(work_dir.join("a.txt"), "hi\n").unwrap();
+    run_git(&work_dir, &["add", "."]);
+    run_git(&work_dir, &["commit", "-m", "init"]);
+    let base_sha = run_git(&work_dir, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(&origin_dir).unwrap();
+    run_git(&origin_dir, &["init", "--bare"]);
+    run_git(&work_dir, &["push", origin_dir.to_str().unwrap(), "main"]);
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "gitconfig-repo".into(),
+            remote_url: origin_dir.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret(CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, b"sk-ant-oat01-test")
+        .unwrap();
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let captured = Arc::new(Mutex::new(CapturedRunnerState::default()));
+    let mock_runner: Arc<dyn Runner> = Arc::new(InspectingMockRunner {
+        cache_dir: cache_dir.clone(),
+        captured: Arc::clone(&captured),
+    });
+
+    let mut cfg = RunnerAgentRunConfig::new(state_dir, cache_dir, host_home, mock_runner, ledger)
+        .with_committer_identity(
+            "Michael Jones\r\n[injected]",
+            "25686778+mikeacjones@users.noreply.github.com\n",
+        );
+    cfg.free_ssd_floor_gib = 0;
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    cfg.embedded_linux_musl_relay = Some(Arc::from(&b"\x7fELFmock"[..]));
+    cfg.agy_usage_runner = Arc::new(ExhaustedAgyUsageRunner);
+    cfg.secret_store = Some(secrets);
+
+    let executor = RunnerAgentRunExecutor::new(cfg);
+    let _ = executor
+        .run_without_temporal_ctx(
+            ExecuteAgentRunInput {
+                run_id: RunId::from_parts(1_765_400_050_000, 60),
+                workitem_id: Some("workitem/mikeacjones/gitconfig-repo/issue/60".into()),
+                project_id: "gitconfig-repo".into(),
+                owner: "mikeacjones".into(),
+                repo: "gitconfig-repo".into(),
+                role: AgentTaskRole::Implement,
+                tier: RoutingTier::Heavy,
+                base_sha,
+                head_sha: None,
+                system_prompt: "sys".into(),
+                prompt: "do".into(),
+                context_markdown: None,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: vec![],
+                immutable_globs: vec![],
+                max_screenshots: None,
+                agy_in_flight: 0,
+                claude_in_flight: 0,
+                granted_cli_slot: None,
+                broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .expect("executor returns Ok even on mocked CLI spawn failure");
+
+    let state = captured.lock().unwrap();
+    let (gitconfig_bytes, mode) = state
+        .streamed_files
+        .get("/home/runner/.gitconfig")
+        .expect("must stream /home/runner/.gitconfig to guest home");
+    assert_eq!(mode, "0644");
+    let gitconfig = String::from_utf8(gitconfig_bytes.clone()).unwrap();
+    assert_eq!(
+        gitconfig,
+        "[user]\n    name = Michael Jones[injected]\n    email = 25686778+mikeacjones@users.noreply.github.com\n[commit]\n    gpgsign = false\n[safe]\n    directory = *\n"
+    );
+    assert_eq!(
+        state.cli_env.get("TSF_REQUIRE_SUBMIT_PROPOSAL").map(String::as_str),
+        Some("1"),
+        "real Claude runs must set TSF_REQUIRE_SUBMIT_PROPOSAL=1"
+    );
+}

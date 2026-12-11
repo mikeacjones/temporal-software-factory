@@ -1021,3 +1021,150 @@ fn planning_tickets_with_wayfinder_or_decompose_route_to_workitem_kind_planning(
         other => panic!("expected Dispatch for /tsf decompose, got {other:?}"),
     }
 }
+
+#[test]
+fn drops_non_lifecycle_issues_and_issue_comments_on_already_closed_github_issues() {
+    let projects = sample_projects();
+
+    // 1. `issues.labeled` (`tsf:ready`) on an already-closed issue MUST be dropped (#59).
+    let closed_labeled = json!({
+        "action": "labeled",
+        "label": { "name": "tsf:ready" },
+        "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+        "issue": {
+            "number": 59,
+            "state": "closed",
+            "body": "Already completed ticket",
+            "labels": [{ "name": "tsf:ready" }]
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    assert_eq!(
+        route_github_webhook(
+            "issues",
+            &closed_labeled,
+            &projects,
+            DEFAULT_OPERATOR_LOGIN,
+        )
+        .unwrap(),
+        WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::IgnoredAction {
+                event_type: "issues".into(),
+                action: "labeled:closed".into(),
+            }
+        }
+    );
+
+    // 2. `issue_comment.created` (`/tsf retry`) on an already-closed issue MUST be dropped (#59).
+    let closed_comment = json!({
+        "action": "created",
+        "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+        "issue": {
+            "number": 59,
+            "state": "CLOSED",
+            "body": "Already completed ticket",
+            "labels": [{ "name": "tsf:ready" }]
+        },
+        "comment": {
+            "id": 9101,
+            "body": "/tsf retry",
+            "user": { "login": "mikeacjones" }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    assert_eq!(
+        route_github_webhook(
+            "issue_comment",
+            &closed_comment,
+            &projects,
+            DEFAULT_OPERATOR_LOGIN,
+        )
+        .unwrap(),
+        WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::IgnoredAction {
+                event_type: "issue_comment".into(),
+                action: "created:closed".into(),
+            }
+        }
+    );
+
+    // 3. `issues.closed` (with state="closed") and `issues.reopened` (with state="open")
+    //    MUST continue to dispatch normally.
+    for (action, state) in [("closed", "closed"), ("reopened", "open")] {
+        let ev = json!({
+            "action": action,
+            "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+            "issue": {
+                "number": 59,
+                "state": state,
+                "body": "Lifecycle event",
+                "labels": []
+            },
+            "sender": { "login": "mikeacjones" }
+        });
+        assert!(
+            matches!(
+                route_github_webhook("issues", &ev, &projects, DEFAULT_OPERATOR_LOGIN).unwrap(),
+                WebhookRouteDecision::Dispatch(_)
+            ),
+            "issues.{action} with state={state} must dispatch"
+        );
+    }
+
+    // 4. `issues.labeled` and `issue_comment.created` with `state == "open"` or omitted
+    //    MUST continue to dispatch normally.
+    for state_opt in [Some("open"), None] {
+        let mut issue_obj = json!({
+            "number": 60,
+            "body": "Active ticket",
+            "labels": [{ "name": "tsf:ready" }]
+        });
+        if let Some(st) = state_opt {
+            issue_obj
+                .as_object_mut()
+                .unwrap()
+                .insert("state".into(), json!(st));
+        }
+
+        let labeled_ev = json!({
+            "action": "labeled",
+            "label": { "name": "tsf:ready" },
+            "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+            "issue": issue_obj.clone(),
+            "sender": { "login": "mikeacjones" }
+        });
+        assert!(
+            matches!(
+                route_github_webhook("issues", &labeled_ev, &projects, DEFAULT_OPERATOR_LOGIN)
+                    .unwrap(),
+                WebhookRouteDecision::Dispatch(_)
+            ),
+            "issues.labeled with state={state_opt:?} must dispatch"
+        );
+
+        let comment_ev = json!({
+            "action": "created",
+            "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+            "issue": issue_obj,
+            "comment": {
+                "id": 9102,
+                "body": "/tsf retry",
+                "user": { "login": "mikeacjones" }
+            },
+            "sender": { "login": "mikeacjones" }
+        });
+        assert!(
+            matches!(
+                route_github_webhook(
+                    "issue_comment",
+                    &comment_ev,
+                    &projects,
+                    DEFAULT_OPERATOR_LOGIN,
+                )
+                .unwrap(),
+                WebhookRouteDecision::Dispatch(_)
+            ),
+            "issue_comment.created with state={state_opt:?} must dispatch"
+        );
+    }
+}

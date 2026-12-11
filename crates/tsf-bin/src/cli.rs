@@ -446,6 +446,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             agent_cfg.max_concurrent_agy = hc.capacity.max_concurrent_agy;
             agent_cfg.max_concurrent_claude = hc.capacity.max_concurrent_claude;
             agent_cfg.quota_reserves = QuotaReserves::from(&hc.capacity);
+            agent_cfg.committer_name = hc.signing.committer_name.clone();
+            agent_cfg.committer_email = hc.signing.committer_email.clone();
         }
         agent_cfg.github_client = gh_client.clone();
         agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));
@@ -466,6 +468,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             macos_agent_cfg.max_concurrent_agy = hc.capacity.max_concurrent_agy;
             macos_agent_cfg.max_concurrent_claude = hc.capacity.max_concurrent_claude;
             macos_agent_cfg.quota_reserves = QuotaReserves::from(&hc.capacity);
+            macos_agent_cfg.committer_name = hc.signing.committer_name.clone();
+            macos_agent_cfg.committer_email = hc.signing.committer_email.clone();
         }
         macos_agent_cfg.github_client = gh_client.clone();
         macos_agent_cfg.secret_store = Some(Arc::new(FactoryKeychain::in_dir(&state_dir)));

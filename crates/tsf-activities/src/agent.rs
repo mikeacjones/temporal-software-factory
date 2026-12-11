@@ -140,6 +140,10 @@ pub struct RunnerAgentRunConfig {
     pub embedded_macos_darwin_relay: Option<Arc<[u8]>>,
     /// Readiness bound (`90s` default) for `xcrun simctl bootstatus <udid> -b` on `macos-xcode`.
     pub simctl_boot_timeout: Duration,
+    /// Git author/committer name pre-configured in `<guest_home>/.gitconfig` inside disposable Runners.
+    pub committer_name: String,
+    /// Git author/committer email pre-configured in `<guest_home>/.gitconfig` inside disposable Runners.
+    pub committer_email: String,
     /// Optional deterministic in-container shell script replacing the real `agy`/`claude` binary
     /// invocation (for deterministic OrbStack host integration testing without spending LLM tokens).
     pub override_guest_cli_script: Option<String>,
@@ -177,9 +181,22 @@ impl RunnerAgentRunConfig {
             embedded_linux_musl_relay: None,
             embedded_macos_darwin_relay: None,
             simctl_boot_timeout: Duration::from_secs(SIMCTL_BOOTSTATUS_TIMEOUT_SECS),
+            committer_name: "TSF Factory Runner".into(),
+            committer_email: "tsf-runner@local".into(),
             override_guest_cli_script: None,
             deadline_budget_override: None,
         }
+    }
+
+    /// Override the git `user.name` and `user.email` written to `<guest_home>/.gitconfig`.
+    pub fn with_committer_identity(
+        mut self,
+        name: impl Into<String>,
+        email: impl Into<String>,
+    ) -> Self {
+        self.committer_name = name.into();
+        self.committer_email = email.into();
+        self
     }
 }
 
@@ -1048,6 +1065,50 @@ impl RunnerAgentRunExecutor {
             return start_fail(format!("stream staged home failed: {err}"));
         }
 
+        // Pre-configure disposable guest `~/.gitconfig` (`user.name`, `user.email`,
+        // `commit.gpgsign = false`, `safe.directory = *`) so in-Runner `git commit` never
+        // fails with `Author identity unknown` (host still re-signs with Ed25519 on publish).
+        let sanitized_committer_name: String = self
+            .cfg
+            .committer_name
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        let sanitized_committer_email: String = self
+            .cfg
+            .committer_email
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        let effective_committer_name = if sanitized_committer_name.trim().is_empty() {
+            "TSF Factory Runner"
+        } else {
+            sanitized_committer_name.trim()
+        };
+        let effective_committer_email = if sanitized_committer_email.trim().is_empty() {
+            "tsf-runner@local"
+        } else {
+            sanitized_committer_email.trim()
+        };
+        let guest_gitconfig_path = format!("{guest_home}/.gitconfig");
+        let guest_gitconfig = format!(
+            "[user]\n    name = {effective_committer_name}\n    email = {effective_committer_email}\n[commit]\n    gpgsign = false\n[safe]\n    directory = *\n"
+        );
+        if let Err(err) = self
+            .cfg
+            .runner
+            .stream_file_to_guest(
+                container_name,
+                &guest_gitconfig_path,
+                guest_gitconfig.as_bytes(),
+                "0644",
+                guest_chown,
+            )
+            .await
+        {
+            return start_fail(format!("stream {guest_gitconfig_path} failed: {err}"));
+        }
+
         // 2. Stream synthesized `<run_dir>/{settings.json,mcp.json,system.md,hooks.ndjson,proposal-schema.json}`
         //    and `agy` `<workspace>/<repo>/.agents/{mcp_config.json,hooks.json}` (excluded via `.git/info/exclude`).
         let claude_settings_path = format!("{guest_run_dir}/settings.json");
@@ -1313,6 +1374,10 @@ impl RunnerAgentRunExecutor {
                 spec.json_schema = Some(proposal_schema_json);
                 spec.plugin_dirs = staged_home.claude_plugin_dirs_for_home(&guest_home);
                 spec.run_deadline_epoch = Some(deadline_epoch);
+                if self.cfg.override_guest_cli_script.is_none() {
+                    spec.extra_env
+                        .insert("TSF_REQUIRE_SUBMIT_PROPOSAL".into(), "1".into());
+                }
                 if let Some(tok) = staged_home.claude_oauth_token() {
                     spec.extra_env
                         .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), tok.as_str().to_string());

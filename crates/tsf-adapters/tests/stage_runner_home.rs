@@ -12,7 +12,8 @@ use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::stage_home::{
     AgyUsageRunner, CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, StageRunnerHomeRequest,
     build_agy_workspace_hooks_json, build_agy_workspace_mcp_json, build_claude_mcp_json,
-    build_claude_settings_json, preflight_agy_quota, stage_runner_home,
+    build_claude_settings_json, build_claude_settings_json_for_hooks_path, preflight_agy_quota,
+    stage_runner_home,
 };
 use tsf_policy::harness::{HarnessKind, QuotaPool, QuotaReserves};
 use tsf_policy::id::RunId;
@@ -424,4 +425,140 @@ async fn stage_runner_home_agy_auth_serialization_quota_reserves_and_workspace_c
     assert!(hooks["hooks"]["SessionStart"].is_array());
     assert!(hooks["hooks"]["PreInvocation"].is_array());
     assert!(hooks["hooks"]["Stop"].is_array());
+}
+
+#[test]
+fn claude_structured_output_pre_tool_use_hook_guides_submit_proposal_first() {
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    };
+    run_git(&["init", "--initial-branch=main"]);
+    fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let hooks_path = tmp.path().join("hooks.ndjson");
+    fs::write(&hooks_path, "").unwrap();
+    let settings: Value = serde_json::from_str(&build_claude_settings_json_for_hooks_path(
+        hooks_path.to_str().unwrap(),
+    ))
+    .unwrap();
+
+    let pre_tool_hooks = settings["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("PreToolUse must be an array");
+    let so_entry = pre_tool_hooks
+        .iter()
+        .find(|entry| entry["matcher"] == "StructuredOutput")
+        .expect("PreToolUse must include StructuredOutput matcher");
+    let guard_cmd = so_entry["hooks"][0]["command"]
+        .as_str()
+        .expect("StructuredOutput hook command");
+
+    let run_hook = |env_vars: &[(&str, &str)]| {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(guard_cmd)
+            .current_dir(&repo_dir)
+            .env_remove("TSF_REQUIRE_SUBMIT_PROPOSAL")
+            .env_remove("TSF_RUN_DEADLINE_EPOCH")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn hook command");
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().unwrap();
+            let _ = stdin.write_all(br#"{"tool_name":"StructuredOutput"}"#);
+        }
+        let out = child.wait_with_output().expect("wait hook command");
+        assert!(
+            out.status.success(),
+            "hook exited non-zero: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("UTF-8 stdout")
+    };
+
+    // 1. Unset TSF_REQUIRE_SUBMIT_PROPOSAL -> allows (empty stdout, exit 0).
+    assert_eq!(run_hook(&[]).trim(), "");
+
+    // 2. TSF_REQUIRE_SUBMIT_PROPOSAL=1 with no submit_proposal in hooks.ndjson -> denies and
+    //    mentions mcp__tsf__submit_proposal AND uncommitted files when dirty!
+    fs::write(repo_dir.join("dirty.rs"), "fn unfinished() {}\n").unwrap();
+    let deny_dirty_out = run_hook(&[("TSF_REQUIRE_SUBMIT_PROPOSAL", "1")]);
+    let deny_dirty_json: Value = serde_json::from_str(deny_dirty_out.trim())
+        .unwrap_or_else(|e| panic!("expected valid JSON denial, got '{deny_dirty_out}': {e}"));
+    assert_eq!(
+        deny_dirty_json["hookSpecificOutput"]["hookEventName"],
+        "PreToolUse"
+    );
+    assert_eq!(
+        deny_dirty_json["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    let reason = deny_dirty_json["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("mcp__tsf__submit_proposal"),
+        "denial reason must guide caller to mcp__tsf__submit_proposal: {reason}"
+    );
+    assert!(
+        reason.contains("dirty.rs"),
+        "denial reason must mention uncommitted dirty files: {reason}"
+    );
+
+    // 3. TSF_RUN_DEADLINE_EPOCH within <= 45s -> allows emergency fallback StructuredOutput!
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let near_deadline = (now_secs + 30).to_string();
+    assert_eq!(
+        run_hook(&[
+            ("TSF_REQUIRE_SUBMIT_PROPOSAL", "1"),
+            ("TSF_RUN_DEADLINE_EPOCH", &near_deadline),
+        ])
+        .trim(),
+        "",
+        "near-deadline fallback must be allowed when rem <= 45s"
+    );
+
+    // 4. Once hooks.ndjson records `"mcp__tsf__submit_proposal"` -> allows!
+    fs::write(
+        &hooks_path,
+        "{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"mcp__tsf__submit_proposal\"}\n",
+    )
+    .unwrap();
+    let far_deadline = (now_secs + 600).to_string();
+    assert_eq!(
+        run_hook(&[
+            ("TSF_REQUIRE_SUBMIT_PROPOSAL", "1"),
+            ("TSF_RUN_DEADLINE_EPOCH", &far_deadline),
+        ])
+        .trim(),
+        "",
+        "StructuredOutput must be allowed after mcp__tsf__submit_proposal is logged in hooks.ndjson"
+    );
 }

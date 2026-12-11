@@ -555,6 +555,17 @@ pub fn route_github_webhook_with_base_branch_override(
                     },
                 });
             }
+            if !matches!(act, "closed" | "reopened")
+                && str_at(payload, &["issue", "state"])
+                    .is_some_and(|s| s.eq_ignore_ascii_case("closed"))
+            {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: format!("{act}:closed"),
+                    },
+                });
+            }
 
             let issue_number =
                 u64_at(payload, &["issue", "number"]).ok_or(WebhookRouteError::MissingField {
@@ -898,6 +909,16 @@ pub fn route_github_webhook_with_base_branch_override(
                     reason: WebhookDropReason::IgnoredAction {
                         event_type: event_type.into(),
                         action: act.into(),
+                    },
+                });
+            }
+            if str_at(payload, &["issue", "state"])
+                .is_some_and(|s| s.eq_ignore_ascii_case("closed"))
+            {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: format!("{act}:closed"),
                     },
                 });
             }

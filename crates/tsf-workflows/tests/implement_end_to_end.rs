@@ -54,6 +54,11 @@ enum ScriptedAgentBehavior {
     NeedsClarification { question: String, options: Vec<String> },
     QuotaExhausted { offset_from_now_ms: Option<u64> },
     ForbiddenPathBundle,
+    Fault {
+        bucket: FailureBucket,
+        fault_code: FaultCode,
+        detail: String,
+    },
 }
 
 #[derive(Default)]
@@ -311,6 +316,35 @@ impl ScriptedImplementActivities {
                     finished_at_ms: (now_ms + 5) as i64,
                 })
             }
+            ScriptedAgentBehavior::Fault {
+                bucket,
+                fault_code,
+                detail,
+            } => Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: false,
+                harness: Some(HarnessKind::Claude),
+                model: Some("claude-opus-4-6".into()),
+                proposal: None,
+                failure_bucket: Some(bucket),
+                fault_code: Some(fault_code),
+                error_detail: Some(detail),
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: vec![],
+                discoveries_recorded: 0,
+                num_turns: 2,
+                usage: UsageStats::default(),
+                duration_ms: 25,
+                started_at_ms: 1000,
+                finished_at_ms: 1025,
+            }),
         }
     }
 
@@ -1270,6 +1304,179 @@ async fn forbidden_path_from_publish_implement_effects_halts_without_triggering_
             assert_eq!(snap.pr_number, None);
             assert_eq!(snap.completed_check_runs, 0);
             assert!(state.lock().unwrap().check_shas.is_empty());
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn implement_schema_proposal_invalid_retries_in_epoch_then_escalates_loudly_with_needs_human()
+{
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // Initial Implement + MAX_REWORK_ATTEMPTS_PER_EPOCH (3) in-epoch retries all fail with
+    // SchemaProposalInvalid (4 total attempts before PolicyStop:ReworkCapReached!).
+    let state = Arc::new(Mutex::new(ScriptedImplState {
+        open_blockers: 0,
+        issue_body: "Retryable Implement schema fault test".into(),
+        agent_script: (1..=4)
+            .map(|n| ScriptedAgentBehavior::Fault {
+                bucket: FailureBucket::TaskFailure,
+                fault_code: FaultCode::SchemaProposalInvalid,
+                detail: format!("missing submit_proposal on attempt {n}"),
+            })
+            .collect(),
+        ..Default::default()
+    }));
+    let activities = ScriptedImplementActivities {
+        state: state.clone(),
+        agent_started: Arc::new(Notify::new()),
+        agent_release: Arc::new(Notify::new()),
+        transient_failures_left: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 61);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(61, WorkflowTimingConfig::fast_test()),
+                    WorkItemWorkflow::on_trigger,
+                    ready_signal("d-retry-61", 61),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.halted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert!(snap.halted, "workitem must halt once retry cap is reached");
+            assert_eq!(snap.phase_label, "halted");
+            assert_eq!(snap.rework_attempts_in_epoch, 3);
+            assert_eq!(snap.last_fault_code, Some(FaultCode::ReworkCapReached));
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(
+                    st.agent_calls, 4,
+                    "expected 1 initial Implement + 3 in-epoch retries before halting"
+                );
+                assert_eq!(st.published_effects.len(), 4);
+                for (idx, eff) in st.published_effects[..3].iter().enumerate() {
+                    match &eff.effect {
+                        ImplementEffectKind::Fault {
+                            fault_code,
+                            loud_escalation,
+                            add_labels,
+                            ..
+                        } => {
+                            assert_eq!(
+                                *fault_code,
+                                FaultCode::SchemaProposalInvalid,
+                                "retry {idx} must log SchemaProposalInvalid"
+                            );
+                            assert!(
+                                !*loud_escalation,
+                                "in-epoch retry {idx} must be quiet pinned status only"
+                            );
+                            assert!(
+                                add_labels.is_empty(),
+                                "in-epoch retry {idx} must not apply halt labels"
+                            );
+                        }
+                        other => panic!("expected quiet Fault effect on retry {idx}, got {other:?}"),
+                    }
+                }
+                match &st.published_effects[3].effect {
+                    ImplementEffectKind::Fault {
+                        fault_code,
+                        loud_escalation,
+                        add_labels,
+                        ..
+                    } => {
+                        assert_eq!(*fault_code, FaultCode::ReworkCapReached);
+                        assert!(
+                            *loud_escalation,
+                            "cap exhaustion MUST escalate loudly so operator is notified"
+                        );
+                        assert_eq!(add_labels, &vec!["needs-human".to_string()]);
+                    }
+                    other => panic!("expected loud ReworkCapReached Fault effect, got {other:?}"),
+                }
+            }
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

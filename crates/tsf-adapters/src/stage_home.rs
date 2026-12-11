@@ -500,6 +500,10 @@ pub fn build_claude_settings_json_for_hooks_path(hooks_path: &str) -> String {
         r#"bash -c 'payload=$(cat); printf "%s\n" "$payload" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"systemMessage\":\"DEADLINE WARNING: %ss remaining. Immediately call record_discovery, commit cleanly, and call submit_proposal now.\"}}\n" "$rem"; fi; fi'"#,
         hooks = hooks_path
     );
+    let structured_output_guard_cmd = format!(
+        r#"bash -c 'cat >/dev/null; if [ "${{TSF_REQUIRE_SUBMIT_PROPOSAL:-0}}" != "1" ]; then exit 0; fi; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 45 ]; then exit 0; fi; fi; if [ -f "{hooks}" ] && grep -Fq "\"mcp__tsf__submit_proposal\"" "{hooks}" 2>/dev/null; then exit 0; fi; dirty=$(git status --porcelain --untracked-files=all -- . ":!.agents/mcp_config.json" ":!.agents/hooks.json" 2>/dev/null | head -n 5 | tr "\n" ";" | tr -d "\"\015\134" | sed "s/;*$//"); extra=""; if [ -n "$dirty" ]; then extra=" Uncommitted files detected (commit cleanly before calling submit_proposal): $dirty"; fi; printf "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Call mcp__tsf__submit_proposal first so the factory validates your git commits and VerificationContract live in-turn before finalizing.%s\"}}}}\n" "$extra"'"#,
+        hooks = hooks_path
+    );
     let post_tool_cmd = format!(
         r#"bash -c 'cat >> {hooks}; printf "\n" >> {hooks}'"#,
         hooks = hooks_path
@@ -520,6 +524,12 @@ pub fn build_claude_settings_json_for_hooks_path(hooks_path: &str) -> String {
                     "matcher": "*",
                     "hooks": [
                         { "type": "command", "command": pre_tool_cmd }
+                    ]
+                },
+                {
+                    "matcher": "StructuredOutput",
+                    "hooks": [
+                        { "type": "command", "command": structured_output_guard_cmd }
                     ]
                 }
             ],

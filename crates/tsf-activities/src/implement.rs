@@ -1977,6 +1977,17 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .await
                             .map_err(|err| github_error_to_activity_error("add_labels", err))?;
                     }
+                    let pinned_msg = if *loud_escalation || !add_labels.is_empty() {
+                        format!(
+                            "`{default_task_display}` halted (`{}`): {message}",
+                            fault_code.as_str()
+                        )
+                    } else {
+                        format!(
+                            "`{default_task_display}` retrying (`{}`): {message}",
+                            fault_code.as_str()
+                        )
+                    };
                     let pinned_id = self
                         .cfg
                         .github
@@ -1985,10 +1996,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             &input.repo,
                             input.issue_number,
                             &input.workitem_id,
-                            &format!(
-                                "`{default_task_display}` halted (`{}`): {message}",
-                                fault_code.as_str()
-                            ),
+                            &pinned_msg,
                         )
                         .await
                         .map_err(|err| {
@@ -2033,7 +2041,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             head_sha: None,
                             fault_code: Some(*fault_code),
                             summary: message,
-                            emit_ops_fault_event: *trigger_global_ops,
+                            emit_ops_fault_event: *trigger_global_ops || *loud_escalation,
                         },
                     )?;
                     Ok(PublishImplementEffectsOutput {

@@ -25,8 +25,9 @@ use crate::select::{RaceOutcome, race_biased};
 
 use super::implement::publish_implement_effects;
 use super::{
-    CompanionWorkItemState, PendingCheck, PendingRework, WorkItemWorkflow, WorkItemWorkflowInput,
-    allocate_deterministic_run_id, deterministic_workflow_time_ms,
+    CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingCheck, PendingRework,
+    WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
+    deterministic_workflow_time_ms,
 };
 
 /// Describes the currently executing child `RunWorkflow` while draining incoming signals.
@@ -425,20 +426,125 @@ pub(crate) async fn handle_coding_agent_failure(
         return Ok(());
     }
 
-    let add_labels: Vec<String> = policy
+    let p2_implement_retry_and_loud_halt = ctx.patched("p2-implement-retry-and-loud-halt");
+    let role_label = match task_role {
+        AgentTaskRole::Rework => "Rework",
+        _ => "Implement",
+    };
+    let raw_detail = agent_out
+        .error_detail
+        .unwrap_or_else(|| format!("{role_label} failed with {}", fault_code.as_str()));
+
+    if p2_implement_retry_and_loud_halt
+        && let CodingRetryTarget::Implement { issue_number } = retry_target
+        && input.kind == WorkItemKind::Delivery
+        && matches!(policy.retry_action, RetryAction::WakeRework)
+        && !ctx.state(|s| s.paused)
+    {
+        if ctx.state(|s| s.rework_attempts_in_epoch < MAX_REWORK_ATTEMPTS_PER_EPOCH) {
+            let attempt = ctx.state_mut(|s| {
+                s.rework_attempts_in_epoch = s.rework_attempts_in_epoch.saturating_add(1);
+                s.last_fault_code = Some(fault_code);
+                s.rework_attempts_in_epoch
+            });
+            let retry_message = format!(
+                "{role_label} attempt {attempt}/{MAX_REWORK_ATTEMPTS_PER_EPOCH} failed with {} (retrying in epoch): {raw_detail}",
+                fault_code.as_str()
+            );
+            publish_implement_effects(
+                ctx,
+                PublishImplementEffectsInput {
+                    run_id: agent_out.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    issue_number: effective_issue_number,
+                    epoch_id,
+                    pool: input.default_pool,
+                    task_role: Some(task_role),
+                    harness: agent_out.harness,
+                    model: agent_out.model,
+                    duration_ms: agent_out.duration_ms,
+                    started_at_ms: agent_out.started_at_ms,
+                    finished_at_ms: agent_out.finished_at_ms,
+                    usage: agent_out.usage,
+                    effect: ImplementEffectKind::Fault {
+                        fault_code,
+                        message: retry_message,
+                        loud_escalation: false,
+                        operator_login,
+                        add_labels: vec![],
+                        trigger_global_ops: false,
+                    },
+                },
+            )
+            .await?;
+            ctx.state_mut(|s| {
+                if !s.paused && !s.closed {
+                    s.pending_implement = Some(issue_number);
+                    s.phase_label = "implement_queued".into();
+                }
+            });
+            return Ok(());
+        } else {
+            let attempts = ctx.state(|s| s.rework_attempts_in_epoch);
+            let cap_message = format!(
+                "{role_label} exhausted {attempts}/{MAX_REWORK_ATTEMPTS_PER_EPOCH} in-epoch retries after {}: {raw_detail}",
+                fault_code.as_str()
+            );
+            publish_implement_effects(
+                ctx,
+                PublishImplementEffectsInput {
+                    run_id: agent_out.run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    issue_number: effective_issue_number,
+                    epoch_id,
+                    pool: input.default_pool,
+                    task_role: Some(task_role),
+                    harness: agent_out.harness,
+                    model: agent_out.model,
+                    duration_ms: agent_out.duration_ms,
+                    started_at_ms: agent_out.started_at_ms,
+                    finished_at_ms: agent_out.finished_at_ms,
+                    usage: agent_out.usage,
+                    effect: ImplementEffectKind::Fault {
+                        fault_code: FaultCode::ReworkCapReached,
+                        message: cap_message,
+                        loud_escalation: true,
+                        operator_login,
+                        add_labels: vec!["needs-human".into()],
+                        trigger_global_ops: false,
+                    },
+                },
+            )
+            .await?;
+            ctx.state_mut(|s| {
+                s.halted = true;
+                s.phase_label = "halted".into();
+                s.last_fault_code = Some(FaultCode::ReworkCapReached);
+            });
+            return Ok(());
+        }
+    }
+
+    let mut add_labels: Vec<String> = policy
         .surfacing
         .add_labels
         .iter()
         .map(|l| l.as_str().to_string())
         .collect();
-    let loud = policy.surfacing.mode == SurfacingMode::LoudEscalation;
-    let role_label = match task_role {
-        AgentTaskRole::Rework => "Rework",
-        _ => "Implement",
-    };
-    let message = agent_out
-        .error_detail
-        .unwrap_or_else(|| format!("{role_label} failed with {}", fault_code.as_str()));
+    let mut loud = policy.surfacing.mode == SurfacingMode::LoudEscalation;
+    if p2_implement_retry_and_loud_halt {
+        loud = true;
+        if !add_labels.iter().any(|l| l == "needs-human") {
+            add_labels.push("needs-human".into());
+        }
+    }
+    let message = raw_detail;
 
     publish_implement_effects(
         ctx,
