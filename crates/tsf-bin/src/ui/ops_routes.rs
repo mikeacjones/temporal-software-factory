@@ -44,8 +44,10 @@ use tsf_adapters::pr_inspect::{
     PrInspectionGitHubSource, PrReviewCommentSummary, PrReviewSummary, inspect_pull_request,
     load_pr_artifact_image, load_run_artifact_image, validate_artifact_filename,
 };
-use tsf_policy::config::{AutonomyMode, ProjectEntry, ProjectsConfig, ScheduledTicketPolicy};
-use tsf_policy::readiness::{ProjectReadinessReport, parse_project_schedule_id};
+use tsf_policy::config::{AutonomyMode, ProjectEntry, ProjectsConfig};
+use tsf_policy::readiness::{
+    ProjectReadinessReport, apply_autonomy_demotion_to_project, parse_project_schedule_id,
+};
 
 use crate::project_readiness::{
     evaluate_project_readiness_with_flags, inspect_project_repo_readiness_flags,
@@ -59,30 +61,39 @@ use crate::ui::UiConsoleState;
 const DEFAULT_RUNS_LIST_LIMIT: usize = 50;
 const MAX_RUNS_LIST_LIMIT: usize = 200;
 
+/// Boxed object-safe future returned by [`UiScheduleClient`].
+pub type BoxScheduleFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// Injectable Temporal Schedule control boundary for the `:7334` **Operator console**.
 pub trait UiScheduleClient: Send + Sync {
     fn list_schedules<'a>(
         &'a self,
         project_filter: Option<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ListedScheduleEntry>, ScheduleCliError>> + Send + 'a>>;
+    ) -> BoxScheduleFuture<'a, Result<Vec<ListedScheduleEntry>, ScheduleCliError>>;
 
     fn trigger_schedule<'a>(
         &'a self,
         project_id: String,
         name: String,
-    ) -> Pin<Box<dyn Future<Output = Result<ScheduleMutationReport, ScheduleCliError>> + Send + 'a>>;
+    ) -> BoxScheduleFuture<'a, Result<ScheduleMutationReport, ScheduleCliError>>;
 
     fn pause_schedule<'a>(
         &'a self,
         project_id: String,
         name: String,
-    ) -> Pin<Box<dyn Future<Output = Result<ScheduleMutationReport, ScheduleCliError>> + Send + 'a>>;
+    ) -> BoxScheduleFuture<'a, Result<ScheduleMutationReport, ScheduleCliError>>;
 
     fn resume_schedule<'a>(
         &'a self,
         project_id: String,
         name: String,
-    ) -> Pin<Box<dyn Future<Output = Result<ScheduleMutationReport, ScheduleCliError>> + Send + 'a>>;
+    ) -> BoxScheduleFuture<'a, Result<ScheduleMutationReport, ScheduleCliError>>;
+
+    fn sync_project_schedules(
+        &self,
+        project_id: String,
+        enabled: bool,
+    ) -> BoxScheduleFuture<'_, Result<(), ScheduleCliError>>;
 }
 
 /// Live Temporal gRPC implementation of [`UiScheduleClient`].
@@ -167,10 +178,15 @@ impl UiScheduleClient for TemporalUiScheduleClient {
                 &[project_id.clone(), name],
             )
             .await?;
-            let check_project_id = parse_project_schedule_id(&schedule_id)
-                .map(|p| p.project_id)
-                .unwrap_or(project_id);
-            verify_project_allows_schedule_resume(&self.state_dir, &check_project_id, &schedule_id)?;
+            if let Some(parsed) = parse_project_schedule_id(&schedule_id) {
+                verify_project_allows_schedule_resume(
+                    &self.state_dir,
+                    &parsed.project_id,
+                    &schedule_id,
+                )?;
+            } else if project_id != "_factory" {
+                verify_project_allows_schedule_resume(&self.state_dir, &project_id, &schedule_id)?;
+            }
             self.client
                 .get_schedule_handle(&schedule_id)
                 .unpause(
@@ -184,6 +200,37 @@ impl UiScheduleClient for TemporalUiScheduleClient {
                 action: "resumed".into(),
                 paused: Some(false),
             })
+        })
+    }
+
+    fn sync_project_schedules(
+        &self,
+        project_id: String,
+        enabled: bool,
+    ) -> BoxScheduleFuture<'_, Result<(), ScheduleCliError>> {
+        Box::pin(async move {
+            crate::schedule::reconcile_project_schedules(
+                &self.client,
+                &self.state_dir,
+                Some(&project_id),
+            )
+            .await?;
+            if !enabled {
+                let entries = list_schedules_entries(&self.client, Some(&project_id)).await?;
+                for entry in entries {
+                    if !entry.paused {
+                        self.client
+                            .get_schedule_handle(&entry.schedule_id)
+                            .pause(
+                                Some("Paused via Operator console project pause"),
+                                Default::default(),
+                            )
+                            .await
+                            .map_err(|e| map_schedule_rpc_error(&entry.schedule_id, e))?;
+                    }
+                }
+            }
+            Ok(())
         })
     }
 }
@@ -275,7 +322,12 @@ pub async fn handle_list_runs(
                     }),
                 )
             }
-            Err(LedgerError::Sqlite(err)) if err.to_string().to_ascii_lowercase().contains("fts5") => {
+            Err(LedgerError::Sqlite(err))
+                if {
+                    let lower = err.to_string().to_ascii_lowercase();
+                    lower.contains("fts5") || lower.contains("no such column")
+                } =>
+            {
                 json_no_store(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": format!("invalid FTS5 query: {err}") }),
@@ -431,9 +483,10 @@ pub async fn handle_get_pr_detail(
     State(state): State<Arc<UiConsoleState>>,
     AxumPath((owner, repo, number)): AxumPath<(String, String, u64)>,
 ) -> Response {
-    if let Err(resp) = ensure_enrolled_repo(&state, &owner, &repo) {
-        return resp;
-    }
+    let (owner, repo) = match ensure_enrolled_repo(&state, &owner, &repo) {
+        Ok(canonical) => canonical,
+        Err(resp) => return resp,
+    };
     let Some(pr_github) = state.pr_github.as_ref() else {
         return json_no_store(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -489,9 +542,10 @@ pub async fn handle_get_pr_artifact(
     State(state): State<Arc<UiConsoleState>>,
     AxumPath((owner, repo, number, filename)): AxumPath<(String, String, u64, String)>,
 ) -> Response {
-    if let Err(resp) = ensure_enrolled_repo(&state, &owner, &repo) {
-        return resp;
-    }
+    let (owner, repo) = match ensure_enrolled_repo(&state, &owner, &repo) {
+        Ok(canonical) => canonical,
+        Err(resp) => return resp,
+    };
     if let Err(err) = validate_artifact_filename(&filename) {
         return pr_inspect_err_response(err);
     }
@@ -670,21 +724,39 @@ async fn toggle_project_enabled_http(
     })
     .await;
 
-    match res {
-        Ok(Ok(project)) => json_no_store(
-            StatusCode::OK,
-            &json!({
-                "project_id": project.project_id,
-                "enabled": enabled,
-                "project": project,
-            }),
-        ),
-        Ok(Err(resp)) => resp,
-        Err(err) => json_no_store(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "error": format!("project toggle task failed: {err}") }),
-        ),
+    let project = match res {
+        Ok(Ok(project)) => project,
+        Ok(Err(resp)) => return resp,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": format!("project toggle task failed: {err}") }),
+            );
+        }
+    };
+
+    state
+        .ledger
+        .lock()
+        .expect("runs-ledger mutex")
+        .notify_ui_state_changed();
+
+    if let Some(schedules) = &state.schedules
+        && let Err(err) = schedules
+            .sync_project_schedules(project.project_id.clone(), enabled)
+            .await
+    {
+        return schedule_err_response(err);
     }
+
+    json_no_store(
+        StatusCode::OK,
+        &json!({
+            "project_id": project.project_id,
+            "enabled": enabled,
+            "project": project,
+        }),
+    )
 }
 
 /// `POST /api/v1/projects/{project_id}/demote-autonomy` — emergency one-way demotion to
@@ -798,56 +870,72 @@ pub async fn handle_demote_project_autonomy(
 
     let project_id_cl = project_id.clone();
     let reason = trim_non_empty(req.reason);
-    let persist_res = tokio::task::spawn_blocking(move || -> Result<AutonomyMode, Response> {
-        let lock = RegistryFlockGuard::acquire(&state_dir).map_err(|e| {
-            json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
-        })?;
-        let mut cfg = load_projects_toml_from_state_dir(&state_dir)?;
-        let Some(project) = cfg.projects.iter_mut().find(|p| p.project_id == project_id_cl) else {
-            return Err(json_no_store(
-                StatusCode::NOT_FOUND,
-                &json!({ "error": format!("project '{project_id_cl}' is not enrolled in projects.toml") }),
-            ));
-        };
-        let previous = project.autonomy_mode;
-        project.autonomy_mode = AutonomyMode::HumanMerge;
-        if project.scheduled_ticket_policy == ScheduledTicketPolicy::AutoReady {
-            project.scheduled_ticket_policy = ScheduledTicketPolicy::Intake;
-        }
-        write_projects_toml_unlocked(&state_dir, &cfg, &lock).map_err(|e| {
-            json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
-        })?;
-        Ok(previous)
-    })
-    .await;
+    let persist_res =
+        tokio::task::spawn_blocking(move || -> Result<(AutonomyMode, bool), Response> {
+            let lock = RegistryFlockGuard::acquire(&state_dir).map_err(|e| {
+                json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
+            })?;
+            let mut cfg = load_projects_toml_from_state_dir(&state_dir)?;
+            let Some(project) = cfg.projects.iter_mut().find(|p| p.project_id == project_id_cl)
+            else {
+                return Err(json_no_store(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": format!("project '{project_id_cl}' is not enrolled in projects.toml") }),
+                ));
+            };
+            let previous = project.autonomy_mode;
+            let _diff = apply_autonomy_demotion_to_project(project);
+            let project_enabled = project.enabled;
+            write_projects_toml_unlocked(&state_dir, &cfg, &lock).map_err(|e| {
+                json_no_store(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e }))
+            })?;
+            Ok((previous, project_enabled))
+        })
+        .await;
 
-    match persist_res {
-        Ok(Ok(previous_autonomy_mode)) => {
-            if let Some(reason_text) = reason {
-                tracing::info!(
-                    project_id = %project_id,
-                    previous_autonomy_mode = ?previous_autonomy_mode,
-                    reason = %reason_text,
-                    repos_reconciled,
-                    "operator console demoted project autonomy_mode to human_merge"
-                );
-            }
-            json_no_store(
-                StatusCode::OK,
-                &json!({
-                    "project_id": project_id,
-                    "previous_autonomy_mode": previous_autonomy_mode,
-                    "autonomy_mode": AutonomyMode::HumanMerge,
-                    "repos_reconciled": repos_reconciled,
-                }),
-            )
+    let (previous_autonomy_mode, project_enabled) = match persist_res {
+        Ok(Ok(res)) => res,
+        Ok(Err(resp)) => return resp,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": format!("autonomy demotion persistence task failed: {err}") }),
+            );
         }
-        Ok(Err(resp)) => resp,
-        Err(err) => json_no_store(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "error": format!("autonomy demotion persistence task failed: {err}") }),
-        ),
+    };
+
+    state
+        .ledger
+        .lock()
+        .expect("runs-ledger mutex")
+        .notify_ui_state_changed();
+
+    if let Some(schedules) = &state.schedules
+        && let Err(err) = schedules
+            .sync_project_schedules(project_id.clone(), project_enabled)
+            .await
+    {
+        return schedule_err_response(err);
     }
+
+    if let Some(reason_text) = reason {
+        tracing::info!(
+            project_id = %project_id,
+            previous_autonomy_mode = ?previous_autonomy_mode,
+            reason = %reason_text,
+            repos_reconciled,
+            "operator console demoted project autonomy_mode to human_merge"
+        );
+    }
+    json_no_store(
+        StatusCode::OK,
+        &json!({
+            "project_id": project_id,
+            "previous_autonomy_mode": previous_autonomy_mode,
+            "autonomy_mode": AutonomyMode::HumanMerge,
+            "repos_reconciled": repos_reconciled,
+        }),
+    )
 }
 
 /// `GET /api/v1/schedules` (`?project=<id>`).
@@ -912,7 +1000,9 @@ pub async fn handle_resume_schedule(
         Ok(parts) => parts,
         Err(resp) => return resp,
     };
-    if let Some(state_dir) = &state.state_dir {
+    if project_id != "_factory"
+        && let Some(state_dir) = &state.state_dir
+    {
         let display_id = format!("{project_id}/{name}");
         if let Err(err) = verify_project_allows_schedule_resume(state_dir, &project_id, &display_id)
         {
@@ -947,20 +1037,21 @@ fn ensure_enrolled_repo(
     state: &UiConsoleState,
     owner: &str,
     repo: &str,
-) -> Result<(), Response> {
+) -> Result<(String, String), Response> {
     let cfg = state.projects.load_projects().map_err(|err| {
         json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": format!("failed to load projects registry: {err}") }),
         )
     })?;
-    let enrolled = cfg.projects.iter().any(|project| {
+    let enrolled = cfg.projects.iter().find_map(|project| {
         project
             .repos
             .iter()
-            .any(|r| r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo))
+            .find(|r| r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(repo))
+            .map(|r| (r.owner.clone(), r.name.clone()))
     });
-    if !enrolled {
+    let Some(canonical) = enrolled else {
         return Err(json_no_store(
             StatusCode::FORBIDDEN,
             &json!({
@@ -968,8 +1059,8 @@ fn ensure_enrolled_repo(
                 "code": "repo_not_enrolled",
             }),
         ));
-    }
-    Ok(())
+    };
+    Ok(canonical)
 }
 
 fn load_projects_toml_from_state_dir(state_dir: &Path) -> Result<ProjectsConfig, Response> {
@@ -1014,6 +1105,10 @@ fn artifact_image_response(image: LoadedArtifactImage) -> Response {
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
     );
     resp
 }
@@ -1068,6 +1163,9 @@ fn pr_inspect_err_response(err: PrInspectError) -> Response {
         PrInspectError::ArtifactTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         PrInspectError::UnsupportedImageFormat { .. } => StatusCode::UNSUPPORTED_MEDIA_TYPE,
         PrInspectError::GitHub(GitHubError::Api { status: 404, .. }) => StatusCode::NOT_FOUND,
+        PrInspectError::GitHub(GitHubError::Api { status: 413, .. }) => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
         PrInspectError::GitHub(GitHubError::Api { status: 503, .. })
         | PrInspectError::GitHub(GitHubError::RateLimited { .. }) => {
             StatusCode::SERVICE_UNAVAILABLE

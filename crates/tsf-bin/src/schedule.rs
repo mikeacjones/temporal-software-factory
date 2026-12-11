@@ -735,8 +735,22 @@ pub async fn list_schedules_entries(
     for summary in summaries {
         let schedule_id = summary.schedule_id().to_string();
         let parsed = parse_project_schedule_id(&schedule_id);
+        let (project_id, repo_name, schedule_name) = if let Some(p) = &parsed {
+            (
+                Some(p.project_id.clone()),
+                Some(p.repo_name.clone()),
+                Some(p.schedule_name.clone()),
+            )
+        } else if let Some(factory_name) = schedule_id
+            .strip_prefix("sched/_factory/")
+            .filter(|name| !name.is_empty())
+        {
+            (Some("_factory".into()), None, Some(factory_name.into()))
+        } else {
+            (None, None, None)
+        };
         if let Some(filter) = project_filter
-            && parsed.as_ref().map(|p| p.project_id.as_str()) != Some(filter)
+            && project_id.as_deref() != Some(filter)
         {
             continue;
         }
@@ -769,9 +783,9 @@ pub async fn list_schedules_entries(
         };
         entries.push(ListedScheduleEntry {
             schedule_id,
-            project_id: parsed.as_ref().map(|p| p.project_id.clone()),
-            repo_name: parsed.as_ref().map(|p| p.repo_name.clone()),
-            schedule_name: parsed.as_ref().map(|p| p.schedule_name.clone()),
+            project_id,
+            repo_name,
+            schedule_name,
             workflow_type: summary.workflow_type().map(ToOwned::to_owned),
             paused,
             note,
@@ -793,6 +807,21 @@ pub(crate) async fn resolve_schedule_target(
             Ok(project_schedule_id(project_id, repo_name, schedule_name))
         }
         [project_id, schedule_name] => {
+            if project_id.trim() == "_factory" {
+                let candidate = format!("sched/_factory/{}", schedule_name.trim());
+                let summaries = client
+                    .list_schedules(ListSchedulesOptions::default())
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(|e| ScheduleCliError::TemporalRpc {
+                        schedule_id: candidate.clone(),
+                        message: e.to_string(),
+                    })?;
+                if summaries.iter().any(|s| s.schedule_id() == candidate) {
+                    return Ok(candidate);
+                }
+                return Err(ScheduleCliError::NotFound(candidate));
+            }
             let summaries = client
                 .list_schedules(ListSchedulesOptions::default())
                 .try_collect::<Vec<_>>()

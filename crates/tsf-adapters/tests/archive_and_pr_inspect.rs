@@ -24,6 +24,7 @@ use tsf_adapters::pr_inspect::{
     PrArtifactLink, PrCheckRunSummary, PrDiffFileEntry, PrDiffSource, PrInspectError,
     PrInspectionGitHubSource, PrReviewCommentSummary, PrReviewSummary, inspect_pull_request,
     load_authenticated_artifact, load_pr_artifact_image, load_run_artifact_image,
+    verify_artifact_image_bytes,
 };
 use tsf_adapters::runner::{RunArchiveManifest, write_agent_archive_atomic, write_check_archive_zst};
 use tsf_policy::config::GitHubAppConfig;
@@ -983,6 +984,226 @@ async fn github_app_client_implements_pr_inspection_github_source_over_http() {
         .await
         .unwrap();
     assert!(missing.is_none());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn local_mirror_diff_uses_merge_base_when_main_advances_and_bounds_giant_diffs() {
+    let dir = TempDir::new().unwrap();
+    let work = dir.path().join("seed-work");
+    fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-b", "main"]);
+    fs::write(work.join("shared.txt"), "base-line\n").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "fork point"]);
+
+    // PR branches off the fork point and adds `pr_only.rs`.
+    run_git(&work, &["checkout", "-b", "feat/pr"]);
+    fs::write(work.join("pr_only.rs"), "pub fn pr_feature() {}\n").unwrap();
+    run_git(&work, &["add", "pr_only.rs"]);
+    run_git(&work, &["commit", "-m", "pr commit"]);
+    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Meanwhile `main` advances with an unrelated commit that must NOT appear in the PR diff.
+    run_git(&work, &["checkout", "main"]);
+    fs::write(work.join("main_only.txt"), "landed on main after fork\n").unwrap();
+    run_git(&work, &["add", "main_only.txt"]);
+    run_git(&work, &["commit", "-m", "unrelated main commit"]);
+    let advanced_main_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    let store = BareMirrorStore::in_state_dir(dir.path());
+    let mirror_path = store.repo_mirror_path("acme", "demo").unwrap();
+    fs::create_dir_all(mirror_path.parent().unwrap()).unwrap();
+    let clone_out = Command::new("git")
+        .args([
+            "clone",
+            "--bare",
+            work.to_str().unwrap(),
+            mirror_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success());
+
+    let mock = MockPrInspectSource {
+        body: String::new(),
+        base_sha: advanced_main_sha.clone(),
+        head_sha: head_sha.clone(),
+        api_files: vec![],
+        remote_blobs: BTreeMap::new(),
+        fetch_calls: Mutex::new(0),
+    };
+
+    let detail = inspect_pull_request(&mock, Some(&store), "acme", "demo", 77)
+        .await
+        .unwrap();
+    assert_eq!(detail.diff_source, PrDiffSource::LocalMirror);
+    assert_eq!(detail.files.len(), 1);
+    assert_eq!(detail.files[0].filename, "pr_only.rs");
+    assert_eq!(detail.files[0].status, "added");
+    assert!(
+        !detail.files.iter().any(|f| f.filename == "main_only.txt"),
+        "merge-base diff must not invert main commits into deletions: {:?}",
+        detail.files
+    );
+
+    // Verify giant (> 2 MiB) local diffs are bounded cleanly and mark remaining files `patch_truncated: true`.
+    run_git(&work, &["checkout", "feat/pr"]);
+    let giant_content: String = (0..120_000)
+        .map(|i| format!("line-{i:06}-0123456789abcdef\n"))
+        .collect();
+    assert!(giant_content.len() > 2 * 1024 * 1024);
+    fs::write(work.join("aaa_giant.lock"), &giant_content).unwrap();
+    fs::write(work.join("zzz_tail.rs"), "pub fn tail() {}\n").unwrap();
+    run_git(&work, &["add", "aaa_giant.lock", "zzz_tail.rs"]);
+    run_git(&work, &["commit", "-m", "giant lockfile"]);
+    let giant_head_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    let fetch_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&mirror_path)
+        .args([
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/pr:refs/heads/feat/pr",
+        ])
+        .output()
+        .unwrap();
+    assert!(fetch_out.status.success());
+
+    let giant_mock = MockPrInspectSource {
+        body: String::new(),
+        base_sha: advanced_main_sha,
+        head_sha: giant_head_sha,
+        api_files: vec![],
+        remote_blobs: BTreeMap::new(),
+        fetch_calls: Mutex::new(0),
+    };
+    let giant_detail = inspect_pull_request(&giant_mock, Some(&store), "acme", "demo", 78)
+        .await
+        .unwrap();
+    assert_eq!(giant_detail.diff_source, PrDiffSource::LocalMirror);
+    assert!(giant_detail.diff_truncated);
+    let tail_file = giant_detail
+        .files
+        .iter()
+        .find(|f| f.filename == "zzz_tail.rs")
+        .expect("tail file listed from numstat/name-status");
+    assert!(tail_file.patch_truncated);
+    assert!(tail_file.patch.is_none());
+}
+
+#[tokio::test]
+async fn local_mirror_and_github_reject_oversized_blobs_and_hardened_svg_vectors() {
+    let dir = TempDir::new().unwrap();
+    let mut oversized_png = png_bytes();
+    oversized_png.resize(MAX_ARTIFACT_IMAGE_BYTES + 128, 0xAA);
+    let (store, _base_sha, _head_sha) = setup_local_mirror_with_pr_and_artifacts(
+        dir.path(),
+        "acme",
+        "demo",
+        88,
+        "too_big.png",
+        &oversized_png,
+    );
+
+    let mock = MockPrInspectSource::default();
+    let err = load_pr_artifact_image(Some(&store), &mock, "acme", "demo", 88, "too_big.png")
+        .await
+        .expect_err("oversized blob in bare mirror must be rejected via cat-file -s");
+    assert!(
+        matches!(
+            err,
+            PrInspectError::ArtifactTooLarge {
+                max_bytes: MAX_ARTIFACT_IMAGE_BYTES,
+                ..
+            }
+        ),
+        "expected ArtifactTooLarge, got {err:?}"
+    );
+    assert_eq!(*mock.fetch_calls.lock().unwrap(), 0);
+
+    // Verify hardened SVG XSS rejection vectors.
+    for unsafe_svg in [
+        r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><rect ONERROR = "alert(1)"/></svg>"#,
+        r#"<svg/onclick=alert(1)></svg>"#,
+        r#"<svg><rect x="1"onmouseover="alert(1)"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><text>x</text></a></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body>hi</body></foreignObject></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:text/html,<script>"/></svg>"#,
+    ] {
+        let res = verify_artifact_image_bytes("bad.svg", unsafe_svg.as_bytes());
+        assert!(
+            matches!(res, Err(PrInspectError::UnsupportedImageFormat { .. })),
+            "SVG vector must be rejected as UnsupportedImageFormat: {unsafe_svg} -> {res:?}"
+        );
+    }
+
+    // Benign SVG containing `polygon` or `font` must still pass.
+    let safe_svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><polygon points="0,0 10,10" font-size="12"/></svg>"#;
+    assert_eq!(
+        verify_artifact_image_bytes("safe.svg", safe_svg).unwrap(),
+        "image/svg+xml"
+    );
+
+    // Oversized HTTP response from GitHub Contents API is bounded and mapped to ArtifactTooLarge.
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_bounded_token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/contents/{path}",
+            get(|| async move {
+                let mut big = png_bytes();
+                big.resize(MAX_ARTIFACT_IMAGE_BYTES + 64, 0x11);
+                (StatusCode::OK, big)
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret("acme-key", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "acme".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 1,
+            installation_id: 2,
+            private_key_keychain_account: "acme-key".into(),
+            webhook_secret_keychain_account: "acme-hook".into(),
+        },
+    );
+    let client = GitHubAppClient::new(apps, secrets)
+        .unwrap()
+        .with_api_base_url(format!("http://{addr}"));
+    let http_err = load_pr_artifact_image(None, &client, "acme", "demo", 88, "remote_big.png")
+        .await
+        .expect_err("oversized HTTP payload must fail");
+    assert!(matches!(
+        http_err,
+        PrInspectError::ArtifactTooLarge {
+            max_bytes: MAX_ARTIFACT_IMAGE_BYTES,
+            ..
+        }
+    ));
 
     handle.abort();
 }

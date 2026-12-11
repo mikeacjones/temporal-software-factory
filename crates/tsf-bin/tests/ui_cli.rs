@@ -179,6 +179,34 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_tokens_and_re
         "tsf-console://pair?lan=192.168.1.201:7334&local=127.0.0.1:7334&token=a%2Bb%3Dc"
     );
 
+    // Accidental `:port` suffix on `--lan-host` is stripped cleanly without bracket-wrapping IPv4/hostnames;
+    // actual IPv6 addresses are wrapped in `[...]`.
+    assert_eq!(
+        select_console_lan_host(
+            Some("192.168.1.201:7334"),
+            "0.0.0.0:7334",
+            &allowlist,
+            &[],
+        ),
+        "192.168.1.201"
+    );
+    assert_eq!(
+        build_console_pair_uri("192.168.1.201:7334", 7334, "tok").as_str(),
+        "tsf-console://pair?lan=192.168.1.201:7334&local=127.0.0.1:7334&token=tok"
+    );
+    assert_eq!(
+        build_console_pair_uri("mac-mini.local:7334", 7334, "tok").as_str(),
+        "tsf-console://pair?lan=mac-mini.local:7334&local=127.0.0.1:7334&token=tok"
+    );
+    assert_eq!(
+        build_console_pair_uri("::1", 7334, "tok").as_str(),
+        "tsf-console://pair?lan=[::1]:7334&local=127.0.0.1:7334&token=tok"
+    );
+    assert_eq!(
+        build_console_pair_uri("[::1]:7334", 7334, "tok").as_str(),
+        "tsf-console://pair?lan=[::1]:7334&local=127.0.0.1:7334&token=tok"
+    );
+
     let dir = TempDir::new().unwrap();
     let secrets = InMemorySecretStore::new();
     let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

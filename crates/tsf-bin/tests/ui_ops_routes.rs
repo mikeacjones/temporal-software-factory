@@ -106,6 +106,11 @@ fn script_svg_bytes() -> Vec<u8> {
     br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#.to_vec()
 }
 
+fn onload_svg_bytes() -> Vec<u8> {
+    br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>"#
+        .to_vec()
+}
+
 fn sample_projects_toml(autonomy_mode: &str, schedules_enabled: bool) -> ProjectsConfig {
     let ticket_policy = if autonomy_mode == "autonomous_squash" {
         "auto_ready"
@@ -462,11 +467,30 @@ impl UiScheduleClient for MockUiScheduleClient {
                 .lock()
                 .unwrap()
                 .push(("resume".into(), project_id.clone(), name.clone()));
+            let schedule_id = if project_id == "_factory" {
+                format!("sched/_factory/{name}")
+            } else {
+                format!("tsf-sched/{project_id}/temporal-sdk-zig/{name}")
+            };
             Ok(ScheduleMutationReport {
-                schedule_id: format!("tsf-sched/{project_id}/temporal-sdk-zig/{name}"),
+                schedule_id,
                 action: "resumed".into(),
                 paused: Some(false),
             })
+        })
+    }
+
+    fn sync_project_schedules(
+        &self,
+        project_id: String,
+        enabled: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ScheduleCliError>> + Send + '_>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("sync".into(), project_id, enabled.to_string()));
+            Ok(())
         })
     }
 }
@@ -689,6 +713,7 @@ async fn runs_list_fts5_search_detail_zstd_log_and_transcript_slices_work() {
     fs::create_dir_all(&artifacts_dir).unwrap();
     fs::write(artifacts_dir.join("shot.png"), png_bytes()).unwrap();
     fs::write(artifacts_dir.join("bad.svg"), script_svg_bytes()).unwrap();
+    fs::write(artifacts_dir.join("onload.svg"), onload_svg_bytes()).unwrap();
 
     // Archive for run_b (agy NDJSON)
     let manifest_b = RunArchiveManifest {
@@ -779,6 +804,20 @@ async fn runs_list_fts5_search_detail_zstd_log_and_transcript_slices_work() {
             .contains("iphonesimulator27")
     );
 
+    // 2b. Invalid FTS5 column query (`no such column`) -> 400 Bad Request
+    let resp = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/runs?q=foo:bar",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
     // 3. GET /api/v1/runs/{ulid}
     let resp = router
         .clone()
@@ -797,7 +836,10 @@ async fn runs_list_fts5_search_detail_zstd_log_and_transcript_slices_work() {
     assert_eq!(detail["archive"]["run_dir_exists"], true);
     assert_eq!(detail["archive"]["check_log"]["exists"], true);
     assert_eq!(detail["archive"]["transcript"]["exists"], true);
-    assert_eq!(detail["archive"]["artifacts"], json!(["bad.svg", "shot.png"]));
+    assert_eq!(
+        detail["archive"]["artifacts"],
+        json!(["bad.svg", "onload.svg", "shot.png"])
+    );
 
     // Invalid ULID -> 400; missing run -> 404
     let resp = router
@@ -961,6 +1003,12 @@ async fn runs_list_fts5_search_detail_zstd_log_and_transcript_slices_work() {
             .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; style-src 'unsafe-inline'; sandbox")
+    );
     assert_eq!(read_body_bytes(resp).await, png_bytes());
 
     let resp = router
@@ -977,9 +1025,22 @@ async fn runs_list_fts5_search_detail_zstd_log_and_transcript_slices_work() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     let resp = router
+        .clone()
         .oneshot(req_with_peer(
             Method::GET,
             &format!("/api/v1/artifacts/run/{ulid_a}/bad.svg"),
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let resp = router
+        .oneshot(req_with_peer(
+            Method::GET,
+            &format!("/api/v1/artifacts/run/{ulid_a}/onload.svg"),
             "127.0.0.1",
             &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
             vec![],
@@ -1121,6 +1182,7 @@ async fn prs_detail_and_pr_artifact_proxy_enforce_enrolled_repos_and_safe_images
     assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
     let resp = router
+        .clone()
         .oneshot(req_with_peer(
             Method::GET,
             "/api/v1/artifacts/repo/mikeacjones/temporal-sdk-zig/pr/42/remote.webp",
@@ -1143,14 +1205,54 @@ async fn prs_detail_and_pr_artifact_proxy_enforce_enrolled_repos_and_safe_images
             .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; style-src 'unsafe-inline'; sandbox")
+    );
     assert_eq!(read_body_bytes(resp).await, webp_bytes());
+
+    // Case-insensitive {OWNER}/{REPO} resolves canonical mirror casing from projects.toml.
+    let resp = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/prs/MIKEACJONES/TEMPORAL-SDK-ZIG/42",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ci_detail = read_body_json(resp).await;
+    assert_eq!(ci_detail["diff_source"], "local_mirror");
+    assert_eq!(
+        ci_detail["artifacts"][0]["api_path"],
+        "/api/v1/artifacts/repo/mikeacjones/temporal-sdk-zig/pr/42/pr-shot.png"
+    );
+
+    let resp = router
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/artifacts/repo/MIKEACJONES/TEMPORAL-SDK-ZIG/pr/42/pr-shot.png",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_body_bytes(resp).await, png_bytes());
 }
 
 #[tokio::test]
 async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     let tmp = TempDir::new().unwrap();
-    write_projects_toml_atomic(tmp.path(), &sample_projects_toml("autonomous_squash", true))
-        .unwrap();
+    let mut cfg = sample_projects_toml("autonomous_squash", true);
+    cfg.projects[0].explore_auto_ready = true;
+    write_projects_toml_atomic(tmp.path(), &cfg).unwrap();
     setup_local_mirror_with_tsf_and_pr(tmp.path(), "mikeacjones", "temporal-sdk-zig", 42);
 
     let ledger = RunsLedger::open_in_memory().unwrap();
@@ -1166,12 +1268,15 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
         .unwrap();
 
     let reconciler = Arc::new(RecordingRulesetReconciler::default());
+    let mock_schedules = Arc::new(MockUiScheduleClient::default());
     let app_ids = BTreeMap::from([("mikeacjones".to_string(), 987654)]);
     let console = Arc::new(
         make_console_state(tmp.path(), ledger)
             .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
+            .with_schedules(Arc::clone(&mock_schedules) as Arc<dyn UiScheduleClient>)
             .with_app_ids_by_owner(app_ids),
     );
+    let ledger_handle = Arc::clone(&console.ledger);
     let router = build_test_router(console);
     let auth = bearer_header();
 
@@ -1209,7 +1314,8 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     );
     assert_eq!(projects_list[0]["rollup"]["merged_delivery_prs"], 12);
 
-    // 2. POST /api/v1/projects/{id}/pause & /resume (persisted to projects.toml)
+    // 2. POST /api/v1/projects/{id}/pause & /resume (persisted to projects.toml + syncs schedules + bumps UI gen)
+    let ver_before_pause = ledger_handle.lock().unwrap().ui_ledger_version().unwrap();
     let resp = router
         .clone()
         .oneshot(req_with_peer(
@@ -1224,6 +1330,8 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     assert_eq!(resp.status(), StatusCode::OK);
     let paused_body = read_body_json(resp).await;
     assert_eq!(paused_body["enabled"], false);
+    let ver_after_pause = ledger_handle.lock().unwrap().ui_ledger_version().unwrap();
+    assert_ne!(ver_after_pause, ver_before_pause);
 
     let on_disk =
         ProjectsConfig::from_toml_str(&fs::read_to_string(tmp.path().join("projects.toml")).unwrap())
@@ -1244,6 +1352,8 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     assert_eq!(resp.status(), StatusCode::OK);
     let resumed_body = read_body_json(resp).await;
     assert_eq!(resumed_body["enabled"], true);
+    let ver_after_resume = ledger_handle.lock().unwrap().ui_ledger_version().unwrap();
+    assert_ne!(ver_after_resume, ver_after_pause);
 
     let on_disk =
         ProjectsConfig::from_toml_str(&fs::read_to_string(tmp.path().join("projects.toml")).unwrap())
@@ -1269,7 +1379,8 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(reconciler.calls.lock().unwrap().is_empty());
 
-    // 4. POST /api/v1/projects/{id}/demote-autonomy -> demotes autonomous_squash -> human_merge
+    // 4. POST /api/v1/projects/{id}/demote-autonomy -> demotes autonomous_squash -> human_merge,
+    //    resets explore_auto_ready = false + scheduled_ticket_policy = intake, syncs schedules, bumps UI gen.
     let resp = router
         .oneshot(req_with_peer(
             Method::POST,
@@ -1290,6 +1401,8 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     assert_eq!(demote_body["previous_autonomy_mode"], "autonomous_squash");
     assert_eq!(demote_body["autonomy_mode"], "human_merge");
     assert_eq!(demote_body["repos_reconciled"], 1);
+    let ver_after_demote = ledger_handle.lock().unwrap().ui_ledger_version().unwrap();
+    assert_ne!(ver_after_demote, ver_after_resume);
 
     let calls = reconciler.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
@@ -1303,6 +1416,19 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     assert_eq!(
         on_disk.projects[0].scheduled_ticket_policy,
         ScheduledTicketPolicy::Intake
+    );
+    assert!(
+        !on_disk.projects[0].explore_auto_ready,
+        "demote-autonomy must reset explore_auto_ready = false"
+    );
+
+    assert_eq!(
+        mock_schedules.calls.lock().unwrap().as_slice(),
+        &[
+            ("sync".into(), "temporal-sdk-zig".into(), "false".into()),
+            ("sync".into(), "temporal-sdk-zig".into(), "true".into()),
+            ("sync".into(), "temporal-sdk-zig".into(), "true".into()),
+        ]
     );
 }
 
@@ -1326,9 +1452,9 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
             },
             ListedScheduleEntry {
                 schedule_id: "sched/_factory/quota-poll".into(),
-                project_id: None,
+                project_id: Some("_factory".into()),
                 repo_name: None,
-                schedule_name: None,
+                schedule_name: Some("quota-poll".into()),
                 workflow_type: Some("QuotaPollWorkflow".into()),
                 paused: false,
                 note: None,
@@ -1375,6 +1501,74 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = read_body_json(resp).await;
     assert_eq!(body["schedules"].as_array().unwrap().len(), 1);
+
+    // Filter `?project=_factory` returns `sched/_factory/*` schedules.
+    let resp = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/schedules?project=_factory",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_body_json(resp).await;
+    assert_eq!(body["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        body["schedules"][0]["schedule_id"],
+        "sched/_factory/quota-poll"
+    );
+
+    // `_factory` schedule trigger/pause/resume succeed even when project `schedules_enabled = false`.
+    let resp = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/schedules/_factory/quota-poll/trigger",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let factory_trig = read_body_json(resp).await;
+    assert_eq!(factory_trig["action"], "triggered");
+
+    let resp = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/schedules/_factory/quota-poll/pause",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let factory_paused = read_body_json(resp).await;
+    assert_eq!(factory_paused["action"], "paused");
+    assert_eq!(factory_paused["paused"], true);
+
+    let resp = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/schedules/_factory/quota-poll/resume",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let factory_resumed = read_body_json(resp).await;
+    assert_eq!(factory_resumed["schedule_id"], "sched/_factory/quota-poll");
+    assert_eq!(factory_resumed["action"], "resumed");
 
     // 2. POST trigger + pause
     let resp = router
@@ -1425,7 +1619,7 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(mock_schedules.calls.lock().unwrap().len(), 2);
+    assert_eq!(mock_schedules.calls.lock().unwrap().len(), 5);
 
     // 4. Enable schedules_enabled = true -> resume succeeds (200 OK)
     write_projects_toml_atomic(tmp.path(), &sample_projects_toml("human_merge", true)).unwrap();
@@ -1448,6 +1642,9 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
     assert_eq!(
         calls.as_slice(),
         &[
+            ("trigger".into(), "_factory".into(), "quota-poll".into()),
+            ("pause".into(), "_factory".into(), "quota-poll".into()),
+            ("resume".into(), "_factory".into(), "quota-poll".into()),
             (
                 "trigger".into(),
                 "temporal-sdk-zig".into(),
