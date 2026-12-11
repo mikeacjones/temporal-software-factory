@@ -472,6 +472,11 @@ mod main_v1_workitem_fixture {
                 completed_decompose_runs: 0,
                 decomposed_child_issues: Vec::new(),
                 active_climb_name: None,
+                wayfinder_mode: None,
+                completed_wayfinder_runs: 0,
+                wayfinder_spawned_issues: Vec::new(),
+                wayfinder_research_branch: None,
+                wayfinder_ready_for_decompose: false,
             })
         }
 

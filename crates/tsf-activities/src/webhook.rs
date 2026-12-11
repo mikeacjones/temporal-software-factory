@@ -554,6 +554,7 @@ impl WebhookProcessor {
                 let mut close_reason_opt: Option<BlockerCloseReason> = None;
                 let mut has_tsf_decompose_opt: Option<bool> = None;
                 let mut climb_name_opt: Option<String> = None;
+                let mut wayfinder_mode_opt = None;
                 let mut mergeable_opt: Option<bool> = None;
                 let mut review_id_opt: Option<u64> = None;
                 let mut review_state_opt: Option<String> = None;
@@ -578,12 +579,14 @@ impl WebhookProcessor {
                         has_tsf_ready_label,
                         has_tsf_decompose_label,
                         climb_name,
+                        wayfinder_mode,
                         issue_body_sha256,
                         close_reason,
                     } => {
                         close_reason_opt = *close_reason;
                         has_tsf_decompose_opt = Some(*has_tsf_decompose_label);
                         climb_name_opt = climb_name.clone();
+                        wayfinder_mode_opt = *wayfinder_mode;
                         (
                             None,
                             Some(*issue_number),
@@ -654,22 +657,26 @@ impl WebhookProcessor {
                         issue_number,
                         is_pr_comment,
                         linked_issue,
+                        wayfinder_mode,
                         issue_body_sha256,
                         comment_body,
                         ..
-                    } => (
-                        is_pr_comment.then_some(*issue_number),
-                        linked_issue.or((!is_pr_comment).then_some(*issue_number)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        issue_body_sha256.clone(),
-                        comment_body.clone(),
-                    ),
+                    } => {
+                        wayfinder_mode_opt = *wayfinder_mode;
+                        (
+                            is_pr_comment.then_some(*issue_number),
+                            linked_issue.or((!is_pr_comment).then_some(*issue_number)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            issue_body_sha256.clone(),
+                            comment_body.clone(),
+                        )
+                    }
                     RoutedWebhookDetail::CheckRerequested {
                         check_name,
                         head_branch,
@@ -821,6 +828,7 @@ impl WebhookProcessor {
                     climb_name,
                     climb_hypothesis,
                     climb_changed_paths,
+                    wayfinder_mode: wayfinder_mode_opt,
                 };
 
                 if is_issue_closed

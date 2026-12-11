@@ -1274,6 +1274,15 @@ pub trait HumanSurface: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
         unimplemented_surface_future("add_blocked_by_dependency")
     }
+
+    fn close_issue<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("close_issue")
+    }
 }
 
 impl HumanSurface for GitHubAppClient {
@@ -2021,6 +2030,15 @@ impl HumanSurface for GitHubAppClient {
         blocking_issue_id: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
         Box::pin(self.post_blocked_by_dependency(owner, repo, issue_number, blocking_issue_id))
+    }
+
+    fn close_issue<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(self.patch_close_issue(owner, repo, issue_number))
     }
 }
 

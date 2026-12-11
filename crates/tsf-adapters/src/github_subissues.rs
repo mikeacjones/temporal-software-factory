@@ -297,4 +297,33 @@ impl GitHubAppClient {
         let _ = check_github_response(resp, now_secs).await?;
         Ok(())
     }
+
+    pub(crate) async fn patch_close_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<(), GitHubError> {
+        let now_secs = current_unix_secs();
+        let scope = TokenScope::for_repo(repo).with_permission("issues", "write");
+        let token = self.installation_token(owner, &scope, now_secs).await?;
+
+        let resp = self
+            .http
+            .patch(format!(
+                "{}/repos/{owner}/{repo}/issues/{issue_number}",
+                self.api_base_url
+            ))
+            .bearer_auth(token.as_str())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .json(&serde_json::json!({
+                "state": "closed",
+                "state_reason": "completed",
+            }))
+            .send()
+            .await?;
+        let _ = check_github_response(resp, now_secs).await?;
+        Ok(())
+    }
 }
