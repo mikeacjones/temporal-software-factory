@@ -599,6 +599,8 @@ fn delivery_input(issue_number: u64, timing: WorkflowTimingConfig) -> WorkItemWo
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: None,
+        enable_explore_execution: false,
+        explore_auto_ready: false,
     }
 }
 
