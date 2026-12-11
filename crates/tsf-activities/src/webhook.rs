@@ -119,6 +119,7 @@ pub struct TemporalTriggerClient {
     client: Client,
     timing: WorkflowTimingConfig,
     coordinator_workflow_id: Option<String>,
+    enable_explore_execution: bool,
 }
 
 impl TemporalTriggerClient {
@@ -127,6 +128,7 @@ impl TemporalTriggerClient {
             client,
             timing: WorkflowTimingConfig::production(),
             coordinator_workflow_id: None,
+            enable_explore_execution: true,
         }
     }
 
@@ -139,6 +141,14 @@ impl TemporalTriggerClient {
     /// dispatched `WorkItemWorkflow`s actively run live `Check` Brake child `RunWorkflow`s.
     pub fn with_coordinator(mut self, coordinator_workflow_id: impl Into<String>) -> Self {
         self.coordinator_workflow_id = Some(coordinator_workflow_id.into());
+        self
+    }
+
+    /// Override whether `Explore` execution (`#47`) is enabled when a coordinator is attached.
+    /// Defaults to `true` for production `tsf ingress`; legacy pre-`#47` E2E harnesses that test
+    /// `Implement`/`Rework` directly on prose issues without Explore fetchers can pass `false`.
+    pub fn with_explore_execution(mut self, enabled: bool) -> Self {
+        self.enable_explore_execution = enabled;
         self
     }
 }
@@ -156,7 +166,7 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                 input.enable_check_execution = true;
                 input.enable_implement_execution = true;
                 input.enable_rework_execution = true;
-                input.enable_explore_execution = true;
+                input.enable_explore_execution = self.enable_explore_execution;
             }
             let workflow_id = input.workitem_id.clone();
             self.client
