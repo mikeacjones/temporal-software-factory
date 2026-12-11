@@ -552,6 +552,7 @@ impl WebhookProcessor {
 
                 let mut close_reason_opt: Option<BlockerCloseReason> = None;
                 let mut has_tsf_decompose_opt: Option<bool> = None;
+                let mut wayfinder_mode_opt = None;
                 let mut mergeable_opt: Option<bool> = None;
                 let mut review_id_opt: Option<u64> = None;
                 let mut review_state_opt: Option<String> = None;
@@ -575,11 +576,13 @@ impl WebhookProcessor {
                         label,
                         has_tsf_ready_label,
                         has_tsf_decompose_label,
+                        wayfinder_mode,
                         issue_body_sha256,
                         close_reason,
                     } => {
                         close_reason_opt = *close_reason;
                         has_tsf_decompose_opt = Some(*has_tsf_decompose_label);
+                        wayfinder_mode_opt = *wayfinder_mode;
                         (
                             None,
                             Some(*issue_number),
@@ -650,22 +653,26 @@ impl WebhookProcessor {
                         issue_number,
                         is_pr_comment,
                         linked_issue,
+                        wayfinder_mode,
                         issue_body_sha256,
                         comment_body,
                         ..
-                    } => (
-                        is_pr_comment.then_some(*issue_number),
-                        linked_issue.or((!is_pr_comment).then_some(*issue_number)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        issue_body_sha256.clone(),
-                        comment_body.clone(),
-                    ),
+                    } => {
+                        wayfinder_mode_opt = *wayfinder_mode;
+                        (
+                            is_pr_comment.then_some(*issue_number),
+                            linked_issue.or((!is_pr_comment).then_some(*issue_number)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            issue_body_sha256.clone(),
+                            comment_body.clone(),
+                        )
+                    }
                     RoutedWebhookDetail::CheckRerequested {
                         check_name,
                         head_branch,
@@ -800,6 +807,7 @@ impl WebhookProcessor {
                     source_repo: Some(routed.source_repo_name),
                     received_at_ms: Some(delivery.received_at_ms),
                     has_tsf_decompose_label: has_tsf_decompose_opt,
+                    wayfinder_mode: wayfinder_mode_opt,
                 };
 
                 if is_issue_closed
