@@ -987,7 +987,8 @@ async fn human_merge_decompose_reconciles_retry_without_duplicates_promotes_on_a
                 stall_deadline_secs: 0,
                 ..WorkflowTimingConfig::default()
             })
-            .with_coordinator(COORDINATOR_WORKFLOW_ID),
+            .with_coordinator(COORDINATOR_WORKFLOW_ID)
+            .with_explore_execution(false),
     );
 
     let decompose_exec = Arc::new(
@@ -1432,7 +1433,8 @@ async fn autonomous_squash_decompose_wires_blocked_by_before_applying_tsf_ready_
                 stall_deadline_secs: 0,
                 ..WorkflowTimingConfig::default()
             })
-            .with_coordinator(COORDINATOR_WORKFLOW_ID),
+            .with_coordinator(COORDINATOR_WORKFLOW_ID)
+            .with_explore_execution(false),
     );
 
     let decompose_exec = Arc::new(

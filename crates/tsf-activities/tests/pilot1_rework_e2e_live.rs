@@ -1158,7 +1158,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                     max_quota_pause_secs: 10,
                     drain_lease_ttl_secs: 10,
                 })
-                .with_coordinator(COORDINATOR_WORKFLOW_ID),
+                .with_coordinator(COORDINATOR_WORKFLOW_ID)
+                .with_explore_execution(false),
         ),
     )
     .with_dependency_resolver(Arc::new(LiveBlockerDependencyResolver::new(Arc::clone(

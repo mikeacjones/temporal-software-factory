@@ -714,6 +714,8 @@ async fn workitem_workflow_resolves_inception_ops_faults_standalone_pr_rework_re
                             visibility: InceptionVisibility::Private,
                             auto_accept_first: false,
                         }),
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, inc_wf_id).build(),
                 )
@@ -759,6 +761,8 @@ async fn workitem_workflow_resolves_inception_ops_faults_standalone_pr_rework_re
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {
@@ -917,6 +921,8 @@ async fn workitem_workflow_resolves_inception_ops_faults_standalone_pr_rework_re
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {

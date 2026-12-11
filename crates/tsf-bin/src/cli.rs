@@ -563,6 +563,22 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     Arc::clone(&ledger),
                     Arc::clone(&human_surface),
                 )))
+                .with_explore_context_fetcher(Arc::new(
+                    tsf_activities::explore::LiveExploreContextFetcher::new(
+                        state_dir.clone(),
+                        Arc::clone(&ledger),
+                        Arc::clone(&human_surface),
+                    ),
+                ))
+                .with_explore_publisher(Arc::new(
+                    tsf_activities::explore::LiveExploreEffectsPublisher::new(
+                        tsf_activities::explore::ExplorePublisherConfig {
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
+                ))
                 .with_decompose_executor(Arc::new(
                     tsf_activities::decompose::LiveDecomposeExecutor::new(
                         tsf_activities::decompose::LiveDecomposeConfig {
