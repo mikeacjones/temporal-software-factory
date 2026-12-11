@@ -14,8 +14,9 @@ use thiserror::Error;
 
 use crate::climb::{is_climb_branch_or_pr, parse_climb_label};
 use crate::config::{ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole};
+use crate::contract::parse_verification_contract;
 use crate::evidence::normalize_discovery_paths;
-use crate::implement::compute_issue_body_sha256;
+use crate::implement::{compute_issue_body_sha256, is_bot_status_comment};
 use crate::public_release::{
     SemverReleaseTag, workitem_public_intake_workflow_id, workitem_release_workflow_id,
 };
@@ -299,11 +300,17 @@ pub enum RoutedWebhookDetail {
         #[serde(default)]
         has_tsf_ready_label: bool,
         #[serde(default)]
+        has_tsf_explore_label: bool,
+        #[serde(default)]
+        has_tsf_intake_label: bool,
+        #[serde(default)]
         has_tsf_decompose_label: bool,
         #[serde(default)]
         wayfinder_mode: Option<WayfinderTicketMode>,
         #[serde(default)]
         issue_body_sha256: Option<String>,
+        #[serde(default)]
+        contract_sha256: Option<String>,
         #[serde(default)]
         close_reason: Option<BlockerCloseReason>,
         #[serde(default)]
@@ -343,6 +350,14 @@ pub enum RoutedWebhookDetail {
         wayfinder_mode: Option<WayfinderTicketMode>,
         #[serde(default)]
         issue_body_sha256: Option<String>,
+        #[serde(default)]
+        contract_sha256: Option<String>,
+        #[serde(default)]
+        has_tsf_ready_label: bool,
+        #[serde(default)]
+        has_tsf_explore_label: bool,
+        #[serde(default)]
+        has_tsf_intake_label: bool,
         #[serde(default)]
         comment_body: Option<String>,
         #[serde(default)]
@@ -548,31 +563,26 @@ pub fn route_github_webhook_with_base_branch_override(
                 })?;
 
             let label = str_at(payload, &["label", "name"]).map(str::to_string);
-            let labels_has_ready = payload
-                .get("issue")
-                .and_then(|i| i.get("labels"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|l| {
-                        l.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| name == "tsf:ready")
+            let issue_has_label = |target: &str| {
+                payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|l| {
+                            l.get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| name == target)
+                        })
                     })
-                });
-            let has_tsf_ready_label = labels_has_ready
+            };
+            let has_tsf_ready_label = issue_has_label("tsf:ready")
                 || (act == "labeled" && label.as_deref() == Some("tsf:ready"));
-            let labels_has_decompose = payload
-                .get("issue")
-                .and_then(|i| i.get("labels"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|l| {
-                        l.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| name == "tsf:decompose")
-                    })
-                });
-            let has_tsf_decompose_label = labels_has_decompose
+            let has_tsf_explore_label = issue_has_label("tsf:explore")
+                || (act == "labeled" && label.as_deref() == Some("tsf:explore"));
+            let has_tsf_intake_label = issue_has_label("tsf:intake")
+                || (act == "labeled" && label.as_deref() == Some("tsf:intake"));
+            let has_tsf_decompose_label = issue_has_label("tsf:decompose")
                 || (act == "labeled" && label.as_deref() == Some("tsf:decompose"));
             let climb_name = label
                 .as_deref()
@@ -618,11 +628,14 @@ pub fn route_github_webhook_with_base_branch_override(
             } else {
                 classify_wayfinder_issue_labels(&issue_labels_vec)
             };
-            let issue_body_sha256 = payload
+            let raw_issue_body = payload
                 .get("issue")
                 .and_then(|i| i.get("body"))
-                .and_then(Value::as_str)
-                .map(compute_issue_body_sha256);
+                .and_then(Value::as_str);
+            let issue_body_sha256 = raw_issue_body.map(compute_issue_body_sha256);
+            let contract_sha256 = raw_issue_body
+                .and_then(|b| parse_verification_contract(b).ok().flatten())
+                .map(|p| p.contract_sha256);
 
             let close_reason = (act == "closed").then(|| {
                 match str_at(payload, &["issue", "state_reason"]) {
@@ -640,9 +653,12 @@ pub fn route_github_webhook_with_base_branch_override(
                 issue_number,
                 label,
                 has_tsf_ready_label,
+                has_tsf_explore_label,
+                has_tsf_intake_label,
                 has_tsf_decompose_label,
                 wayfinder_mode,
                 issue_body_sha256,
+                contract_sha256,
                 close_reason,
                 climb_name,
             };
@@ -871,7 +887,7 @@ pub fn route_github_webhook_with_base_branch_override(
 
         "issue_comment" => {
             let act = action.as_deref().unwrap_or("");
-            if act != "created" {
+            if !matches!(act, "created" | "edited") {
                 return Ok(WebhookRouteDecision::Drop {
                     reason: WebhookDropReason::IgnoredAction {
                         event_type: event_type.into(),
@@ -891,36 +907,65 @@ pub fn route_github_webhook_with_base_branch_override(
                     field: "comment.body",
                 })?;
             let comment_id = u64_at(payload, &["comment", "id"]);
-            let comment_author = str_at(payload, &["comment", "user", "login"])
-                .or(sender.as_deref())
-                .unwrap_or("");
+            // On `edited`, `sender.login` is the actor who edited the comment (e.g. operator
+            // editing a bot-stamped VerificationContract comment), whereas on `created`
+            // `comment.user.login` is the author.
+            let effective_actor = if act == "edited" {
+                sender
+                    .as_deref()
+                    .or_else(|| str_at(payload, &["comment", "user", "login"]))
+                    .unwrap_or("")
+            } else {
+                str_at(payload, &["comment", "user", "login"])
+                    .or(sender.as_deref())
+                    .unwrap_or("")
+            };
 
-            let slash_command = match parse_slash_command(comment_body) {
-                Ok(cmd) => {
-                    if !comment_author.eq_ignore_ascii_case(operator_login) {
+            // Only route `issue_comment.edited` when edited by the authorized operator (never bot
+            // pinned-status comment updates!).
+            if act == "edited"
+                && (operator_login.is_empty()
+                    || !effective_actor.eq_ignore_ascii_case(operator_login)
+                    || is_bot_status_comment(comment_body))
+            {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: act.into(),
+                    },
+                });
+            }
+
+            let slash_command = if act == "created" {
+                match parse_slash_command(comment_body) {
+                    Ok(cmd) => {
+                        if !effective_actor.eq_ignore_ascii_case(operator_login) {
+                            return Ok(WebhookRouteDecision::Drop {
+                                reason: WebhookDropReason::UnauthorizedSlashCommand {
+                                    author: effective_actor.to_string(),
+                                },
+                            });
+                        }
+                        Some(cmd)
+                    }
+                    Err(SlashCommandParseError::NotACommand) => None,
+                    Err(err) => {
+                        if !effective_actor.eq_ignore_ascii_case(operator_login) {
+                            return Ok(WebhookRouteDecision::Drop {
+                                reason: WebhookDropReason::UnauthorizedSlashCommand {
+                                    author: effective_actor.to_string(),
+                                },
+                            });
+                        }
                         return Ok(WebhookRouteDecision::Drop {
-                            reason: WebhookDropReason::UnauthorizedSlashCommand {
-                                author: comment_author.to_string(),
+                            reason: WebhookDropReason::InvalidSlashCommand {
+                                message: err.to_string(),
                             },
                         });
                     }
-                    Some(cmd)
                 }
-                Err(SlashCommandParseError::NotACommand) => None,
-                Err(err) => {
-                    if !comment_author.eq_ignore_ascii_case(operator_login) {
-                        return Ok(WebhookRouteDecision::Drop {
-                            reason: WebhookDropReason::UnauthorizedSlashCommand {
-                                author: comment_author.to_string(),
-                            },
-                        });
-                    }
-                    return Ok(WebhookRouteDecision::Drop {
-                        reason: WebhookDropReason::InvalidSlashCommand {
-                            message: err.to_string(),
-                        },
-                    });
-                }
+            } else {
+                None
             };
 
             let is_pr_comment = payload
@@ -982,10 +1027,41 @@ pub fn route_github_webhook_with_base_branch_override(
                 )
             };
 
+            let issue_has_label = |target: &str| {
+                payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|l| {
+                            l.get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| name == target)
+                        })
+                    })
+            };
+            let has_tsf_ready_label = issue_has_label("tsf:ready");
+            let has_tsf_explore_label = issue_has_label("tsf:explore");
+            let has_tsf_intake_label = issue_has_label("tsf:intake");
             let issue_body_sha256 = issue_body.map(compute_issue_body_sha256);
-            let is_bot_author = comment_author.ends_with("[bot]")
-                || str_at(payload, &["comment", "user", "type"])
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Bot"));
+            let is_bot_author = if act == "edited" {
+                effective_actor.ends_with("[bot]")
+            } else {
+                effective_actor.ends_with("[bot]")
+                    || str_at(payload, &["comment", "user", "type"])
+                        .is_some_and(|t| t.eq_ignore_ascii_case("Bot"))
+            };
+            let trusted_for_contract = is_bot_author
+                || (!operator_login.is_empty()
+                    && effective_actor.eq_ignore_ascii_case(operator_login));
+            let contract_sha256 = if trusted_for_contract && !is_bot_status_comment(comment_body) {
+                parse_verification_contract(comment_body)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.contract_sha256)
+            } else {
+                None
+            };
             let wayfinder_mode = if is_pr_comment {
                 None
             } else {
@@ -1010,6 +1086,10 @@ pub fn route_github_webhook_with_base_branch_override(
                 slash_command,
                 wayfinder_mode,
                 issue_body_sha256,
+                contract_sha256,
+                has_tsf_ready_label,
+                has_tsf_explore_label,
+                has_tsf_intake_label,
                 comment_body: Some(comment_body.to_string()),
                 is_bot_author,
             };
@@ -1026,10 +1106,10 @@ pub fn route_github_webhook_with_base_branch_override(
                 workitem_kind,
                 event_type: event_type.into(),
                 action,
-                sender: if comment_author.is_empty() {
+                sender: if effective_actor.is_empty() {
                     sender
                 } else {
-                    Some(comment_author.to_string())
+                    Some(effective_actor.to_string())
                 },
                 detail,
                 payload_summary,

@@ -278,6 +278,7 @@ pub fn resolve_workitem_verification_contract(
     if let Some(from_body) = parse_verification_contract(issue_body)? {
         return Ok(Some(from_body));
     }
+    let current_body_sha = crate::implement::compute_issue_body_sha256(issue_body);
     let mut latest_trusted = None;
     for comment in comments {
         if is_bot_status_comment(&comment.body) {
@@ -291,6 +292,16 @@ pub fn resolve_workitem_verification_contract(
             continue;
         }
         if let Some(parsed) = parse_verification_contract(&comment.body)? {
+            // If a bot-synthesized `Explore` comment stamped `(issue_body_sha256, contract_sha256)`
+            // for an OLDER `issue_body` and the human has NOT edited the contract in-place
+            // (`parsed.contract_sha256 == marker.contract_sha256`), treat that untouched bot
+            // contract as superseded by the edited ticket body (`#47` AC 4).
+            if let Some(marker) = crate::explore::parse_explore_report_marker(&comment.body)
+                && marker.issue_body_sha256 != current_body_sha
+                && marker.contract_sha256.as_deref() == Some(parsed.contract_sha256.as_str())
+            {
+                continue;
+            }
             latest_trusted = Some(parsed);
         }
     }

@@ -599,6 +599,8 @@ async fn delivery_runs_stage1_adversarial_wakes_rework_on_failure_and_advances_t
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &wf_id).build(),
                 )
@@ -849,6 +851,8 @@ async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_pat
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &wf_id).build(),
                 )
@@ -968,6 +972,8 @@ async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_pat
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &wf_id_2).build(),
                 )

@@ -4,6 +4,7 @@
 
 use tsf_policy::adversarial::ADVERSARIAL_VERIFY_CHECK_NAME;
 use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_label};
+use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{is_bot_status_comment, parse_clarification_marker};
 use tsf_policy::review::AUTOMATED_REVIEW_CHECK_NAME;
@@ -20,9 +21,9 @@ use super::agent_lifecycle::ActiveChildRun;
 use super::wayfinder::PendingWayfinder;
 use super::{
     CompanionWorkItemState, MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
-    PendingAdversarial, PendingCheck, PendingClimb, PendingLifecycleEffect, PendingReview,
-    PendingRework, PendingSkipReview, PendingSkipVerify, RejectedClarificationNotice,
-    WorkItemSignal, WorkItemWorkflow, scoped_review_idempotency_key,
+    PendingAdversarial, PendingCheck, PendingClimb, PendingExplore, PendingLifecycleEffect,
+    PendingReview, PendingRework, PendingSkipReview, PendingSkipVerify,
+    RejectedClarificationNotice, WorkItemSignal, WorkItemWorkflow, scoped_review_idempotency_key,
 };
 
 fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
@@ -30,6 +31,7 @@ fn cancel_non_coding(active_run: ActiveChildRun<'_>) -> bool {
         active_run,
         ActiveChildRun::Check { .. }
             | ActiveChildRun::Adversarial { .. }
+            | ActiveChildRun::Explore
             | ActiveChildRun::Review { .. }
     )
 }
@@ -60,7 +62,7 @@ fn cancel_if_superseded(
                 && repo.eq_ignore_ascii_case(repo_name)
                 && head_sha != new_sha
         }
-        ActiveChildRun::None | ActiveChildRun::Coding => false,
+        ActiveChildRun::None | ActiveChildRun::Coding | ActiveChildRun::Explore => false,
     }
 }
 
@@ -251,6 +253,8 @@ impl WorkItemWorkflow {
         let drained = std::mem::take(&mut self.mailbox);
         let mut cancel_active = false;
         let running_coding = matches!(active_run, ActiveChildRun::Coding);
+        let running_explore = matches!(active_run, ActiveChildRun::Explore);
+        let explore_enabled = self.explore_enabled;
 
         for sig in drained {
             let companion = self.companion_source(&sig);
@@ -444,10 +448,20 @@ impl WorkItemWorkflow {
                 }
             }
 
-            // Implement, Rework, & AutomatedReview lifecycle triggers on Delivery Work items (Spec §2.1, §2.3).
-            if (implement_enabled || rework_enabled) && self.kind == Some(WorkItemKind::Delivery) {
+            // Implement, Rework, Explore, & AutomatedReview lifecycle triggers on Delivery Work items (Spec §2.1, §2.3).
+            if (implement_enabled || rework_enabled || explore_enabled)
+                && self.kind == Some(WorkItemKind::Delivery)
+            {
                 match sig.event_type.as_str() {
                     "issues" if companion.is_none() => {
+                        if action == "unlabeled" && sig.label.as_deref() == Some("tsf:ready") {
+                            self.has_tsf_ready_label = false;
+                        } else if let Some(ready) = sig.has_tsf_ready_label {
+                            self.has_tsf_ready_label = ready;
+                        } else if action == "labeled" && sig.label.as_deref() == Some("tsf:ready") {
+                            self.has_tsf_ready_label = true;
+                        }
+
                         let is_ready_trigger = (action == "labeled"
                             && sig.label.as_deref() == Some("tsf:ready"))
                             || (matches!(action, "opened" | "reopened")
@@ -468,10 +482,21 @@ impl WorkItemWorkflow {
                         } else {
                             None
                         };
+                        let is_explore_trigger = explore_enabled
+                            && ((action == "labeled"
+                                && sig.label.as_deref() == Some("tsf:explore"))
+                                || (matches!(action, "opened" | "reopened")
+                                    && sig.has_tsf_explore_label == Some(true)));
+                        let is_intake_trigger = explore_enabled
+                            && ((action == "labeled"
+                                && sig.label.as_deref() == Some("tsf:intake"))
+                                || (matches!(action, "opened" | "reopened")
+                                    && sig.has_tsf_intake_label == Some(true)));
                         let wayfinder_trigger_mode = if self.paused
                             || is_decompose_trigger
                             || is_ready_trigger
                             || climb_trigger_name.is_some()
+                            || is_explore_trigger
                         {
                             None
                         } else if action == "labeled" {
@@ -541,10 +566,20 @@ impl WorkItemWorkflow {
                                 }
                             }
                         } else if is_ready_trigger {
+                            let is_human_ready = sig.by_human.unwrap_or(true);
                             if let Some(sha) = &sig.issue_body_sha256 {
+                                if self.issue_body_sha256.as_deref() != Some(sha.as_str()) {
+                                    self.verification_contract = None;
+                                    self.contract_sha256 = sig.contract_sha256.clone();
+                                } else if self.contract_sha256.is_none()
+                                    && sig.contract_sha256.is_some()
+                                {
+                                    self.contract_sha256 = sig.contract_sha256.clone();
+                                }
                                 self.issue_body_sha256 = Some(sha.clone());
                             }
                             let is_reapplied_ready = action == "labeled"
+                                && is_human_ready
                                 && (self.halted
                                     || self.paused
                                     || (sig.by_human != Some(false)
@@ -577,6 +612,9 @@ impl WorkItemWorkflow {
                                     target_repo: None,
                                 });
                             } else {
+                                if is_human_ready {
+                                    self.awaiting_clarification = false;
+                                }
                                 let already_landed = self.last_pr_number.is_some()
                                     && self.active_head_sha.is_some()
                                     && !self.halted
@@ -584,6 +622,7 @@ impl WorkItemWorkflow {
                                     && !is_reapplied_ready;
                                 if !running_coding
                                     && !already_landed
+                                    && !(self.awaiting_clarification && !is_human_ready)
                                     && let Some(issue_num) =
                                         self.resolve_issue_number(sig.issue_number)
                                 {
@@ -591,6 +630,36 @@ impl WorkItemWorkflow {
                                     self.consecutive_runner_faults = 0;
                                     self.pending_implement = Some(issue_num);
                                 }
+                            }
+                        } else if is_explore_trigger && !self.paused {
+                            if let Some(sha) = &sig.issue_body_sha256 {
+                                self.issue_body_sha256 = Some(sha.clone());
+                            }
+                            if let Some(issue_num) = self.resolve_issue_number(sig.issue_number) {
+                                self.pending_explore = Some(PendingExplore {
+                                    issue_number: issue_num,
+                                    mode: ExploreTriggerMode::ExplicitExplore,
+                                    proceed_to_implement_if_ready: false,
+                                });
+                            }
+                        } else if is_intake_trigger && !self.paused {
+                            let same_explored_sha = sig.issue_body_sha256.is_some()
+                                && self.last_explored_body_sha256.as_deref()
+                                    == sig.issue_body_sha256.as_deref();
+                            if !same_explored_sha
+                                && !running_coding
+                                && !running_explore
+                                && self.last_pr_number.is_none()
+                                && let Some(issue_num) = self.resolve_issue_number(sig.issue_number)
+                            {
+                                if let Some(sha) = &sig.issue_body_sha256 {
+                                    self.issue_body_sha256 = Some(sha.clone());
+                                }
+                                self.pending_explore = Some(PendingExplore {
+                                    issue_number: issue_num,
+                                    mode: ExploreTriggerMode::IntakeTriage,
+                                    proceed_to_implement_if_ready: false,
+                                });
                             }
                         } else if action == "edited"
                             && !self.paused
@@ -616,34 +685,84 @@ impl WorkItemWorkflow {
                             }
                         } else if action == "edited"
                             && !self.paused
-                            && self.awaiting_clarification
+                            && sig.by_human.unwrap_or(true)
                             && let Some(new_sha) = &sig.issue_body_sha256
-                            && self.issue_body_sha256.as_deref() != Some(new_sha.as_str())
                         {
-                            self.prompt_rev = self.prompt_rev.saturating_add(1);
-                            self.issue_body_sha256 = Some(new_sha.clone());
-                            self.awaiting_clarification = false;
-                            if let Some(issue_num) = self.resolve_issue_number(sig.issue_number) {
-                                self.pending_clarification_resumed = Some(issue_num);
-                                if rework_enabled && let Some(pr_num) = self.last_pr_number {
-                                    self.pending_rework = Some(PendingRework {
-                                        pr_number: pr_num,
-                                        issue_number: Some(issue_num),
-                                        trigger: ReworkTriggerSpec::OperatorSlashRework {
-                                            instructions: Some(
-                                                "Originating ticket body updated to answer clarification."
-                                                    .into(),
-                                            ),
-                                            active_blocking_findings: self
-                                                .last_review_findings
-                                                .clone(),
-                                        },
-                                        attempt_in_epoch: self.rework_attempts_in_epoch,
-                                        max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
-                                        allow_force_with_lease_rebase: false,
-                                    });
-                                } else {
-                                    self.pending_implement = Some(issue_num);
+                            let body_changed =
+                                self.issue_body_sha256.as_deref() != Some(new_sha.as_str());
+                            let first_unobserved_body = self.issue_body_sha256.is_none()
+                                && !self.awaiting_clarification
+                                && self.completed_explore_runs == 0
+                                && self.completed_implement_runs == 0;
+
+                            if first_unobserved_body {
+                                self.issue_body_sha256 = Some(new_sha.clone());
+                                if sig.contract_sha256.is_some() {
+                                    self.contract_sha256 = sig.contract_sha256.clone();
+                                }
+                            } else if body_changed {
+                                let was_awaiting_clarification = self.awaiting_clarification;
+                                if explore_enabled || was_awaiting_clarification {
+                                    self.reset_epoch_with_effects(rework_enabled || explore_enabled);
+                                }
+                                self.prompt_rev = self.prompt_rev.saturating_add(1);
+                                self.issue_body_sha256 = Some(new_sha.clone());
+                                self.awaiting_clarification = false;
+                                self.verification_contract = None;
+                                self.contract_sha256 = sig.contract_sha256.clone();
+                                if running_explore {
+                                    cancel_active = true;
+                                }
+                                if let Some(issue_num) = self.resolve_issue_number(sig.issue_number)
+                                {
+                                    if was_awaiting_clarification {
+                                        self.pending_clarification_resumed = Some(issue_num);
+                                    }
+                                    if rework_enabled && let Some(pr_num) = self.last_pr_number {
+                                        if cancel_non_coding(active_run) {
+                                            cancel_active = true;
+                                        }
+                                        self.pending_check = None;
+                                        self.pending_adversarial = None;
+                                        self.pending_review = None;
+                                        self.pending_rework = Some(PendingRework {
+                                            pr_number: pr_num,
+                                            issue_number: Some(issue_num),
+                                            trigger: ReworkTriggerSpec::OperatorSlashRework {
+                                                instructions: Some(
+                                                    "Originating ticket body updated by human."
+                                                        .into(),
+                                                ),
+                                                active_blocking_findings: self
+                                                    .last_review_findings
+                                                    .clone(),
+                                            },
+                                            attempt_in_epoch: self.rework_attempts_in_epoch,
+                                            max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                                            allow_force_with_lease_rebase: false,
+                                        });
+                                    } else if (self.has_tsf_ready_label
+                                        || sig.has_tsf_ready_label == Some(true)
+                                        || was_awaiting_clarification)
+                                        && implement_enabled
+                                        && !running_coding
+                                    {
+                                        self.pending_implement = Some(issue_num);
+                                    } else if explore_enabled
+                                        && (sig.has_tsf_explore_label == Some(true)
+                                            || sig.has_tsf_intake_label == Some(true))
+                                    {
+                                        let mode = if sig.has_tsf_explore_label == Some(true) {
+                                            ExploreTriggerMode::ExplicitExplore
+                                        } else {
+                                            ExploreTriggerMode::IntakeTriage
+                                        };
+                                        self.pending_explore = Some(PendingExplore {
+                                            issue_number: issue_num,
+                                            mode,
+                                            proceed_to_implement_if_ready: false,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -655,6 +774,9 @@ impl WorkItemWorkflow {
                             && sender.eq_ignore_ascii_case(&self.operator_login);
                         let is_bot = sig.by_human == Some(false) || sender.ends_with("[bot]");
                         let comment_body = sig.comment_body.as_deref().unwrap_or("");
+                        if let Some(ready) = sig.has_tsf_ready_label {
+                            self.has_tsf_ready_label = ready;
+                        }
 
                         if !is_bot && !is_bot_status_comment(comment_body) {
                             match parse_slash_command(comment_body) {
@@ -668,6 +790,7 @@ impl WorkItemWorkflow {
                                     self.pending_review = None;
                                     self.pending_rework = None;
                                     self.pending_pr_rework = None;
+                                    self.pending_explore = None;
                                     self.pending_implement = None;
                                     self.pending_decompose = None;
                                     self.pending_approve_plan = None;
@@ -900,6 +1023,17 @@ impl WorkItemWorkflow {
                                         });
                                     }
                                 }
+                                Ok(SlashCommand::Explore) if is_operator && explore_enabled => {
+                                    if let Some(issue_num) =
+                                        self.resolve_issue_number(sig.issue_number)
+                                    {
+                                        self.pending_explore = Some(PendingExplore {
+                                            issue_number: issue_num,
+                                            mode: ExploreTriggerMode::ExplicitExplore,
+                                            proceed_to_implement_if_ready: false,
+                                        });
+                                    }
+                                }
                                 Ok(SlashCommand::Decompose) if is_operator && !self.paused => {
                                     if !running_coding
                                         && let Some(issue_num) =
@@ -1071,6 +1205,70 @@ impl WorkItemWorkflow {
                                     }
                                 }
                                 _ => {}
+                            }
+                        }
+                    }
+                    "issue_comment" if action == "edited" && companion.is_none() => {
+                        let sender = sig.sender.as_deref().unwrap_or("");
+                        let is_operator = !sender.is_empty()
+                            && sender.eq_ignore_ascii_case(&self.operator_login);
+                        let is_bot = sig.by_human == Some(false) || sender.ends_with("[bot]");
+                        let comment_body = sig.comment_body.as_deref().unwrap_or("");
+                        if let Some(ready) = sig.has_tsf_ready_label {
+                            self.has_tsf_ready_label = ready;
+                        }
+                        if !self.paused
+                            && is_operator
+                            && !is_bot
+                            && !is_bot_status_comment(comment_body)
+                            && let Some(new_c_sha) = &sig.contract_sha256
+                            && self.contract_sha256.as_deref() != Some(new_c_sha.as_str())
+                        {
+                            self.reset_epoch_with_effects(rework_enabled || explore_enabled);
+                            self.contract_sha256 = Some(new_c_sha.clone());
+                            self.verification_contract = None;
+                            if let Some(b_sha) = &sig.issue_body_sha256 {
+                                self.issue_body_sha256 = Some(b_sha.clone());
+                            }
+                            let was_awaiting = self.awaiting_clarification;
+                            self.awaiting_clarification = false;
+                            if running_explore {
+                                cancel_active = true;
+                            }
+                            if let Some(issue_num) = self.resolve_issue_number(sig.issue_number) {
+                                if was_awaiting {
+                                    self.pending_clarification_resumed = Some(issue_num);
+                                }
+                                if rework_enabled && let Some(pr_num) = self.last_pr_number {
+                                    if cancel_non_coding(active_run) {
+                                        cancel_active = true;
+                                    }
+                                    self.pending_check = None;
+                                    self.pending_adversarial = None;
+                                    self.pending_review = None;
+                                    self.pending_rework = Some(PendingRework {
+                                        pr_number: pr_num,
+                                        issue_number: Some(issue_num),
+                                        trigger: ReworkTriggerSpec::OperatorSlashRework {
+                                            instructions: Some(
+                                                "Verification contract updated by operator.".into(),
+                                            ),
+                                            active_blocking_findings: self
+                                                .last_review_findings
+                                                .clone(),
+                                        },
+                                        attempt_in_epoch: self.rework_attempts_in_epoch,
+                                        max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                                        allow_force_with_lease_rebase: false,
+                                    });
+                                } else if (self.has_tsf_ready_label
+                                    || sig.has_tsf_ready_label == Some(true)
+                                    || was_awaiting)
+                                    && implement_enabled
+                                    && !running_coding
+                                {
+                                    self.pending_implement = Some(issue_num);
+                                }
                             }
                         }
                     }
