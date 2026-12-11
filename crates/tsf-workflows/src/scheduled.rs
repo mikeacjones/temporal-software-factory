@@ -2,17 +2,21 @@
 //! allocating a deterministic chronological ULID and launching child `run/<ulid>`
 //! so Temporal-fenced ULID orphan invariants hold uniformly (ADR-0003, ADR-0012, Spec §1.2).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_workflow::{ChildWorkflowOptions, WorkflowContext, WorkflowResult};
-use tsf_policy::config::{RunnerPool, ScheduledTicketPolicy};
+use temporalio_workflow::{ActivityOptions, ChildWorkflowOptions, WorkflowContext, WorkflowResult};
+use tsf_policy::capacity::LeasePriority;
+use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy};
+use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
 
 use crate::activities::{
-    PruneCachesAndArchivesInput, ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput,
-    RunHotBackupsInput,
+    CiHealthKind, OrchestratorActivities, PruneCachesAndArchivesInput, PublishCheckEffectsInput,
+    ReconcileOrphanResourcesInput, ReplayMissedWebhooksInput, RunHotBackupsInput,
 };
-use crate::run::{RunTaskKind, RunWorkflow, RunWorkflowInput};
+use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::workitem::{retro::execute_scheduled_retro, scout::execute_scheduled_scout};
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -50,6 +54,17 @@ pub struct ScheduledRetroInput {
     pub manual_trigger: bool,
 }
 
+/// Payload for a post-merge `base_branch` `Check` Run verifying `base_branch` health under
+/// `autonomous_squash` and tripping Circuit-Breaker #1 on failure (`#52` AC 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledPostMergeBaseCheckInput {
+    pub owner: String,
+    pub repo: String,
+    pub base_sha: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+}
+
 /// Maintenance or project task triggered by a Temporal Schedule (or `1-in-10` `Retro` watermark).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -60,6 +75,7 @@ pub enum ScheduledTaskKind {
     PruneCachesAndArchives(PruneCachesAndArchivesInput),
     Scout(ScheduledScoutInput),
     Retro(ScheduledRetroInput),
+    PostMergeBaseCheck(ScheduledPostMergeBaseCheckInput),
 }
 
 /// Input payload configured on Temporal Schedule actions targeting `ScheduledTriggerWorkflow`.
@@ -130,6 +146,9 @@ impl ScheduledTriggerWorkflow {
             ScheduledTaskKind::Retro(retro) => {
                 return execute_scheduled_retro(ctx, run_id, now_ms, &input, retro).await;
             }
+            ScheduledTaskKind::PostMergeBaseCheck(base_chk) => {
+                return execute_post_merge_base_check(ctx, run_id, now_ms, &input, base_chk).await;
+            }
         };
 
         let child_input = RunWorkflowInput {
@@ -165,4 +184,152 @@ impl ScheduledTriggerWorkflow {
             force_human_merge: false,
         })
     }
+}
+
+async fn execute_post_merge_base_check(
+    ctx: &mut WorkflowContext<ScheduledTriggerWorkflow>,
+    run_id: RunId,
+    now_ms: u64,
+    trigger_input: &ScheduledTriggerInput,
+    base_chk: ScheduledPostMergeBaseCheckInput,
+) -> WorkflowResult<ScheduledTriggerOutput> {
+    let child_workflow_id = run_id.workflow_id();
+    let workitem_id = format!(
+        "sched/{}/post-merge-base-check/{}",
+        trigger_input.project_id,
+        &base_chk.base_sha[..base_chk.base_sha.len().min(12)]
+    );
+    let child_input = RunWorkflowInput {
+        run_id,
+        workitem_id: Some(workitem_id.clone()),
+        project_id: trigger_input.project_id.clone(),
+        task_kind: RunTaskKind::Check(RunCheckTaskInput {
+            owner: base_chk.owner.clone(),
+            repo: base_chk.repo.clone(),
+            head_sha: base_chk.base_sha.clone(),
+            base_sha: None,
+            pr_number: None,
+            is_base_check: true,
+            pool: base_chk.pool,
+            timeout_minutes: None,
+            extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            priority: LeasePriority::P1,
+            max_project_workitems: 2,
+            verification_contract: None,
+            autonomy_mode: AutonomyMode::AutonomousSquash,
+        }),
+        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
+        timing: trigger_input.timing,
+    };
+
+    let started = ctx
+        .start_child_workflow(
+            RunWorkflow::run,
+            child_input,
+            ChildWorkflowOptions::builder()
+                .workflow_id(child_workflow_id.clone())
+                .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
+                .build(),
+        )
+        .await?;
+    let outcome = started.result().await?;
+
+    let check_out = outcome.check_outcome;
+    let passed = outcome.succeeded && check_out.as_ref().is_some_and(|c| c.passed);
+    let conclusion = if passed {
+        CheckRunConclusion::Success
+    } else {
+        CheckRunConclusion::Failure
+    };
+    let summary = if passed {
+        format!(
+            "Post-merge base_branch Check green on `{}`",
+            base_chk.base_sha
+        )
+    } else {
+        format!(
+            "Post-merge base_branch Check FAILED on `{}`: {}",
+            base_chk.base_sha,
+            outcome
+                .error_summary
+                .as_deref()
+                .unwrap_or("check step failed")
+        )
+    };
+
+    let orch_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let _ = ctx
+        .execute_activity(
+            OrchestratorActivities::publish_check_effects,
+            PublishCheckEffectsInput {
+                run_id,
+                workitem_id,
+                project_id: trigger_input.project_id.clone(),
+                owner: base_chk.owner,
+                repo: base_chk.repo,
+                head_sha: base_chk.base_sha,
+                base_sha: None,
+                pr_number: None,
+                issue_number: None,
+                epoch_id: 1,
+                is_base_check: true,
+                publish_github_check: false,
+                conclusion,
+                title: if passed {
+                    "Post-merge base_branch Check passed".into()
+                } else {
+                    "Post-merge base_branch Check FAILED".into()
+                },
+                summary: summary.clone(),
+                excerpt: check_out
+                    .as_ref()
+                    .map(|c| c.raw_excerpt.clone())
+                    .unwrap_or_default(),
+                check_config_sha: check_out
+                    .as_ref()
+                    .map(|c| c.check_config_sha.clone())
+                    .unwrap_or_default(),
+                failing_step: check_out.as_ref().and_then(|c| c.failing_step.clone()),
+                failure_sig_hash: None,
+                fault_code: (!passed).then_some(FaultCode::BaseBranchBroken),
+                ci_health_kind: if passed {
+                    CiHealthKind::Pass
+                } else {
+                    CiHealthKind::Fail
+                },
+                step_results: check_out
+                    .as_ref()
+                    .map(|c| c.step_results.clone())
+                    .unwrap_or_default(),
+                duration_ms: check_out.as_ref().map(|c| c.duration_ms).unwrap_or(0),
+                started_at_ms: check_out
+                    .as_ref()
+                    .map(|c| c.started_at_ms)
+                    .unwrap_or(now_ms as i64),
+                finished_at_ms: check_out
+                    .as_ref()
+                    .map(|c| c.finished_at_ms)
+                    .unwrap_or(now_ms as i64),
+                pool: base_chk.pool,
+                pinned_status_message: None,
+                loud_escalation_message: None,
+                add_labels: Vec::new(),
+                trigger_global_ops: !passed,
+            },
+            orch_opts,
+        )
+        .await;
+
+    Ok(ScheduledTriggerOutput {
+        run_id,
+        child_workflow_id,
+        succeeded: passed,
+        detail: Some(summary),
+        skipped: false,
+        opened_pr_number: None,
+        created_issue_numbers: Vec::new(),
+        force_human_merge: false,
+    })
 }

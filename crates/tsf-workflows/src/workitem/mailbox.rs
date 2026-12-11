@@ -6,9 +6,7 @@ use tsf_policy::adversarial::ADVERSARIAL_VERIFY_CHECK_NAME;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{is_bot_status_comment, parse_clarification_marker};
 use tsf_policy::review::AUTOMATED_REVIEW_CHECK_NAME;
-use tsf_policy::workitem::{
-    BlockerCloseReason, SlashCommand, WorkItemKind, parse_slash_command,
-};
+use tsf_policy::workitem::{BlockerCloseReason, SlashCommand, WorkItemKind, parse_slash_command};
 
 use crate::activities::ReworkTriggerSpec;
 
@@ -102,12 +100,12 @@ impl WorkItemWorkflow {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let findings = self.last_review_findings.clone();
-        let active_failed_check =
-            if self.last_check_conclusion == Some(CheckRunConclusion::Failure) {
-                self.last_failed_check.clone()
-            } else {
-                None
-            };
+        let active_failed_check = if self.last_check_conclusion == Some(CheckRunConclusion::Failure)
+        {
+            self.last_failed_check.clone()
+        } else {
+            None
+        };
 
         let trigger = match (trimmed, findings.is_empty(), active_failed_check) {
             (None, true, Some(failed)) => ReworkTriggerSpec::CheckFailed {
@@ -231,6 +229,42 @@ impl WorkItemWorkflow {
             max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
             allow_force_with_lease_rebase,
         });
+    }
+
+    /// Schedule a pre-merge base-conflict resolution `Rework` Run (`capped at 1 conflict-resolution
+    /// Run per epoch`, `#33`, `#52` AC 3), halting at `PolicyStop:ReworkCapReached` when exhausted.
+    pub(crate) fn try_wake_conflict_rework(&mut self, pr_num: u64, issue_num: Option<u64>) {
+        if self.conflict_rework_attempts_in_epoch >= MAX_CONFLICT_REWORK_PER_EPOCH
+            || self.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH
+        {
+            self.halted = true;
+            self.phase_label = "halted".into();
+            self.last_fault_code = Some(FaultCode::ReworkCapReached);
+            self.pending_rework = None;
+            self.pending_lifecycle_effects
+                .push(PendingLifecycleEffect::ReworkCapReached {
+                    issue_number: issue_num.unwrap_or(pr_num),
+                    pr_number: Some(pr_num),
+                    triggering_fault: FaultCode::NeedsClarification,
+                    attempts: self
+                        .conflict_rework_attempts_in_epoch
+                        .max(self.rework_attempts_in_epoch),
+                    max_attempts: MAX_CONFLICT_REWORK_PER_EPOCH,
+                });
+        } else {
+            self.conflict_rework_attempts_in_epoch =
+                self.conflict_rework_attempts_in_epoch.saturating_add(1);
+            let rebase_allowed = self.pr_is_draft;
+            self.phase_label = "rework_queued".into();
+            self.pending_rework = Some(PendingRework {
+                pr_number: pr_num,
+                issue_number: issue_num,
+                trigger: ReworkTriggerSpec::BaseMergeConflict { rebase_allowed },
+                attempt_in_epoch: self.rework_attempts_in_epoch,
+                max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                allow_force_with_lease_rebase: rebase_allowed,
+            });
+        }
     }
 
     /// Drain all buffered signals, returning `true` if the currently running child Run
@@ -393,6 +427,8 @@ impl WorkItemWorkflow {
                             }
                             self.pending_check = None;
                             self.pending_adversarial = None;
+                            self.pending_adversarial_stage2 = None;
+                            self.pending_automerge = None;
                             self.pending_review = None;
                             self.pending_rework = Some(PendingRework {
                                 pr_number: pr_num,
@@ -444,8 +480,7 @@ impl WorkItemWorkflow {
                                 self.issue_body_sha256 = Some(sha.clone());
                             }
                             if !running_coding
-                                && let Some(issue_num) =
-                                    self.resolve_issue_number(sig.issue_number)
+                                && let Some(issue_num) = self.resolve_issue_number(sig.issue_number)
                             {
                                 self.halted = false;
                                 self.last_halted_decompose = false;
@@ -541,8 +576,8 @@ impl WorkItemWorkflow {
 
                     "issue_comment" if action == "created" => {
                         let sender = sig.sender.as_deref().unwrap_or("");
-                        let is_operator = !sender.is_empty()
-                            && sender.eq_ignore_ascii_case(&self.operator_login);
+                        let is_operator =
+                            !sender.is_empty() && sender.eq_ignore_ascii_case(&self.operator_login);
                         let is_bot = sig.by_human == Some(false) || sender.ends_with("[bot]");
                         let comment_body = sig.comment_body.as_deref().unwrap_or("");
 
@@ -555,6 +590,8 @@ impl WorkItemWorkflow {
                                     self.pending_check = None;
                                     self.pending_companion_checks.clear();
                                     self.pending_adversarial = None;
+                                    self.pending_adversarial_stage2 = None;
+                                    self.pending_automerge = None;
                                     self.pending_review = None;
                                     self.pending_rework = None;
                                     self.pending_pr_rework = None;
@@ -628,6 +665,8 @@ impl WorkItemWorkflow {
                                         }
                                         self.pending_check = None;
                                         self.pending_adversarial = None;
+                                        self.pending_adversarial_stage2 = None;
+                                        self.pending_automerge = None;
                                         self.pending_review = None;
                                         self.pending_rework = Some(rw);
                                     } else if let Some(issue_num) =
@@ -869,7 +908,8 @@ impl WorkItemWorkflow {
                                                         .clone(),
                                                 },
                                                 attempt_in_epoch: self.rework_attempts_in_epoch,
-                                                max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
+                                                max_attempts_in_epoch:
+                                                    MAX_REWORK_ATTEMPTS_PER_EPOCH,
                                                 allow_force_with_lease_rebase: false,
                                             });
                                         } else {
@@ -899,6 +939,8 @@ impl WorkItemWorkflow {
                             self.pending_check = None;
                             self.pending_companion_checks.clear();
                             self.pending_adversarial = None;
+                            self.pending_adversarial_stage2 = None;
+                            self.pending_automerge = None;
                             self.pending_review = None;
                             self.pending_rework = None;
                             self.pending_pr_rework = None;
@@ -930,9 +972,9 @@ impl WorkItemWorkflow {
                             }
                         }
                         Ok(SlashCommand::Rework { instructions }) => {
-                            let rework_req = self
-                                .resolve_pr_number(sig.pr_number)
-                                .map(|pr_num| self.build_operator_slash_rework(pr_num, None, instructions));
+                            let rework_req = self.resolve_pr_number(sig.pr_number).map(|pr_num| {
+                                self.build_operator_slash_rework(pr_num, None, instructions)
+                            });
                             self.reset_epoch_with_effects(rework_enabled);
                             if (implement_enabled || rework_enabled)
                                 && self.kind == Some(WorkItemKind::PrReview)
@@ -943,6 +985,8 @@ impl WorkItemWorkflow {
                                 }
                                 self.pending_check = None;
                                 self.pending_adversarial = None;
+                                self.pending_adversarial_stage2 = None;
+                                self.pending_automerge = None;
                                 self.pending_review = None;
                                 self.pending_rework = Some(rw);
                             } else if let Some(sha) = self.active_head_sha.clone() {
@@ -1067,12 +1111,7 @@ impl WorkItemWorkflow {
                                 if let Some(pr) = sig.pr_number {
                                     entry.pr_number = Some(pr);
                                 }
-                                (
-                                    had_prior,
-                                    changed,
-                                    entry.base_sha.clone(),
-                                    entry.pr_number,
-                                )
+                                (had_prior, changed, entry.base_sha.clone(), entry.pr_number)
                             };
                             if had_prior_sha && sha_changed && sig.by_human.unwrap_or(true) {
                                 self.reset_epoch_with_effects(rework_enabled);
@@ -1183,47 +1222,13 @@ impl WorkItemWorkflow {
                             }
                             self.pending_check = None;
                             self.pending_adversarial = None;
+                            self.pending_adversarial_stage2 = None;
+                            self.pending_automerge = None;
                             self.pending_review = None;
 
                             if let Some(pr_num) = self.resolve_pr_number(sig.pr_number) {
                                 let issue_num = self.resolve_issue_number(sig.issue_number);
-                                if self.conflict_rework_attempts_in_epoch
-                                    >= MAX_CONFLICT_REWORK_PER_EPOCH
-                                    || self.rework_attempts_in_epoch
-                                        >= MAX_REWORK_ATTEMPTS_PER_EPOCH
-                                {
-                                    self.halted = true;
-                                    self.phase_label = "halted".into();
-                                    self.last_fault_code = Some(FaultCode::ReworkCapReached);
-                                    self.pending_rework = None;
-                                    self.pending_lifecycle_effects.push(
-                                        PendingLifecycleEffect::ReworkCapReached {
-                                            issue_number: issue_num.unwrap_or(pr_num),
-                                            pr_number: Some(pr_num),
-                                            triggering_fault: FaultCode::NeedsClarification,
-                                            attempts: self
-                                                .conflict_rework_attempts_in_epoch
-                                                .max(self.rework_attempts_in_epoch),
-                                            max_attempts: MAX_CONFLICT_REWORK_PER_EPOCH,
-                                        },
-                                    );
-                                } else {
-                                    self.conflict_rework_attempts_in_epoch = self
-                                        .conflict_rework_attempts_in_epoch
-                                        .saturating_add(1);
-                                    let rebase_allowed = self.pr_is_draft;
-                                    self.phase_label = "rework_queued".into();
-                                    self.pending_rework = Some(PendingRework {
-                                        pr_number: pr_num,
-                                        issue_number: issue_num,
-                                        trigger: ReworkTriggerSpec::BaseMergeConflict {
-                                            rebase_allowed,
-                                        },
-                                        attempt_in_epoch: self.rework_attempts_in_epoch,
-                                        max_attempts_in_epoch: MAX_REWORK_ATTEMPTS_PER_EPOCH,
-                                        allow_force_with_lease_rebase: rebase_allowed,
-                                    });
-                                }
+                                self.try_wake_conflict_rework(pr_num, issue_num);
                             }
                             continue;
                         }
@@ -1232,23 +1237,20 @@ impl WorkItemWorkflow {
                             continue;
                         }
                         let had_prior_sha = self.active_head_sha.is_some();
-                        let sha_changed =
-                            self.active_head_sha.as_deref() != Some(new_sha.as_str());
+                        let sha_changed = self.active_head_sha.as_deref() != Some(new_sha.as_str());
                         if had_prior_sha && sha_changed && sig.by_human.unwrap_or(true) {
                             self.reset_epoch_with_effects(rework_enabled);
                         }
                         self.active_head_sha = Some(new_sha.clone());
                         if sha_changed {
                             self.pending_adversarial = None;
+                            self.pending_adversarial_stage2 = None;
+                            self.pending_automerge = None;
                             self.pending_review = None;
                             self.pending_rework = None;
                         }
-                        if cancel_if_superseded(
-                            active_run,
-                            &primary_owner,
-                            &primary_repo,
-                            &new_sha,
-                        ) {
+                        if cancel_if_superseded(active_run, &primary_owner, &primary_repo, &new_sha)
+                        {
                             cancel_active = true;
                         }
                         self.pending_check = Some(PendingCheck {
@@ -1272,8 +1274,7 @@ impl WorkItemWorkflow {
                         if let (Some(pr_num), Some(sha)) =
                             (self.resolve_pr_number(sig.pr_number), target_sha)
                         {
-                            let sha_changed =
-                                self.active_head_sha.as_deref() != Some(sha.as_str());
+                            let sha_changed = self.active_head_sha.as_deref() != Some(sha.as_str());
                             self.active_head_sha = Some(sha.clone());
                             if sha_changed
                                 || self.last_check_conclusion != Some(CheckRunConclusion::Success)
@@ -1286,16 +1287,14 @@ impl WorkItemWorkflow {
                                     target_owner: None,
                                     target_repo: None,
                                 });
-                            } else if !self.reviewed_keys.contains(
-                                &scoped_review_idempotency_key(
-                                    None,
-                                    None,
-                                    &primary_owner,
-                                    &primary_repo,
-                                    pr_num,
-                                    &sha,
-                                ),
-                            ) {
+                            } else if !self.reviewed_keys.contains(&scoped_review_idempotency_key(
+                                None,
+                                None,
+                                &primary_owner,
+                                &primary_repo,
+                                pr_num,
+                                &sha,
+                            )) {
                                 self.pending_review = Some(PendingReview {
                                     pr_number: pr_num,
                                     head_sha: sha,
@@ -1326,8 +1325,7 @@ impl WorkItemWorkflow {
                         if let (Some(pr_num), Some(sha)) =
                             (self.resolve_pr_number(sig.pr_number), target_sha)
                         {
-                            let sha_changed =
-                                self.active_head_sha.as_deref() != Some(sha.as_str());
+                            let sha_changed = self.active_head_sha.as_deref() != Some(sha.as_str());
                             self.active_head_sha = Some(sha.clone());
                             if sha_changed
                                 || self.last_check_conclusion != Some(CheckRunConclusion::Success)
@@ -1340,16 +1338,14 @@ impl WorkItemWorkflow {
                                     target_owner: None,
                                     target_repo: None,
                                 });
-                            } else if !self.reviewed_keys.contains(
-                                &scoped_review_idempotency_key(
-                                    None,
-                                    None,
-                                    &primary_owner,
-                                    &primary_repo,
-                                    pr_num,
-                                    &sha,
-                                ),
-                            ) {
+                            } else if !self.reviewed_keys.contains(&scoped_review_idempotency_key(
+                                None,
+                                None,
+                                &primary_owner,
+                                &primary_repo,
+                                pr_num,
+                                &sha,
+                            )) {
                                 self.pending_review = Some(PendingReview {
                                     pr_number: pr_num,
                                     head_sha: sha,

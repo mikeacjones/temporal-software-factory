@@ -20,15 +20,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{
-    ProjectEntry, RepoConfig, RunnerPool, ScheduleConfig, ScheduleTask, ScheduledTicketPolicy,
+    AutonomyMode, ProjectEntry, RepoConfig, RunnerPool, ScheduleConfig, ScheduleTask,
+    ScheduledTicketPolicy,
 };
 use crate::contract::{VerificationContract, render_verification_contract_marker};
 use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
+use crate::fault::CheckRunConclusion;
 use crate::id::RunId;
 use crate::implement::MAX_PROMPT_PACKET_BYTES;
 use crate::mcp::{AgentTaskRole, ProposedTicket};
 use crate::triage::sha256_hex;
 use crate::truncate_utf8_bytes;
+use crate::workitem::{WorkItemKind, should_demote_autonomous_squash};
 
 /// Canonical `source_kind` stored in `runs-ledger.db` `ticket_dedupe` for scheduled `Scout` tickets.
 pub const SCOUT_DEDUPE_SOURCE_KIND: &str = "scout";
@@ -389,7 +392,9 @@ pub fn project_schedule_id(project_id: &str, repo_name: &str, schedule_name: &st
 /// Parse a Temporal Schedule ID of the form `tsf-sched/<project>/<repo>/<name>`, returning `None`
 /// for `_factory` schedules (`sched/_factory/*`) or malformed IDs.
 pub fn parse_project_schedule_id(schedule_id: &str) -> Option<ParsedProjectScheduleId> {
-    let rest = schedule_id.trim().strip_prefix(PROJECT_SCHEDULE_ID_PREFIX)?;
+    let rest = schedule_id
+        .trim()
+        .strip_prefix(PROJECT_SCHEDULE_ID_PREFIX)?;
     let mut parts = rest.split('/');
     let project_id = parts.next()?.trim();
     let repo_name = parts.next()?.trim();
@@ -449,8 +454,10 @@ impl DesiredProjectSchedule {
         let schedule_id = project_schedule_id(&project.project_id, repo_name, &sched.name);
         let workflow_id_prefix =
             project_schedule_workflow_id_prefix(&project.project_id, &sched.name);
-        let effective_ticket_policy =
-            RepoConfig::effective_ticket_policy(project.scheduled_ticket_policy, sched.ticket_policy);
+        let effective_ticket_policy = RepoConfig::effective_ticket_policy(
+            project.scheduled_ticket_policy,
+            sched.ticket_policy,
+        );
         let paused = !project.enabled || !project.schedules_enabled;
         let note = if !project.enabled {
             format!("Paused: project '{}' enabled = false", project.project_id)
@@ -714,9 +721,39 @@ pub struct PlannedScoutTicketFiling {
 }
 
 const SIMILARITY_STOP_WORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it",
-    "of", "on", "or", "that", "the", "this", "to", "with", "add", "adds", "adopt", "fix", "fixes",
-    "handle", "implement", "support", "update", "use", "when",
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "is",
+    "it",
+    "of",
+    "on",
+    "or",
+    "that",
+    "the",
+    "this",
+    "to",
+    "with",
+    "add",
+    "adds",
+    "adopt",
+    "fix",
+    "fixes",
+    "handle",
+    "implement",
+    "support",
+    "update",
+    "use",
+    "when",
 ];
 
 fn extract_significant_tokens(text: &str) -> BTreeSet<String> {
@@ -822,7 +859,8 @@ pub fn find_layer2_possible_duplicate_issue(
             let score = shared_title * 10 + shared_symbols * 15 + shared_all;
             match best_match {
                 Some((best_score, best_num))
-                    if score < best_score || (score == best_score && cand.issue_number >= best_num) => {}
+                    if score < best_score
+                        || (score == best_score && cand.issue_number >= best_num) => {}
                 _ => best_match = Some((score, cand.issue_number)),
             }
         }
@@ -838,9 +876,7 @@ pub fn find_layer2_possible_duplicate_issue(
 
 fn is_privileged_factory_label(label: &str) -> bool {
     let lower = label.trim().to_ascii_lowercase();
-    lower.starts_with("tsf:")
-        || lower == "needs-human"
-        || lower.starts_with("wayfinder:")
+    lower.starts_with("tsf:") || lower == "needs-human" || lower.starts_with("wayfinder:")
 }
 
 /// Apply downward `scheduled_ticket_policy` clamping (`projects.toml` ceiling), Layer-2 similarity
@@ -908,10 +944,7 @@ pub fn plan_scout_ticket_filing(
 
 /// Render a bounded supplemental comment appended to an open `Scout` issue when `evidence_sha256`
 /// changes after the `7d` cooldown (`<= 1` supplement/`7d`).
-pub fn render_scout_supplement_comment(
-    schedule_name: &str,
-    ticket: &ProposedTicket,
-) -> String {
+pub fn render_scout_supplement_comment(schedule_name: &str, ticket: &ProposedTicket) -> String {
     format!(
         "<!-- tsf-scout-supplement: schedule={} dedupe_key={} -->\n\
          ### Scheduled Scout Update (`{}`)\n\n\
@@ -963,7 +996,12 @@ pub fn build_scout_prompt_packet(input: &ScoutPromptInput) -> String {
     if !input.open_issues.is_empty() {
         out.push_str("## Open & Recent Primary Tickets (Do Not Duplicate)\n\n");
         for iss in input.open_issues.iter().take(25) {
-            let _ = writeln!(&mut out, "- **#{}**: {}", iss.issue_number, iss.title.trim());
+            let _ = writeln!(
+                &mut out,
+                "- **#{}**: {}",
+                iss.issue_number,
+                iss.title.trim()
+            );
         }
         out.push('\n');
     }
@@ -1029,7 +1067,10 @@ pub fn retro_branch_name(branch_prefix: &str, run_id: RunId) -> String {
 /// (`<!-- tsf-retro: force_human_merge=true -->`) identifies a `Retro` PR (`force_human_merge = true`).
 pub fn is_retro_branch_or_pr(head_branch: Option<&str>, pr_body: Option<&str>) -> bool {
     if let Some(branch) = head_branch {
-        let short = branch.trim().strip_prefix("refs/heads/").unwrap_or(branch.trim());
+        let short = branch
+            .trim()
+            .strip_prefix("refs/heads/")
+            .unwrap_or(branch.trim());
         if short.starts_with("tsf/retro-")
             || short.starts_with("retro-")
             || short
@@ -1183,7 +1224,9 @@ pub fn cluster_recurring_retro_findings(
         });
         entry.occurrences += 1;
         if !item.step_or_path.trim().is_empty() && entry.paths_or_steps.len() < 8 {
-            entry.paths_or_steps.insert(item.step_or_path.trim().to_string());
+            entry
+                .paths_or_steps
+                .insert(item.step_or_path.trim().to_string());
         }
         if let Some(wi) = &item.workitem_id
             && !wi.trim().is_empty()
@@ -1267,7 +1310,11 @@ pub fn validate_retro_diff_retires_into_executable_check(
             .map(|c| (c.name.as_str(), c.cmd.as_str()))
             .collect();
         for base_name in base_names.keys() {
-            if !head_cfg.checks.iter().any(|c| c.name.as_str() == *base_name) {
+            if !head_cfg
+                .checks
+                .iter()
+                .any(|c| c.name.as_str() == *base_name)
+            {
                 return Err(format!(
                     "Retro PR must not remove existing base_branch [[checks]] step '{base_name}'"
                 ));
@@ -1455,6 +1502,202 @@ pub fn build_retro_prompt_packet(input: &RetroPromptInput) -> String {
     );
 
     truncate_utf8_bytes(&out, MAX_PROMPT_PACKET_BYTES).to_string()
+}
+
+// ── 5. Rung-3 `autonomous_squash` Merge Gate & Auto-Demotion Circuit-Breakers (`#52`) ──
+
+/// Rolling Work-item window size (`5`) evaluated by Circuit-Breaker #3 (Spec §2.3, `#52` AC 4).
+pub const AUTONOMY_CIRCUIT_BREAKER_WINDOW: usize = 5;
+
+/// Minimum failing Work items (`2`) within [`AUTONOMY_CIRCUIT_BREAKER_WINDOW`] tripping Circuit-Breaker #3.
+pub const AUTONOMY_CIRCUIT_BREAKER_MIN_FAILURES: usize = 2;
+
+/// Input to [`is_eligible_for_autonomous_squash_merge`] (`#52` AC 3, Spec §2.1 #3, §2.3).
+#[derive(Debug, Clone)]
+pub struct AutonomousMergeEligibilityInput<'a> {
+    pub autonomy_mode: AutonomyMode,
+    pub kind: WorkItemKind,
+    pub force_human_merge: bool,
+    pub head_branch: Option<&'a str>,
+    pub pr_body: Option<&'a str>,
+    pub paused: bool,
+    pub halted: bool,
+    pub check_conclusion: Option<CheckRunConclusion>,
+    pub adversarial_conclusion: Option<CheckRunConclusion>,
+    pub review_conclusion: Option<CheckRunConclusion>,
+}
+
+/// Return `true` strictly when a PR is eligible for unattended `autonomous_squash` merge:
+/// - `autonomy_mode == AutonomyMode::AutonomousSquash`,
+/// - `kind == WorkItemKind::Delivery` (covering `delivery` and `climb` PRs),
+/// - `force_human_merge == false` and NOT a `Retro` PR (`tsf/retro-*` / `<!-- tsf-retro -->`),
+/// - Work item is neither `paused` nor `halted`, and
+/// - All three automated Brakes (`tsf/check`, `tsf/adversarial-verify`, `tsf/automated-review`)
+///   completed with `CheckRunConclusion::Success` (never `Neutral` skips!).
+pub fn is_eligible_for_autonomous_squash_merge(
+    input: &AutonomousMergeEligibilityInput<'_>,
+) -> bool {
+    if input.autonomy_mode != AutonomyMode::AutonomousSquash {
+        return false;
+    }
+    if input.kind != WorkItemKind::Delivery {
+        return false;
+    }
+    if input.force_human_merge || input.paused || input.halted {
+        return false;
+    }
+    if is_retro_branch_or_pr(input.head_branch, input.pr_body) {
+        return false;
+    }
+    input.check_conclusion == Some(CheckRunConclusion::Success)
+        && input.adversarial_conclusion == Some(CheckRunConclusion::Success)
+        && input.review_conclusion == Some(CheckRunConclusion::Success)
+}
+
+/// Detect whether a `base_branch` push or merged PR represents a human `Revert` commit/PR
+/// (`#52` AC 4, Spec §2.3 Circuit-Breaker #2).
+pub fn is_human_revert_commit_or_pr(
+    sender: Option<&str>,
+    commit_or_pr_messages: &[&str],
+    head_branch: Option<&str>,
+) -> bool {
+    if sender.is_some_and(|s| s.trim().ends_with("[bot]")) {
+        return false;
+    }
+    if let Some(branch) = head_branch {
+        let lower_branch = branch.trim().to_ascii_lowercase();
+        if lower_branch.starts_with("revert-") || lower_branch.contains("/revert-") {
+            return true;
+        }
+    }
+    commit_or_pr_messages.iter().any(|msg| {
+        let lower = msg.trim().to_ascii_lowercase();
+        lower.starts_with("revert \"")
+            || lower.starts_with("revert:")
+            || lower.starts_with("revert(")
+            || lower.contains("this reverts commit ")
+            || (lower.starts_with("merge pull request #") && lower.contains("/revert-"))
+    })
+}
+
+/// Specific circuit-breaker that tripped automatic `autonomous_squash` demotion (`#52` AC 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "breaker", rename_all = "snake_case")]
+pub enum AutonomyCircuitBreakerReason {
+    /// Circuit-Breaker #1: Post-merge `base_branch` `Check` failure or `PolicyStop:BaseBranchBroken`.
+    PostMergeBaseBranchBroken { detail: String },
+    /// Circuit-Breaker #2: Human `Revert` of a factory commit on `base_branch`.
+    HumanRevertOnBaseBranch { commit_sha: String },
+    /// Circuit-Breaker #3: `>= 2` Work items in a rolling window of `5` hitting `ReworkCapReached`
+    /// or post-eligibility failure.
+    RollingFailureThresholdExceeded {
+        recent_failures: usize,
+        window_size: usize,
+        #[serde(default)]
+        triggering_workitem_id: Option<String>,
+    },
+}
+
+impl AutonomyCircuitBreakerReason {
+    pub fn summary(&self, project_id: &str) -> String {
+        match self {
+            Self::PostMergeBaseBranchBroken { detail } => format!(
+                "Circuit-Breaker #1 tripped on '{project_id}': post-merge base_branch Check / BaseBranchBroken ({detail})"
+            ),
+            Self::HumanRevertOnBaseBranch { commit_sha } => format!(
+                "Circuit-Breaker #2 tripped on '{project_id}': human Revert landed on base_branch ({commit_sha})"
+            ),
+            Self::RollingFailureThresholdExceeded {
+                recent_failures,
+                window_size,
+                triggering_workitem_id,
+            } => format!(
+                "Circuit-Breaker #3 tripped on '{project_id}': {recent_failures}/{window_size} recent Work items hit ReworkCapReached or post-eligibility failure (trigger={})",
+                triggering_workitem_id.as_deref().unwrap_or("unknown")
+            ),
+        }
+    }
+}
+
+/// Input evaluated by [`evaluate_autonomy_circuit_breaker`].
+#[derive(Debug, Clone)]
+pub struct AutonomyCircuitBreakerInput<'a> {
+    pub autonomy_mode: AutonomyMode,
+    pub post_merge_base_broken_detail: Option<String>,
+    pub human_revert_commit: Option<String>,
+    pub rolling_workitem_outcomes: &'a [bool],
+    pub triggering_workitem_id: Option<String>,
+}
+
+/// Evaluate all three Spec §2.3 `autonomous_squash` auto-demotion circuit-breakers (`#52` AC 4).
+pub fn evaluate_autonomy_circuit_breaker(
+    input: &AutonomyCircuitBreakerInput<'_>,
+) -> Option<AutonomyCircuitBreakerReason> {
+    if input.autonomy_mode != AutonomyMode::AutonomousSquash {
+        return None;
+    }
+    if let Some(ref detail) = input.post_merge_base_broken_detail {
+        return Some(AutonomyCircuitBreakerReason::PostMergeBaseBranchBroken {
+            detail: detail.clone(),
+        });
+    }
+    if let Some(ref rev_sha) = input.human_revert_commit {
+        return Some(AutonomyCircuitBreakerReason::HumanRevertOnBaseBranch {
+            commit_sha: rev_sha.clone(),
+        });
+    }
+    if should_demote_autonomous_squash(input.rolling_workitem_outcomes, false, false) {
+        let window_start = input
+            .rolling_workitem_outcomes
+            .len()
+            .saturating_sub(AUTONOMY_CIRCUIT_BREAKER_WINDOW);
+        let slice = &input.rolling_workitem_outcomes[window_start..];
+        let recent_failures = slice.iter().filter(|&&passed| !passed).count();
+        return Some(
+            AutonomyCircuitBreakerReason::RollingFailureThresholdExceeded {
+                recent_failures,
+                window_size: slice.len().max(1),
+                triggering_workitem_id: input.triggering_workitem_id.clone(),
+            },
+        );
+    }
+    None
+}
+
+/// Summary of mutations applied to a [`ProjectEntry`] during automatic `autonomous_squash` demotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAutonomyDemotionDiff {
+    pub demoted_from_autonomous_squash: bool,
+    pub paused_scheduled_auto_ready: bool,
+    pub paused_explore_auto_ready: bool,
+}
+
+/// Apply automatic circuit-breaker demotion to an enrolled [`ProjectEntry`]:
+/// - Sets `autonomy_mode = AutonomyMode::HumanMerge`,
+/// - Downgrades `scheduled_ticket_policy = ScheduledTicketPolicy::AutoReady` to `Intake`, and
+/// - Sets `explore_auto_ready = false` (pausing all `"auto_ready"` promotions, `#52` AC 4).
+pub fn apply_autonomy_demotion_to_project(
+    project: &mut ProjectEntry,
+) -> ProjectAutonomyDemotionDiff {
+    let demoted_from_autonomous_squash = project.autonomy_mode == AutonomyMode::AutonomousSquash;
+    project.autonomy_mode = AutonomyMode::HumanMerge;
+
+    let paused_scheduled_auto_ready =
+        project.scheduled_ticket_policy == ScheduledTicketPolicy::AutoReady;
+    if paused_scheduled_auto_ready {
+        project.scheduled_ticket_policy = ScheduledTicketPolicy::Intake;
+    }
+
+    let paused_explore_auto_ready = project.explore_auto_ready;
+    if paused_explore_auto_ready {
+        project.explore_auto_ready = false;
+    }
+
+    ProjectAutonomyDemotionDiff {
+        demoted_from_autonomous_squash,
+        paused_scheduled_auto_ready,
+        paused_explore_auto_ready,
+    }
 }
 
 #[allow(dead_code)]

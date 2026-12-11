@@ -470,6 +470,7 @@ mod main_v1_workitem_fixture {
                 cancelled_adversarial_runs: 0,
                 completed_decompose_runs: 0,
                 decomposed_child_issues: Vec::new(),
+                merged_commit_sha: None,
             })
         }
 
@@ -799,8 +800,7 @@ async fn main_v1_unpatched_workitem_history_replays_cleanly_under_m5_m6_auto_upg
         .build();
     let replayer = WorkflowReplayer::new(replayer_opts).expect("build WorkflowReplayer");
 
-    replayer
-        .replay_workflow(history)
-        .await
-        .expect("Standards S1: unpatched main WorkItemWorkflow history MUST replay without [TMPRL1100]!");
+    replayer.replay_workflow(history).await.expect(
+        "Standards S1: unpatched main WorkItemWorkflow history MUST replay without [TMPRL1100]!",
+    );
 }

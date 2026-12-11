@@ -10,9 +10,7 @@ use temporalio_client::{
 };
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use temporalio_sdk::testing::{
-    EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
-};
+use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_policy::adversarial::RedOnBaseFailureKind;
@@ -43,8 +41,7 @@ use tsf_workflows::workitem::{
     WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, workitem_issue_workflow_id,
 };
 use tsf_workflows::{
-    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
-    WorkflowTimingConfig,
+    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, WorkflowTimingConfig,
 };
 
 struct ScriptedAdvState {
@@ -173,6 +170,8 @@ impl ScriptedAdvActivities {
             duration_ms: 15,
             started_at_ms: 200,
             finished_at_ms: 215,
+            stage2_required: false,
+            stage2_ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
         })
     }
 
@@ -390,7 +389,11 @@ impl ScriptedAdvActivities {
         _ctx: ActivityContext,
         input: PublishCheckEffectsInput,
     ) -> Result<PublishCheckEffectsOutput, ActivityError> {
-        self.state.lock().unwrap().published_checks.push(input.clone());
+        self.state
+            .lock()
+            .unwrap()
+            .published_checks
+            .push(input.clone());
         Ok(PublishCheckEffectsOutput {
             run_id: input.run_id,
             check_run_id: Some(7001),
@@ -737,7 +740,11 @@ async fn delivery_runs_stage1_adversarial_wakes_rework_on_failure_and_advances_t
             }
 
             handle
-                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .signal(
+                    WorkItemWorkflow::close,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
                 .await
                 .unwrap();
             let _ = handle
@@ -753,7 +760,8 @@ async fn delivery_runs_stage1_adversarial_wakes_rework_on_failure_and_advances_t
 }
 
 #[tokio::test]
-async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_path_and_honors_force_human_merge() {
+async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_path_and_honors_force_human_merge()
+ {
     let env = WorkflowEnvironment::start_local(
         LocalWorkflowEnvironmentOptions::builder()
             .client_options(ClientOptions::new("factory").build())
@@ -927,7 +935,11 @@ async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_pat
             assert!(state.lock().unwrap().published_adversarial.is_empty());
 
             handle
-                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .signal(
+                    WorkItemWorkflow::close,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
                 .await
                 .unwrap();
             let _ = handle
@@ -1016,7 +1028,11 @@ async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_pat
             }
 
             handle_2
-                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .signal(
+                    WorkItemWorkflow::close,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
                 .await
                 .unwrap();
             let _ = handle_2
