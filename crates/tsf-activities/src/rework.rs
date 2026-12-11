@@ -380,7 +380,7 @@ impl ReworkContextFetcher for LiveReworkContextFetcher {
 
             // 4. Fetch originating ticket spec + human comments (bot status stripped) for Delivery Work items.
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
-                (WorkItemKind::Delivery, Some(issue_num)) => {
+                (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
                     let issue = self
                         .github
                         .get_issue(&input.owner, &input.repo, issue_num)

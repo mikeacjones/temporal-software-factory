@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
@@ -29,9 +32,11 @@ use temporalio_common::protos::temporal::api::{
     workflowservice::v1::{CreateScheduleRequest, UpdateScheduleRequest},
 };
 use thiserror::Error;
-use tsf_adapters::git_mirror::BareMirrorStore;
+use tsf_activities::webhook::ProjectScheduleReconciler;
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
+use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::keychain::{KeychainError, default_state_dir};
-use tsf_adapters::time::current_unix_ms;
+use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::config::{
     ConfigError, ProjectsConfig, RepoConfig, RepoRole, ScheduleTask, ScheduledTicketPolicy,
 };
@@ -40,8 +45,8 @@ use tsf_policy::readiness::{
     project_schedule_id,
 };
 use tsf_workflows::scheduled::{
-    ScheduledRatchetInput, ScheduledRetroInput, ScheduledScoutInput, ScheduledTaskKind,
-    ScheduledTriggerInput, ScheduledTriggerWorkflow,
+    ScheduledExploreInput, ScheduledRatchetInput, ScheduledRetroInput, ScheduledScoutInput,
+    ScheduledTaskKind, ScheduledTriggerInput, ScheduledTriggerWorkflow,
 };
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -184,6 +189,99 @@ pub struct ScheduleResumeArgs {
     pub json: bool,
 }
 
+/// Live [`ProjectScheduleReconciler`] refreshing the repository's bare git mirror and
+/// atomically reconciling `.tsf.toml` `[[schedules]]` into Temporal Schedules whenever a
+/// `base_branch` push touches `.tsf.toml`.
+pub struct TemporalProjectScheduleReconciler {
+    client: Client,
+    state_dir: PathBuf,
+    github: Option<Arc<GitHubAppClient>>,
+    git_remote_base_url: Option<String>,
+}
+
+impl TemporalProjectScheduleReconciler {
+    pub fn new(client: Client, state_dir: PathBuf) -> Self {
+        Self {
+            client,
+            state_dir,
+            github: None,
+            git_remote_base_url: None,
+        }
+    }
+
+    pub fn with_github(mut self, github: Arc<GitHubAppClient>) -> Self {
+        self.github = Some(github);
+        self
+    }
+
+    pub fn with_git_remote_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.git_remote_base_url = Some(base_url.into());
+        self
+    }
+}
+
+impl ProjectScheduleReconciler for TemporalProjectScheduleReconciler {
+    fn reconcile_for_base_push<'a>(
+        &'a self,
+        project_id: &'a str,
+        owner: &'a str,
+        repo: &'a str,
+        after_sha: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let (remote_url, auth) = if let Some(base) = &self.git_remote_base_url {
+                (
+                    format!("{}/{owner}/{repo}.git", base.trim_end_matches('/')),
+                    GitAuth::None,
+                )
+            } else if let Some(gh) = &self.github {
+                let scope = TokenScope::for_repo(repo).with_permission("contents", "read");
+                let git_auth = match gh
+                    .installation_token(owner, &scope, current_unix_secs())
+                    .await
+                {
+                    Ok(tok) => GitAuth::https_bearer_token(&*tok),
+                    Err(_) => GitAuth::None,
+                };
+                (
+                    format!("https://github.com/{owner}/{repo}.git"),
+                    git_auth,
+                )
+            } else {
+                (
+                    format!("https://github.com/{owner}/{repo}.git"),
+                    GitAuth::None,
+                )
+            };
+
+            let state_dir_cl = self.state_dir.clone();
+            let owner_cl = owner.to_string();
+            let repo_cl = repo.to_string();
+            let target_rev = after_sha
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
+                .map(str::to_string);
+            let _ = tokio::task::spawn_blocking(move || {
+                let mirrors = BareMirrorStore::in_state_dir(&state_dir_cl);
+                mirrors.sync_repo(&MirrorSyncRequest {
+                    owner: owner_cl,
+                    repo: repo_cl,
+                    remote_url,
+                    auth,
+                    extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+                    target_rev,
+                })
+            })
+            .await;
+
+            reconcile_project_schedules(&self.client, &self.state_dir, Some(project_id))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
 /// Summary report returned by [`reconcile_project_schedules`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleReconcileReport {
@@ -238,7 +336,7 @@ pub async fn reconcile_project_schedules(
     let mut desired: Vec<DesiredProjectSchedule> = Vec::new();
     let mut ticket_policy_overrides: BTreeMap<String, Option<ScheduledTicketPolicy>> =
         BTreeMap::new();
-    let mut skipped_unsupported: Vec<String> = Vec::new();
+    let skipped_unsupported: Vec<String> = Vec::new();
     let mut missing_mirror_projects: Vec<(String, String)> = Vec::new();
 
     for project in &projects_cfg.projects {
@@ -280,12 +378,12 @@ pub async fn reconcile_project_schedules(
                 let d =
                     DesiredProjectSchedule::from_configs(project, &repo.owner, &repo.name, sched);
                 match sched.task {
-                    ScheduleTask::Scout | ScheduleTask::Retro | ScheduleTask::Ratchet => {
+                    ScheduleTask::Scout
+                    | ScheduleTask::Explore
+                    | ScheduleTask::Retro
+                    | ScheduleTask::Ratchet => {
                         ticket_policy_overrides.insert(d.schedule_id.clone(), sched.ticket_policy);
                         desired.push(d);
-                    }
-                    ScheduleTask::Explore => {
-                        skipped_unsupported.push(d.schedule_id);
                     }
                 }
             }
@@ -415,6 +513,14 @@ fn build_scheduled_trigger_input(
             ticket_policy: schedule_ticket_policy_override,
             manual_trigger: false,
         }),
+        ScheduleTask::Explore => ScheduledTaskKind::Explore(ScheduledExploreInput {
+            owner: item.owner.clone(),
+            repo: item.repo_name.clone(),
+            prompt_file: item.prompt_file.clone(),
+            pool: item.pool,
+            ticket_policy: schedule_ticket_policy_override,
+            manual_trigger: false,
+        }),
         ScheduleTask::Retro => ScheduledTaskKind::Retro(ScheduledRetroInput {
             owner: item.owner.clone(),
             repo: item.repo_name.clone(),
@@ -436,12 +542,6 @@ fn build_scheduled_trigger_input(
             pool: Some(item.pool),
             manual_trigger: false,
         }),
-        other => {
-            return Err(ScheduleCliError::PolicyRefused(format!(
-                "unsupported schedule task '{other:?}' for '{}'",
-                item.schedule_id
-            )));
-        }
     };
 
     Ok(ScheduledTriggerInput {

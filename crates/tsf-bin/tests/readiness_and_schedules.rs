@@ -325,6 +325,91 @@ tier = "hermetic"
         }
     }
 
+    // 0. While `probe = "autonomous_only"` under `autonomy_mode = "human_merge"` (and only Stage-1 Runs exist),
+    //    Rung 1 & Rung 2 pass, while Rung 3 MUST fail!
+    let pre_s2_out = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "readiness",
+            "temporal-sdk-zig",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pre_s2_out.status.success());
+    let pre_s2_parsed: Value = serde_json::from_slice(&pre_s2_out.stdout).unwrap();
+    assert_eq!(pre_s2_parsed["rung1"]["passed"], true);
+    assert_eq!(pre_s2_parsed["rung2"]["passed"], true);
+    assert_eq!(
+        pre_s2_parsed["rung3"]["passed"], false,
+        "Rung 3 must fail under human_merge when probe = autonomous_only or Stage-2 Runs are absent: {pre_s2_parsed}"
+    );
+
+    // Enable `probe = "always"` in `.tsf.toml` and record 10 consecutive Stage-2 `adversarial_verify` passes!
+    seed_origin_and_mirror(
+        &state_dir,
+        "mikeacjones",
+        "temporal-sdk-zig",
+        r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 25
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[adversarial]
+enabled = true
+probe = "always"
+
+[[checks]]
+name = "zig-test"
+cmd = "zig build test"
+tier = "hermetic"
+"#,
+    );
+    for adv in 1..=10_u64 {
+        ledger
+            .upsert_run(
+                &RunRecord {
+                    run_ulid: format!("01JPRADVS2000000000000{:04}", adv),
+                    workitem_id: format!("workitem/mikeacjones/temporal-sdk-zig/issue/{adv}"),
+                    project_id: "temporal-sdk-zig".into(),
+                    repo: "mikeacjones/temporal-sdk-zig".into(),
+                    task: "adversarial_verify".into(),
+                    tier: "cross-family-brake".into(),
+                    runner_pool: "linux-standard".into(),
+                    harness: Some("agy".into()),
+                    model: Some("gemini-2.5-pro".into()),
+                    effort: Some("high".into()),
+                    epoch_id: 1,
+                    base_sha: Some("aaa".into()),
+                    head_sha: Some("bbb".into()),
+                    failure_bucket: None,
+                    fault_code: None,
+                    failure_sig_hash: None,
+                    duration_ms: Some(500),
+                    turns: Some(3),
+                    input_tokens: Some(100),
+                    output_tokens: Some(40),
+                    cache_read_tokens: None,
+                    thinking_tokens: None,
+                    landed_at_ms: None,
+                    archive_pruned_stage: 0,
+                    started_at_ms: now_ms - 9_400 + (adv as i64) * 10,
+                    finished_at_ms: Some(now_ms - 9_000 + (adv as i64) * 10),
+                },
+                None,
+            )
+            .unwrap();
+    }
+
     // 1. `--json` mode: all 3 rungs pass!
     let json_out = Command::new(TSF_BIN)
         .args([
@@ -611,6 +696,15 @@ pool = "linux-standard"
 ticket_policy = "intake"
 
 [[schedules]]
+name = "daily-intake-explore"
+cron = "0 11 * * *"
+timezone = "America/New_York"
+task = "explore"
+prompt_file = ".tsf/explores/intake.md"
+pool = "linux-standard"
+ticket_policy = "intake"
+
+[[schedules]]
 name = "nightly-p95-ratchet"
 cron = "0 2 * * *"
 timezone = "America/New_York"
@@ -624,8 +718,12 @@ pool = "linux-standard"
     let report2 = reconcile_project_schedules(&client, &state_dir, None)
         .await
         .unwrap();
+    let explore_sched_id = "tsf-sched/temporal-sdk-zig/temporal-sdk-zig/daily-intake-explore";
     let ratchet_sched_id = "tsf-sched/temporal-sdk-zig/temporal-sdk-zig/nightly-p95-ratchet";
-    assert_eq!(report2.created, vec![ratchet_sched_id.to_string()]);
+    assert_eq!(
+        report2.created,
+        vec![explore_sched_id.to_string(), ratchet_sched_id.to_string()]
+    );
     assert!(report2.skipped_unsupported.is_empty());
     assert_eq!(report2.updated, vec![scout_sched_id.to_string()]);
     assert_eq!(report2.deleted, vec![retro_sched_id.to_string()]);
@@ -696,6 +794,11 @@ pool = "linux-standard"
         listed_arr
             .iter()
             .any(|e| e["schedule_id"] == scout_sched_id && e["paused"] == false)
+    );
+    assert!(
+        listed_arr
+            .iter()
+            .any(|e| e["schedule_id"] == explore_sched_id && e["paused"] == false)
     );
     assert!(
         listed_arr

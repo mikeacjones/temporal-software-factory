@@ -438,7 +438,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             state_dir.clone(),
             cache_dir.clone(),
             host_home.clone(),
-            docker,
+            docker.clone(),
             Arc::clone(ledger),
         );
         if let Some(hc) = &host_cfg {
@@ -458,7 +458,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             state_dir.clone(),
             cache_dir.clone(),
             host_home,
-            tart,
+            tart.clone(),
             Arc::clone(ledger),
         );
         if let Some(hc) = &host_cfg {
@@ -685,7 +685,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             committer_email: hc.signing.committer_email.clone(),
                             gh_bin: None,
                             git_remote_base_url: None,
-                            forge_override: None,
+                            git_host_override: None,
                         },
                     ),
                 ));
@@ -700,7 +700,12 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             committer_name: hc.signing.committer_name.clone(),
                             committer_email: hc.signing.committer_email.clone(),
                             git_remote_base_url: None,
-                            sweep_runner: None,
+                            sweep_runner: Some(Arc::new(
+                                tsf_activities::scout_retro::DisposableRunnerRetroBaseSweep::new(
+                                    Arc::new(docker.clone()),
+                                )
+                                .with_macos_runner(Arc::new(tart.clone())),
+                            )),
                         },
                     ),
                 ));
@@ -779,14 +784,24 @@ fn build_webhook_replayer(
         RunsLedger::open(state_dir.join("runs-ledger.db")).ok()?,
     ));
     let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
+    let sched_reconciler = Arc::new(
+        crate::schedule::TemporalProjectScheduleReconciler::new(
+            client.clone(),
+            state_dir.to_path_buf(),
+        )
+        .with_github(Arc::clone(&gh)),
+    );
     let trigger_client =
         Arc::new(TemporalTriggerClient::new(client).with_coordinator(COORDINATOR_WORKFLOW_ID));
+    let gh_surface: Arc<dyn HumanSurface> = Arc::clone(&gh) as Arc<dyn HumanSurface>;
     let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
-        Arc::clone(&gh) as Arc<dyn HumanSurface>,
+        Arc::clone(&gh_surface),
     ));
     let processor = Arc::new(
         WebhookProcessor::new(ledger, projects, trigger_client)
             .with_dependency_resolver(resolver)
+            .with_github_surface(gh_surface)
+            .with_schedule_reconciler(sched_reconciler)
             .with_state_dir(state_dir.to_path_buf()),
     );
     let mut replayer = GitHubWebhookReplayer::new(gh, processor);

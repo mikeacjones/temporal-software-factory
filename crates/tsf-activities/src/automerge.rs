@@ -3,11 +3,9 @@
 //! (`AutonomyCircuitBreakerController`) (`#52` AC 3 & AC 4, Spec §2.1 #3, §2.3, §3.4).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +18,7 @@ use tsf_adapters::github::{HumanSurface, OpsFaultReport};
 use tsf_adapters::github_automerge::{
     SquashMergePullRequestOutcome, SquashMergePullRequestRequest,
 };
+use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig};
@@ -178,6 +177,7 @@ impl AutonomyCircuitBreakerController {
                 .registry_write_lock
                 .lock()
                 .expect("poisoned registry_write_lock");
+            let flock = RegistryFlockGuard::acquire(&self.state_dir)?;
             let projects_path = self.state_dir.join("projects.toml");
             if !projects_path.exists() {
                 return Ok(None);
@@ -202,7 +202,7 @@ impl AutonomyCircuitBreakerController {
 
             let diff = apply_autonomy_demotion_to_project(project);
             let repos_snapshot = project.repos.clone();
-            write_projects_toml_atomic(&self.state_dir, &cfg)?;
+            write_projects_toml_unlocked(&self.state_dir, &cfg, &flock)?;
             (reason, diff, repos_snapshot)
         };
 
@@ -304,33 +304,6 @@ impl AutonomyCircuitBreakerController {
             rulesets_reconciled,
         }))
     }
-}
-
-fn write_projects_toml_atomic(state_dir: &Path, cfg: &ProjectsConfig) -> Result<(), String> {
-    cfg.validate().map_err(|e| e.to_string())?;
-    fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
-
-    let rendered = cfg.to_toml_string().map_err(|e| e.to_string())?;
-    let path = state_dir.join("projects.toml");
-    let tmp = state_dir.join(format!(
-        ".projects.toml.demote.{}.{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    f.write_all(rendered.as_bytes())
-        .map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    drop(f);
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Injectable execution seam for `OrchestratorActivities::execute_autonomous_merge` (`#52` AC 3).
@@ -575,15 +548,33 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                         .await
                         .ok();
 
+                    let had_gh_changes_requested = self
+                        .cfg
+                        .github
+                        .list_pull_request_reviews(&input.owner, &input.repo, input.pr_number)
+                        .await
+                        .ok()
+                        .is_some_and(|revs| {
+                            revs.iter()
+                                .any(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+                        });
                     let now_ms = current_unix_ms();
                     let mut retro_watermark_dispatched = None;
                     {
                         let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let clean_merge = !had_gh_changes_requested
+                            && !guard
+                                .has_unclean_human_merge_signals(
+                                    &input.project_id,
+                                    &input.workitem_id,
+                                    Some(&input.head_sha),
+                                )
+                                .unwrap_or(false);
                         if let Ok(rollup) = guard.record_merged_delivery_pr(
                             &input.project_id,
                             &input.workitem_id,
                             input.pr_number,
-                            true,
+                            clean_merge,
                             now_ms,
                         ) && should_trigger_watermark_retro(
                             rollup.merged_delivery_prs,

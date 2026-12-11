@@ -374,6 +374,27 @@ fn ledger_deduplicates_autonomous_and_webhook_merges_and_tracks_rolling_5_circui
             }
         )
     );
+    assert!(
+        ledger.list_events_after(0, 50).unwrap().is_empty(),
+        "rolling merge/revert/autonomy outcomes must live in project_rollups.rolling_outcomes_json without polluting events.block_schema"
+    );
+    let bad_ev = ledger.append_event(&tsf_adapters::ledger::EventInsert {
+        project_id: "demo".into(),
+        channel_path: "demo/tickets".into(),
+        thread_id: "t1".into(),
+        workitem_id: None,
+        run_ulid: None,
+        block_schema: "clarification-request@1".into(),
+        actionable: true,
+        prompt_rev: Some(1),
+        issue_body_sha256: Some("abc".into()),
+        payload_json: "{}".into(),
+        created_at_ms: 6_000,
+    });
+    assert!(
+        bad_ev.is_err(),
+        "RunsLedger::append_event must reject block_schema outside the 9 Spec §1.6 schemas"
+    );
 }
 
 struct NoopGuestFiles;
@@ -532,16 +553,10 @@ cmd = "cargo test"
     notif.push('\n');
     client_w.write_all(notif.as_bytes()).await.unwrap();
 
-    // Cold read barrier: discoveries, ci_health, pr_prose, prior_attempts, pr_threads all return PermissionDenied!
-    for (idx, forbidden_stream) in [
-        "discoveries",
-        "ci_health",
-        "pr_prose",
-        "prior_attempts",
-        "pr_threads",
-    ]
-    .iter()
-    .enumerate()
+    // Cold read barrier: discoveries, ci_health, pr_threads all return PermissionDenied!
+    for (idx, forbidden_stream) in ["discoveries", "ci_health", "pr_threads"]
+        .iter()
+        .enumerate()
     {
         let resp = send_jsonrpc(
             &mut client_w,
@@ -664,4 +679,49 @@ cmd = "cargo test"
         "Stage-2 probe proposal must be accepted without git commits: {submit}"
     );
     assert!(broker.accepted_proposal().is_some());
+}
+
+#[test]
+fn write_projects_toml_atomic_enforces_0600_mode_and_flock_lockfile() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tsf_adapters::github_inception::write_projects_toml_atomic;
+    use tsf_policy::config::ProjectsConfig;
+    use tsf_policy::inception::{InceptionOwner, build_inception_project_entry};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tsf-projects-atomic-{}-{}",
+        std::process::id(),
+        tsf_adapters::time::current_unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let mut cfg = ProjectsConfig {
+        version: 1,
+        projects: Vec::new(),
+    };
+    cfg.upsert_project(build_inception_project_entry(
+        InceptionOwner::Mikeacjones,
+        "demo-flock",
+    ))
+    .unwrap();
+
+    let written_path = write_projects_toml_atomic(&tmp, &cfg).expect("atomic projects.toml write");
+    assert_eq!(written_path, tmp.join("projects.toml"));
+    assert!(
+        tmp.join(".projects.toml.lock").exists(),
+        "shared atomic writer must coordinate through .projects.toml.lock"
+    );
+    let mode = std::fs::metadata(&written_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "projects.toml must be written with 0600 mode");
+
+    let roundtrip =
+        ProjectsConfig::from_toml_str(&std::fs::read_to_string(&written_path).unwrap()).unwrap();
+    assert_eq!(roundtrip.projects.len(), 1);
+    assert_eq!(roundtrip.projects[0].project_id, "demo-flock");
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

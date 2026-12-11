@@ -395,12 +395,16 @@ pub struct InceptionReservationRecord {
     pub completed: bool,
 }
 
-struct RegistryFlockGuard {
+/// Exclusive `.projects.toml.lock` `flock` guard serializing all reads-modify-writes and
+/// atomic `0600` updates to `<state_dir>/projects.toml` across CLI and daemon processes.
+pub struct RegistryFlockGuard {
     file: fs::File,
 }
 
 impl RegistryFlockGuard {
-    fn acquire(state_dir: &Path) -> Result<Self, String> {
+    /// Acquire an exclusive `LOCK_EX` `flock` on `<state_dir>/.projects.toml.lock` (creating
+    /// `state_dir` with `0700` permissions if absent).
+    pub fn acquire(state_dir: &Path) -> Result<Self, String> {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -514,6 +518,58 @@ pub fn reserve_inception_slug_atomic(
     Ok(record)
 }
 
+/// Atomically validate and persist `<state_dir>/projects.toml` (`0600`) while the caller already
+/// holds an active [`RegistryFlockGuard`] on `<state_dir>/.projects.toml.lock`.
+pub fn write_projects_toml_unlocked(
+    state_dir: &Path,
+    cfg: &ProjectsConfig,
+    _lock: &RegistryFlockGuard,
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    cfg.validate()
+        .map_err(|e| format!("projects.toml validation failed: {e}"))?;
+    fs::create_dir_all(state_dir)
+        .map_err(|e| format!("failed to create state_dir {}: {e}", state_dir.display()))?;
+    let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+
+    let rendered = cfg
+        .to_toml_string()
+        .map_err(|e| format!("projects.toml serialization failed: {e}"))?;
+    let projects_path = state_dir.join("projects.toml");
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!(".projects.toml.tmp.{}.{seq}", std::process::id()));
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
+    f.write_all(rendered.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+    drop(f);
+    fs::rename(&tmp_path, &projects_path)
+        .map_err(|e| format!("failed to rename {}: {e}", projects_path.display()))?;
+
+    Ok(projects_path)
+}
+
+/// Atomically validate and write `<state_dir>/projects.toml` (`0600`) under the exclusive
+/// `<state_dir>/.projects.toml.lock` `flock`.
+pub fn write_projects_toml_atomic(
+    state_dir: &Path,
+    cfg: &ProjectsConfig,
+) -> Result<PathBuf, String> {
+    let lock = RegistryFlockGuard::acquire(state_dir)?;
+    write_projects_toml_unlocked(state_dir, cfg, &lock)
+}
+
 /// Atomically upsert a newly provisioned greenfield [`tsf_policy::config::ProjectEntry`] into
 /// `<state_dir>/projects.toml` under the exclusive `.projects.toml.lock` `flock`.
 pub fn upsert_inception_project_atomic(
@@ -522,10 +578,7 @@ pub fn upsert_inception_project_atomic(
     owner: InceptionOwner,
     slug: &str,
 ) -> Result<PathBuf, String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let _lock = RegistryFlockGuard::acquire(state_dir)?;
+    let lock = RegistryFlockGuard::acquire(state_dir)?;
     let res_path = inception_reservation_path(state_dir, owner.as_str(), slug);
     if res_path.exists() {
         let raw = fs::read_to_string(&res_path)
@@ -557,30 +610,7 @@ pub fn upsert_inception_project_atomic(
     let entry = tsf_policy::inception::build_inception_project_entry(owner, slug);
     cfg.upsert_project(entry)
         .map_err(|e| format!("projects.toml validation failed for '{slug}': {e}"))?;
-    let rendered = cfg
-        .to_toml_string()
-        .map_err(|e| format!("projects.toml serialization failed: {e}"))?;
-
-    let tmp_path = state_dir.join(format!(
-        ".projects.toml.tmp.{}.{}",
-        std::process::id(),
-        inception_id
-    ));
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)
-        .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
-    f.write_all(rendered.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-    drop(f);
-    fs::rename(&tmp_path, &projects_path)
-        .map_err(|e| format!("failed to rename {}: {e}", projects_path.display()))?;
-
-    Ok(projects_path)
+    write_projects_toml_unlocked(state_dir, &cfg, &lock)
 }
 
 /// Atomically release an `(owner, slug)` reservation owned by `inception_id`, deleting the

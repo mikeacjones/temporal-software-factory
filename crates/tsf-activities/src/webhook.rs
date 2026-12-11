@@ -31,7 +31,9 @@ use tsf_policy::webhook::{
     RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
     route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
 };
-use tsf_policy::workitem::{BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+use tsf_policy::workitem::{
+    BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, SlashCommand, WorkItemKind, parse_slash_command,
+};
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput};
 use tsf_workflows::scheduled::{
     ScheduledPostMergeBaseCheckInput, ScheduledRetroInput, ScheduledTaskKind,
@@ -353,6 +355,18 @@ impl BlockerDependencyResolver for LiveBlockerDependencyResolver {
     }
 }
 
+/// Injectable seam for reconciling Project `.tsf.toml` `[[schedules]]` into Temporal Schedules
+/// whenever a `base_branch` push modifies `.tsf.toml` (Spec §1.4).
+pub trait ProjectScheduleReconciler: Send + Sync {
+    fn reconcile_for_base_push<'a>(
+        &'a self,
+        project_id: &'a str,
+        owner: &'a str,
+        repo: &'a str,
+        after_sha: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
 /// Shared deduplication + routing + Temporal dispatch pipeline used by both
 /// `:7335` live webhook ingress and 3-minute `GET /app/hook/deliveries` replay.
 pub struct WebhookProcessor {
@@ -360,6 +374,8 @@ pub struct WebhookProcessor {
     projects: Arc<dyn ProjectsProvider>,
     trigger_client: Arc<dyn WebhookTriggerClient>,
     dependency_resolver: Option<Arc<dyn BlockerDependencyResolver>>,
+    schedule_reconciler: Option<Arc<dyn ProjectScheduleReconciler>>,
+    github: Option<Arc<dyn HumanSurface>>,
     operator_login: String,
     state_dir: Option<PathBuf>,
     circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
@@ -376,10 +392,25 @@ impl WebhookProcessor {
             projects,
             trigger_client,
             dependency_resolver: None,
+            schedule_reconciler: None,
+            github: None,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
             state_dir: None,
             circuit_breaker: None,
         }
+    }
+
+    pub fn with_github_surface(mut self, github: Arc<dyn HumanSurface>) -> Self {
+        self.github = Some(github);
+        self
+    }
+
+    pub fn with_schedule_reconciler(
+        mut self,
+        reconciler: Arc<dyn ProjectScheduleReconciler>,
+    ) -> Self {
+        self.schedule_reconciler = Some(reconciler);
+        self
     }
 
     pub fn with_circuit_breaker(
@@ -584,47 +615,67 @@ impl WebhookProcessor {
                             )
                             .await;
                     }
-                } else {
-                    let project_autonomy = projects
-                        .projects
+                } else if let Some(project) = projects
+                    .projects
+                    .iter()
+                    .find(|p| p.project_id == push.project_id && p.enabled)
+                    && let Some(after_sha) = push
+                        .after_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
+                {
+                    let (default_pool, _, _) = self.resolve_repo_workflow_defaults(
+                        &push.source_owner,
+                        &push.source_repo_name,
+                    );
+                    let short_sha = &after_sha[..after_sha.len().min(12)];
+                    let wf_id = format!(
+                        "sched/{}/post-merge-base-check-{short_sha}",
+                        push.project_id
+                    );
+                    let chk_input = ScheduledTriggerInput {
+                        schedule_name: format!("post-merge-base-check-{short_sha}"),
+                        project_id: push.project_id.clone(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: push.source_owner.clone(),
+                                repo: push.source_repo_name.clone(),
+                                base_sha: after_sha.to_string(),
+                                pool: default_pool,
+                                autonomy_mode: project.autonomy_mode,
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::default(),
+                    };
+                    let _ = self
+                        .trigger_client
+                        .start_post_merge_base_check(wf_id, chk_input)
+                        .await;
+                }
+
+                let touches_tsf_toml = push.modified_paths.is_empty()
+                    || push
+                        .modified_paths
                         .iter()
-                        .find(|p| p.project_id == push.project_id && p.enabled)
-                        .map(|p| p.autonomy_mode)
-                        .unwrap_or(AutonomyMode::HumanMerge);
-                    if project_autonomy == AutonomyMode::AutonomousSquash
-                        && let Some(after_sha) = push
-                            .after_sha
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
-                    {
-                        let (default_pool, _, _) = self.resolve_repo_workflow_defaults(
+                        .any(|p| p.trim_start_matches("./") == ".tsf.toml");
+                if touches_tsf_toml
+                    && let Some(reconciler) = &self.schedule_reconciler
+                    && let Err(err) = reconciler
+                        .reconcile_for_base_push(
+                            &push.project_id,
                             &push.source_owner,
                             &push.source_repo_name,
-                        );
-                        let short_sha = &after_sha[..after_sha.len().min(12)];
-                        let wf_id = format!(
-                            "sched/{}/post-merge-base-check-{short_sha}",
-                            push.project_id
-                        );
-                        let chk_input = ScheduledTriggerInput {
-                            schedule_name: format!("post-merge-base-check-{short_sha}"),
-                            project_id: push.project_id.clone(),
-                            task_kind: ScheduledTaskKind::PostMergeBaseCheck(
-                                ScheduledPostMergeBaseCheckInput {
-                                    owner: push.source_owner.clone(),
-                                    repo: push.source_repo_name.clone(),
-                                    base_sha: after_sha.to_string(),
-                                    pool: default_pool,
-                                },
-                            ),
-                            timing: WorkflowTimingConfig::default(),
-                        };
-                        let _ = self
-                            .trigger_client
-                            .start_post_merge_base_check(wf_id, chk_input)
-                            .await;
-                    }
+                            push.after_sha.as_deref(),
+                        )
+                        .await
+                {
+                    tracing::warn!(
+                        project_id = %push.project_id,
+                        repo = %push.source_repo,
+                        error = %err,
+                        "failed to reconcile Temporal schedules after base_branch .tsf.toml push"
+                    );
                 }
                 Ok(WebhookProcessOutcome::BaseBranchSwept {
                     project_id: push.project_id,
@@ -974,6 +1025,65 @@ impl WebhookProcessor {
                         .mark_ticket_dedupe_triaged_ready(&project_id_clone, promoted_num as i64);
                 }
 
+                // Track human PR interventions (`changes_requested` reviews, `/tsf rework`, manual fixup commits)
+                // so Rung 3's `clean_human_merge` rate is computed honestly (`Spec §3.4`).
+                if is_primary_source
+                    && workitem_kind == WorkItemKind::Delivery
+                    && by_human == Some(true)
+                {
+                    if signal.event_type == "pull_request_review"
+                        && signal.action.as_deref() == Some("submitted")
+                        && signal
+                            .review_state
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("changes_requested"))
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.record_human_pr_intervention(
+                            &project_id_clone,
+                            &workflow_id,
+                            "human_changes_requested",
+                            delivery.received_at_ms,
+                        );
+                    } else if signal.event_type == "issue_comment"
+                        && signal.action.as_deref() == Some("created")
+                        && signal.comment_body.as_deref().is_some_and(|b| {
+                            matches!(parse_slash_command(b), Ok(SlashCommand::Rework { .. }))
+                        })
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.record_human_pr_intervention(
+                            &project_id_clone,
+                            &workflow_id,
+                            "operator_slash_rework",
+                            delivery.received_at_ms,
+                        );
+                    } else if signal.event_type == "pull_request"
+                        && signal.action.as_deref() == Some("synchronize")
+                        && let Some(sync_sha) = signal.head_sha.as_deref()
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        if guard
+                            .has_factory_coding_runs(&project_id_clone, &workflow_id)
+                            .unwrap_or(false)
+                            && !guard
+                                .is_known_factory_coding_sha(
+                                    &project_id_clone,
+                                    &workflow_id,
+                                    sync_sha,
+                                )
+                                .unwrap_or(false)
+                        {
+                            let _ = guard.record_human_pr_intervention(
+                                &project_id_clone,
+                                &workflow_id,
+                                "manual_fixup_commit",
+                                delivery.received_at_ms,
+                            );
+                        }
+                    }
+                }
+
                 // Record merged primary `Delivery` PRs (excluding `tsf/retro-*` PRs) and check `1-in-10` Retro watermark.
                 let pr_merged = signal.event_type == "pull_request"
                     && signal.action.as_deref() == Some("closed")
@@ -1030,12 +1140,33 @@ impl WebhookProcessor {
                     && !is_retro_pr
                     && let Some(merged_pr_num) = pr_number
                 {
+                    let mut clean_human_merge = {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        !guard
+                            .has_unclean_human_merge_signals(
+                                &project_id_clone,
+                                &workflow_id,
+                                signal.head_sha.as_deref(),
+                            )
+                            .unwrap_or(false)
+                    };
+                    if clean_human_merge
+                        && let Some(gh) = &self.github
+                        && let Ok(reviews) = gh
+                            .list_pull_request_reviews(&owner_clone, &repo_clone, merged_pr_num)
+                            .await
+                        && reviews
+                            .iter()
+                            .any(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+                    {
+                        clean_human_merge = false;
+                    }
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                     if let Ok(rollup) = guard.record_merged_delivery_pr(
                         &project_id_clone,
                         &workflow_id,
                         merged_pr_num,
-                        true,
+                        clean_human_merge,
                         delivery.received_at_ms,
                     ) && should_trigger_watermark_retro(
                         rollup.merged_delivery_prs,

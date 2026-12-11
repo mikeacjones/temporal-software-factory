@@ -10,7 +10,7 @@ mod automerge;
 mod check;
 pub mod climb;
 mod decompose;
-mod explore;
+pub mod explore;
 mod implement;
 pub mod inception;
 mod mailbox;
@@ -1257,7 +1257,7 @@ impl WorkItemWorkflow {
             s.primary_repo = input.repo.clone();
             s.kind = Some(initial_kind);
             s.explore_enabled = input.enable_explore_execution;
-            s.pr_is_draft = initial_kind == WorkItemKind::Delivery;
+            s.pr_is_draft = initial_kind.is_ticket_workitem();
             s.operator_login = if input.operator_login.is_empty() {
                 DEFAULT_OPERATOR_LOGIN.into()
             } else {
@@ -1288,60 +1288,14 @@ impl WorkItemWorkflow {
                     .unwrap_err());
             }
 
-            let has_immediate_work = ctx.state(|s| {
-                !s.mailbox.is_empty()
-                    || !s.pending_lifecycle_effects.is_empty()
-                    || s.pending_check.is_some()
-                    || !s.pending_companion_checks.is_empty()
-                    || s.pending_adversarial.is_some()
-                    || s.pending_adversarial_stage2.is_some()
-                    || s.pending_skip_verify.is_some()
-                    || s.pending_review.is_some()
-                    || s.pending_skip_review.is_some()
-                    || s.pending_automerge.is_some()
-                    || s.pending_rework.is_some()
-                    || s.pending_pr_rework.is_some()
-                    || s.pending_explore.is_some()
-                    || s.pending_implement.is_some()
-                    || s.pending_decompose.is_some()
-                    || s.pending_approve_plan.is_some()
-                    || s.pending_climb.is_some()
-                    || s.pending_wayfinder.is_some()
-                    || s.pending_clarification_resumed.is_some()
-                    || s.pending_rejected_clarification.is_some()
-                    || s.quota_resume_at_ms.is_some()
-                    || s.closed
-            });
+            let has_immediate_work = ctx.state(Self::has_immediate_work);
 
             if !has_immediate_work {
                 if let Some(stall_deadline_ms) = ctx.state(|s| s.stall_deadline_ms) {
                     let now_ms = deterministic_workflow_time_ms(ctx);
                     let wait_ms = stall_deadline_ms.saturating_sub(now_ms);
                     let timer_fut = ctx.timer(Duration::from_millis(wait_ms));
-                    let wakeup_fut = ctx.wait_condition(|s| {
-                        !s.mailbox.is_empty()
-                            || !s.pending_lifecycle_effects.is_empty()
-                            || s.pending_check.is_some()
-                            || !s.pending_companion_checks.is_empty()
-                            || s.pending_adversarial.is_some()
-                            || s.pending_adversarial_stage2.is_some()
-                            || s.pending_skip_verify.is_some()
-                            || s.pending_review.is_some()
-                            || s.pending_skip_review.is_some()
-                            || s.pending_automerge.is_some()
-                            || s.pending_rework.is_some()
-                            || s.pending_pr_rework.is_some()
-                            || s.pending_explore.is_some()
-                            || s.pending_implement.is_some()
-                            || s.pending_decompose.is_some()
-                            || s.pending_approve_plan.is_some()
-                            || s.pending_climb.is_some()
-                            || s.pending_wayfinder.is_some()
-                            || s.pending_clarification_resumed.is_some()
-                            || s.pending_rejected_clarification.is_some()
-                            || s.quota_resume_at_ms.is_some()
-                            || s.closed
-                    });
+                    let wakeup_fut = ctx.wait_condition(Self::has_immediate_work);
 
                     if matches!(
                         race_biased(timer_fut, wakeup_fut).await,
@@ -1425,31 +1379,7 @@ impl WorkItemWorkflow {
                         continue;
                     }
                 } else {
-                    ctx.wait_condition(|s| {
-                        !s.mailbox.is_empty()
-                            || !s.pending_lifecycle_effects.is_empty()
-                            || s.pending_check.is_some()
-                            || !s.pending_companion_checks.is_empty()
-                            || s.pending_adversarial.is_some()
-                            || s.pending_adversarial_stage2.is_some()
-                            || s.pending_skip_verify.is_some()
-                            || s.pending_review.is_some()
-                            || s.pending_skip_review.is_some()
-                            || s.pending_automerge.is_some()
-                            || s.pending_rework.is_some()
-                            || s.pending_pr_rework.is_some()
-                            || s.pending_explore.is_some()
-                            || s.pending_implement.is_some()
-                            || s.pending_decompose.is_some()
-                            || s.pending_approve_plan.is_some()
-                            || s.pending_climb.is_some()
-                            || s.pending_wayfinder.is_some()
-                            || s.pending_clarification_resumed.is_some()
-                            || s.pending_rejected_clarification.is_some()
-                            || s.quota_resume_at_ms.is_some()
-                            || s.closed
-                    })
-                    .await?;
+                    ctx.wait_condition(Self::has_immediate_work).await?;
                 }
             }
 
@@ -1661,7 +1591,7 @@ impl WorkItemWorkflow {
                                     )
                                 };
                                 match initial_kind {
-                                    WorkItemKind::Delivery => {
+                                    WorkItemKind::Delivery | WorkItemKind::Planning => {
                                         if implement_enabled
                                             && let (Some(pr), Some(sha)) = (pr_num, head_sha)
                                         {
@@ -1787,7 +1717,7 @@ impl WorkItemWorkflow {
                                     WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
                                 }
                             } else if rework_enabled
-                                && initial_kind == WorkItemKind::Delivery
+                                && initial_kind.is_ticket_workitem()
                                 && !s.halted
                                 && !s.awaiting_clarification
                                 && s.last_check_conclusion == Some(CheckRunConclusion::Failure)
@@ -1809,7 +1739,7 @@ impl WorkItemWorkflow {
                                 s.stall_deadline_ms = None;
                             }
                         });
-                    } else if implement_enabled && initial_kind == WorkItemKind::Delivery {
+                    } else if implement_enabled && initial_kind.is_ticket_workitem() {
                         ctx.state_mut(|s| {
                             if s.last_check_conclusion == Some(CheckRunConclusion::Success)
                                 && !s.halted
@@ -2166,6 +2096,37 @@ impl WorkItemWorkflow {
     /// Query the current Work item workflow snapshot.
     #[query(name = "snapshot")]
     pub fn snapshot(&self, _ctx: &WorkflowContextView) -> WorkItemWorkflowSnapshot {
-        self.snapshot_state(WorkItemKind::Delivery)
+        self.snapshot_state(self.kind.unwrap_or(WorkItemKind::Delivery))
     }
+}
+
+impl WorkItemWorkflow {
+    fn has_immediate_work(&self) -> bool {
+        !self.mailbox.is_empty()
+            || !self.pending_lifecycle_effects.is_empty()
+            || self.pending_check.is_some()
+            || !self.pending_companion_checks.is_empty()
+            || self.pending_adversarial.is_some()
+            || self.pending_adversarial_stage2.is_some()
+            || self.pending_skip_verify.is_some()
+            || self.pending_review.is_some()
+            || self.pending_skip_review.is_some()
+            || self.pending_automerge.is_some()
+            || self.pending_rework.is_some()
+            || self.pending_pr_rework.is_some()
+            || self.pending_explore.is_some()
+            || self.pending_implement.is_some()
+            || self.pending_decompose.is_some()
+            || self.pending_approve_plan.is_some()
+            || self.pending_climb.is_some()
+            || self.pending_wayfinder.is_some()
+            || self.pending_clarification_resumed.is_some()
+            || self.pending_rejected_clarification.is_some()
+            || self.quota_resume_at_ms.is_some()
+            || self.closed
+    }
+}
+
+pub(super) fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
 }

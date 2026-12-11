@@ -186,7 +186,7 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
             // Cold barrier: NEVER query RunsLedger discoveries, ci_health, or prior_attempts,
             // NEVER fetch prior PR review threads, and NEVER pass agent-authored PR prose!
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
-                (WorkItemKind::Delivery, Some(issue_num)) => {
+                (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
                     let issue = self
                         .github
                         .get_issue(&input.owner, &input.repo, issue_num)

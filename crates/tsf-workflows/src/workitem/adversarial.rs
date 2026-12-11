@@ -43,7 +43,7 @@ use super::{
     MAX_REWORK_ATTEMPTS_PER_EPOCH, PendingAdversarial, PendingAutonomousMerge,
     PendingLifecycleEffect, PendingReview, PendingSkipVerify, WorkItemWorkflow,
     WorkItemWorkflowInput, allocate_deterministic_run_id, deterministic_workflow_time_ms,
-    scoped_adversarial_idempotency_key, scoped_review_idempotency_key,
+    scoped_adversarial_idempotency_key, scoped_review_idempotency_key, short_sha,
 };
 
 enum ChildAdversarialResult {
@@ -634,7 +634,7 @@ pub(crate) async fn run_adversarial_stage1_task(
 
                 // Advance to `AutomatedReview` if not yet reviewed on this `(pr_number, head_sha)`.
                 match input.kind {
-                    WorkItemKind::Delivery => {
+                    WorkItemKind::Delivery | WorkItemKind::Planning => {
                         if input.enable_implement_execution {
                             if !s.reviewed_keys.contains(&rev_key) {
                                 s.pending_review = Some(PendingReview {
@@ -766,7 +766,7 @@ pub(crate) async fn run_adversarial_stage1_task(
                 return;
             }
             match input.kind {
-                WorkItemKind::Delivery => {
+                WorkItemKind::Delivery | WorkItemKind::Planning => {
                     s.phase_label = "adversarial_failed".into();
                     if input.enable_rework_execution {
                         s.try_wake_automated_rework(
@@ -879,7 +879,7 @@ pub(crate) async fn run_skip_verify_task(
             && input.enable_implement_execution
         {
             if !s.reviewed_keys.contains(&rev_key) {
-                if input.kind == WorkItemKind::Delivery
+                if input.kind.is_ticket_workitem()
                     || (input.kind == WorkItemKind::PrReview
                         && (!s.pr_is_draft || s.has_tsf_review_label))
                 {
@@ -893,7 +893,7 @@ pub(crate) async fn run_skip_verify_task(
                         target_repo: skip.target_repo,
                     });
                 }
-            } else if input.kind == WorkItemKind::Delivery
+            } else if input.kind.is_ticket_workitem()
                 && matches!(
                     s.last_review_conclusion,
                     Some(CheckRunConclusion::Success | CheckRunConclusion::Neutral)
@@ -907,10 +907,6 @@ pub(crate) async fn run_skip_verify_task(
         }
     });
     Ok(())
-}
-
-fn short_sha(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
 }
 
 async fn fetch_adversarial_stage2_context(
@@ -1143,7 +1139,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                             return;
                         }
                         match input.kind {
-                            WorkItemKind::Delivery => {
+                            WorkItemKind::Delivery | WorkItemKind::Planning => {
                                 if input.enable_implement_execution {
                                     if !s.reviewed_keys.contains(&rev_key) {
                                         s.pending_review = Some(PendingReview {
@@ -1303,7 +1299,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                         return;
                     }
                     match input.kind {
-                        WorkItemKind::Delivery => {
+                        WorkItemKind::Delivery | WorkItemKind::Planning => {
                             s.phase_label = "adversarial_failed".into();
                             if input.enable_rework_execution {
                                 s.try_wake_automated_rework(
@@ -1508,7 +1504,7 @@ pub(crate) async fn run_adversarial_stage2_task(
                     s.phase_label = "report_only_idle".into();
                     s.stall_deadline_ms = None;
                 }
-                WorkItemKind::Delivery => {
+                WorkItemKind::Delivery | WorkItemKind::Planning => {
                     if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
                         s.halted = true;
                         s.phase_label = "halted".into();

@@ -1136,7 +1136,7 @@ impl OrchestratorActivities {
     /// Retryable publication of read-only `Explore` outcomes: idempotent `<!-- tsf-explore-report -->`
     /// + `<!-- tsf-verification-contract -->` comment stamping, `explore_auto_ready`-gated
     /// `tsf:intake` -> `tsf:ready` promotion, `needs-human` application without auto-closing, and
-    /// `runs` + `explore-report@1` ledger persistence (`#47` AC 1–3).
+    /// `runs` + `runs_fts` ledger persistence (`#47` AC 1–3).
     #[activity(name = "publish_explore_effects")]
     pub fn publish_explore_effects(
         input: PublishExploreEffectsInput,
@@ -1285,6 +1285,16 @@ impl OrchestratorActivities {
     pub fn execute_autonomous_merge(
         input: ExecuteAutonomousMergeInput,
     ) -> ExecuteAutonomousMergeOutput {
+        unimplemented!()
+    }
+
+    /// Preflight `projects.toml` (`schedules_enabled`, `max_scheduled_runs_per_day`), select the
+    /// next open untriaged `tsf:intake` / `tsf:explore` ticket, and assemble a `<= 32 KiB`
+    /// read-only `Explore` prompt packet for scheduled `task = "explore"` Runs (Spec §1.4).
+    #[activity(name = "fetch_scheduled_explore_target")]
+    pub fn fetch_scheduled_explore_target(
+        input: FetchScheduledExploreTargetInput,
+    ) -> FetchScheduledExploreTargetOutput {
         unimplemented!()
     }
 }
@@ -2655,4 +2665,50 @@ pub struct ExecuteAutonomousMergeOutput {
     pub disposition: AutonomousMergeDisposition,
     #[serde(default)]
     pub pinned_comment_id: Option<u64>,
+}
+
+/// Input to `OrchestratorActivities::fetch_scheduled_explore_target` (`task = "explore"` schedules).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchScheduledExploreTargetInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    #[serde(default)]
+    pub prompt_file: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub schedule_ticket_policy: Option<tsf_policy::config::ScheduledTicketPolicy>,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    pub now_ms: i64,
+}
+
+const fn default_human_merge_mode() -> AutonomyMode {
+    AutonomyMode::HumanMerge
+}
+
+/// Output from `OrchestratorActivities::fetch_scheduled_explore_target`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchScheduledExploreTargetOutput {
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub target_issue_number: Option<u64>,
+    #[serde(default)]
+    pub explore_auto_ready: bool,
+    #[serde(default = "default_human_merge_mode")]
+    pub autonomy_mode: AutonomyMode,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: u32,
+    #[serde(default)]
+    pub max_project_workitems: u32,
+    #[serde(default)]
+    pub operator_login: String,
+    #[serde(default)]
+    pub context: Option<FetchExploreContextOutput>,
 }

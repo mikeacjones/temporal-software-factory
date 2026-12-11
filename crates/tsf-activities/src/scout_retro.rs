@@ -7,13 +7,14 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
-use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
+use tsf_adapters::git_mirror::{
+    BareMirrorStore, CheckoutStreamRequest, GitAuth, MirrorSyncRequest,
+};
 use tsf_adapters::git_publish::{
     BundlePublishRequest, GitPublishError, inspect_bundle_against_base,
     publish_bundle_signed_and_guarded,
@@ -21,26 +22,32 @@ use tsf_adapters::git_publish::{
 use tsf_adapters::github::{CreatePullRequestRequest, HumanSurface};
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::{
-    EventInsert, RunFtsEntry, RunRecord, RunsLedger, ScoutCursorRow, TicketDedupeRow,
+    RunFtsEntry, RunRecord, RunsLedger, ScoutCursorRow, TicketDedupeRow,
+};
+use tsf_adapters::runner::{
+    DockerRunner, DockerRunnerConfig, EgressGuardStatus, Runner, RunnerContainerSpec,
 };
 use tsf_adapters::signing::SshCommitSigner;
-use tsf_policy::config::{ProjectsConfig, RepoConfig, RunnerPool, ScheduledTicketPolicy};
+use tsf_policy::config::{
+    ProjectsConfig, RepoConfig, RunnerCache, RunnerPool, ScheduledTicketPolicy,
+};
 use tsf_policy::evidence::EvidenceBlackboardInput;
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::id::RunId;
 use tsf_policy::implement::PromptDiscoveryInput;
+use tsf_policy::macos::simulator_adhoc_signing_env;
 use tsf_policy::mcp::{
     ClimbOutcomeProposal, ClimbStatus, ProposedTicket, RunProposal, ScoutReportProposal,
     ScoutStatus, validate_changed_paths,
 };
 use tsf_policy::readiness::{
     ExistingScoutDedupe, RETRO_DEDUPE_SOURCE_KIND, RETRO_FORCE_HUMAN_MERGE_MARKER,
-    RetroPromptInput, SCOUT_DEDUPE_SOURCE_KIND, SCOUT_DIGEST_BLOCK_SCHEMA, ScoutDedupeDecision,
-    ScoutPromptInput, SimilarityCandidateIssue, build_retro_prompt_packet,
-    build_scout_prompt_packet, cluster_recurring_retro_findings, evaluate_scout_dedupe,
-    extract_retro_latent_tickets, plan_scout_ticket_filing, render_scout_supplement_comment,
-    retro_branch_name, scout_ticket_evidence_sha256, should_trigger_scheduled_retro,
-    should_trigger_watermark_retro, validate_retro_diff_retires_into_executable_check,
+    RetroPromptInput, SCOUT_DEDUPE_SOURCE_KIND, ScoutDedupeDecision, ScoutPromptInput,
+    SimilarityCandidateIssue, build_retro_prompt_packet, build_scout_prompt_packet,
+    cluster_recurring_retro_findings, evaluate_scout_dedupe, extract_retro_latent_tickets,
+    plan_scout_ticket_filing, render_scout_supplement_comment, retro_branch_name,
+    scout_ticket_evidence_sha256, should_trigger_scheduled_retro, should_trigger_watermark_retro,
+    validate_retro_diff_retires_into_executable_check,
 };
 use tsf_workflows::activities::{
     ExecuteAgentRunOutput, FetchRetroContextInput, FetchRetroContextOutput,
@@ -61,28 +68,58 @@ pub struct RetroBaseSweepOutcome {
     pub output_excerpt: String,
 }
 
-/// Injectable seam for executing newly authored `Retro` checks across the candidate `base_branch` tree.
-pub trait RetroBaseSweepRunner: Send + Sync {
-    fn sweep_retro_candidate(
-        &self,
-        state_dir: &Path,
-        mirror_path: &Path,
-        bundle_path: &Path,
-        run_id: RunId,
-        newly_added_check_cmds: &[String],
-    ) -> Result<RetroBaseSweepOutcome, String>;
+/// Parameters for executing newly authored `Retro` checks across the candidate `base_branch` tree
+/// inside a disposable [`Runner`] (`ADR-0013`, `#50` AC 4).
+#[derive(Debug, Clone)]
+pub struct RetroBaseSweepRequest<'a> {
+    pub state_dir: &'a Path,
+    pub owner: &'a str,
+    pub repo: &'a str,
+    pub pool: RunnerPool,
+    pub caches: &'a [RunnerCache],
+    pub mirror_path: &'a Path,
+    pub bundle_path: &'a Path,
+    pub base_sha: &'a str,
+    pub run_id: RunId,
+    pub workitem_id: &'a str,
+    pub newly_added_check_cmds: &'a [String],
 }
 
-/// Default clean-room `RetroBaseSweepRunner` that extracts the candidate bundle tree via
-/// `git archive` (zero host `git worktree`s) into an ephemeral temp directory wiped on `Drop`
-/// and runs every newly added `[[checks]]` command against the swept tree.
-pub struct GitArchiveRetroBaseSweepRunner;
+/// Injectable seam for executing newly authored `Retro` checks across the candidate `base_branch` tree.
+pub trait RetroBaseSweepRunner: Send + Sync {
+    fn sweep_retro_candidate<'a>(
+        &'a self,
+        req: RetroBaseSweepRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<RetroBaseSweepOutcome, String>> + Send + 'a>>;
+}
 
-struct EphemeralSweepDir(PathBuf);
+/// Production clean-room `RetroBaseSweepRunner` that streams the candidate bundle tree from the
+/// bare mirror into a disposable [`Runner`] (`DockerRunner` / `TartRunner`) at
+/// `<guest_workspace_root>/<repo>` and executes every newly added `[[checks]]` command via
+/// `Runner::exec_shell_isolated` — zero host `git worktree`s, zero host temp checkouts, and zero
+/// host shell execution of agent-authored commands (`Spec §2.1 #7`, `ADR-0005`, `ADR-0013`).
+pub struct DisposableRunnerRetroBaseSweep {
+    linux_runner: Arc<dyn Runner>,
+    macos_runner: Option<Arc<dyn Runner>>,
+}
 
-impl Drop for EphemeralSweepDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl DisposableRunnerRetroBaseSweep {
+    pub fn new(linux_runner: Arc<dyn Runner>) -> Self {
+        Self {
+            linux_runner,
+            macos_runner: None,
+        }
+    }
+
+    pub fn with_macos_runner(mut self, macos_runner: Arc<dyn Runner>) -> Self {
+        self.macos_runner = Some(macos_runner);
+        self
+    }
+}
+
+impl Default for DisposableRunnerRetroBaseSweep {
+    fn default() -> Self {
+        Self::new(Arc::new(DockerRunner::new(DockerRunnerConfig::default())))
     }
 }
 
@@ -102,113 +139,201 @@ impl Drop for StagingRefCleanup {
     }
 }
 
-impl RetroBaseSweepRunner for GitArchiveRetroBaseSweepRunner {
-    fn sweep_retro_candidate(
-        &self,
-        state_dir: &Path,
-        mirror_path: &Path,
-        bundle_path: &Path,
-        run_id: RunId,
-        newly_added_check_cmds: &[String],
-    ) -> Result<RetroBaseSweepOutcome, String> {
-        if newly_added_check_cmds.is_empty() {
-            return Ok(RetroBaseSweepOutcome {
-                passed: true,
-                failing_cmd: None,
-                output_excerpt: "no newly added .tsf.toml [[checks]] commands to sweep".into(),
-            });
-        }
+impl RetroBaseSweepRunner for DisposableRunnerRetroBaseSweep {
+    fn sweep_retro_candidate<'a>(
+        &'a self,
+        req: RetroBaseSweepRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<RetroBaseSweepOutcome, String>> + Send + 'a>> {
+        let state_dir = req.state_dir.to_path_buf();
+        let owner = req.owner.to_string();
+        let repo = req.repo.to_string();
+        let pool = req.pool;
+        let caches = req.caches.to_vec();
+        let mirror_path = req.mirror_path.to_path_buf();
+        let bundle_path = req.bundle_path.to_path_buf();
+        let base_sha = req.base_sha.to_string();
+        let run_id = req.run_id;
+        let workitem_id = req.workitem_id.to_string();
+        let newly_added_check_cmds = req.newly_added_check_cmds.to_vec();
 
-        let staging_ref = format!("refs/tsf-staging/{run_id}-retro-sweep");
-        let _ref_guard = StagingRefCleanup {
-            mirror_path: mirror_path.to_path_buf(),
-            ref_name: staging_ref.clone(),
-        };
-
-        let fetch_out = Command::new("git")
-            .arg("--git-dir")
-            .arg(mirror_path)
-            .args(["fetch", "--quiet", "--no-tags", "--force"])
-            .arg(bundle_path)
-            .arg(format!("HEAD:{staging_ref}"))
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .map_err(|e| format!("git fetch bundle for retro sweep failed: {e}"))?;
-        if !fetch_out.status.success() {
-            return Err(format!(
-                "git fetch bundle for retro sweep exited non-zero: {}",
-                String::from_utf8_lossy(&fetch_out.stderr).trim()
-            ));
-        }
-
-        let sweep_dir = state_dir
-            .join("tmp")
-            .join(format!("retro-sweep-{run_id}-{}", std::process::id()));
-        if sweep_dir.exists() {
-            let _ = fs::remove_dir_all(&sweep_dir);
-        }
-        fs::create_dir_all(&sweep_dir)
-            .map_err(|e| format!("failed to create retro sweep temp dir: {e}"))?;
-        let _dir_guard = EphemeralSweepDir(sweep_dir.clone());
-
-        let mut archive_child = Command::new("git")
-            .arg("--git-dir")
-            .arg(mirror_path)
-            .args(["archive", "--format=tar", &staging_ref])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn git archive for retro sweep: {e}"))?;
-
-        let archive_stdout = archive_child
-            .stdout
-            .take()
-            .ok_or_else(|| "missing git archive stdout".to_string())?;
-        let tar_status = Command::new("tar")
-            .args(["-xf", "-"])
-            .arg("-C")
-            .arg(&sweep_dir)
-            .stdin(Stdio::from(archive_stdout))
-            .status()
-            .map_err(|e| format!("failed to extract retro sweep tar: {e}"))?;
-        let archive_out = archive_child
-            .wait_with_output()
-            .map_err(|e| format!("git archive wait failed: {e}"))?;
-        if !archive_out.status.success() || !tar_status.success() {
-            return Err(format!(
-                "git archive | tar extraction failed for retro sweep: {}",
-                String::from_utf8_lossy(&archive_out.stderr).trim()
-            ));
-        }
-
-        for cmd_str in newly_added_check_cmds {
-            let out = Command::new("sh")
-                .args(["-c", cmd_str])
-                .current_dir(&sweep_dir)
-                .output()
-                .map_err(|e| format!("failed to execute retro sweep check '{cmd_str}': {e}"))?;
-            if !out.status.success() {
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout).trim(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+        Box::pin(async move {
+            if newly_added_check_cmds.is_empty() {
                 return Ok(RetroBaseSweepOutcome {
-                    passed: false,
-                    failing_cmd: Some(cmd_str.clone()),
-                    output_excerpt: combined.trim().chars().take(2048).collect(),
+                    passed: true,
+                    failing_cmd: None,
+                    output_excerpt: "no newly added .tsf.toml [[checks]] commands to sweep".into(),
                 });
             }
-        }
 
-        Ok(RetroBaseSweepOutcome {
-            passed: true,
-            failing_cmd: None,
-            output_excerpt: format!(
-                "swept {} newly authored check(s) across base_branch cleanly",
-                newly_added_check_cmds.len()
-            ),
+            let runner: &Arc<dyn Runner> = if pool == RunnerPool::MacosXcode {
+                self.macos_runner.as_ref().ok_or_else(|| {
+                    "macos-xcode Retro sweep requested, but no macOS Runner is configured"
+                        .to_string()
+                })?
+            } else {
+                &self.linux_runner
+            };
+
+            // 1. Gate-0 Runner egress guard verification (reconcile once if missing, refuse if unverified).
+            match runner.verify_egress_guard().await {
+                Ok(EgressGuardStatus::Verified) => {}
+                Ok(EgressGuardStatus::Missing { .. }) => {
+                    runner
+                        .reconcile_egress_guard()
+                        .await
+                        .map_err(|e| format!("Runner egress guard reconcile failed: {e}"))?;
+                    match runner.verify_egress_guard().await {
+                        Ok(EgressGuardStatus::Verified) => {}
+                        Ok(other) => {
+                            return Err(format!(
+                                "Runner Gate-0 egress guard remained unverified after reconcile: {other:?}"
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "Runner Gate-0 egress guard re-verify failed: {e}"
+                            ));
+                        }
+                    }
+                }
+                Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+                    return Err(format!(
+                        "Runner Gate-0 egress guard softnet permissions invalid: {detail}"
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!("Runner Gate-0 egress guard verification failed: {e}"));
+                }
+            }
+
+            // 2. Stage candidate bundle into bare mirror temporary ref and stream checkout tar in memory.
+            let staging_ref = format!("refs/tsf-staging/{run_id}-retro-sweep");
+            let _ref_guard = StagingRefCleanup {
+                mirror_path: mirror_path.clone(),
+                ref_name: staging_ref.clone(),
+            };
+
+            let fetch_out = Command::new("git")
+                .arg("--git-dir")
+                .arg(&mirror_path)
+                .args(["fetch", "--quiet", "--no-tags", "--force"])
+                .arg(&bundle_path)
+                .arg(format!("HEAD:{staging_ref}"))
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .map_err(|e| format!("git fetch bundle for retro sweep failed: {e}"))?;
+            if !fetch_out.status.success() {
+                return Err(format!(
+                    "git fetch bundle for retro sweep exited non-zero: {}",
+                    String::from_utf8_lossy(&fetch_out.stderr).trim()
+                ));
+            }
+
+            let rev_out = Command::new("git")
+                .arg("--git-dir")
+                .arg(&mirror_path)
+                .args(["rev-parse", "--verify", &format!("{staging_ref}^{{commit}}")])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .map_err(|e| format!("git rev-parse retro sweep ref failed: {e}"))?;
+            if !rev_out.status.success() {
+                return Err(format!(
+                    "git rev-parse retro sweep ref exited non-zero: {}",
+                    String::from_utf8_lossy(&rev_out.stderr).trim()
+                ));
+            }
+            let candidate_sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+
+            let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+            let checkout_req = CheckoutStreamRequest {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                commit_sha: candidate_sha,
+                extra_shas: if base_sha.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![base_sha]
+                },
+                workspace_dir_name: Some(repo.clone()),
+                remote_url: None,
+            };
+            let tar_bytes = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                mirrors
+                    .stream_checkout_tar(&checkout_req, &mut buf)
+                    .map(|_| buf)
+            })
+            .await
+            .map_err(|e| format!("retro sweep checkout tar task panicked: {e}"))?
+            .map_err(|e| format!("retro sweep checkout tar streaming failed: {e}"))?;
+
+            // 3. Start disposable Runner container/VM, stream tar into guest workspace, and run check(s).
+            let _ = runner.remove_container(&run_id.runner_name()).await;
+            let mut env = vec![
+                ("CI".to_string(), "true".to_string()),
+                ("TSF_CHECK".to_string(), "1".to_string()),
+            ];
+            if pool == RunnerPool::MacosXcode {
+                for (k, v) in simulator_adhoc_signing_env() {
+                    env.push((k.to_string(), v.to_string()));
+                }
+            }
+            let spec = RunnerContainerSpec {
+                run_id,
+                workitem_id: Some(workitem_id),
+                pool,
+                image: runner.image().to_string(),
+                caches,
+                env,
+            };
+            let container_name = runner
+                .start_container(&spec)
+                .await
+                .map_err(|e| format!("failed to start disposable Runner for Retro sweep: {e}"))?;
+
+            let workdir = format!("{}/{repo}", runner.guest_workspace_root());
+            let sweep_res = async {
+                runner
+                    .stream_tar_to_workspace(&container_name, &tar_bytes)
+                    .await
+                    .map_err(|e| format!("stream_tar_to_workspace failed for Retro sweep: {e}"))?;
+
+                for cmd_str in &newly_added_check_cmds {
+                    let out = runner
+                        .exec_shell_isolated(&container_name, Some(&workdir), cmd_str, None)
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "failed to execute retro sweep check '{cmd_str}' in disposable Runner: {e}"
+                            )
+                        })?;
+                    if out.exit_code != Some(0) {
+                        return Ok(RetroBaseSweepOutcome {
+                            passed: false,
+                            failing_cmd: Some(cmd_str.clone()),
+                            output_excerpt: out
+                                .combined_output
+                                .trim()
+                                .chars()
+                                .take(2048)
+                                .collect(),
+                        });
+                    }
+                }
+
+                Ok(RetroBaseSweepOutcome {
+                    passed: true,
+                    failing_cmd: None,
+                    output_excerpt: format!(
+                        "swept {} newly authored check(s) across base_branch cleanly in disposable Runner",
+                        newly_added_check_cmds.len()
+                    ),
+                })
+            }
+            .await;
+
+            let _ = runner.remove_container(&container_name).await;
+            sweep_res
         })
     }
 }
@@ -256,14 +381,14 @@ pub struct LiveScoutRetroConfig {
 /// Production Orchestrator executor for `Scout` and `Retro` (`#50`).
 pub struct LiveScoutRetroExecutor {
     cfg: LiveScoutRetroConfig,
-    default_sweep_runner: GitArchiveRetroBaseSweepRunner,
+    default_sweep_runner: DisposableRunnerRetroBaseSweep,
 }
 
 impl LiveScoutRetroExecutor {
     pub fn new(cfg: LiveScoutRetroConfig) -> Self {
         Self {
             cfg,
-            default_sweep_runner: GitArchiveRetroBaseSweepRunner,
+            default_sweep_runner: DisposableRunnerRetroBaseSweep::default(),
         }
     }
 
@@ -982,30 +1107,6 @@ impl ScoutRetroExecutor for LiveScoutRetroExecutor {
                             format!("upsert_scout_cursor failed: {e}"),
                         )))
                     })?;
-
-                let _ = guard.append_event(&EventInsert {
-                    project_id: input.project_id.clone(),
-                    channel_path: format!("{}/schedules", input.project_id),
-                    thread_id: format!("{}/schedules/{}", input.project_id, input.schedule_name),
-                    workitem_id: Some(input.workitem_id.clone()),
-                    run_ulid: Some(input.run_id.to_string()),
-                    block_schema: SCOUT_DIGEST_BLOCK_SCHEMA.into(),
-                    actionable: !created_issue_numbers.is_empty(),
-                    prompt_rev: None,
-                    issue_body_sha256: None,
-                    payload_json: json!({
-                        "schedule_name": input.schedule_name,
-                        "outcome": outcome_label,
-                        "created_issue_numbers": created_issue_numbers,
-                        "supplemented_issue_numbers": supplemented_issue_numbers,
-                        "skipped_dedupe_keys": skipped_dedupe_keys,
-                        "downgraded_issue_numbers": downgraded_issue_numbers,
-                        "cursor_json": cursor_json,
-                        "summary": summary,
-                    })
-                    .to_string(),
-                    created_at_ms: input.now_ms,
-                });
             }
 
             Ok(PublishScoutEffectsOutput {
@@ -1573,16 +1674,27 @@ impl ScoutRetroExecutor for LiveScoutRetroExecutor {
                 ))))
             })?;
 
-            // Sweep `base_branch` + candidate tree with newly authored check(s) (ADR-0013).
+            // Sweep `base_branch` + candidate tree with newly authored check(s) inside a disposable Runner (ADR-0013).
+            let head_caches = head_cfg
+                .as_ref()
+                .map(|c| c.runner.caches.as_slice())
+                .unwrap_or(&[]);
             let sweep = self
                 .sweep_runner()
-                .sweep_retro_candidate(
-                    &self.cfg.state_dir,
-                    &mirror_path,
-                    &bundle_path,
-                    input.run_id,
-                    &newly_added_check_cmds,
-                )
+                .sweep_retro_candidate(RetroBaseSweepRequest {
+                    state_dir: &self.cfg.state_dir,
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    pool: input.pool,
+                    caches: head_caches,
+                    mirror_path: &mirror_path,
+                    bundle_path: &bundle_path,
+                    base_sha: &input.base_sha,
+                    run_id: input.run_id,
+                    workitem_id: &input.workitem_id,
+                    newly_added_check_cmds: &newly_added_check_cmds,
+                })
+                .await
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("Retro base_branch sweep error: {e}"),

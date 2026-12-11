@@ -18,7 +18,10 @@ use tsf_activities::adversarial::AdversarialStage1Executor;
 use tsf_activities::agent::AgentRunExecutor;
 use tsf_activities::check::{CheckEffectsPublisher, CheckRunExecutor};
 use tsf_activities::review::{ReviewContextFetcher, ReviewEffectsPublisher};
-use tsf_activities::scout_retro::{LiveScoutRetroConfig, LiveScoutRetroExecutor};
+use tsf_activities::scout_retro::{
+    DisposableRunnerRetroBaseSweep, LiveScoutRetroConfig, LiveScoutRetroExecutor,
+    RetroBaseSweepRequest, RetroBaseSweepRunner,
+};
 use tsf_activities::webhook::{
     IncomingWebhookDelivery, StaticProjectsProvider, TemporalTriggerClient, WebhookProcessor,
 };
@@ -1301,6 +1304,8 @@ role = "primary"
         }),
     ]));
 
+    let sweep_guest_dir = temp.path().join("retro-sweep-guest");
+    let mock_sweep_runner = Arc::new(RecordingDisposableSweepRunner::new(sweep_guest_dir));
     let scout_retro_exec = Arc::new(LiveScoutRetroExecutor::new(LiveScoutRetroConfig {
         state_dir: state_dir.clone(),
         ledger: Arc::clone(&ledger),
@@ -1310,7 +1315,9 @@ role = "primary"
         committer_name: "Michael Jones".into(),
         committer_email: "mikeacjones@users.noreply.github.com".into(),
         git_remote_base_url: Some(remote_url),
-        sweep_runner: None,
+        sweep_runner: Some(Arc::new(DisposableRunnerRetroBaseSweep::new(
+            Arc::clone(&mock_sweep_runner) as Arc<dyn tsf_adapters::runner::Runner>,
+        ))),
     }));
 
     let review_harness = Arc::new(SimpleReviewHarness {
@@ -1565,6 +1572,23 @@ role = "primary"
                 "Retro PR on autonomous_squash Project must park at awaiting_human_review, never ready_to_autonomous_merge"
             );
             assert_eq!(github.review_requests.lock().unwrap().len(), 1);
+            assert_eq!(
+                mock_sweep_runner.started_containers.lock().unwrap().len(),
+                1,
+                "Retro base_branch sweep must execute inside a disposable Runner container"
+            );
+            assert_eq!(
+                mock_sweep_runner.removed_containers.lock().unwrap().as_slice(),
+                mock_sweep_runner.started_containers.lock().unwrap().as_slice(),
+                "Retro base_branch sweep must destroy its disposable Runner container"
+            );
+            assert_eq!(
+                mock_sweep_runner.executed_scripts.lock().unwrap().as_slice(),
+                &[(
+                    "/workspace/temporal-sdk-zig".to_string(),
+                    "sh scripts/check-errdefer.sh".to_string()
+                )]
+            );
 
             linux_sh();
             orch_sh();
@@ -1572,4 +1596,395 @@ role = "primary"
             let _ = (&mut o_task).await;
         })
         .await;
+}
+
+struct RecordingDisposableSweepRunner {
+    guest_root: std::path::PathBuf,
+    egress_status: Mutex<tsf_adapters::runner::EgressGuardStatus>,
+    verify_calls: Mutex<u32>,
+    started_containers: Mutex<Vec<String>>,
+    removed_containers: Mutex<Vec<String>>,
+    executed_scripts: Mutex<Vec<(String, String)>>,
+}
+
+impl RecordingDisposableSweepRunner {
+    fn new(guest_root: std::path::PathBuf) -> Self {
+        Self {
+            guest_root,
+            egress_status: Mutex::new(tsf_adapters::runner::EgressGuardStatus::Verified),
+            verify_calls: Mutex::new(0),
+            started_containers: Mutex::new(Vec::new()),
+            removed_containers: Mutex::new(Vec::new()),
+            executed_scripts: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl tsf_adapters::runner::Runner for RecordingDisposableSweepRunner {
+    fn image(&self) -> &str {
+        "mock-retro-sweep-runner"
+    }
+
+    fn reconcile_egress_guard<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), tsf_adapters::runner::RunnerError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn verify_egress_guard<'a>(
+        &'a self,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_adapters::runner::EgressGuardStatus,
+                        tsf_adapters::runner::RunnerError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        *self.verify_calls.lock().unwrap() += 1;
+        let st = self.egress_status.lock().unwrap().clone();
+        Box::pin(async move { Ok(st) })
+    }
+
+    fn start_container<'a>(
+        &'a self,
+        spec: &'a tsf_adapters::runner::RunnerContainerSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<String, tsf_adapters::runner::RunnerError>> + Send + 'a>>
+    {
+        let name = spec.run_id.runner_name();
+        self.started_containers.lock().unwrap().push(name.clone());
+        let ws = self.guest_root.join(&name).join("workspace");
+        Box::pin(async move {
+            if ws.exists() {
+                let _ = std::fs::remove_dir_all(&ws);
+            }
+            std::fs::create_dir_all(&ws).map_err(tsf_adapters::runner::RunnerError::Io)?;
+            Ok(name)
+        })
+    }
+
+    fn stream_tar_to_workspace<'a>(
+        &'a self,
+        container_name: &'a str,
+        tar_bytes: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), tsf_adapters::runner::RunnerError>> + Send + 'a>>
+    {
+        let ws = self.guest_root.join(container_name).join("workspace");
+        let data = tar_bytes.to_vec();
+        Box::pin(async move {
+            std::fs::create_dir_all(&ws).map_err(tsf_adapters::runner::RunnerError::Io)?;
+            let mut child = Command::new("tar")
+                .args(["-xf", "-", "-C", ws.to_str().unwrap()])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(tsf_adapters::runner::RunnerError::Io)?;
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&data)
+                .map_err(tsf_adapters::runner::RunnerError::Io)?;
+            let st = child.wait().map_err(tsf_adapters::runner::RunnerError::Io)?;
+            assert!(st.success(), "tar extract into mock guest workspace failed");
+            Ok(())
+        })
+    }
+
+    fn stream_file_to_guest<'a>(
+        &'a self,
+        _container_name: &'a str,
+        _guest_path: &'a str,
+        _bytes: &'a [u8],
+        _mode: &'a str,
+        _owner: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), tsf_adapters::runner::RunnerError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn stream_tar_to_path<'a>(
+        &'a self,
+        _container_name: &'a str,
+        _target_dir: &'a str,
+        _tar_bytes: &'a [u8],
+        _owner: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), tsf_adapters::runner::RunnerError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn read_file_from_guest<'a>(
+        &'a self,
+        _container_name: &'a str,
+        _guest_path: &'a str,
+        _max_bytes: usize,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Vec<u8>, tsf_adapters::runner::RunnerError>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn exec_shell<'a>(
+        &'a self,
+        container_name: &'a str,
+        workdir: Option<&'a str>,
+        script: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_adapters::runner::ContainerExecOutput,
+                        tsf_adapters::runner::RunnerError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.exec_shell_isolated(container_name, workdir, script, None)
+    }
+
+    fn exec_shell_isolated<'a>(
+        &'a self,
+        container_name: &'a str,
+        workdir: Option<&'a str>,
+        script: &'a str,
+        _on_spawn: Option<tsf_adapters::process::OnSpawnCallback>,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_adapters::runner::ContainerExecOutput,
+                        tsf_adapters::runner::RunnerError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let recorded_wd = workdir.unwrap_or("").to_string();
+        self.executed_scripts
+            .lock()
+            .unwrap()
+            .push((recorded_wd.clone(), script.to_string()));
+        let host_cwd = self
+            .guest_root
+            .join(container_name)
+            .join(recorded_wd.trim_start_matches('/'));
+        let cmd = script.to_string();
+        Box::pin(async move {
+            let out = Command::new("sh")
+                .args(["-c", &cmd])
+                .current_dir(&host_cwd)
+                .output()
+                .map_err(tsf_adapters::runner::RunnerError::Io)?;
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(tsf_adapters::runner::ContainerExecOutput {
+                exit_code: out.status.code(),
+                combined_output: combined.trim().to_string(),
+            })
+        })
+    }
+
+    fn exec_cli_with_deadline<'a>(
+        &'a self,
+        _req: tsf_adapters::runner::RunnerCliExecRequest<'a>,
+        _on_spawn: Option<tsf_adapters::process::OnSpawnCallback>,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_adapters::process::DeadlineYieldOutcome,
+                        tsf_adapters::runner::RunnerError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        unreachable!("exec_cli_with_deadline is unused in Retro base sweep")
+    }
+
+    fn spawn_mcp_relay<'a>(
+        &'a self,
+        _container_name: &'a str,
+        _user: Option<&'a str>,
+        _relay_guest_path: &'a str,
+        _sock_path: &'a str,
+        _broker: tsf_adapters::mcp_broker::HostMcpBroker,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_adapters::mcp_broker::McpRelaySession,
+                        tsf_adapters::mcp_broker::RelayError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        unreachable!("spawn_mcp_relay is unused in Retro base sweep")
+    }
+
+    fn inspect_oom<'a>(
+        &'a self,
+        _container_name: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        tsf_adapters::runner::DockerOomInspect,
+                        tsf_adapters::runner::RunnerError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async {
+            Ok(tsf_adapters::runner::DockerOomInspect {
+                oom_killed: false,
+                exit_code: Some(0),
+            })
+        })
+    }
+
+    fn remove_container<'a>(
+        &'a self,
+        container_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), tsf_adapters::runner::RunnerError>> + Send + 'a>>
+    {
+        let name = container_name.to_string();
+        if self
+            .started_containers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == &name)
+        {
+            let mut removed = self.removed_containers.lock().unwrap();
+            if !removed.contains(&name) {
+                removed.push(name.clone());
+            }
+        }
+        let dir = self.guest_root.join(&name);
+        Box::pin(async move {
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn disposable_runner_retro_base_sweep_isolates_checks_inside_runner_and_destroys_container_on_failure()
+ {
+    use tsf_policy::id::RunId;
+
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let (remote_url, base_sha) = init_local_git_remote_and_mirror(
+        temp.path(),
+        &state_dir,
+        "mikeacjones",
+        "temporal-sdk-zig",
+    );
+    let mirror_path = BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "temporal-sdk-zig")
+        .unwrap();
+
+    let failing_bundle = create_retro_bundle(
+        temp.path(),
+        &remote_url,
+        "#!/bin/sh\necho 'latent missing errdefer in client.zig' >&2\nexit 1\n",
+    );
+
+    let mock_runner = Arc::new(RecordingDisposableSweepRunner::new(
+        temp.path().join("guest-fail"),
+    ));
+    let sweeper = DisposableRunnerRetroBaseSweep::new(
+        Arc::clone(&mock_runner) as Arc<dyn tsf_adapters::runner::Runner>
+    );
+
+    // 1. Failing check command inside Runner returns `passed = false` AND destroys the disposable container!
+    let run_id_fail = RunId::from_parts(1_780_300_000_000, 1);
+    let cmds = vec!["sh scripts/check-errdefer.sh".to_string()];
+    let fail_out = sweeper
+        .sweep_retro_candidate(RetroBaseSweepRequest {
+            state_dir: &state_dir,
+            owner: "mikeacjones",
+            repo: "temporal-sdk-zig",
+            pool: RunnerPool::LinuxStandard,
+            caches: &[],
+            mirror_path: &mirror_path,
+            bundle_path: &failing_bundle,
+            base_sha: &base_sha,
+            run_id: run_id_fail,
+            workitem_id: "sched/temporal-sdk-zig/retro-1",
+            newly_added_check_cmds: &cmds,
+        })
+        .await
+        .unwrap();
+    assert!(!fail_out.passed);
+    assert_eq!(
+        fail_out.failing_cmd.as_deref(),
+        Some("sh scripts/check-errdefer.sh")
+    );
+    assert!(
+        fail_out
+            .output_excerpt
+            .contains("latent missing errdefer in client.zig")
+    );
+    assert_eq!(
+        mock_runner.started_containers.lock().unwrap().as_slice(),
+        &[run_id_fail.runner_name()]
+    );
+    assert_eq!(
+        mock_runner.removed_containers.lock().unwrap().as_slice(),
+        &[run_id_fail.runner_name()],
+        "disposable Runner container must be destroyed even when Retro check fails"
+    );
+
+    // 2. Unverified Gate-0 egress guard refuses to start any container!
+    let bad_egress_runner = Arc::new(RecordingDisposableSweepRunner::new(
+        temp.path().join("guest-bad-egress"),
+    ));
+    *bad_egress_runner.egress_status.lock().unwrap() =
+        tsf_adapters::runner::EgressGuardStatus::Missing {
+            missing_rules: vec!["ipv4 REJECT 192.168.0.0/16".into()],
+        };
+    let bad_sweeper = DisposableRunnerRetroBaseSweep::new(
+        Arc::clone(&bad_egress_runner) as Arc<dyn tsf_adapters::runner::Runner>
+    );
+    let err = bad_sweeper
+        .sweep_retro_candidate(RetroBaseSweepRequest {
+            state_dir: &state_dir,
+            owner: "mikeacjones",
+            repo: "temporal-sdk-zig",
+            pool: RunnerPool::LinuxStandard,
+            caches: &[],
+            mirror_path: &mirror_path,
+            bundle_path: &failing_bundle,
+            base_sha: &base_sha,
+            run_id: RunId::from_parts(1_780_300_010_000, 2),
+            workitem_id: "sched/temporal-sdk-zig/retro-2",
+            newly_added_check_cmds: &cmds,
+        })
+        .await
+        .expect_err("unverified egress guard must refuse Retro sweep");
+    assert!(err.contains("egress"), "expected egress error, got: {err}");
+    assert!(
+        bad_egress_runner
+            .started_containers
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "must never start a disposable Runner when egress guard fails verification"
+    );
 }

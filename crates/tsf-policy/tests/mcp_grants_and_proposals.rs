@@ -6,10 +6,10 @@ use tsf_policy::mcp::{
     CodeChangeProposal, ContextStreamKind, DecomposePlanProposal, GetCheckLogParams,
     GetContextParams, McpToolKind, ProposedTicket, RecordDiscoveryParams, ReviewFinding,
     ReviewVerdictProposal, RunProposal, ScoutReportProposal, ScoutStatus, StageArtifactParams,
-    SubmitProposalParams, can_call_tool, can_read_context_stream, detect_artifact_format,
-    extract_tsf_artifact_refs, has_uint64_format, is_proposal_allowed_for_role,
-    validate_changed_paths, validate_decompose_dag, validate_proposal_structure,
-    validate_tsf_toml_update,
+    SubmitProposalParams, can_call_tool, can_read_agent_pr_prose, can_read_context_stream,
+    can_read_prior_attempts, detect_artifact_format, extract_tsf_artifact_refs, has_uint64_format,
+    is_proposal_allowed_for_role, validate_changed_paths, validate_decompose_dag,
+    validate_proposal_structure, validate_tsf_toml_update,
 };
 
 #[test]
@@ -43,14 +43,8 @@ fn role_read_write_grant_matrix_enforces_cold_brake_isolation() {
             cold_role,
             ContextStreamKind::CiHealth
         ));
-        assert!(!can_read_context_stream(
-            cold_role,
-            ContextStreamKind::PrProse
-        ));
-        assert!(!can_read_context_stream(
-            cold_role,
-            ContextStreamKind::PriorAttempts
-        ));
+        assert!(!can_read_agent_pr_prose(cold_role));
+        assert!(!can_read_prior_attempts(cold_role));
 
         assert!(can_call_tool(cold_role, McpToolKind::GetContext));
         assert!(can_call_tool(cold_role, McpToolKind::SubmitProposal));
@@ -72,7 +66,33 @@ fn role_read_write_grant_matrix_enforces_cold_brake_isolation() {
         assert!(can_call_tool(dev_role, McpToolKind::GetCheckLog));
         assert!(can_call_tool(dev_role, McpToolKind::RecordDiscovery));
         assert!(can_call_tool(dev_role, McpToolKind::StageArtifact));
+        assert!(can_read_agent_pr_prose(dev_role));
+        assert!(can_read_prior_attempts(dev_role));
     }
+
+    //MCP get_context wire surface strictly exposes ONLY the 5 Spec §1.5 stream kinds.
+    for valid_kind in [
+        "issue_comments",
+        "pr_threads",
+        "commits",
+        "discoveries",
+        "ci_health",
+    ] {
+        let parsed: Result<GetContextParams, _> =
+            serde_json::from_value(serde_json::json!({ "kind": valid_kind }));
+        assert!(parsed.is_ok(), "get_context must accept '{valid_kind}'");
+    }
+    for non_spec_kind in ["pr_prose", "prior_attempts"] {
+        let parsed: Result<GetContextParams, _> =
+            serde_json::from_value(serde_json::json!({ "kind": non_spec_kind }));
+        assert!(
+            parsed.is_err(),
+            "get_context wire surface must reject non-spec kind '{non_spec_kind}'"
+        );
+    }
+    let schema_json = serde_json::to_string(&schema_for!(GetContextParams)).unwrap();
+    assert!(!schema_json.contains("pr_prose"));
+    assert!(!schema_json.contains("prior_attempts"));
 
     // Scout, Ratchet, Retro: can read ci_health; record_discovery allowed for Scout & Ratchet (not Retro).
     for ops_role in [

@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tsf_policy::config::{AutonomyMode, ProjectsConfig};
 use tsf_policy::ui::{
-    ADVERSARIAL_PROOF_BLOCK_SCHEMA, CHECK_FAILURE_BLOCK_SCHEMA, CLARIFICATION_REQUEST_BLOCK_SCHEMA,
-    CLIMB_RESULT_BLOCK_SCHEMA, CORE_UI_BLOCK_SCHEMAS, DECOMPOSE_PLAN_BLOCK_SCHEMA,
-    DISCOVERY_BLOCK_SCHEMA, EXPLORE_REPORT_BLOCK_SCHEMA, FLAKE_SIGHTING_BLOCK_SCHEMA,
-    GLOBAL_INCEPTION_CHANNEL, GLOBAL_OPS_CHANNEL, INCEPTION_OPTIONS_BLOCK_SCHEMA,
-    OPS_FAULT_BLOCK_SCHEMA, ProjectChannelKind, PromptConcurrencyToken, RELEASE_GATE_BLOCK_SCHEMA,
-    REVIEW_FINDING_BLOCK_SCHEMA, SCOUT_DIGEST_BLOCK_SCHEMA, UiBlockSchema, UiChannelMetric,
-    UiSecurityError, build_compacted_channel_tree, canonical_ui_channel_path,
+    ADVERSARIAL_PROOF_BLOCK_SCHEMA, ALL_KNOWN_UI_BLOCK_SCHEMAS, CHECK_FAILURE_BLOCK_SCHEMA,
+    CLIMB_RESULT_BLOCK_SCHEMA, CORE_UI_BLOCK_SCHEMAS, DISCOVERY_BLOCK_SCHEMA,
+    FLAKE_SIGHTING_BLOCK_SCHEMA, GLOBAL_INCEPTION_CHANNEL, GLOBAL_OPS_CHANNEL,
+    INCEPTION_OPTIONS_BLOCK_SCHEMA, OPS_FAULT_BLOCK_SCHEMA, ProjectChannelKind,
+    PromptConcurrencyToken, RELEASE_GATE_BLOCK_SCHEMA, REVIEW_FINDING_BLOCK_SCHEMA, UiBlockSchema,
+    UiChannelMetric, UiSecurityError, build_compacted_channel_tree, canonical_ui_channel_path,
     validate_ui_host_header, validate_ui_origin_header, verify_prompt_concurrency,
 };
 use tsf_policy::webhook::CidrAllowlist;
@@ -25,6 +24,7 @@ fn default_ui_allowlist() -> CidrAllowlist {
 #[test]
 fn parses_all_core_and_phase2_ui_block_schemas_with_forward_compatible_unknown_fallback() {
     assert_eq!(CORE_UI_BLOCK_SCHEMAS.len(), 9);
+    assert_eq!(ALL_KNOWN_UI_BLOCK_SCHEMAS.len(), 9);
     for expected in [
         CHECK_FAILURE_BLOCK_SCHEMA,
         REVIEW_FINDING_BLOCK_SCHEMA,
@@ -35,20 +35,30 @@ fn parses_all_core_and_phase2_ui_block_schemas_with_forward_compatible_unknown_f
         INCEPTION_OPTIONS_BLOCK_SCHEMA,
         RELEASE_GATE_BLOCK_SCHEMA,
         OPS_FAULT_BLOCK_SCHEMA,
-        CLARIFICATION_REQUEST_BLOCK_SCHEMA,
-        EXPLORE_REPORT_BLOCK_SCHEMA,
-        DECOMPOSE_PLAN_BLOCK_SCHEMA,
-        SCOUT_DIGEST_BLOCK_SCHEMA,
     ] {
         let parsed = UiBlockSchema::parse(expected);
         assert!(parsed.is_known(), "schema {expected} must be recognized");
         assert_eq!(parsed.as_str(), expected);
     }
 
-    let custom = UiBlockSchema::parse("future-widget@2");
-    assert!(!custom.is_known());
-    assert_eq!(custom, UiBlockSchema::Unknown("future-widget@2".into()));
-    assert_eq!(custom.as_str(), "future-widget@2");
+    for non_spec in [
+        "clarification-request@1",
+        "explore-report@1",
+        "decompose-plan@1",
+        "scout-digest@1",
+        "delivery-merged@1",
+        "human-revert@1",
+        "autonomy-outcome@1",
+        "future-widget@2",
+    ] {
+        let custom = UiBlockSchema::parse(non_spec);
+        assert!(
+            !custom.is_known(),
+            "non-spec block_schema '{non_spec}' must not be recognized as a known schema"
+        );
+        assert_eq!(custom, UiBlockSchema::Unknown(non_spec.into()));
+        assert_eq!(custom.as_str(), non_spec);
+    }
 }
 
 #[test]

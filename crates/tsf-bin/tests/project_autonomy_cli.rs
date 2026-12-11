@@ -280,7 +280,7 @@ cmd = "cargo test"
 [adversarial]
 enabled = true
 test_globs = ["tests/**/*.rs"]
-probe = "autonomous_only"
+probe = "always"
 "#,
     );
 
@@ -397,6 +397,39 @@ probe = "autonomous_only"
                 .unwrap();
         }
         for adv in 21..=30_u64 {
+            ledger
+                .upsert_run(
+                    &RunRecord {
+                        run_ulid: format!("01JPRADVS1000000000000{:04}", adv),
+                        workitem_id: format!("workitem/mikeacjones/demo/issue/{adv}"),
+                        project_id: "demo".into(),
+                        repo: "mikeacjones/demo".into(),
+                        task: "adversarial_stage1".into(),
+                        tier: "deterministic".into(),
+                        runner_pool: "linux-standard".into(),
+                        harness: None,
+                        model: None,
+                        effort: None,
+                        epoch_id: 1,
+                        base_sha: Some("aaaa1111".into()),
+                        head_sha: Some(format!("bbbb{:04}", adv)),
+                        failure_bucket: None,
+                        fault_code: None,
+                        failure_sig_hash: None,
+                        duration_ms: Some(250),
+                        turns: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cache_read_tokens: None,
+                        thinking_tokens: None,
+                        landed_at_ms: None,
+                        archive_pruned_stage: 0,
+                        started_at_ms: now_ms - 10_500 + (adv as i64) * 10,
+                        finished_at_ms: Some(now_ms - 10_100 + (adv as i64) * 10),
+                    },
+                    None,
+                )
+                .unwrap();
             ledger
                 .upsert_run(
                     &RunRecord {

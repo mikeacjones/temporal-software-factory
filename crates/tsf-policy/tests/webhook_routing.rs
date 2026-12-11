@@ -947,3 +947,77 @@ ingest_public_issues = true
         other => panic!("expected PublicReleasePrClosed dispatch, got {other:?}"),
     }
 }
+
+#[test]
+fn planning_tickets_with_wayfinder_or_decompose_route_to_workitem_kind_planning() {
+    assert_eq!(
+        serde_json::to_string(&WorkItemKind::Planning).unwrap(),
+        "\"planning\""
+    );
+    let projects = sample_projects();
+
+    for label in [
+        "wayfinder:map",
+        "wayfinder:grilling",
+        "wayfinder:research",
+        "tsf:decompose",
+    ] {
+        let issue_event = json!({
+            "action": "labeled",
+            "label": { "name": label },
+            "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+            "issue": {
+                "number": 77,
+                "body": "# Planning Spec",
+                "labels": [{ "name": label }]
+            },
+            "sender": { "login": "mikeacjones" }
+        });
+        match route_github_webhook(
+            "issues",
+            &issue_event,
+            &projects,
+            DEFAULT_OPERATOR_LOGIN,
+        )
+        .unwrap()
+        {
+            WebhookRouteDecision::Dispatch(d) => {
+                assert_eq!(
+                    d.workitem_kind,
+                    WorkItemKind::Planning,
+                    "label '{label}' must route as WorkItemKind::Planning"
+                );
+            }
+            other => panic!("expected Dispatch for '{label}', got {other:?}"),
+        }
+    }
+
+    let comment_event = json!({
+        "action": "created",
+        "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+        "issue": {
+            "number": 77,
+            "body": "# Approved Planning Spec",
+            "labels": []
+        },
+        "comment": {
+            "id": 9001,
+            "body": "/tsf decompose",
+            "user": { "login": "mikeacjones" }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook(
+        "issue_comment",
+        &comment_event,
+        &projects,
+        DEFAULT_OPERATOR_LOGIN,
+    )
+    .unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(d.workitem_kind, WorkItemKind::Planning);
+        }
+        other => panic!("expected Dispatch for /tsf decompose, got {other:?}"),
+    }
+}

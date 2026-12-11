@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::ledger::{
     BaseCheckCacheRow, CiHealthRow, EventInsert, RunFtsEntry, RunRecord, RunsLedger,
 };
-use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
+use tsf_adapters::reaper::wipe_active_run_dir;
 use tsf_adapters::runner::{
     EgressGuardStatus, RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError,
     write_check_archive_zst,
@@ -48,8 +48,8 @@ use tsf_workflows::activities::{
 };
 
 use crate::runner_common::{
-    CompanionMirrorState, MirrorRunSyncParams, find_delivery_branch_at_sha,
-    load_companion_working_repos, make_lease_pgid_updater, resolve_companion_mirror_state,
+    CancellableExecParams, CompanionMirrorState, MirrorRunSyncParams, exec_cancellable_params,
+    find_delivery_branch_at_sha, load_companion_working_repos, resolve_companion_mirror_state,
     resolve_public_release_project_context, sync_bare_mirror_for_run,
     write_initial_active_run_lease,
 };
@@ -1440,56 +1440,6 @@ impl CheckRunExecutor for RunnerCheckRunExecutor {
             self.run_without_temporal_ctx(input, Some((ctx, drain_deadline_expired)))
                 .await
         })
-    }
-}
-
-struct CancellableExecParams<'a> {
-    runner: &'a Arc<dyn Runner>,
-    container_name: &'a str,
-    workdir: Option<&'a str>,
-    script: &'a str,
-    cache_dir: &'a PathBuf,
-    active_lease: &'a ActiveRunLease,
-    ctx_and_drain: Option<&'a (ActivityContext, Arc<AtomicBool>)>,
-}
-
-async fn exec_cancellable_params(
-    p: CancellableExecParams<'_>,
-) -> Result<tsf_adapters::runner::ContainerExecOutput, ActivityError> {
-    let on_spawn = make_lease_pgid_updater(p.cache_dir.clone(), p.active_lease.clone());
-    let run_fut = async {
-        p.runner
-            .exec_shell_isolated(p.container_name, p.workdir, p.script, Some(on_spawn))
-            .await
-            .map_err(|err| {
-                ActivityError::Application(Box::new(
-                    ApplicationFailure::builder(format!("docker exec failed: {err}"))
-                        .type_name(FaultCode::RunnerReaped.as_str().to_string())
-                        .non_retryable(true)
-                        .build(),
-                ))
-            })
-    };
-    if let Some((ctx, drain_deadline_expired)) = p.ctx_and_drain {
-        tokio::select! {
-            res = run_fut => res,
-            _ = ctx.cancelled() => {
-                if drain_deadline_expired.load(Ordering::SeqCst) {
-                    Err(ActivityError::Application(Box::new(
-                        ApplicationFailure::builder(
-                            "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
-                        )
-                        .type_name(FaultCode::RunnerReaped.as_str().to_string())
-                        .non_retryable(true)
-                        .build(),
-                    )))
-                } else {
-                    Err(ActivityError::Cancelled { details: None })
-                }
-            }
-        }
-    } else {
-        run_fut.await
     }
 }
 

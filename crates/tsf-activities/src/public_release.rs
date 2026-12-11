@@ -43,8 +43,8 @@ use tsf_workflows::activities::{
 
 use crate::github_error_to_activity_error;
 
-/// Injectable host-`gh` / HTTP seam for zero-bot `Public Release` PR, Release, and Pages verification.
-pub trait PublicReleaseForge: Send + Sync {
+/// Injectable host-`gh` / HTTP Git host seam for zero-bot `Public Release` PR, Release, and Pages verification.
+pub trait PublicReleaseGitHost: Send + Sync {
     /// Return an operator OAuth token (`gh auth token`) for HTTPS git pushes to `public_release`
     /// so zero `tsf-factory[bot]` tokens ever touch `public_release`.
     fn operator_git_token(&self) -> Result<Option<String>, String>;
@@ -77,12 +77,12 @@ pub trait PublicReleaseForge: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
 }
 
-/// Production host-`gh` CLI + `reqwest` implementation of [`PublicReleaseForge`].
-pub struct GhCliPublicReleaseForge {
+/// Production host-`gh` CLI + `reqwest` implementation of [`PublicReleaseGitHost`].
+pub struct GhCliPublicReleaseGitHost {
     gh_bin: PathBuf,
 }
 
-impl GhCliPublicReleaseForge {
+impl GhCliPublicReleaseGitHost {
     pub fn new(gh_bin: Option<PathBuf>) -> Self {
         let resolved = match gh_bin {
             Some(p) => p,
@@ -95,7 +95,7 @@ impl GhCliPublicReleaseForge {
     }
 }
 
-impl PublicReleaseForge for GhCliPublicReleaseForge {
+impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
     fn operator_git_token(&self) -> Result<Option<String>, String> {
         let out = Command::new(&self.gh_bin)
             .args(["auth", "token"])
@@ -313,7 +313,7 @@ pub struct LivePublicReleaseConfig {
     pub committer_email: String,
     pub gh_bin: Option<PathBuf>,
     pub git_remote_base_url: Option<String>,
-    pub forge_override: Option<Arc<dyn PublicReleaseForge>>,
+    pub git_host_override: Option<Arc<dyn PublicReleaseGitHost>>,
 }
 
 /// Production retryable executor for paired `primary` ↔ `public_release` activities (`#45`).
@@ -326,10 +326,10 @@ impl LivePublicReleaseExecutor {
         Self { cfg }
     }
 
-    fn forge(&self) -> Arc<dyn PublicReleaseForge> {
-        match &self.cfg.forge_override {
-            Some(f) => Arc::clone(f),
-            None => Arc::new(GhCliPublicReleaseForge::new(self.cfg.gh_bin.clone())),
+    fn git_host(&self) -> Arc<dyn PublicReleaseGitHost> {
+        match &self.cfg.git_host_override {
+            Some(h) => Arc::clone(h),
+            None => Arc::new(GhCliPublicReleaseGitHost::new(self.cfg.gh_bin.clone())),
         }
     }
 
@@ -427,7 +427,7 @@ impl LivePublicReleaseExecutor {
         if is_local {
             return Ok(GitAuth::None);
         }
-        match self.forge().operator_git_token() {
+        match self.git_host().operator_git_token() {
             Ok(Some(tok)) => Ok(GitAuth::https_bearer_token(&tok)),
             Ok(None) => Ok(GitAuth::None),
             Err(err) => Err(ActivityError::Application(Box::new(
@@ -1060,7 +1060,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
             let (public_url, is_local) =
                 self.resolve_remote_url(&input.public_owner, &input.public_repo);
             let public_auth = self.resolve_zero_bot_public_git_auth(is_local)?;
-            let forge = self.forge();
+            let git_host = self.git_host();
 
             let state_dir = self.cfg.state_dir.clone();
             let committer_name = self.cfg.committer_name.clone();
@@ -1139,7 +1139,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                     &format!("+{signed_head_sha}:{target_ref}"),
                 )?;
 
-                let (pr_number, pr_url) = forge
+                let (pr_number, pr_url) = git_host
                     .ensure_release_pull_request(
                         &input.public_owner,
                         &input.public_repo,
@@ -1223,7 +1223,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
             let (public_url, is_local) =
                 self.resolve_remote_url(&input.public_owner, &input.public_repo);
             let public_auth = self.resolve_zero_bot_public_git_auth(is_local)?;
-            let forge = self.forge();
+            let git_host = self.git_host();
 
             let state_dir = self.cfg.state_dir.clone();
             let public_owner = input.public_owner.clone();
@@ -1232,7 +1232,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
             let merge_sha_hint = input.merge_commit_sha.clone();
             let release_notes = input.release_notes_md.clone();
             let tag_clone = tag.clone();
-            let forge_for_blocking = Arc::clone(&forge);
+            let git_host_for_blocking = Arc::clone(&git_host);
 
             let (tagged_sha, release_url) = tokio::task::spawn_blocking(move || {
                 let mirrors = BareMirrorStore::in_state_dir(&state_dir);
@@ -1304,7 +1304,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                     )?;
                 }
 
-                let release_url = forge_for_blocking
+                let release_url = git_host_for_blocking
                     .ensure_github_release(
                         &public_owner,
                         &public_repo,
@@ -1329,7 +1329,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
             })??;
 
             // Verify HTTP `200` across every configured `public_pages_urls` endpoint (`#45` AC 3).
-            let verified_pages_urls = forge
+            let verified_pages_urls = git_host
                 .verify_public_pages_urls(&sanitization.public_pages_urls)
                 .await
                 .map_err(|err| {
