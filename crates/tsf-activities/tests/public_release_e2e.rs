@@ -221,7 +221,7 @@ async fn public_issue_intake_mirrors_fenced_ticket_enforces_7d_cap_tombstones_no
         committer_email: "mikeacjones@users.noreply.github.com".into(),
         gh_bin: None,
         git_remote_base_url: None,
-        forge_override: None,
+        git_host_override: None,
     }));
 
     let orch_impl = OrchestratorActivitiesImpl::default()
@@ -1025,7 +1025,7 @@ ingest_public_issues = true
         committer_email: "mikeacjones@users.noreply.github.com".into(),
         gh_bin: Some(fake_gh.clone()),
         git_remote_base_url: Some(remotes_dir.display().to_string()),
-        forge_override: None,
+        git_host_override: None,
     }));
 
     let orch_impl = OrchestratorActivitiesImpl::default()
@@ -1467,7 +1467,7 @@ async fn public_release_step1_fails_closed_on_forbidden_pattern_leak_before_push
         committer_email: "mikeacjones@users.noreply.github.com".into(),
         gh_bin: Some(temp.path().join("nonexistent-gh-must-not-be-called")),
         git_remote_base_url: Some(remotes_dir.display().to_string()),
-        forge_override: None,
+        git_host_override: None,
     }));
 
     let orch_impl = OrchestratorActivitiesImpl::default()
@@ -1707,7 +1707,7 @@ ingest_public_issues = true
         committer_email: "mikeacjones@users.noreply.github.com".into(),
         gh_bin: Some(fake_gh),
         git_remote_base_url: Some(remotes_dir.display().to_string()),
-        forge_override: None,
+        git_host_override: None,
     });
 
     let err = pub_exec
@@ -1732,4 +1732,12 @@ ingest_public_issues = true
     );
 
     pages_srv.abort();
+}
+
+#[test]
+fn public_release_git_host_seam_uses_glossary_git_host_vocabulary() {
+    use tsf_activities::public_release::{GhCliPublicReleaseGitHost, PublicReleaseGitHost};
+
+    let host: Arc<dyn PublicReleaseGitHost> = Arc::new(GhCliPublicReleaseGitHost::new(None));
+    let _ = Arc::clone(&host);
 }

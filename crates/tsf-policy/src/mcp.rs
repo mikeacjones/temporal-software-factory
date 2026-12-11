@@ -126,7 +126,7 @@ impl McpToolKind {
     }
 }
 
-/// Logical context streams queryable via `get_context` (Spec §1.5).
+/// Logical context streams queryable via `get_context` (strictly the 5 Spec §1.5 streams).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextStreamKind {
@@ -135,8 +135,6 @@ pub enum ContextStreamKind {
     Commits,
     Discoveries,
     CiHealth,
-    PrProse,
-    PriorAttempts,
 }
 
 impl ContextStreamKind {
@@ -147,8 +145,6 @@ impl ContextStreamKind {
             Self::Commits => "commits",
             Self::Discoveries => "discoveries",
             Self::CiHealth => "ci_health",
-            Self::PrProse => "pr_prose",
-            Self::PriorAttempts => "prior_attempts",
         }
     }
 }
@@ -166,9 +162,7 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
     match stream {
         ContextStreamKind::IssueComments | ContextStreamKind::Commits => true,
 
-        ContextStreamKind::PrThreads
-        | ContextStreamKind::PrProse
-        | ContextStreamKind::PriorAttempts => !role.is_cold_brake(),
+        ContextStreamKind::PrThreads => !role.is_cold_brake(),
 
         ContextStreamKind::Discoveries => matches!(
             role,
@@ -187,6 +181,24 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
             AgentTaskRole::Scout | AgentTaskRole::Ratchet | AgentTaskRole::Retro
         ),
     }
+}
+
+/// Internal Role Read-Grant check for agent-authored PR prose injection (Spec §1.5 Role Read-Grant Matrix;
+/// never exposed on the MCP `get_context` wire surface).
+pub const fn can_read_agent_pr_prose(role: AgentTaskRole) -> bool {
+    !role.is_cold_brake()
+}
+
+/// Internal Role Read-Grant check for `prior_attempts.md` prompt-packet injection (Spec §1.5 Role Read-Grant Matrix;
+/// never exposed on the MCP `get_context` wire surface).
+pub const fn can_read_prior_attempts(role: AgentTaskRole) -> bool {
+    matches!(
+        role,
+        AgentTaskRole::Implement
+            | AgentTaskRole::Rework
+            | AgentTaskRole::Ratchet
+            | AgentTaskRole::Retro
+    )
 }
 
 /// Rust-enforced Role Tool-Grant Matrix for the five `HostMcpBroker` tools (Spec §1.5).

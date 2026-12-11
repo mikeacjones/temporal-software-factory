@@ -3,10 +3,11 @@
 //! recurring defect/flake candidate queries on [`RunsLedger`] (`#50`, Spec §1.6, §2.1 #7/#11,
 //! §2.2 #3, §3.4 Rungs 1–3).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, params};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tsf_policy::evidence::FLAKE_SIGHTING_BLOCK_SCHEMA;
 use tsf_policy::readiness::{
     AUTONOMY_CIRCUIT_BREAKER_WINDOW, ProjectReadinessMetrics, RetroFindingCandidate,
@@ -15,25 +16,48 @@ use tsf_policy::readiness::{
 
 use crate::ledger::{LedgerError, ProjectRollupRow, RunsLedger};
 
-/// Typed `events.block_schema` recorded whenever a `Delivery` PR merges on `primary`.
-pub const DELIVERY_MERGED_BLOCK_SCHEMA: &str = "delivery-merged@1";
-
-/// Typed `events.block_schema` recorded whenever a human revert commit lands on `base_branch`.
-pub const HUMAN_REVERT_BLOCK_SCHEMA: &str = "human-revert@1";
-
-/// Typed `events.block_schema` recorded whenever a Work item hits `ReworkCapReached` or
-/// post-eligibility failure for Rolling-5 Circuit-Breaker #3 auditing (`#52` AC 4).
-pub const AUTONOMY_OUTCOME_BLOCK_SCHEMA: &str = "autonomy-outcome@1";
-
-/// Maximum trailing outcome window retained in `project_rollups.rolling_outcomes_json` (`20`, Spec §3.4).
+/// Maximum trailing outcome window evaluated for clean human-merge acceptance (`20`, Spec §3.4).
 pub const MAX_ROLLING_OUTCOMES_WINDOW: usize = 20;
 
+/// Maximum structured entries retained in `project_rollups.rolling_outcomes_json` (`Spec §1.6`).
+const MAX_ROLLING_HISTORY_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RollingRollupEntry {
+    DeliveryMerged {
+        workitem_id: String,
+        pr_number: u64,
+        clean_human_merge: bool,
+        at_ms: i64,
+    },
+    AutonomyFailure {
+        workitem_id: String,
+        thread_id: String,
+        epoch_id: u32,
+        fault_code: String,
+        #[serde(default)]
+        detail: String,
+        at_ms: i64,
+    },
+    HumanRevert {
+        #[serde(default)]
+        commit_sha: Option<String>,
+        at_ms: i64,
+    },
+    HumanPrIntervention {
+        workitem_id: String,
+        reason: String,
+        at_ms: i64,
+    },
+}
+
 impl RunsLedger {
-    /// Atomically record a merged `Delivery` PR:
-    /// - increments `project_rollups.merged_delivery_prs` by `1`,
-    /// - appends `clean_human_merge` to `project_rollups.rolling_outcomes_json` (retaining trailing `20`),
-    /// - stamps `runs.landed_at_ms = COALESCE(landed_at_ms, merged_at_ms)` on `workitem_id`, and
-    /// - appends a `delivery-merged@1` event for SQL Rung-3 clean-merge auditing.
+    /// Atomically record a merged `Delivery` PR strictly in `project_rollups.rolling_outcomes_json`
+    /// and `runs.landed_at_ms` (without emitting non-spec `events.block_schema` rows, Spec §1.6):
+    /// - increments `project_rollups.merged_delivery_prs` by `1` (deduplicated per `workitem_id`),
+    /// - appends `DeliveryMerged` to `project_rollups.rolling_outcomes_json`, and
+    /// - stamps `runs.landed_at_ms = COALESCE(landed_at_ms, merged_at_ms)` on `workitem_id`.
     pub fn record_merged_delivery_pr(
         &self,
         project_id: &str,
@@ -43,45 +67,63 @@ impl RunsLedger {
         merged_at_ms: i64,
     ) -> Result<ProjectRollupRow, LedgerError> {
         let tx = self.conn.unchecked_transaction()?;
+        let existing = query_rollup_in_tx(&tx, project_id)?;
+        let mut entries = parse_rolling_entries(
+            existing
+                .as_ref()
+                .map(|r| r.rolling_outcomes_json.as_str())
+                .unwrap_or("[]"),
+        );
 
-        let already_recorded: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM events
-             WHERE project_id = ?1 AND workitem_id = ?2 AND block_schema = ?3",
-            params![project_id, workitem_id, DELIVERY_MERGED_BLOCK_SCHEMA],
-            |r| r.get(0),
-        )?;
-        if already_recorded > 0 {
+        let already_recorded = entries.iter().any(|e| {
+            matches!(
+                e,
+                RollingRollupEntry::DeliveryMerged {
+                    workitem_id: wi,
+                    ..
+                } if !workitem_id.is_empty() && wi == workitem_id
+            )
+        });
+        if already_recorded {
             tx.execute(
                 "UPDATE runs
                  SET landed_at_ms = COALESCE(landed_at_ms, ?3)
                  WHERE project_id = ?1 AND workitem_id = ?2",
                 params![project_id, workitem_id, merged_at_ms],
             )?;
-            let existing = query_rollup_in_tx(&tx, project_id)?.unwrap_or(ProjectRollupRow {
+            let row = existing.unwrap_or(ProjectRollupRow {
                 project_id: project_id.to_string(),
                 merged_delivery_prs: 1,
                 retro_watermark_pr_count: 0,
                 last_post_merge_break_at_ms: None,
                 last_human_revert_at_ms: None,
-                rolling_outcomes_json: "[true]".into(),
+                rolling_outcomes_json: serialize_rolling_entries(&entries),
             });
             tx.commit()?;
-            return Ok(existing);
+            return Ok(row);
         }
 
-        let existing = query_rollup_in_tx(&tx, project_id)?;
-        let mut rolling = parse_rolling_outcomes_bools(
-            existing
-                .as_ref()
-                .map(|r| r.rolling_outcomes_json.as_str())
-                .unwrap_or("[]"),
+        let had_recorded_intervention = entries.iter().any(|e| {
+            matches!(
+                e,
+                RollingRollupEntry::HumanPrIntervention {
+                    workitem_id: wi,
+                    ..
+                } if !workitem_id.is_empty() && wi == workitem_id
+            )
+        });
+        let effective_clean = clean_human_merge && !had_recorded_intervention;
+
+        push_rolling_entry(
+            &mut entries,
+            RollingRollupEntry::DeliveryMerged {
+                workitem_id: workitem_id.to_string(),
+                pr_number,
+                clean_human_merge: effective_clean,
+                at_ms: merged_at_ms,
+            },
         );
-        rolling.push(clean_human_merge);
-        if rolling.len() > MAX_ROLLING_OUTCOMES_WINDOW {
-            let drain_count = rolling.len() - MAX_ROLLING_OUTCOMES_WINDOW;
-            rolling.drain(0..drain_count);
-        }
-        let rolling_json = serde_json::to_string(&rolling).unwrap_or_else(|_| "[]".into());
+        let rolling_json = serialize_rolling_entries(&entries);
 
         let updated = match existing {
             Some(prev) => ProjectRollupRow {
@@ -102,21 +144,7 @@ impl RunsLedger {
             },
         };
 
-        tx.execute(
-            "INSERT OR REPLACE INTO project_rollups (
-                project_id, merged_delivery_prs, retro_watermark_pr_count,
-                last_post_merge_break_at_ms, last_human_revert_at_ms, rolling_outcomes_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                updated.project_id,
-                updated.merged_delivery_prs,
-                updated.retro_watermark_pr_count,
-                updated.last_post_merge_break_at_ms,
-                updated.last_human_revert_at_ms,
-                updated.rolling_outcomes_json,
-            ],
-        )?;
-
+        upsert_rollup_in_tx(&tx, &updated)?;
         tx.execute(
             "UPDATE runs
              SET landed_at_ms = COALESCE(landed_at_ms, ?3)
@@ -124,36 +152,168 @@ impl RunsLedger {
             params![project_id, workitem_id, merged_at_ms],
         )?;
 
-        let payload_json = json!({
-            "pr_number": pr_number,
-            "workitem_id": workitem_id,
-            "clean_human_merge": clean_human_merge,
-            "merged_at_ms": merged_at_ms,
-        })
-        .to_string();
-        tx.execute(
-            "INSERT INTO events (
-                project_id, channel_path, thread_id, workitem_id, run_ulid,
-                block_schema, actionable, prompt_rev, issue_body_sha256, payload_json, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, 0, NULL, NULL, ?6, ?7)",
-            params![
-                project_id,
-                format!("{project_id}/prs"),
-                workitem_id,
-                workitem_id,
-                DELIVERY_MERGED_BLOCK_SCHEMA,
-                payload_json,
-                merged_at_ms,
-            ],
-        )?;
-
         tx.commit()?;
         Ok(updated)
     }
 
-    /// Record a Work-item `ReworkCapReached` or post-eligibility failure in `events`
-    /// (`autonomy-outcome@1`) and return the chronological trailing `5` distinct Work-item
-    /// outcomes (`true` = merged, `false` = failed) for Circuit-Breaker #3 (`#52` AC 4).
+    /// Record a human `changes_requested` review, `/tsf rework`, or manual fixup commit on a
+    /// `Delivery` Work item in `project_rollups.rolling_outcomes_json` so its eventual merge is
+    /// classified with `clean_human_merge = false` for Rung 3 readiness (`Spec §3.4`).
+    pub fn record_human_pr_intervention(
+        &self,
+        project_id: &str,
+        workitem_id: &str,
+        reason: &str,
+        occurred_at_ms: i64,
+    ) -> Result<(), LedgerError> {
+        if workitem_id.trim().is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let existing = query_rollup_in_tx(&tx, project_id)?;
+        let mut entries = parse_rolling_entries(
+            existing
+                .as_ref()
+                .map(|r| r.rolling_outcomes_json.as_str())
+                .unwrap_or("[]"),
+        );
+        let already = entries.iter().any(|e| {
+            matches!(
+                e,
+                RollingRollupEntry::HumanPrIntervention {
+                    workitem_id: wi,
+                    reason: r,
+                    ..
+                } if wi == workitem_id && r == reason
+            )
+        });
+        if !already {
+            push_rolling_entry(
+                &mut entries,
+                RollingRollupEntry::HumanPrIntervention {
+                    workitem_id: workitem_id.to_string(),
+                    reason: reason.to_string(),
+                    at_ms: occurred_at_ms,
+                },
+            );
+            let rolling_json = serialize_rolling_entries(&entries);
+            let updated = match existing {
+                Some(mut prev) => {
+                    prev.rolling_outcomes_json = rolling_json;
+                    prev
+                }
+                None => ProjectRollupRow {
+                    project_id: project_id.to_string(),
+                    merged_delivery_prs: 0,
+                    retro_watermark_pr_count: 0,
+                    last_post_merge_break_at_ms: None,
+                    last_human_revert_at_ms: None,
+                    rolling_outcomes_json: rolling_json,
+                },
+            };
+            upsert_rollup_in_tx(&tx, &updated)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Check whether `workitem_id` experienced any recorded human intervention (`changes_requested`,
+    /// `/tsf rework`, manual commit push) OR has a `merged_head_sha` differing from the latest
+    /// factory-authored coding Run's `head_sha` in `runs` (`Spec §3.4` clean human-merge check).
+    pub fn has_unclean_human_merge_signals(
+        &self,
+        project_id: &str,
+        workitem_id: &str,
+        merged_head_sha: Option<&str>,
+    ) -> Result<bool, LedgerError> {
+        if let Some(rollup) = self.get_project_rollup(project_id)? {
+            let entries = parse_rolling_entries(&rollup.rolling_outcomes_json);
+            if entries.iter().any(|e| {
+                matches!(
+                    e,
+                    RollingRollupEntry::HumanPrIntervention {
+                        workitem_id: wi,
+                        ..
+                    } if wi == workitem_id
+                )
+            }) {
+                return Ok(true);
+            }
+        }
+
+        let latest_factory_head: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT head_sha
+                 FROM runs
+                 WHERE project_id = ?1
+                   AND workitem_id = ?2
+                   AND task IN ('implement', 'rework')
+                   AND head_sha IS NOT NULL
+                   AND head_sha != ''
+                 ORDER BY COALESCE(finished_at_ms, started_at_ms) DESC, run_ulid DESC
+                 LIMIT 1",
+                params![project_id, workitem_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let (Some(factory_sha), Some(merged_sha)) = (
+            latest_factory_head.as_deref(),
+            merged_head_sha.map(str::trim).filter(|s| !s.is_empty()),
+        ) && !factory_sha.eq_ignore_ascii_case(merged_sha)
+        {
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    /// Check whether `commit_sha` matches a factory-published `implement` / `rework` `head_sha`
+    /// recorded in `runs` for `(project_id, workitem_id)`.
+    pub fn is_known_factory_coding_sha(
+        &self,
+        project_id: &str,
+        workitem_id: &str,
+        commit_sha: &str,
+    ) -> Result<bool, LedgerError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM runs
+             WHERE project_id = ?1
+               AND workitem_id = ?2
+               AND task IN ('implement', 'rework')
+               AND LOWER(COALESCE(head_sha, '')) = LOWER(?3)",
+            params![project_id, workitem_id, commit_sha.trim()],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Returns `true` if `runs` has at least one factory `implement` or `rework` Run recorded
+    /// for `(project_id, workitem_id)`.
+    pub fn has_factory_coding_runs(
+        &self,
+        project_id: &str,
+        workitem_id: &str,
+    ) -> Result<bool, LedgerError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM runs
+             WHERE project_id = ?1
+               AND workitem_id = ?2
+               AND task IN ('implement', 'rework')
+               AND head_sha IS NOT NULL
+               AND head_sha != ''",
+            params![project_id, workitem_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Record a Work-item `ReworkCapReached` or post-eligibility failure in
+    /// `project_rollups.rolling_outcomes_json` and return the chronological trailing `5` distinct
+    /// Work-item outcomes (`true` = merged, `false` = failed) for Circuit-Breaker #3 (`#52` AC 4).
     pub fn record_autonomy_workitem_failure(
         &self,
         project_id: &str,
@@ -164,44 +324,56 @@ impl RunsLedger {
         occurred_at_ms: i64,
     ) -> Result<Vec<bool>, LedgerError> {
         let thread_id = format!("{workitem_id}/epoch/{epoch_id}/{fault_code}");
-        let already_recorded: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events
-             WHERE project_id = ?1 AND thread_id = ?2 AND block_schema = ?3",
-            params![project_id, thread_id, AUTONOMY_OUTCOME_BLOCK_SCHEMA],
-            |r| r.get(0),
-        )?;
-        if already_recorded == 0 {
-            let payload_json = json!({
-                "workitem_id": workitem_id,
-                "epoch_id": epoch_id,
-                "passed": false,
-                "fault_code": fault_code,
-                "detail": detail,
-                "occurred_at_ms": occurred_at_ms,
-            })
-            .to_string();
-            self.conn.execute(
-                "INSERT INTO events (
-                    project_id, channel_path, thread_id, workitem_id, run_ulid,
-                    block_schema, actionable, prompt_rev, issue_body_sha256, payload_json, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, 0, NULL, NULL, ?6, ?7)",
-                params![
-                    project_id,
-                    format!("{project_id}/prs"),
+        let tx = self.conn.unchecked_transaction()?;
+        let existing = query_rollup_in_tx(&tx, project_id)?;
+        let mut entries = parse_rolling_entries(
+            existing
+                .as_ref()
+                .map(|r| r.rolling_outcomes_json.as_str())
+                .unwrap_or("[]"),
+        );
+        let already = entries.iter().any(|e| {
+            matches!(
+                e,
+                RollingRollupEntry::AutonomyFailure { thread_id: tid, .. } if tid == &thread_id
+            )
+        });
+        if !already {
+            push_rolling_entry(
+                &mut entries,
+                RollingRollupEntry::AutonomyFailure {
+                    workitem_id: workitem_id.to_string(),
                     thread_id,
-                    workitem_id,
-                    AUTONOMY_OUTCOME_BLOCK_SCHEMA,
-                    payload_json,
-                    occurred_at_ms,
-                ],
-            )?;
+                    epoch_id,
+                    fault_code: fault_code.to_string(),
+                    detail: detail.to_string(),
+                    at_ms: occurred_at_ms,
+                },
+            );
+            let rolling_json = serialize_rolling_entries(&entries);
+            let updated = match existing {
+                Some(mut prev) => {
+                    prev.rolling_outcomes_json = rolling_json;
+                    prev
+                }
+                None => ProjectRollupRow {
+                    project_id: project_id.to_string(),
+                    merged_delivery_prs: 0,
+                    retro_watermark_pr_count: 0,
+                    last_post_merge_break_at_ms: None,
+                    last_human_revert_at_ms: None,
+                    rolling_outcomes_json: rolling_json,
+                },
+            };
+            upsert_rollup_in_tx(&tx, &updated)?;
         }
+        tx.commit()?;
         self.query_trailing_autonomy_workitem_outcomes(project_id, AUTONOMY_CIRCUIT_BREAKER_WINDOW)
     }
 
     /// Query chronological (`oldest -> newest`) boolean Work-item outcomes across up to `window`
-    /// distinct trailing `workitem_id`s on `project_id` (`true` = `delivery-merged@1`,
-    /// `false` = `autonomy-outcome@1` failure) (`#52` AC 4, Spec §2.3 Circuit-Breaker #3).
+    /// distinct trailing `workitem_id`s on `project_id` from `project_rollups.rolling_outcomes_json`
+    /// (`#52` AC 4, Spec §1.6, §2.3 Circuit-Breaker #3).
     pub fn query_trailing_autonomy_workitem_outcomes(
         &self,
         project_id: &str,
@@ -210,44 +382,21 @@ impl RunsLedger {
         if window == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT workitem_id, block_schema, payload_json
-             FROM events
-             WHERE project_id = ?1
-               AND workitem_id IS NOT NULL
-               AND block_schema IN (?2, ?3)
-             ORDER BY created_at_ms DESC, cursor_id DESC",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                project_id,
-                DELIVERY_MERGED_BLOCK_SCHEMA,
-                AUTONOMY_OUTCOME_BLOCK_SCHEMA
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )?;
-
+        let Some(rollup) = self.get_project_rollup(project_id)? else {
+            return Ok(Vec::new());
+        };
+        let entries = parse_rolling_entries(&rollup.rolling_outcomes_json);
         let mut seen = BTreeSet::new();
         let mut newest_first = Vec::new();
-        for item in rows {
-            let (wi, schema, payload_raw) = item?;
+        for entry in entries.into_iter().rev() {
+            let (wi, passed) = match entry {
+                RollingRollupEntry::DeliveryMerged { workitem_id, .. } => (workitem_id, true),
+                RollingRollupEntry::AutonomyFailure { workitem_id, .. } => (workitem_id, false),
+                _ => continue,
+            };
             if wi.trim().is_empty() || !seen.insert(wi) {
                 continue;
             }
-            let passed = if schema == DELIVERY_MERGED_BLOCK_SCHEMA {
-                true
-            } else {
-                serde_json::from_str::<Value>(&payload_raw)
-                    .ok()
-                    .and_then(|v| v.get("passed").and_then(Value::as_bool))
-                    .unwrap_or(false)
-            };
             newest_first.push(passed);
             if newest_first.len() >= window {
                 break;
@@ -279,25 +428,13 @@ impl RunsLedger {
                 rolling_outcomes_json: "[]".into(),
             },
         };
-        tx.execute(
-            "INSERT OR REPLACE INTO project_rollups (
-                project_id, merged_delivery_prs, retro_watermark_pr_count,
-                last_post_merge_break_at_ms, last_human_revert_at_ms, rolling_outcomes_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                updated.project_id,
-                updated.merged_delivery_prs,
-                updated.retro_watermark_pr_count,
-                updated.last_post_merge_break_at_ms,
-                updated.last_human_revert_at_ms,
-                updated.rolling_outcomes_json,
-            ],
-        )?;
+        upsert_rollup_in_tx(&tx, &updated)?;
         tx.commit()?;
         Ok(updated)
     }
 
-    /// Record a human `Revert` on `base_branch` in `project_rollups` and `events`.
+    /// Record a human `Revert` on `base_branch` strictly in `project_rollups` (`last_human_revert_at_ms`
+    /// and `rolling_outcomes_json`, Spec §1.6).
     pub fn record_human_revert(
         &self,
         project_id: &str,
@@ -306,9 +443,24 @@ impl RunsLedger {
     ) -> Result<ProjectRollupRow, LedgerError> {
         let tx = self.conn.unchecked_transaction()?;
         let existing = query_rollup_in_tx(&tx, project_id)?;
+        let mut entries = parse_rolling_entries(
+            existing
+                .as_ref()
+                .map(|r| r.rolling_outcomes_json.as_str())
+                .unwrap_or("[]"),
+        );
+        push_rolling_entry(
+            &mut entries,
+            RollingRollupEntry::HumanRevert {
+                commit_sha: commit_sha.map(str::to_string),
+                at_ms: occurred_at_ms,
+            },
+        );
+        let rolling_json = serialize_rolling_entries(&entries);
         let updated = match existing {
             Some(mut prev) => {
                 prev.last_human_revert_at_ms = Some(occurred_at_ms);
+                prev.rolling_outcomes_json = rolling_json;
                 prev
             }
             None => ProjectRollupRow {
@@ -317,42 +469,10 @@ impl RunsLedger {
                 retro_watermark_pr_count: 0,
                 last_post_merge_break_at_ms: None,
                 last_human_revert_at_ms: Some(occurred_at_ms),
-                rolling_outcomes_json: "[]".into(),
+                rolling_outcomes_json: rolling_json,
             },
         };
-        tx.execute(
-            "INSERT OR REPLACE INTO project_rollups (
-                project_id, merged_delivery_prs, retro_watermark_pr_count,
-                last_post_merge_break_at_ms, last_human_revert_at_ms, rolling_outcomes_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                updated.project_id,
-                updated.merged_delivery_prs,
-                updated.retro_watermark_pr_count,
-                updated.last_post_merge_break_at_ms,
-                updated.last_human_revert_at_ms,
-                updated.rolling_outcomes_json,
-            ],
-        )?;
-        let payload_json = json!({
-            "commit_sha": commit_sha,
-            "occurred_at_ms": occurred_at_ms,
-        })
-        .to_string();
-        tx.execute(
-            "INSERT INTO events (
-                project_id, channel_path, thread_id, workitem_id, run_ulid,
-                block_schema, actionable, prompt_rev, issue_body_sha256, payload_json, created_at_ms
-             ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, 1, NULL, NULL, ?5, ?6)",
-            params![
-                project_id,
-                format!("{project_id}/prs"),
-                format!("{project_id}/revert/{occurred_at_ms}"),
-                HUMAN_REVERT_BLOCK_SCHEMA,
-                payload_json,
-                occurred_at_ms,
-            ],
-        )?;
+        upsert_rollup_in_tx(&tx, &updated)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -427,7 +547,7 @@ impl RunsLedger {
              FROM runs
              WHERE project_id = ?1
                AND started_at_ms >= ?2
-               AND (task IN ('scout', 'retro', 'ratchet') OR workitem_id LIKE 'sched/%')",
+               AND (task IN ('scout', 'explore', 'retro', 'ratchet') OR workitem_id LIKE 'sched/%')",
             params![project_id, since_ms],
             |row| row.get(0),
         )?;
@@ -634,7 +754,8 @@ impl RunsLedger {
         let merged_delivery_prs = rollup_merged.max(landed_workitems_count.max(0)) as u64;
 
         // Cutoff timestamp of the 20th most recent merged delivery PR (for trailing-20 break/revert checks).
-        let trailing_20_cutoff_ms = self.query_trailing_20_merge_cutoff_ms(project_id)?;
+        let trailing_20_cutoff_ms =
+            self.query_trailing_20_merge_cutoff_ms(project_id, rollup.as_ref())?;
 
         // 2. Post-merge `base_branch` breaks (total & trailing 20).
         let (mut total_base_breaks, mut trailing_20_base_breaks, latest_break_run_ms): (
@@ -659,22 +780,26 @@ impl RunsLedger {
             }
         }
 
-        // 3. Human reverts (total & trailing 20).
-        let (mut total_reverts, mut trailing_20_reverts, latest_revert_ev_ms): (
-            i64,
-            i64,
-            Option<i64>,
-        ) = self.conn.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN created_at_ms >= ?2 THEN 1 ELSE 0 END), 0),
-                    MAX(created_at_ms)
-             FROM events
-             WHERE project_id = ?1 AND block_schema = ?3",
-            params![project_id, trailing_20_cutoff_ms, HUMAN_REVERT_BLOCK_SCHEMA],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        // 3. Human reverts (total & trailing 20) from `project_rollups.rolling_outcomes_json` & `last_human_revert_at_ms`.
+        let rollup_entries = rollup
+            .as_ref()
+            .map(|r| parse_rolling_entries(&r.rolling_outcomes_json))
+            .unwrap_or_default();
+        let mut total_reverts: i64 = 0;
+        let mut trailing_20_reverts: i64 = 0;
+        let mut latest_revert_entry_ms: Option<i64> = None;
+        for entry in &rollup_entries {
+            if let RollingRollupEntry::HumanRevert { at_ms, .. } = entry {
+                total_reverts += 1;
+                if *at_ms >= trailing_20_cutoff_ms {
+                    trailing_20_reverts += 1;
+                }
+                latest_revert_entry_ms =
+                    Some(latest_revert_entry_ms.map_or(*at_ms, |prev| prev.max(*at_ms)));
+            }
+        }
         if let Some(rollup_rev_ms) = rollup.as_ref().and_then(|r| r.last_human_revert_at_ms)
-            && latest_revert_ev_ms.is_none_or(|ev_ms| rollup_rev_ms > ev_ms)
+            && latest_revert_entry_ms.is_none_or(|ev_ms| rollup_rev_ms > ev_ms)
         {
             total_reverts += 1;
             if rollup_rev_ms >= trailing_20_cutoff_ms {
@@ -749,26 +874,26 @@ impl RunsLedger {
         })
     }
 
-    fn query_trailing_20_merge_cutoff_ms(&self, project_id: &str) -> Result<i64, LedgerError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT created_at_ms
-             FROM events
-             WHERE project_id = ?1 AND block_schema = ?2
-             ORDER BY created_at_ms DESC, cursor_id DESC
-             LIMIT 20",
-        )?;
-        let rows = stmt.query_map(params![project_id, DELIVERY_MERGED_BLOCK_SCHEMA], |r| {
-            r.get::<_, i64>(0)
-        })?;
-        let mut timestamps = Vec::new();
-        for ts in rows {
-            timestamps.push(ts?);
-        }
-        if timestamps.len() == 20 {
-            return Ok(*timestamps.last().unwrap_or(&0));
+    fn query_trailing_20_merge_cutoff_ms(
+        &self,
+        project_id: &str,
+        rollup: Option<&ProjectRollupRow>,
+    ) -> Result<i64, LedgerError> {
+        if let Some(row) = rollup {
+            let mut merge_timestamps: Vec<i64> = parse_rolling_entries(&row.rolling_outcomes_json)
+                .into_iter()
+                .filter_map(|e| match e {
+                    RollingRollupEntry::DeliveryMerged { at_ms, .. } if at_ms > 0 => Some(at_ms),
+                    _ => None,
+                })
+                .collect();
+            if merge_timestamps.len() >= 20 {
+                merge_timestamps.sort_unstable_by(|a, b| b.cmp(a));
+                return Ok(merge_timestamps[19]);
+            }
         }
 
-        // Fallback to landed `runs` timestamps if `< 20` `delivery-merged@1` events exist.
+        // Fallback to landed `runs` timestamps if `< 20` merge timestamps are recorded in `project_rollups`.
         let mut run_stmt = self.conn.prepare(
             "SELECT MAX(landed_at_ms) AS landed_ms
              FROM runs
@@ -823,14 +948,13 @@ impl RunsLedger {
         }
 
         let is_accepted = |s: &str| matches!(s, "completed" | "ready" | "accepted");
-        let total_all = states.len() as u64;
-        let accepted_all = states.iter().filter(|s| is_accepted(s)).count() as u64;
-
-        if states.len() <= 10 || accepted_all.saturating_mul(100) >= total_all.saturating_mul(80) {
+        if states.len() <= 10 {
+            let total_all = states.len() as u64;
+            let accepted_all = states.iter().filter(|s| is_accepted(s)).count() as u64;
             return Ok((total_all, accepted_all, duplicate_escapes.max(0) as u64));
         }
 
-        // Evaluate the trailing (most recent) 10 consecutive triaged tickets.
+        // Evaluate strictly on the trailing (most recent) 10 consecutive triaged tickets.
         let trailing_10 = &states[..10];
         let accepted_10 = trailing_10.iter().filter(|s| is_accepted(s)).count() as u64;
         Ok((10, accepted_10, duplicate_escapes.max(0) as u64))
@@ -841,38 +965,22 @@ impl RunsLedger {
         project_id: &str,
         rollup: Option<&ProjectRollupRow>,
     ) -> Result<(u64, u64), LedgerError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT payload_json
-             FROM events
-             WHERE project_id = ?1 AND block_schema = ?2
-             ORDER BY created_at_ms DESC, cursor_id DESC
-             LIMIT 20",
-        )?;
-        let rows = stmt.query_map(params![project_id, DELIVERY_MERGED_BLOCK_SCHEMA], |r| {
-            r.get::<_, String>(0)
-        })?;
-        let mut event_outcomes = Vec::new();
-        for raw in rows {
-            let raw_str = raw?;
-            let clean = serde_json::from_str::<Value>(&raw_str)
-                .ok()
-                .and_then(|v| v.get("clean_human_merge").and_then(Value::as_bool))
-                .unwrap_or(true);
-            event_outcomes.push(clean);
-        }
-
-        let rollup_outcomes = rollup
-            .map(|r| parse_rolling_outcomes_bools(&r.rolling_outcomes_json))
+        let rollup_outcomes: Vec<bool> = rollup
+            .map(|r| {
+                parse_rolling_entries(&r.rolling_outcomes_json)
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        RollingRollupEntry::DeliveryMerged {
+                            clean_human_merge, ..
+                        } => Some(clean_human_merge),
+                        _ => None,
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
 
-        if event_outcomes.len() >= rollup_outcomes.len() && !event_outcomes.is_empty() {
-            let total = event_outcomes.len() as u64;
-            let clean = event_outcomes.into_iter().filter(|&c| c).count() as u64;
-            return Ok((total, clean));
-        }
-
         if !rollup_outcomes.is_empty() {
-            let start = rollup_outcomes.len().saturating_sub(20);
+            let start = rollup_outcomes.len().saturating_sub(MAX_ROLLING_OUTCOMES_WINDOW);
             let slice = &rollup_outcomes[start..];
             let total = slice.len() as u64;
             let clean = slice.iter().filter(|&&c| c).count() as u64;
@@ -901,11 +1009,17 @@ impl RunsLedger {
     }
 
     fn query_trailing_adversarial_pass_streak(&self, project_id: &str) -> Result<u64, LedgerError> {
-        // Order adversarial Runs newest-first; use each Work item's latest adversarial outcome so
-        // a reworked PR that passed adversarial on its final SHA counts once for that PR, while any
-        // PR whose latest adversarial outcome failed terminates the trailing streak.
+        // Order adversarial Runs newest-first; Rung 3 (`Spec §3.4`) requires BOTH Stage 1
+        // (`adversarial_stage1`) AND Stage 2 (`adversarial_verify`) to have run and passed on each
+        // consecutive PR's latest evaluated commit.
+        #[derive(Default)]
+        struct LatestWorkitemAdversarial {
+            stage1: Option<(bool, Option<String>)>,
+            stage2: Option<(bool, Option<String>)>,
+        }
+
         let mut stmt = self.conn.prepare(
-            "SELECT workitem_id, failure_bucket, fault_code
+            "SELECT workitem_id, task, head_sha, failure_bucket, fault_code
              FROM runs
              WHERE project_id = ?1
                AND task IN ('adversarial_stage1', 'adversarial_verify')
@@ -914,19 +1028,46 @@ impl RunsLedger {
         let rows = stmt.query_map(params![project_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?;
 
-        let mut seen_workitems = BTreeSet::new();
-        let mut streak = 0u64;
+        let mut ordered_workitems: Vec<String> = Vec::new();
+        let mut by_workitem: BTreeMap<String, LatestWorkitemAdversarial> = BTreeMap::new();
         for item in rows {
-            let (wi, bucket, fault) = item?;
-            if !seen_workitems.insert(wi) {
-                continue;
+            let (wi, task, head_sha, bucket, fault) = item?;
+            let passed = bucket.is_none() && fault.is_none();
+            if !by_workitem.contains_key(&wi) {
+                ordered_workitems.push(wi.clone());
             }
-            if bucket.is_none() && fault.is_none() {
+            let entry = by_workitem.entry(wi).or_default();
+            match task.as_str() {
+                "adversarial_stage1" if entry.stage1.is_none() => {
+                    entry.stage1 = Some((passed, head_sha));
+                }
+                "adversarial_verify" if entry.stage2.is_none() => {
+                    entry.stage2 = Some((passed, head_sha));
+                }
+                _ => {}
+            }
+        }
+
+        let mut streak = 0u64;
+        for wi in ordered_workitems {
+            let Some(entry) = by_workitem.get(&wi) else {
+                break;
+            };
+            let both_passed = match (&entry.stage1, &entry.stage2) {
+                (Some((true, s1_sha)), Some((true, s2_sha))) => match (s1_sha, s2_sha) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                },
+                _ => false,
+            };
+            if both_passed {
                 streak += 1;
             } else {
                 break;
@@ -960,21 +1101,74 @@ fn query_rollup_in_tx(
     .map_err(LedgerError::from)
 }
 
-fn parse_rolling_outcomes_bools(raw_json: &str) -> Vec<bool> {
-    if let Ok(bools) = serde_json::from_str::<Vec<bool>>(raw_json) {
-        return bools;
+fn upsert_rollup_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    updated: &ProjectRollupRow,
+) -> Result<(), LedgerError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO project_rollups (
+            project_id, merged_delivery_prs, retro_watermark_pr_count,
+            last_post_merge_break_at_ms, last_human_revert_at_ms, rolling_outcomes_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            updated.project_id,
+            updated.merged_delivery_prs,
+            updated.retro_watermark_pr_count,
+            updated.last_post_merge_break_at_ms,
+            updated.last_human_revert_at_ms,
+            updated.rolling_outcomes_json,
+        ],
+    )?;
+    Ok(())
+}
+
+fn push_rolling_entry(entries: &mut Vec<RollingRollupEntry>, item: RollingRollupEntry) {
+    entries.push(item);
+    if entries.len() > MAX_ROLLING_HISTORY_ENTRIES {
+        let drain_count = entries.len() - MAX_ROLLING_HISTORY_ENTRIES;
+        entries.drain(0..drain_count);
     }
-    if let Ok(vals) = serde_json::from_str::<Vec<Value>>(raw_json) {
-        return vals
+}
+
+fn serialize_rolling_entries(entries: &[RollingRollupEntry]) -> String {
+    serde_json::to_string(entries).unwrap_or_else(|_| "[]".into())
+}
+
+fn parse_rolling_entries(raw_json: &str) -> Vec<RollingRollupEntry> {
+    if let Ok(entries) = serde_json::from_str::<Vec<RollingRollupEntry>>(raw_json) {
+        return entries;
+    }
+    if let Ok(bools) = serde_json::from_str::<Vec<bool>>(raw_json) {
+        return bools
             .into_iter()
-            .filter_map(|v| {
-                v.as_bool().or_else(|| {
-                    v.get("clean_human_merge")
-                        .or_else(|| v.get("passed"))
-                        .and_then(Value::as_bool)
-                })
+            .enumerate()
+            .map(|(idx, clean)| RollingRollupEntry::DeliveryMerged {
+                workitem_id: format!("legacy-{idx}"),
+                pr_number: 0,
+                clean_human_merge: clean,
+                at_ms: 0,
             })
             .collect();
+    }
+    if let Ok(vals) = serde_json::from_str::<Vec<Value>>(raw_json) {
+        let mut out = Vec::new();
+        for (idx, v) in vals.into_iter().enumerate() {
+            if let Ok(typed) = serde_json::from_value::<RollingRollupEntry>(v.clone()) {
+                out.push(typed);
+            } else if let Some(b) = v.as_bool().or_else(|| {
+                v.get("clean_human_merge")
+                    .or_else(|| v.get("passed"))
+                    .and_then(Value::as_bool)
+            }) {
+                out.push(RollingRollupEntry::DeliveryMerged {
+                    workitem_id: format!("legacy-{idx}"),
+                    pr_number: 0,
+                    clean_human_merge: b,
+                    at_ms: 0,
+                });
+            }
+        }
+        return out;
     }
     Vec::new()
 }

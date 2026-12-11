@@ -26,6 +26,9 @@ pub enum LedgerError {
 
     #[error("unable to determine HOME directory for default runs-ledger.db path")]
     MissingHomeDir,
+
+    #[error("unsupported events.block_schema '{0}': must be one of the 9 Spec §1.6 schemas")]
+    UnsupportedBlockSchema(String),
 }
 
 /// One row of the `runs` table (Spec §1.6).
@@ -775,6 +778,11 @@ impl RunsLedger {
 
     /// Append a typed event block and return its monotonically increasing `cursor_id`.
     pub fn append_event(&self, event: &EventInsert) -> Result<i64, LedgerError> {
+        if !tsf_policy::ui::UiBlockSchema::parse(&event.block_schema).is_known() {
+            return Err(LedgerError::UnsupportedBlockSchema(
+                event.block_schema.clone(),
+            ));
+        }
         self.conn.execute(
             "INSERT INTO events (
                 project_id, channel_path, thread_id, workitem_id, run_ulid,

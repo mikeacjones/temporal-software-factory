@@ -93,7 +93,7 @@ fn ledger_computes_rung_1_2_and_3_sql_graduation_metrics_accurately() {
             })
             .unwrap();
 
-        // Adversarial Runs: fail at i=13, then pass across i=14..=25 (12 consecutive passing PRs >= 10!)
+        // Adversarial Stage-1 + Stage-2 Runs: fail at i=13, then pass across i=14..=25 (12 consecutive passing PRs >= 10!)
         let adv_failed = i == 13;
         let adv_run = make_run(
             &format!("01J0000000000000000200{:04}", i),
@@ -105,6 +105,16 @@ fn ledger_computes_rung_1_2_and_3_sql_graduation_metrics_accurately() {
             started + 30,
         );
         ledger.upsert_run(&adv_run, None).unwrap();
+        let adv_s2_run = make_run(
+            &format!("01J0000000000000000300{:04}", i),
+            &wi,
+            project_id,
+            "adversarial_verify",
+            adv_failed.then_some("TaskFailure"),
+            adv_failed.then_some("AdversarialFailed"),
+            started + 40,
+        );
+        ledger.upsert_run(&adv_s2_run, None).unwrap();
 
         let clean = !matches!(i, 7 | 12 | 19);
         let rollup = ledger
@@ -299,4 +309,97 @@ fn ledger_fts_similarity_scheduled_daily_counter_and_retro_candidate_queries_wor
     assert_eq!(clusters.len(), 1);
     assert_eq!(clusters[0].source, RetroFindingSource::ReviewFinding);
     assert_eq!(clusters[0].occurrences, 2);
+}
+
+#[test]
+fn rung2_triage_precision_evaluates_trailing_10_without_all_time_short_circuit() {
+    let ledger = RunsLedger::open_in_memory().expect("in-memory ledger");
+    let project_id = "temporal-sdk-zig";
+
+    // Seed 20 older accepted (`completed`) scheduled tickets followed by 5 recent rejected (`not_planned`) tickets.
+    // All-time precision is `20 / 25 = 80%`, which previously short-circuited Rung 2 even though
+    // the trailing 10 consecutive triaged tickets are `5 / 10 = 50% < 80%`!
+    for idx in 1..=25_i64 {
+        let state = if idx <= 20 {
+            "completed"
+        } else {
+            "not_planned"
+        };
+        ledger
+            .upsert_ticket_dedupe(&TicketDedupeRow {
+                project_id: project_id.into(),
+                source_kind: SCOUT_DEDUPE_SOURCE_KIND.into(),
+                dedupe_key: format!("sdk-core:v2.{idx}.0"),
+                issue_number: 600 + idx,
+                issue_state: state.into(),
+                evidence_sha256: format!("ev2-{idx}"),
+                last_supplemented_at_ms: None,
+                created_at_ms: idx * 10_000,
+            })
+            .unwrap();
+    }
+
+    let metrics = ledger
+        .query_project_readiness_metrics(project_id, true, true, true)
+        .unwrap();
+    assert_eq!(metrics.consecutive_triaged_scheduled_tickets, 10);
+    assert_eq!(metrics.accepted_triaged_scheduled_tickets, 5);
+    let report = evaluate_project_readiness(&metrics);
+    assert!(
+        !report.rung2.passed,
+        "trailing-10 precision is 50% (< 80%); all-time 80% must not short-circuit Rung 2: {:?}",
+        report.rung2
+    );
+}
+
+#[test]
+fn rung3_adversarial_streak_requires_both_stage1_and_stage2_verify_on_each_pr() {
+    let ledger = RunsLedger::open_in_memory().expect("in-memory ledger");
+    let project_id = "temporal-sdk-zig";
+
+    // 12 consecutive PRs that ONLY ran `adversarial_stage1` (zero Stage-2 `adversarial_verify` Runs)
+    // must NOT count toward Rung 3's Stage-1 + Stage-2 adversarial pass streak!
+    for i in 1..=12_u64 {
+        let wi = format!("workitem/mikeacjones/temporal-sdk-zig/issue/{i}");
+        let started = (i as i64) * 10_000;
+        let s1 = make_run(
+            &format!("01JSTAGE1ONLY000000000{:04}", i),
+            &wi,
+            project_id,
+            "adversarial_stage1",
+            None,
+            None,
+            started,
+        );
+        ledger.upsert_run(&s1, None).unwrap();
+    }
+
+    let stage1_only_metrics = ledger
+        .query_project_readiness_metrics(project_id, true, true, true)
+        .unwrap();
+    assert_eq!(
+        stage1_only_metrics.trailing_adversarial_pass_streak, 0,
+        "Stage-1-only runs without Stage-2 adversarial_verify must yield streak 0"
+    );
+
+    // Now record passing Stage-2 `adversarial_verify` Runs on those 12 PRs -> streak becomes 12!
+    for i in 1..=12_u64 {
+        let wi = format!("workitem/mikeacjones/temporal-sdk-zig/issue/{i}");
+        let started = (i as i64) * 10_000 + 500;
+        let s2 = make_run(
+            &format!("01JSTAGE2VERIFY0000000{:04}", i),
+            &wi,
+            project_id,
+            "adversarial_verify",
+            None,
+            None,
+            started,
+        );
+        ledger.upsert_run(&s2, None).unwrap();
+    }
+
+    let both_stages_metrics = ledger
+        .query_project_readiness_metrics(project_id, true, true, true)
+        .unwrap();
+    assert_eq!(both_stages_metrics.trailing_adversarial_pass_streak, 12);
 }

@@ -31,9 +31,7 @@ use tsf_bin::ui::{UI_CSRF_HEADER_NAME, UiConsoleConfig, UiConsoleState};
 use tsf_policy::config::ProjectsConfig;
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::implement::compute_issue_body_sha256;
-use tsf_policy::ui::{
-    CHECK_FAILURE_BLOCK_SCHEMA, CLARIFICATION_REQUEST_BLOCK_SCHEMA, INCEPTION_OPTIONS_BLOCK_SCHEMA,
-};
+use tsf_policy::ui::{CHECK_FAILURE_BLOCK_SCHEMA, INCEPTION_OPTIONS_BLOCK_SCHEMA};
 use tsf_policy::webhook::CidrAllowlist;
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
 use zeroize::Zeroizing;
@@ -545,7 +543,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
             thread_id: workitem_id.into(),
             workitem_id: Some(workitem_id.into()),
             run_ulid: None,
-            block_schema: CLARIFICATION_REQUEST_BLOCK_SCHEMA.into(),
+            block_schema: CHECK_FAILURE_BLOCK_SCHEMA.into(),
             actionable: true,
             prompt_rev: Some(2),
             issue_body_sha256: Some(body_v1_sha.clone()),

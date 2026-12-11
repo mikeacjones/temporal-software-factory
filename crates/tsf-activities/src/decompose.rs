@@ -498,8 +498,8 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     base_branch,
                     branch_prefix,
                     operator_login,
-                    prompt_rev,
-                    issue_body_sha256,
+                    prompt_rev: _,
+                    issue_body_sha256: _,
                 } => {
                     let order = match topological_order_children(plan) {
                         Ok(ord) => ord,
@@ -830,32 +830,6 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     );
                     self.record_decompose_run(&input, None, &pinned_md, false)?;
 
-                    {
-                        let now_ms = current_unix_ms();
-                        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                        let _ = guard.append_event(&EventInsert {
-                            project_id: input.project_id.clone(),
-                            channel_path: format!("{}/tickets", input.project_id),
-                            thread_id: input.workitem_id.clone(),
-                            workitem_id: Some(input.workitem_id.clone()),
-                            run_ulid: Some(input.run_id.to_string()),
-                            block_schema: "decompose-plan@1".into(),
-                            actionable: *autonomy_mode == AutonomyMode::HumanMerge,
-                            prompt_rev: Some(i64::from(*prompt_rev)),
-                            issue_body_sha256: (!issue_body_sha256.is_empty())
-                                .then(|| issue_body_sha256.clone()),
-                            payload_json: serde_json::json!({
-                                "parent_issue_number": input.parent_issue_number,
-                                "autonomy_mode": autonomy_mode,
-                                "rationale_md": plan.rationale_md,
-                                "nodes": reconciled_nodes,
-                                "frontier_started": frontier_started,
-                            })
-                            .to_string(),
-                            created_at_ms: now_ms,
-                        });
-                    }
-
                     let pinned_comment_id = self
                         .cfg
                         .github
@@ -1154,31 +1128,6 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 },
                 promotion.blocked_issue_numbers.len()
             );
-
-            {
-                let now_ms = current_unix_ms();
-                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                let _ = guard.append_event(&EventInsert {
-                    project_id: input.project_id.clone(),
-                    channel_path: format!("{}/tickets", input.project_id),
-                    thread_id: input.workitem_id.clone(),
-                    workitem_id: Some(input.workitem_id.clone()),
-                    run_ulid: Some(input.run_id.to_string()),
-                    block_schema: "decompose-plan@1".into(),
-                    actionable: false,
-                    prompt_rev: None,
-                    issue_body_sha256: None,
-                    payload_json: serde_json::json!({
-                        "parent_issue_number": input.parent_issue_number,
-                        "approved": true,
-                        "promoted_issue_numbers": promotion.promoted_issue_numbers,
-                        "started_frontier_issue_numbers": started_frontier_issue_numbers,
-                        "blocked_issue_numbers": promotion.blocked_issue_numbers,
-                    })
-                    .to_string(),
-                    created_at_ms: now_ms,
-                });
-            }
 
             let pinned_comment_id = self
                 .cfg

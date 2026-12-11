@@ -1209,11 +1209,12 @@ async fn human_merge_decompose_reconciles_retry_without_duplicates_promotes_on_a
             {
                 let ledger_guard = ledger.lock().unwrap();
                 let events = ledger_guard.list_events_after(0, 20).unwrap();
-                assert!(events.iter().any(|e| {
-                    e.block_schema == "decompose-plan@1"
-                        && e.channel_path == "demo-proj/tickets"
-                        && e.actionable
-                }));
+                assert!(
+                    events
+                        .iter()
+                        .all(|e| tsf_policy::ui::UiBlockSchema::parse(&e.block_schema).is_known()),
+                    "Decompose must never emit non-spec events.block_schema rows"
+                );
             }
 
             // --- Step B: Operator `/tsf approve-plan` promotes #101..=#104 to `tsf:ready` and kicks off frontier ---

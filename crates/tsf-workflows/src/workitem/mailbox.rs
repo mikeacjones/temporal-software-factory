@@ -383,7 +383,7 @@ impl WorkItemWorkflow {
             if sig.event_type == "blocker_closed" {
                 if !self.paused
                     && (implement_enabled || rework_enabled)
-                    && self.kind == Some(WorkItemKind::Delivery)
+                    && self.kind.is_some_and(WorkItemKind::is_ticket_workitem)
                 {
                     let reason = sig.close_reason.unwrap_or(BlockerCloseReason::Completed);
                     let blocker_num = sig.blocker_issue_number.unwrap_or(0);
@@ -432,7 +432,7 @@ impl WorkItemWorkflow {
                 self.stall_deadline_ms = None;
                 if !self.paused
                     && (implement_enabled || rework_enabled)
-                    && self.kind == Some(WorkItemKind::Delivery)
+                    && self.kind.is_some_and(WorkItemKind::is_ticket_workitem)
                 {
                     let sender = sig.sender.as_deref().unwrap_or("");
                     let is_bot = sig.by_human == Some(false) || sender.ends_with("[bot]");
@@ -486,7 +486,7 @@ impl WorkItemWorkflow {
 
             // Implement, Rework, Explore, & AutomatedReview lifecycle triggers on Delivery Work items (Spec §2.1, §2.3).
             if (implement_enabled || rework_enabled || explore_enabled)
-                && self.kind == Some(WorkItemKind::Delivery)
+                && self.kind.is_some_and(WorkItemKind::is_ticket_workitem)
             {
                 match sig.event_type.as_str() {
                     "issues" if companion.is_none() => {
@@ -544,6 +544,7 @@ impl WorkItemWorkflow {
                         };
 
                         if is_decompose_trigger {
+                            self.kind = Some(WorkItemKind::Planning);
                             if let Some(sha) = &sig.issue_body_sha256 {
                                 self.issue_body_sha256 = Some(sha.clone());
                             }
@@ -1595,7 +1596,7 @@ impl WorkItemWorkflow {
                         // `1` automated conflict-resolution `Rework` Run per epoch (`#33` AC 1).
                         if sig.mergeable == Some(false)
                             && rework_enabled
-                            && self.kind == Some(WorkItemKind::Delivery)
+                            && self.kind.is_some_and(WorkItemKind::is_ticket_workitem)
                         {
                             let had_prior_sha = self.active_head_sha.is_some();
                             let sha_changed =

@@ -30,7 +30,6 @@ use tsf_policy::implement::{
     is_bot_status_comment,
 };
 use tsf_policy::mcp::WayfinderAction;
-use tsf_policy::ui::{CLARIFICATION_REQUEST_BLOCK_SCHEMA, ProjectChannelKind};
 use tsf_policy::wayfinder::{
     OrderedWayfinderChild, ReconciledWayfinderChildSummary, WAYFINDER_DECISION_MARKER_PREFIX,
     WAYFINDER_GRILLING_LABEL, WAYFINDER_RESEARCH_LABEL, WAYFINDER_RESEARCH_REPORT_MARKER_PREFIX,
@@ -496,7 +495,7 @@ impl LiveWayfinderExecutor {
             project_id: input.project_id.clone(),
             owner: input.owner.clone(),
             repo: input.repo.clone(),
-            kind: WorkItemKind::Delivery,
+            kind: WorkItemKind::Planning,
             timing: WorkflowTimingConfig::default(),
             coordinator_workflow_id: None,
             enable_check_execution: true,
@@ -1442,31 +1441,6 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                 &ask_comment,
                             )
                             .await?;
-
-                            let now_ms = current_unix_ms();
-                            let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                            let _ = guard.append_event(&EventInsert {
-                                project_id: input.project_id.clone(),
-                                channel_path: ProjectChannelKind::Tickets
-                                    .channel_path(&input.project_id),
-                                thread_id: input.workitem_id.clone(),
-                                workitem_id: Some(input.workitem_id.clone()),
-                                run_ulid: Some(input.run_id.to_string()),
-                                block_schema: CLARIFICATION_REQUEST_BLOCK_SCHEMA.into(),
-                                actionable: true,
-                                prompt_rev: Some(i64::from(*prompt_rev)),
-                                issue_body_sha256: (!issue_body_sha256.is_empty())
-                                    .then(|| issue_body_sha256.clone()),
-                                payload_json: serde_json::json!({
-                                    "issue_number": input.issue_number,
-                                    "mode": mode.label_name(),
-                                    "prompt_rev": prompt_rev,
-                                    "issue_body_sha256": issue_body_sha256,
-                                    "question_md": turn.markdown_body,
-                                })
-                                .to_string(),
-                                created_at_ms: now_ms,
-                            });
                         }
                         WayfinderAction::ResolveTicket => match mode {
                             WayfinderTicketMode::Map => {

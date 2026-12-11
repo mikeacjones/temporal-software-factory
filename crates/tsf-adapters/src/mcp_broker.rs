@@ -818,8 +818,6 @@ impl HostMcpBroker {
                 _ => self.inner.context_data.pr_threads.clone(),
             },
             ContextStreamKind::Commits => self.inner.context_data.commits.clone(),
-            ContextStreamKind::PrProse => self.inner.context_data.pr_prose.clone(),
-            ContextStreamKind::PriorAttempts => self.inner.context_data.prior_attempts.clone(),
             ContextStreamKind::Discoveries => {
                 let now_ms = now_unix_ms();
                 let guard = self.inner.ledger.lock().expect("poisoned ledger lock");
