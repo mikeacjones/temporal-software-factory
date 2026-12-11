@@ -6,13 +6,15 @@
 //! Every integer field exposed via `schemars::JsonSchema` uses signed `i64` so `claude`
 //! emits zero `unknown format "uint64"` stderr warnings.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::RepoConfig;
+use crate::contract::VerificationContract;
+use crate::wayfinder::WayfinderChildKind;
 
 /// Maximum UTF-8 byte length of a `record_discovery` summary (`1 KiB`, Spec §1.5).
 pub const MAX_DISCOVERY_SUMMARY_BYTES: usize = 1024;
@@ -74,8 +76,8 @@ impl AgentTaskRole {
         matches!(self, Self::AutomatedReview | Self::AdversarialVerify)
     }
 
-    /// Return `true` for coding Tasks whose committed git output should be extracted as a
-    /// `workspace-<repo>.bundle` (read-only / cold-Brake Tasks discard any dirty edits on exit).
+    /// Return `true` for coding Tasks whose committed git output is mandatory on `CodeChange`
+    /// (read-only / cold-Brake Tasks discard any dirty edits on exit).
     pub const fn requires_git_commits(self) -> bool {
         matches!(
             self,
@@ -85,6 +87,13 @@ impl AgentTaskRole {
                 | Self::Retro
                 | Self::PublicRelease
         )
+    }
+
+    /// Return `true` for Tasks whose committed git output (mandatory or optional) must be extracted
+    /// as `workspace-<repo>.bundle` before disposable Runner teardown (`Wayfinder` may optionally
+    /// commit `GLOSSARY.md`/ADR/spec updates or `research/<slug>` reports on `resolve_ticket`, `#48`).
+    pub const fn extracts_git_bundle(self) -> bool {
+        self.requires_git_commits() || matches!(self, Self::Wayfinder)
     }
 }
 
@@ -117,7 +126,7 @@ impl McpToolKind {
     }
 }
 
-/// Logical context streams queryable via `get_context` (Spec §1.5).
+/// Logical context streams queryable via `get_context` (strictly the 5 Spec §1.5 streams).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextStreamKind {
@@ -126,8 +135,6 @@ pub enum ContextStreamKind {
     Commits,
     Discoveries,
     CiHealth,
-    PrProse,
-    PriorAttempts,
 }
 
 impl ContextStreamKind {
@@ -138,8 +145,6 @@ impl ContextStreamKind {
             Self::Commits => "commits",
             Self::Discoveries => "discoveries",
             Self::CiHealth => "ci_health",
-            Self::PrProse => "pr_prose",
-            Self::PriorAttempts => "prior_attempts",
         }
     }
 }
@@ -157,16 +162,43 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
     match stream {
         ContextStreamKind::IssueComments | ContextStreamKind::Commits => true,
 
-        ContextStreamKind::PrThreads
-        | ContextStreamKind::PrProse
-        | ContextStreamKind::PriorAttempts
-        | ContextStreamKind::Discoveries => !role.is_cold_brake(),
+        ContextStreamKind::PrThreads => !role.is_cold_brake(),
+
+        ContextStreamKind::Discoveries => matches!(
+            role,
+            AgentTaskRole::Implement
+                | AgentTaskRole::Rework
+                | AgentTaskRole::Explore
+                | AgentTaskRole::Decompose
+                | AgentTaskRole::Wayfinder
+                | AgentTaskRole::Scout
+                | AgentTaskRole::Ratchet
+                | AgentTaskRole::Retro
+        ),
 
         ContextStreamKind::CiHealth => matches!(
             role,
             AgentTaskRole::Scout | AgentTaskRole::Ratchet | AgentTaskRole::Retro
         ),
     }
+}
+
+/// Internal Role Read-Grant check for agent-authored PR prose injection (Spec §1.5 Role Read-Grant Matrix;
+/// never exposed on the MCP `get_context` wire surface).
+pub const fn can_read_agent_pr_prose(role: AgentTaskRole) -> bool {
+    !role.is_cold_brake()
+}
+
+/// Internal Role Read-Grant check for `prior_attempts.md` prompt-packet injection (Spec §1.5 Role Read-Grant Matrix;
+/// never exposed on the MCP `get_context` wire surface).
+pub const fn can_read_prior_attempts(role: AgentTaskRole) -> bool {
+    matches!(
+        role,
+        AgentTaskRole::Implement
+            | AgentTaskRole::Rework
+            | AgentTaskRole::Ratchet
+            | AgentTaskRole::Retro
+    )
 }
 
 /// Rust-enforced Role Tool-Grant Matrix for the five `HostMcpBroker` tools (Spec §1.5).
@@ -390,6 +422,8 @@ pub struct ExploreProposal {
     pub findings_md: String,
     #[serde(default)]
     pub repro_cmd: Option<String>,
+    #[serde(default)]
+    pub contract: Option<crate::contract::VerificationContract>,
 }
 
 /// One node in a `DecomposePlan` sub-issue dependency DAG (`1..=25` nodes).
@@ -400,11 +434,16 @@ pub struct ChildSpec {
     pub body_md: String,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Mandatory immutable `VerificationContract` stamped onto the child sub-issue (`#49`, ADR-0013).
+    #[serde(default)]
+    pub contract: Option<VerificationContract>,
 }
 
 /// Structured sub-issue DAG emitted by `Decompose`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecomposePlanProposal {
+    #[serde(default)]
+    pub rationale_md: Option<String>,
     pub children: Vec<ChildSpec>,
 }
 
@@ -435,7 +474,7 @@ pub enum ScoutStatus {
     ProposeTickets,
 }
 
-/// Ticket proposed by a scheduled `Scout` Run (mandatory `dedupe_key`).
+/// Ticket proposed by a scheduled `Scout` Run (mandatory `dedupe_key` and `contract`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposedTicket {
     pub dedupe_key: String,
@@ -443,6 +482,7 @@ pub struct ProposedTicket {
     pub body_md: String,
     #[serde(default)]
     pub labels: Vec<String>,
+    pub contract: VerificationContract,
 }
 
 /// Structured report emitted by scheduled `Scout` / `Retro`.
@@ -486,6 +526,13 @@ pub struct WayfinderTurnProposal {
     pub markdown_body: String,
     #[serde(default)]
     pub new_tickets: Vec<ChildSpec>,
+    /// Optional explicit per-child classification (`child.id -> "grilling" | "research" | "implementation"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_modes: BTreeMap<String, WayfinderChildKind>,
+    /// True when a `wayfinder:map` `resolve_ticket` turn produces a complete, self-contained
+    /// destination specification ready for `tsf:decompose` / `/tsf decompose` (`#48` AC 4).
+    #[serde(default)]
+    pub map_ready_for_decompose: bool,
 }
 
 /// Tagged union of all structured agent Run proposals accepted by `submit_proposal` (Spec §1.5).
@@ -700,10 +747,50 @@ pub fn validate_proposal_structure(
             if exp.findings_md.trim().is_empty() {
                 errors.push("ExploreProposal.findings_md must not be empty".into());
             }
-            if exp.outcome == ExploreOutcome::RecommendClose && exp.close_reason.is_none() {
-                errors.push(
-                    "ExploreProposal with outcome=recommend_close requires close_reason".into(),
-                );
+            match exp.outcome {
+                ExploreOutcome::RecommendClose => {
+                    if exp.close_reason.is_none() {
+                        errors.push(
+                            "ExploreProposal with outcome=recommend_close requires close_reason"
+                                .into(),
+                        );
+                    }
+                }
+                ExploreOutcome::ReadyWithFindings => match &exp.contract {
+                    None => errors.push(
+                        "ExploreProposal with outcome=ready_with_findings requires contract (VerificationContract)"
+                            .into(),
+                    ),
+                    Some(contract) => {
+                        if let Err(c_errs) = contract.validate() {
+                            errors.extend(c_errs);
+                        }
+                        if contract.verifications.is_empty() {
+                            errors.push(
+                                "ExploreProposal VerificationContract.verifications must contain at least 1 executable ContractCheck"
+                                    .into(),
+                            );
+                        }
+                        if contract.behavioral_criteria.is_empty()
+                            || contract
+                                .behavioral_criteria
+                                .iter()
+                                .all(|c| c.trim().is_empty())
+                        {
+                            errors.push(
+                                "ExploreProposal VerificationContract.behavioral_criteria must contain at least 1 non-empty criterion"
+                                    .into(),
+                            );
+                        }
+                    }
+                },
+                ExploreOutcome::NeedsClarification => {
+                    if let Some(contract) = &exp.contract
+                        && let Err(c_errs) = contract.validate()
+                    {
+                        errors.extend(c_errs);
+                    }
+                }
             }
         }
         RunProposal::DecomposePlan(plan) => {
@@ -749,16 +836,32 @@ pub fn validate_proposal_structure(
                                 .into(),
                         );
                     }
+                    let mut seen_keys = BTreeSet::new();
                     for (idx, t) in report.tickets.iter().enumerate() {
-                        if t.dedupe_key.trim().is_empty() {
+                        let trimmed_key = t.dedupe_key.trim();
+                        if trimmed_key.is_empty() {
                             errors.push(format!(
                                 "ScoutReport.tickets[{idx}].dedupe_key must not be empty"
+                            ));
+                        } else if !seen_keys.insert(trimmed_key.to_string()) {
+                            errors.push(format!(
+                                "ScoutReport.tickets[{idx}] has duplicate dedupe_key '{trimmed_key}'"
                             ));
                         }
                         if t.title.trim().is_empty() {
                             errors.push(format!(
                                 "ScoutReport.tickets[{idx}].title must not be empty"
                             ));
+                        }
+                        if t.body_md.trim().is_empty() {
+                            errors.push(format!(
+                                "ScoutReport.tickets[{idx}].body_md must not be empty"
+                            ));
+                        }
+                        if let Err(contract_errs) = t.contract.validate() {
+                            for ce in contract_errs {
+                                errors.push(format!("ScoutReport.tickets[{idx}].contract: {ce}"));
+                            }
                         }
                     }
                 }
@@ -800,8 +903,8 @@ pub fn validate_proposal_structure(
             }
         }
         RunProposal::WayfinderTurn(turn) => {
-            if turn.markdown_body.trim().is_empty() {
-                errors.push("WayfinderTurn.markdown_body must not be empty".into());
+            if let Err(wf_errs) = crate::wayfinder::order_wayfinder_children(turn) {
+                errors.extend(wf_errs);
             }
         }
     }
@@ -842,89 +945,10 @@ fn validate_code_change_fields(
     }
 }
 
-/// Pure-Rust DAG validator for `DecomposePlan` (`1..=25` unique nodes, valid deps, zero cycles).
+/// Pure-Rust DAG & contract validator for `DecomposePlan` (`1..=25` unique contract-stamped nodes,
+/// valid deps, zero cycles, non-empty executable verifications, `#49` AC 1).
 pub fn validate_decompose_dag(plan: &DecomposePlanProposal) -> Result<(), Vec<String>> {
-    let mut errors = Vec::new();
-    if plan.children.is_empty() || plan.children.len() > MAX_DECOMPOSE_CHILDREN {
-        errors.push(format!(
-            "DecomposePlan requires 1..={MAX_DECOMPOSE_CHILDREN} children (got {})",
-            plan.children.len()
-        ));
-        return Err(errors);
-    }
-
-    let mut id_set = BTreeSet::new();
-    for (idx, child) in plan.children.iter().enumerate() {
-        if child.id.trim().is_empty() {
-            errors.push(format!("children[{idx}].id must not be empty"));
-        } else if !id_set.insert(child.id.as_str()) {
-            errors.push(format!("duplicate child id '{}'", child.id));
-        }
-        if child.title.trim().is_empty() {
-            errors.push(format!("children[{idx}].title must not be empty"));
-        }
-    }
-
-    let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for child in &plan.children {
-        indegree.insert(child.id.as_str(), 0);
-        edges.insert(child.id.as_str(), Vec::new());
-    }
-
-    for child in &plan.children {
-        for dep in &child.depends_on {
-            if dep == &child.id {
-                errors.push(format!("child '{}' cannot depend on itself", child.id));
-                continue;
-            }
-            if !id_set.contains(dep.as_str()) {
-                errors.push(format!(
-                    "child '{}' depends on unknown child '{}'",
-                    child.id, dep
-                ));
-                continue;
-            }
-            if let Some(list) = edges.get_mut(dep.as_str()) {
-                list.push(child.id.as_str());
-            }
-            if let Some(deg) = indegree.get_mut(child.id.as_str()) {
-                *deg += 1;
-            }
-        }
-    }
-
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-
-    // Kahn's topological sort for deterministic cycle detection.
-    let mut queue: VecDeque<&str> = indegree
-        .iter()
-        .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
-        .collect();
-    let mut visited = 0usize;
-
-    while let Some(node) = queue.pop_front() {
-        visited += 1;
-        if let Some(nexts) = edges.get(node) {
-            for &next in nexts {
-                if let Some(deg) = indegree.get_mut(next) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push_back(next);
-                    }
-                }
-            }
-        }
-    }
-
-    if visited != plan.children.len() {
-        errors.push("DecomposePlan dependency graph contains a cycle".into());
-        return Err(errors);
-    }
-
-    Ok(())
+    crate::decompose::topological_order_children(plan).map(|_| ())
 }
 
 /// Validate repository paths modified by an agent commit against ForbiddenPath rules

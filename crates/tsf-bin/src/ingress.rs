@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Request, State};
@@ -23,7 +24,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Json;
 use clap::Args;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -35,7 +35,8 @@ use tsf_activities::webhook::{
     WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
-use tsf_adapters::crypto::verify_webhook_signature_across_secrets;
+use tsf_adapters::crypto::matching_webhook_secret_owners;
+use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
@@ -46,6 +47,9 @@ use tsf_workflows::activities::ReplayMissedWebhooksInput;
 use zeroize::Zeroizing;
 
 use crate::temporal::connect_temporal_client;
+use crate::ui::{
+    TemporalUiOrchestratorClient, UiConsoleConfig, UiConsoleState, build_console_router,
+};
 use crate::worker::spawn_unix_shutdown_listener;
 
 /// Default lookback window (`2h = 120m`) for startup missed-delivery reconciliation (ADR-0004).
@@ -159,8 +163,20 @@ pub fn build_webhook_router(state: Arc<WebhookListenerState>) -> Router {
 
 /// Build the physically isolated `:7334` operator UI & health router (`GET /ui/health`, `404` on `/webhooks/*`).
 pub fn build_ui_router(state: Arc<UiListenerState>) -> Router {
-    Router::new()
-        .route("/ui/health", get(handle_ui_health))
+    build_ui_router_with_console(state, None)
+}
+
+/// Build the physically isolated `:7334` operator UI & health router, optionally mounting the
+/// pure-Rust **`tsf ui`** Board console (`#43`, `#44`) while preserving `/webhooks/*` `404` isolation.
+pub fn build_ui_router_with_console(
+    state: Arc<UiListenerState>,
+    console: Option<Arc<UiConsoleState>>,
+) -> Router {
+    let mut router = Router::new().route("/ui/health", get(handle_ui_health));
+    if let Some(console_state) = console {
+        router = router.merge(build_console_router(console_state));
+    }
+    router
         .method_not_allowed_fallback(not_found_handler)
         .fallback(not_found_handler)
         .layer(middleware::from_fn_with_state(state, enforce_ui_cidr))
@@ -172,21 +188,30 @@ pub async fn run_ingress_servers(
     cfg: IngressRuntimeConfig,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<BoundIngressServers, IngressError> {
+    run_ingress_servers_with_ui(cfg, None, shutdown_rx).await
+}
+
+/// Bind and serve both isolated listeners concurrently (`:7335` webhook + `:7334` **`tsf ui`** Board console).
+pub async fn run_ingress_servers_with_ui(
+    cfg: IngressRuntimeConfig,
+    ui_console: Option<Arc<UiConsoleState>>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<BoundIngressServers, IngressError> {
     let ui_allowed_cidrs = CidrAllowlist::from_strings(&cfg.ui_allowed_cidrs)?;
 
-    let webhook_listener =
-        TcpListener::bind(&cfg.webhook_bind)
-            .await
-            .map_err(|source| IngressError::Bind {
-                addr: cfg.webhook_bind.clone(),
-                source,
-            })?;
-    let ui_listener = TcpListener::bind(&cfg.ui_bind)
+    let webhook_listener = TcpListener::bind(&cfg.webhook_bind)
         .await
         .map_err(|source| IngressError::Bind {
-            addr: cfg.ui_bind.clone(),
+            addr: cfg.webhook_bind.clone(),
             source,
         })?;
+    let ui_listener =
+        TcpListener::bind(&cfg.ui_bind)
+            .await
+            .map_err(|source| IngressError::Bind {
+                addr: cfg.ui_bind.clone(),
+                source,
+            })?;
 
     let webhook_addr = webhook_listener
         .local_addr()
@@ -206,7 +231,8 @@ pub async fn run_ingress_servers(
         webhook_secrets: cfg.webhook_secrets,
         processor: cfg.processor,
     }));
-    let ui_router = build_ui_router(Arc::new(UiListenerState { ui_allowed_cidrs }));
+    let ui_router =
+        build_ui_router_with_console(Arc::new(UiListenerState { ui_allowed_cidrs }), ui_console);
 
     if let Some(replayer) = cfg.startup_replayer {
         let lookback_minutes = cfg.startup_replay_lookback_minutes;
@@ -321,10 +347,17 @@ pub async fn run_ingress_daemon(
     let ledger = Arc::new(Mutex::new(RunsLedger::open(
         state_dir.join("runs-ledger.db"),
     )?));
-    let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
+    let projects: Arc<dyn tsf_activities::webhook::ProjectsProvider> =
+        Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
     let trigger_client = Arc::new(
-        TemporalTriggerClient::new(temporal_client).with_coordinator(COORDINATOR_WORKFLOW_ID),
+        TemporalTriggerClient::new(temporal_client.clone())
+            .with_coordinator(COORDINATOR_WORKFLOW_ID),
     );
+    let ui_orchestrator = Arc::new(
+        TemporalUiOrchestratorClient::new(temporal_client.clone())
+            .with_coordinator(COORDINATOR_WORKFLOW_ID),
+    );
+    let secret_store: Arc<dyn SecretStore> = Arc::clone(&kc) as Arc<dyn SecretStore>;
     let gh_client = if !host_cfg.github.apps.is_empty() {
         Some(Arc::new(GitHubAppClient::new(
             host_cfg.github.apps.clone(),
@@ -334,15 +367,52 @@ pub async fn run_ingress_daemon(
         None
     };
 
-    let mut processor_builder =
-        WebhookProcessor::new(ledger, projects, trigger_client).with_state_dir(state_dir.clone());
+    let circuit_breaker = Arc::new(
+        tsf_activities::automerge::AutonomyCircuitBreakerController::new(
+            state_dir.clone(),
+            Arc::clone(&ledger),
+            Arc::new(tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default()),
+            ops_sink.clone(),
+            host_cfg.github.app_ids_by_owner(),
+        ),
+    );
+    let mut sched_reconciler =
+        crate::schedule::TemporalProjectScheduleReconciler::new(temporal_client, state_dir.clone());
     if let Some(gh) = &gh_client {
+        sched_reconciler = sched_reconciler.with_github(Arc::clone(gh));
+    }
+    let mut processor_builder =
+        WebhookProcessor::new(Arc::clone(&ledger), Arc::clone(&projects), trigger_client)
+            .with_state_dir(state_dir.clone())
+            .with_circuit_breaker(circuit_breaker)
+            .with_schedule_reconciler(Arc::new(sched_reconciler));
+    if let Some(gh) = &gh_client {
+        let gh_surface: Arc<dyn tsf_adapters::github::HumanSurface> =
+            Arc::clone(gh) as Arc<dyn tsf_adapters::github::HumanSurface>;
         let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
-            Arc::clone(gh) as Arc<dyn tsf_adapters::github::HumanSurface>,
+            Arc::clone(&gh_surface),
         ));
-        processor_builder = processor_builder.with_dependency_resolver(resolver);
+        processor_builder = processor_builder
+            .with_dependency_resolver(resolver)
+            .with_github_surface(gh_surface);
     }
     let processor = Arc::new(processor_builder);
+
+    let ui_allowed_cidrs_parsed = CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
+    let ui_console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger,
+            projects: projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store,
+            ui_allowed_cidrs: ui_allowed_cidrs_parsed,
+            quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
+            poll_interval_ms: 200,
+            default_long_poll_timeout_ms: 25_000,
+        })
+        .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
+        .with_webhook_processor(Arc::clone(&processor))
+        .with_orchestrator(ui_orchestrator),
+    );
 
     let startup_replayer = match (!args.skip_startup_replay, gh_client) {
         (true, Some(gh_client)) => {
@@ -359,7 +429,7 @@ pub async fn run_ingress_daemon(
     let ui_bind = args.ui_bind.unwrap_or(host_cfg.ingress.ui_bind);
 
     let shutdown_rx = spawn_unix_shutdown_listener();
-    let bound = run_ingress_servers(
+    let bound = run_ingress_servers_with_ui(
         IngressRuntimeConfig {
             webhook_bind,
             ui_bind,
@@ -370,6 +440,7 @@ pub async fn run_ingress_daemon(
             startup_replayer,
             startup_replay_lookback_minutes: DEFAULT_STARTUP_REPLAY_LOOKBACK_MINUTES,
         },
+        Some(ui_console),
         shutdown_rx,
     )
     .await?;
@@ -412,6 +483,24 @@ async fn enforce_ui_cidr(
         tracing::warn!(peer_ip = %peer.ip(), "rejected :7334 request outside ui_allowed_cidrs");
         return StatusCode::FORBIDDEN.into_response();
     }
+    if req.headers().contains_key(axum::http::header::HOST)
+        || req.headers().contains_key(axum::http::header::ORIGIN)
+    {
+        let host = req
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok());
+        let origin = req
+            .headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        if let Err(err) =
+            tsf_policy::ui::validate_ui_origin_header(origin, host, false, &state.ui_allowed_cidrs)
+        {
+            tracing::warn!(peer_ip = %peer.ip(), error = %err, "rejected :7334 request failing Host/Origin check");
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     next.run(req).await
 }
 
@@ -441,15 +530,14 @@ async fn handle_github_webhook(
         );
     };
 
-    let Some(owner_app) =
-        verify_webhook_signature_across_secrets(&state.webhook_secrets, &body, sig_header)
-    else {
+    let matched_owners = matching_webhook_secret_owners(&state.webhook_secrets, &body, sig_header);
+    if matched_owners.is_empty() {
         tracing::warn!(peer_ip = %peer.ip(), "rejected :7335 webhook with invalid HMAC signature");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid webhook signature" })),
         );
-    };
+    }
 
     // 3. Require X-GitHub-Event and X-GitHub-Delivery headers.
     let Some(event_type) = headers
@@ -476,7 +564,7 @@ async fn handle_github_webhook(
         );
     };
 
-    // 4. Deserialize JSON ONLY after HMAC verification passed.
+    // 4. Deserialize JSON ONLY after HMAC verification passed, then enforce per-owner secret binding.
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -485,6 +573,36 @@ async fn handle_github_webhook(
                 Json(json!({ "error": format!("invalid JSON payload: {err}") })),
             );
         }
+    };
+
+    let owner_app = if let Some(repo_owner) = payload
+        .get("repository")
+        .and_then(|r| r.get("owner"))
+        .and_then(|o| o.get("login"))
+        .and_then(|l| l.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(matched) = matched_owners
+            .into_iter()
+            .find(|o| o.trim().eq_ignore_ascii_case(repo_owner))
+        else {
+            tracing::warn!(
+                peer_ip = %peer.ip(),
+                repo_owner = %repo_owner,
+                "rejected :7335 webhook whose HMAC secret belongs to a different GitHub App owner"
+            );
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "webhook signature owner does not match repository owner" })),
+            );
+        };
+        matched
+    } else {
+        matched_owners
+            .into_iter()
+            .next()
+            .expect("matched_owners checked non-empty above")
     };
 
     let received_at_ms = SystemTime::now()
@@ -509,6 +627,19 @@ async fn handle_github_webhook(
             Json(json!({
                 "status": "dispatched",
                 "workflow_id": workflow_id,
+            })),
+        ),
+        Ok(WebhookProcessOutcome::BaseBranchSwept {
+            project_id,
+            repo,
+            stale_discoveries,
+        }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "base_branch_swept",
+                "project_id": project_id,
+                "repo": repo,
+                "stale_discoveries": stale_discoveries,
             })),
         ),
         Ok(WebhookProcessOutcome::Duplicate) => (

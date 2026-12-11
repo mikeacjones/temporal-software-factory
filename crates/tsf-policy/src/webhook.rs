@@ -12,8 +12,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::config::{ProjectEntry, ProjectsConfig, RepoRole};
-use crate::implement::compute_issue_body_sha256;
+use crate::climb::{is_climb_branch_or_pr, parse_climb_label};
+use crate::config::{ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoRole};
+use crate::contract::parse_verification_contract;
+use crate::evidence::normalize_discovery_paths;
+use crate::implement::{compute_issue_body_sha256, is_bot_status_comment};
+use crate::public_release::{
+    SemverReleaseTag, workitem_public_intake_workflow_id, workitem_release_workflow_id,
+};
+use crate::readiness::is_retro_branch_or_pr;
+use crate::wayfinder::{
+    WayfinderTicketMode, classify_wayfinder_issue_labels, classify_wayfinder_label,
+};
 use crate::workitem::{
     BlockerCloseReason, SlashCommand, SlashCommandParseError, WorkItemKind, parse_slash_command,
 };
@@ -276,6 +286,7 @@ pub enum WebhookDropReason {
     UnauthorizedSlashCommand { author: String },
     InvalidSlashCommand { message: String },
     UnroutableCheckEvent,
+    IgnoredPushRef { git_ref: String },
 }
 
 /// Typed event detail extracted from a routed GitHub webhook payload.
@@ -289,9 +300,21 @@ pub enum RoutedWebhookDetail {
         #[serde(default)]
         has_tsf_ready_label: bool,
         #[serde(default)]
+        has_tsf_explore_label: bool,
+        #[serde(default)]
+        has_tsf_intake_label: bool,
+        #[serde(default)]
+        has_tsf_decompose_label: bool,
+        #[serde(default)]
+        wayfinder_mode: Option<WayfinderTicketMode>,
+        #[serde(default)]
         issue_body_sha256: Option<String>,
         #[serde(default)]
+        contract_sha256: Option<String>,
+        #[serde(default)]
         close_reason: Option<BlockerCloseReason>,
+        #[serde(default)]
+        climb_name: Option<String>,
     },
     PullRequest {
         pr_number: u64,
@@ -324,7 +347,17 @@ pub enum RoutedWebhookDetail {
         linked_issue: Option<u64>,
         slash_command: Option<SlashCommand>,
         #[serde(default)]
+        wayfinder_mode: Option<WayfinderTicketMode>,
+        #[serde(default)]
         issue_body_sha256: Option<String>,
+        #[serde(default)]
+        contract_sha256: Option<String>,
+        #[serde(default)]
+        has_tsf_ready_label: bool,
+        #[serde(default)]
+        has_tsf_explore_label: bool,
+        #[serde(default)]
+        has_tsf_intake_label: bool,
         #[serde(default)]
         comment_body: Option<String>,
         #[serde(default)]
@@ -338,6 +371,26 @@ pub enum RoutedWebhookDetail {
         base_sha: Option<String>,
         pr_number: Option<u64>,
         linked_issue: Option<u64>,
+    },
+    PublicIssueIntake {
+        public_issue_number: u64,
+        title: String,
+        body: String,
+        author_login: String,
+        #[serde(default)]
+        latest_comment: Option<String>,
+    },
+    PublicReleaseTag {
+        tag: String,
+        #[serde(default)]
+        target_sha: Option<String>,
+    },
+    PublicReleasePrClosed {
+        tag: String,
+        pr_number: u64,
+        merged: bool,
+        #[serde(default)]
+        merge_commit_sha: Option<String>,
     },
 }
 
@@ -368,6 +421,22 @@ impl RoutedWebhookDispatch {
     }
 }
 
+/// Base-branch push Trigger directive for Evidence blackboard path-staleness sweeping (`#42`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedBaseBranchPush {
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub source_owner: String,
+    pub source_repo_name: String,
+    pub source_repo: String,
+    pub branch: String,
+    pub before_sha: Option<String>,
+    pub after_sha: Option<String>,
+    pub sender: Option<String>,
+    pub modified_paths: Vec<String>,
+}
+
 /// Outcome of pure deterministic webhook routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -380,16 +449,35 @@ pub enum WebhookRouteDecision {
         reason: WebhookDropReason,
     },
     Dispatch(Box<RoutedWebhookDispatch>),
+    BaseBranchPush(Box<RoutedBaseBranchPush>),
 }
 
 /// Deterministically route a verified GitHub webhook event into a single serialized
 /// `WorkItemWorkflow` (`workitem/<owner>/<primary>/issue/<n>` or `workitem/<owner>/<repo>/pr/<m>`),
-/// acknowledging `ping` and quietly dropping unenrolled/paused repositories and ignored events.
+/// a base-branch push staleness sweep (`BaseBranchPush`), acknowledging `ping` and quietly
+/// dropping unenrolled/paused repositories and ignored events.
 pub fn route_github_webhook(
     event_type: &str,
     payload: &Value,
     projects: &ProjectsConfig,
     operator_login: &str,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    route_github_webhook_with_base_branch_override(
+        event_type,
+        payload,
+        projects,
+        operator_login,
+        None,
+    )
+}
+
+/// Route a verified GitHub webhook event with an optional `.tsf.toml` `[git].base_branch` override.
+pub fn route_github_webhook_with_base_branch_override(
+    event_type: &str,
+    payload: &Value,
+    projects: &ProjectsConfig,
+    operator_login: &str,
+    base_branch_override: Option<&str>,
 ) -> Result<WebhookRouteDecision, WebhookRouteError> {
     if event_type == "ping" {
         return Ok(WebhookRouteDecision::AcknowledgePing {
@@ -412,6 +500,8 @@ pub fn route_github_webhook(
             | "issue_comment"
             | "check_run"
             | "check_suite"
+            | "push"
+            | "create"
     ) {
         return Ok(WebhookRouteDecision::Drop {
             reason: WebhookDropReason::UnsupportedEvent {
@@ -433,18 +523,23 @@ pub fn route_github_webhook(
         });
     };
 
-    if enrolled_repo.role == RepoRole::PublicRelease {
-        return Ok(WebhookRouteDecision::Drop {
-            reason: WebhookDropReason::PassivePublicReleaseRepo,
-        });
-    }
-
     let primary_repo = find_primary_repo(project);
     let source_owner = enrolled_repo.owner.clone();
     let source_repo_name = enrolled_repo.name.clone();
     let source_repo = format!("{source_owner}/{source_repo_name}");
     let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
     let action = str_at(payload, &["action"]).map(str::to_string);
+
+    if enrolled_repo.role == RepoRole::PublicRelease {
+        return route_public_release_repo_webhook(
+            event_type,
+            payload,
+            project,
+            enrolled_repo,
+            &primary_repo,
+            operator_login,
+        );
+    }
 
     match event_type {
         "issues" => {
@@ -468,24 +563,79 @@ pub fn route_github_webhook(
                 })?;
 
             let label = str_at(payload, &["label", "name"]).map(str::to_string);
-            let labels_has_ready = payload
+            let issue_has_label = |target: &str| {
+                payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|l| {
+                            l.get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| name == target)
+                        })
+                    })
+            };
+            let has_tsf_ready_label = issue_has_label("tsf:ready")
+                || (act == "labeled" && label.as_deref() == Some("tsf:ready"));
+            let has_tsf_explore_label = issue_has_label("tsf:explore")
+                || (act == "labeled" && label.as_deref() == Some("tsf:explore"));
+            let has_tsf_intake_label = issue_has_label("tsf:intake")
+                || (act == "labeled" && label.as_deref() == Some("tsf:intake"));
+            let has_tsf_decompose_label = issue_has_label("tsf:decompose")
+                || (act == "labeled" && label.as_deref() == Some("tsf:decompose"));
+            let climb_name = label
+                .as_deref()
+                .and_then(parse_climb_label)
+                .filter(|_| act == "labeled")
+                .or_else(|| {
+                    if matches!(act, "opened" | "reopened") {
+                        payload
+                            .get("issue")
+                            .and_then(|i| i.get("labels"))
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find_map(|l| {
+                                    l.get("name").and_then(Value::as_str).and_then(parse_climb_label)
+                                })
+                            })
+                    } else {
+                        None
+                    }
+                });
+            let issue_labels_vec: Vec<String> = payload
                 .get("issue")
                 .and_then(|i| i.get("labels"))
                 .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|l| {
-                        l.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| name == "tsf:ready")
-                    })
-                });
-            let has_tsf_ready_label = labels_has_ready
-                || (act == "labeled" && label.as_deref() == Some("tsf:ready"));
-            let issue_body_sha256 = payload
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.get("name").and_then(Value::as_str))
+                        .filter(|name| {
+                            !(act == "unlabeled"
+                                && label
+                                    .as_deref()
+                                    .is_some_and(|removed| removed.eq_ignore_ascii_case(name)))
+                        })
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let wayfinder_mode = if act == "labeled" {
+                label
+                    .as_deref()
+                    .and_then(classify_wayfinder_label)
+                    .or_else(|| classify_wayfinder_issue_labels(&issue_labels_vec))
+            } else {
+                classify_wayfinder_issue_labels(&issue_labels_vec)
+            };
+            let raw_issue_body = payload
                 .get("issue")
                 .and_then(|i| i.get("body"))
-                .and_then(Value::as_str)
-                .map(compute_issue_body_sha256);
+                .and_then(Value::as_str);
+            let issue_body_sha256 = raw_issue_body.map(compute_issue_body_sha256);
+            let contract_sha256 = raw_issue_body
+                .and_then(|b| parse_verification_contract(b).ok().flatten())
+                .map(|p| p.contract_sha256);
 
             let close_reason = (act == "closed").then(|| {
                 match str_at(payload, &["issue", "state_reason"]) {
@@ -503,12 +653,24 @@ pub fn route_github_webhook(
                 issue_number,
                 label,
                 has_tsf_ready_label,
+                has_tsf_explore_label,
+                has_tsf_intake_label,
+                has_tsf_decompose_label,
+                wayfinder_mode,
                 issue_body_sha256,
+                contract_sha256,
                 close_reason,
+                climb_name,
             };
             let workflow_id =
                 workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
             let payload_summary = render_summary(&detail);
+
+            let workitem_kind = if wayfinder_mode.is_some() || has_tsf_decompose_label {
+                WorkItemKind::Planning
+            } else {
+                WorkItemKind::Delivery
+            };
 
             Ok(WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
                 workflow_id,
@@ -518,7 +680,7 @@ pub fn route_github_webhook(
                 source_owner,
                 source_repo_name,
                 source_repo,
-                workitem_kind: WorkItemKind::Delivery,
+                workitem_kind,
                 event_type: event_type.into(),
                 action,
                 sender,
@@ -598,11 +760,18 @@ pub fn route_github_webhook(
                         &enrolled_repo.name,
                         pr_number,
                     );
+                    let kind = if is_retro_branch_or_pr(head_branch.as_deref(), pr_body)
+                        || is_climb_branch_or_pr(head_branch.as_deref(), pr_body)
+                    {
+                        WorkItemKind::Delivery
+                    } else {
+                        WorkItemKind::PrReview
+                    };
                     (
                         enrolled_repo.owner.clone(),
                         enrolled_repo.name.clone(),
                         wf_id,
-                        WorkItemKind::PrReview,
+                        kind,
                     )
                 }
             };
@@ -682,11 +851,16 @@ pub fn route_github_webhook(
                         &enrolled_repo.name,
                         pr_number,
                     );
+                    let kind = if is_retro_branch_or_pr(head_branch, pr_body) {
+                        WorkItemKind::Delivery
+                    } else {
+                        WorkItemKind::PrReview
+                    };
                     (
                         enrolled_repo.owner.clone(),
                         enrolled_repo.name.clone(),
                         wf_id,
-                        WorkItemKind::PrReview,
+                        kind,
                     )
                 }
             };
@@ -719,7 +893,7 @@ pub fn route_github_webhook(
 
         "issue_comment" => {
             let act = action.as_deref().unwrap_or("");
-            if act != "created" {
+            if !matches!(act, "created" | "edited") {
                 return Ok(WebhookRouteDecision::Drop {
                     reason: WebhookDropReason::IgnoredAction {
                         event_type: event_type.into(),
@@ -739,36 +913,65 @@ pub fn route_github_webhook(
                     field: "comment.body",
                 })?;
             let comment_id = u64_at(payload, &["comment", "id"]);
-            let comment_author = str_at(payload, &["comment", "user", "login"])
-                .or(sender.as_deref())
-                .unwrap_or("");
+            // On `edited`, `sender.login` is the actor who edited the comment (e.g. operator
+            // editing a bot-stamped VerificationContract comment), whereas on `created`
+            // `comment.user.login` is the author.
+            let effective_actor = if act == "edited" {
+                sender
+                    .as_deref()
+                    .or_else(|| str_at(payload, &["comment", "user", "login"]))
+                    .unwrap_or("")
+            } else {
+                str_at(payload, &["comment", "user", "login"])
+                    .or(sender.as_deref())
+                    .unwrap_or("")
+            };
 
-            let slash_command = match parse_slash_command(comment_body) {
-                Ok(cmd) => {
-                    if !comment_author.eq_ignore_ascii_case(operator_login) {
+            // Only route `issue_comment.edited` when edited by the authorized operator (never bot
+            // pinned-status comment updates!).
+            if act == "edited"
+                && (operator_login.is_empty()
+                    || !effective_actor.eq_ignore_ascii_case(operator_login)
+                    || is_bot_status_comment(comment_body))
+            {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredAction {
+                        event_type: event_type.into(),
+                        action: act.into(),
+                    },
+                });
+            }
+
+            let slash_command = if act == "created" {
+                match parse_slash_command(comment_body) {
+                    Ok(cmd) => {
+                        if !effective_actor.eq_ignore_ascii_case(operator_login) {
+                            return Ok(WebhookRouteDecision::Drop {
+                                reason: WebhookDropReason::UnauthorizedSlashCommand {
+                                    author: effective_actor.to_string(),
+                                },
+                            });
+                        }
+                        Some(cmd)
+                    }
+                    Err(SlashCommandParseError::NotACommand) => None,
+                    Err(err) => {
+                        if !effective_actor.eq_ignore_ascii_case(operator_login) {
+                            return Ok(WebhookRouteDecision::Drop {
+                                reason: WebhookDropReason::UnauthorizedSlashCommand {
+                                    author: effective_actor.to_string(),
+                                },
+                            });
+                        }
                         return Ok(WebhookRouteDecision::Drop {
-                            reason: WebhookDropReason::UnauthorizedSlashCommand {
-                                author: comment_author.to_string(),
+                            reason: WebhookDropReason::InvalidSlashCommand {
+                                message: err.to_string(),
                             },
                         });
                     }
-                    Some(cmd)
                 }
-                Err(SlashCommandParseError::NotACommand) => None,
-                Err(err) => {
-                    if !comment_author.eq_ignore_ascii_case(operator_login) {
-                        return Ok(WebhookRouteDecision::Drop {
-                            reason: WebhookDropReason::UnauthorizedSlashCommand {
-                                author: comment_author.to_string(),
-                            },
-                        });
-                    }
-                    return Ok(WebhookRouteDecision::Drop {
-                        reason: WebhookDropReason::InvalidSlashCommand {
-                            message: err.to_string(),
-                        },
-                    });
-                }
+            } else {
+                None
             };
 
             let is_pr_comment = payload
@@ -802,31 +1005,107 @@ pub fn route_github_webhook(
                             &enrolled_repo.name,
                             issue_number,
                         );
+                        let kind = if is_retro_branch_or_pr(pr_head_ref, issue_body)
+                            || is_climb_branch_or_pr(pr_head_ref, issue_body)
+                        {
+                            WorkItemKind::Delivery
+                        } else {
+                            WorkItemKind::PrReview
+                        };
                         (
                             None,
                             enrolled_repo.owner.clone(),
                             enrolled_repo.name.clone(),
                             wf_id,
-                            WorkItemKind::PrReview,
+                            kind,
                         )
                     }
                 }
             } else {
                 let wf_id =
                     workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
+                let issue_labels_vec: Vec<String> = payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|l| l.get("name").and_then(Value::as_str))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let is_planning_comment = classify_wayfinder_issue_labels(&issue_labels_vec)
+                    .is_some()
+                    || issue_labels_vec.iter().any(|l| l == "tsf:decompose")
+                    || matches!(
+                        slash_command,
+                        Some(SlashCommand::Decompose | SlashCommand::ApprovePlan)
+                    );
+                let kind = if is_planning_comment {
+                    WorkItemKind::Planning
+                } else {
+                    WorkItemKind::Delivery
+                };
                 (
                     Some(issue_number),
                     primary_repo.0,
                     primary_repo.1,
                     wf_id,
-                    WorkItemKind::Delivery,
+                    kind,
                 )
             };
 
+            let issue_has_label = |target: &str| {
+                payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|l| {
+                            l.get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| name == target)
+                        })
+                    })
+            };
+            let has_tsf_ready_label = issue_has_label("tsf:ready");
+            let has_tsf_explore_label = issue_has_label("tsf:explore");
+            let has_tsf_intake_label = issue_has_label("tsf:intake");
             let issue_body_sha256 = issue_body.map(compute_issue_body_sha256);
-            let is_bot_author = comment_author.ends_with("[bot]")
-                || str_at(payload, &["comment", "user", "type"])
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Bot"));
+            let is_bot_author = if act == "edited" {
+                effective_actor.ends_with("[bot]")
+            } else {
+                effective_actor.ends_with("[bot]")
+                    || str_at(payload, &["comment", "user", "type"])
+                        .is_some_and(|t| t.eq_ignore_ascii_case("Bot"))
+            };
+            let trusted_for_contract = is_bot_author
+                || (!operator_login.is_empty()
+                    && effective_actor.eq_ignore_ascii_case(operator_login));
+            let contract_sha256 = if trusted_for_contract && !is_bot_status_comment(comment_body) {
+                parse_verification_contract(comment_body)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.contract_sha256)
+            } else {
+                None
+            };
+            let wayfinder_mode = if is_pr_comment {
+                None
+            } else {
+                let comment_issue_labels: Vec<String> = payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                classify_wayfinder_issue_labels(&comment_issue_labels)
+            };
 
             let detail = RoutedWebhookDetail::IssueComment {
                 issue_number,
@@ -834,7 +1113,12 @@ pub fn route_github_webhook(
                 is_pr_comment,
                 linked_issue,
                 slash_command,
+                wayfinder_mode,
                 issue_body_sha256,
+                contract_sha256,
+                has_tsf_ready_label,
+                has_tsf_explore_label,
+                has_tsf_intake_label,
                 comment_body: Some(comment_body.to_string()),
                 is_bot_author,
             };
@@ -851,10 +1135,10 @@ pub fn route_github_webhook(
                 workitem_kind,
                 event_type: event_type.into(),
                 action,
-                sender: if comment_author.is_empty() {
+                sender: if effective_actor.is_empty() {
                     sender
                 } else {
-                    Some(comment_author.to_string())
+                    Some(effective_actor.to_string())
                 },
                 detail,
                 payload_summary,
@@ -931,11 +1215,18 @@ pub fn route_github_webhook(
             } else if let Some(pr_num) = pr_number {
                 let wf_id =
                     workitem_pr_workflow_id(&enrolled_repo.owner, &enrolled_repo.name, pr_num);
+                let kind = if is_retro_branch_or_pr(head_branch.as_deref().or(pr_head_ref), None)
+                    || is_climb_branch_or_pr(head_branch.as_deref().or(pr_head_ref), None)
+                {
+                    WorkItemKind::Delivery
+                } else {
+                    WorkItemKind::PrReview
+                };
                 (
                     enrolled_repo.owner.clone(),
                     enrolled_repo.name.clone(),
                     wf_id,
-                    WorkItemKind::PrReview,
+                    kind,
                 )
             } else {
                 return Ok(WebhookRouteDecision::Drop {
@@ -970,12 +1261,428 @@ pub fn route_github_webhook(
             })))
         }
 
+        "create" => route_primary_tag_webhook(
+            event_type,
+            payload,
+            project,
+            enrolled_repo,
+            &primary_repo,
+            source_owner,
+            source_repo_name,
+            source_repo,
+            sender,
+            action,
+        ),
+
+        "push" => {
+            let git_ref = str_at(payload, &["ref"]).ok_or(WebhookRouteError::MissingField {
+                event_type: event_type.into(),
+                field: "ref",
+            })?;
+            let deleted = payload
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if deleted {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            }
+            if git_ref.starts_with("refs/tags/") {
+                if enrolled_repo.role == RepoRole::Primary
+                    && project.public_release_repo().is_some()
+                    && let Some(release_tag) = SemverReleaseTag::parse(git_ref)
+                {
+                    let target_sha = str_at(payload, &["after"])
+                        .filter(|s| *s != "0000000000000000000000000000000000000000")
+                        .map(str::to_string);
+                    let workflow_id =
+                        workitem_release_workflow_id(&primary_repo.0, &primary_repo.1, &release_tag);
+                    let detail = RoutedWebhookDetail::PublicReleaseTag {
+                        tag: release_tag.tag().to_string(),
+                        target_sha,
+                    };
+                    let payload_summary = render_summary(&detail);
+                    return Ok(WebhookRouteDecision::Dispatch(Box::new(
+                        RoutedWebhookDispatch {
+                            workflow_id,
+                            project_id: project.project_id.clone(),
+                            owner: primary_repo.0,
+                            repo: primary_repo.1,
+                            source_owner,
+                            source_repo_name,
+                            source_repo,
+                            workitem_kind: WorkItemKind::PublicRelease,
+                            event_type: event_type.into(),
+                            action,
+                            sender,
+                            detail,
+                            payload_summary,
+                        },
+                    )));
+                }
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            }
+            let Some(pushed_branch) = git_ref.strip_prefix("refs/heads/") else {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            };
+
+            let expected_base = base_branch_override
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .or_else(|| str_at(payload, &["repository", "default_branch"]))
+                .unwrap_or("main");
+            if pushed_branch != expected_base {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::IgnoredPushRef {
+                        git_ref: git_ref.to_string(),
+                    },
+                });
+            }
+
+            let modified_paths = extract_push_modified_paths(payload);
+            let before_sha = str_at(payload, &["before"]).map(str::to_string);
+            let after_sha = str_at(payload, &["after"]).map(str::to_string);
+
+            Ok(WebhookRouteDecision::BaseBranchPush(Box::new(
+                RoutedBaseBranchPush {
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0,
+                    repo: primary_repo.1,
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    branch: pushed_branch.to_string(),
+                    before_sha,
+                    after_sha,
+                    sender,
+                    modified_paths,
+                },
+            )))
+        }
+
         _ => Ok(WebhookRouteDecision::Drop {
             reason: WebhookDropReason::UnsupportedEvent {
                 event_type: event_type.into(),
             },
         }),
     }
+}
+
+fn route_public_release_repo_webhook(
+    event_type: &str,
+    payload: &Value,
+    project: &ProjectEntry,
+    enrolled_repo: &ProjectRepoEntry,
+    primary_repo: &(String, String),
+    operator_login: &str,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    let source_owner = enrolled_repo.owner.clone();
+    let source_repo_name = enrolled_repo.name.clone();
+    let source_repo = format!("{source_owner}/{source_repo_name}");
+    let sender = str_at(payload, &["sender", "login"]).map(str::to_string);
+    let action = str_at(payload, &["action"]).map(str::to_string);
+
+    // 1. Step 2 wakeup on `Release X.Y.Z` PR merge/close on `public_release` (same-repo PR only,
+    //    never fork PRs opened by external users).
+    if event_type == "pull_request" && action.as_deref() == Some("closed") {
+        let head_branch = str_at(payload, &["pull_request", "head", "ref"]);
+        let pr_title = str_at(payload, &["pull_request", "title"]);
+        if let Some(release_tag) =
+            SemverReleaseTag::from_release_branch_or_title(head_branch, pr_title)
+        {
+            let head_repo_matches = match str_at(
+                payload,
+                &["pull_request", "head", "repo", "full_name"],
+            ) {
+                Some(full) => full.eq_ignore_ascii_case(&source_repo),
+                None => match (
+                    str_at(payload, &["pull_request", "head", "repo", "owner", "login"]),
+                    str_at(payload, &["pull_request", "head", "repo", "name"]),
+                ) {
+                    (Some(ho), Some(hn)) => {
+                        ho.eq_ignore_ascii_case(&source_owner)
+                            && hn.eq_ignore_ascii_case(&source_repo_name)
+                    }
+                    _ => true,
+                },
+            };
+            let merged = payload
+                .get("pull_request")
+                .and_then(|p| p.get("merged"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pr_author = str_at(payload, &["pull_request", "user", "login"]);
+            let authorized_close = merged
+                || sender
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(operator_login))
+                || pr_author.is_some_and(|a| a.eq_ignore_ascii_case(operator_login));
+
+            if head_repo_matches && authorized_close {
+                let pr_number = u64_at(payload, &["pull_request", "number"]).ok_or(
+                    WebhookRouteError::MissingField {
+                        event_type: event_type.into(),
+                        field: "pull_request.number",
+                    },
+                )?;
+                let merge_commit_sha = str_at(payload, &["pull_request", "merge_commit_sha"])
+                    .or_else(|| str_at(payload, &["pull_request", "head", "sha"]))
+                    .map(str::to_string);
+                let workflow_id =
+                    workitem_release_workflow_id(&primary_repo.0, &primary_repo.1, &release_tag);
+                let detail = RoutedWebhookDetail::PublicReleasePrClosed {
+                    tag: release_tag.tag().to_string(),
+                    pr_number,
+                    merged,
+                    merge_commit_sha,
+                };
+                let payload_summary = render_summary(&detail);
+                return Ok(WebhookRouteDecision::Dispatch(Box::new(
+                    RoutedWebhookDispatch {
+                        workflow_id,
+                        project_id: project.project_id.clone(),
+                        owner: primary_repo.0.clone(),
+                        repo: primary_repo.1.clone(),
+                        source_owner,
+                        source_repo_name,
+                        source_repo,
+                        workitem_kind: WorkItemKind::PublicRelease,
+                        event_type: event_type.into(),
+                        action,
+                        sender,
+                        detail,
+                        payload_summary,
+                    },
+                )));
+            }
+        }
+    }
+
+    // 2. Inbound fenced `<untrusted_public_issue>` mirroring into `primary` `tsf:intake`
+    //    ONLY when `ingest_public_issues = true` (zero slash commands, zero PR triggers).
+    let ingest_enabled = project
+        .public_sanitization
+        .as_ref()
+        .is_some_and(|s| s.ingest_public_issues);
+    if !ingest_enabled {
+        return Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        });
+    }
+
+    match event_type {
+        "issues" if matches!(action.as_deref(), Some("opened" | "edited" | "reopened")) => {
+            let public_issue_number =
+                u64_at(payload, &["issue", "number"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "issue.number",
+                })?;
+            let title = str_at(payload, &["issue", "title"])
+                .unwrap_or("")
+                .to_string();
+            let body = str_at(payload, &["issue", "body"])
+                .unwrap_or("")
+                .to_string();
+            let author_login = str_at(payload, &["issue", "user", "login"])
+                .or(sender.as_deref())
+                .unwrap_or("unknown")
+                .to_string();
+            let workflow_id = workitem_public_intake_workflow_id(
+                &primary_repo.0,
+                &primary_repo.1,
+                &source_owner,
+                &source_repo_name,
+                public_issue_number,
+            );
+            let detail = RoutedWebhookDetail::PublicIssueIntake {
+                public_issue_number,
+                title,
+                body,
+                author_login,
+                latest_comment: None,
+            };
+            let payload_summary = render_summary(&detail);
+            Ok(WebhookRouteDecision::Dispatch(Box::new(
+                RoutedWebhookDispatch {
+                    workflow_id,
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0.clone(),
+                    repo: primary_repo.1.clone(),
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    workitem_kind: WorkItemKind::PublicRelease,
+                    event_type: event_type.into(),
+                    action,
+                    sender,
+                    detail,
+                    payload_summary,
+                },
+            )))
+        }
+        "issue_comment" if action.as_deref() == Some("created") => {
+            let is_pr_comment = payload
+                .get("issue")
+                .and_then(|i| i.get("pull_request"))
+                .is_some_and(|v| !v.is_null());
+            if is_pr_comment {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::PassivePublicReleaseRepo,
+                });
+            }
+            let comment_body =
+                str_at(payload, &["comment", "body"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "comment.body",
+                })?;
+            // Never execute or acknowledge `/tsf` slash commands on a `public_release` repo.
+            if !matches!(
+                parse_slash_command(comment_body),
+                Err(SlashCommandParseError::NotACommand)
+            ) {
+                return Ok(WebhookRouteDecision::Drop {
+                    reason: WebhookDropReason::PassivePublicReleaseRepo,
+                });
+            }
+            let public_issue_number =
+                u64_at(payload, &["issue", "number"]).ok_or(WebhookRouteError::MissingField {
+                    event_type: event_type.into(),
+                    field: "issue.number",
+                })?;
+            let title = str_at(payload, &["issue", "title"])
+                .unwrap_or("")
+                .to_string();
+            let body = str_at(payload, &["issue", "body"])
+                .unwrap_or("")
+                .to_string();
+            let author_login = str_at(payload, &["issue", "user", "login"])
+                .or_else(|| str_at(payload, &["comment", "user", "login"]))
+                .or(sender.as_deref())
+                .unwrap_or("unknown")
+                .to_string();
+            let workflow_id = workitem_public_intake_workflow_id(
+                &primary_repo.0,
+                &primary_repo.1,
+                &source_owner,
+                &source_repo_name,
+                public_issue_number,
+            );
+            let detail = RoutedWebhookDetail::PublicIssueIntake {
+                public_issue_number,
+                title,
+                body,
+                author_login,
+                latest_comment: Some(comment_body.to_string()),
+            };
+            let payload_summary = render_summary(&detail);
+            Ok(WebhookRouteDecision::Dispatch(Box::new(
+                RoutedWebhookDispatch {
+                    workflow_id,
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0.clone(),
+                    repo: primary_repo.1.clone(),
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    workitem_kind: WorkItemKind::PublicRelease,
+                    event_type: event_type.into(),
+                    action,
+                    sender,
+                    detail,
+                    payload_summary,
+                },
+            )))
+        }
+        _ => Ok(WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_primary_tag_webhook(
+    event_type: &str,
+    payload: &Value,
+    project: &ProjectEntry,
+    enrolled_repo: &ProjectRepoEntry,
+    primary_repo: &(String, String),
+    source_owner: String,
+    source_repo_name: String,
+    source_repo: String,
+    sender: Option<String>,
+    action: Option<String>,
+) -> Result<WebhookRouteDecision, WebhookRouteError> {
+    if enrolled_repo.role == RepoRole::Primary && project.public_release_repo().is_some() {
+        let maybe_tag_and_sha = if event_type == "push" {
+            let deleted = payload
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let raw_ref = str_at(payload, &["ref"]).unwrap_or("");
+            let after_sha = str_at(payload, &["after"])
+                .filter(|s| *s != "0000000000000000000000000000000000000000")
+                .map(str::to_string);
+            if !deleted && raw_ref.starts_with("refs/tags/") {
+                SemverReleaseTag::parse(raw_ref).map(|t| (t, after_sha))
+            } else {
+                None
+            }
+        } else {
+            let ref_type = str_at(payload, &["ref_type"]).unwrap_or("");
+            let raw_ref = str_at(payload, &["ref"]).unwrap_or("");
+            if ref_type == "tag" {
+                SemverReleaseTag::parse(raw_ref).map(|t| (t, None))
+            } else {
+                None
+            }
+        };
+
+        if let Some((release_tag, target_sha)) = maybe_tag_and_sha {
+            let workflow_id =
+                workitem_release_workflow_id(&primary_repo.0, &primary_repo.1, &release_tag);
+            let detail = RoutedWebhookDetail::PublicReleaseTag {
+                tag: release_tag.tag().to_string(),
+                target_sha,
+            };
+            let payload_summary = render_summary(&detail);
+            return Ok(WebhookRouteDecision::Dispatch(Box::new(
+                RoutedWebhookDispatch {
+                    workflow_id,
+                    project_id: project.project_id.clone(),
+                    owner: primary_repo.0.clone(),
+                    repo: primary_repo.1.clone(),
+                    source_owner,
+                    source_repo_name,
+                    source_repo,
+                    workitem_kind: WorkItemKind::PublicRelease,
+                    event_type: event_type.into(),
+                    action,
+                    sender,
+                    detail,
+                    payload_summary,
+                },
+            )));
+        }
+    }
+
+    let raw_ref = str_at(payload, &["ref"]).unwrap_or("");
+    Ok(WebhookRouteDecision::Drop {
+        reason: WebhookDropReason::IgnoredAction {
+            event_type: event_type.into(),
+            action: raw_ref.into(),
+        },
+    })
 }
 
 fn find_primary_repo(project: &ProjectEntry) -> (String, String) {
@@ -1014,6 +1721,35 @@ fn u64_at(value: &Value, path: &[&str]) -> Option<u64> {
 
 fn render_summary(detail: &RoutedWebhookDetail) -> String {
     serde_json::to_string(detail).unwrap_or_default()
+}
+
+/// Parse a serialized [`RoutedWebhookDetail`] summary produced by [`route_github_webhook`].
+pub fn parse_routed_webhook_detail(summary: &str) -> Option<RoutedWebhookDetail> {
+    serde_json::from_str(summary).ok()
+}
+
+fn extract_push_modified_paths(payload: &Value) -> Vec<String> {
+    let mut raw_paths = Vec::new();
+    let mut collect_commit = |commit: &Value| {
+        for key in ["added", "removed", "modified"] {
+            if let Some(arr) = commit.get(key).and_then(Value::as_array) {
+                for entry in arr {
+                    if let Some(path) = entry.as_str() {
+                        raw_paths.push(path.to_string());
+                    }
+                }
+            }
+        }
+    };
+    if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
+        for commit in commits {
+            collect_commit(commit);
+        }
+    }
+    if let Some(head_commit) = payload.get("head_commit") {
+        collect_commit(head_commit);
+    }
+    normalize_discovery_paths(&raw_paths)
 }
 
 #[cfg(test)]

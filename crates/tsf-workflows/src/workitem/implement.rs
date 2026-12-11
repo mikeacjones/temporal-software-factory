@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::capacity::LeasePriority;
+use tsf_policy::explore::attach_synthesized_contract_to_prompt_packet;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::harness::{RoutingTier, UsageStats, preferred_cli_slot};
 use tsf_policy::mcp::{AgentTaskRole, RunProposal};
@@ -21,6 +22,7 @@ use super::agent_lifecycle::{
     ActiveChildRun, ChildAgentResult, CodingRetryTarget, apply_published_companion_repos,
     execute_child_agent_run, handle_coding_agent_failure, handle_disallowed_coding_proposal,
 };
+use super::explore::{ExploreRunOutcome, run_pre_code_explore_synthesis};
 use super::{
     PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
 };
@@ -63,7 +65,7 @@ pub(crate) async fn run_implement_task(
 
     // 1. Fetch ticket spec, human clarifications (bot status stripped), open native `blocked_by`,
     //    and active `<= 8 KiB` `<project>/discoveries` to build the `<= 32 KiB` prompt packet.
-    let context = fetch_workitem_context(
+    let mut context = fetch_workitem_context(
         ctx,
         FetchWorkItemContextInput {
             workitem_id: input.workitem_id.clone(),
@@ -78,8 +80,32 @@ pub(crate) async fn run_implement_task(
     .await?;
 
     ctx.state_mut(|s| {
+        let same_body_locked_contract = s.issue_body_sha256.as_deref()
+            == Some(context.issue_body_sha256.as_str())
+            && s.verification_contract.is_some()
+            && s.contract_sha256.is_some();
         s.last_issue_number = Some(issue_number);
         s.issue_body_sha256 = Some(context.issue_body_sha256.clone());
+        if context.verification_contract.is_some() {
+            s.contract_sha256 = context.contract_sha256.clone();
+            s.verification_contract = context.verification_contract.clone();
+        } else if same_body_locked_contract {
+            context.verification_contract = s.verification_contract.clone();
+            context.contract_sha256 = s.contract_sha256.clone();
+            if let (Some(contract), Some(c_sha)) = (
+                &context.verification_contract,
+                &context.contract_sha256,
+            ) {
+                context.prompt_packet_md = attach_synthesized_contract_to_prompt_packet(
+                    &context.prompt_packet_md,
+                    contract,
+                    c_sha,
+                );
+            }
+        } else {
+            s.contract_sha256 = None;
+            s.verification_contract = None;
+        }
         s.last_base_sha = Some(context.base_sha.clone());
         s.branch_name = Some(context.branch_name.clone());
         s.open_blockers = context.open_blockers;
@@ -121,6 +147,39 @@ pub(crate) async fn run_implement_task(
         return Ok(());
     }
 
+    // 2a. Automatic pre-code `Explore` VerificationContract synthesis when a `tsf:ready`
+    //     Delivery Work item lacks a trusted `<!-- tsf-verification-contract ... -->` block
+    //     (`#47` AC 3, strictly guarded behind `p2b-pre-code-explore-contract` for replay safety).
+    if input.enable_explore_execution
+        && ctx.patched("p2b-pre-code-explore-contract")
+        && context.verification_contract.is_none()
+    {
+        match run_pre_code_explore_synthesis(ctx, input, issue_number).await? {
+            ExploreRunOutcome::ReadyWithContract {
+                contract,
+                contract_sha256,
+                base_sha,
+                issue_body_sha256,
+                ..
+            } => {
+                context.prompt_packet_md = attach_synthesized_contract_to_prompt_packet(
+                    &context.prompt_packet_md,
+                    &contract,
+                    &contract_sha256,
+                );
+                context.verification_contract = Some(contract);
+                context.contract_sha256 = Some(contract_sha256);
+                context.base_sha = base_sha;
+                context.issue_body_sha256 = issue_body_sha256;
+            }
+            ExploreRunOutcome::HaltedOrParked
+            | ExploreRunOutcome::QuotaPaused
+            | ExploreRunOutcome::Cancelled => {
+                return Ok(());
+            }
+        }
+    }
+
     // 3. Execute serialized `Implement` child `RunWorkflow` (`run/<ulid>`, P3 lease, max_attempts=1).
     ctx.state_mut(|s| {
         s.phase_label = "running_implement".into();
@@ -158,6 +217,9 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
         broker_context: Box::new(context.broker_context.clone()),
         priority: LeasePriority::P3,
         max_project_workitems: input.max_project_workitems,
+        verification_contract: context.verification_contract.clone(),
+        contract_sha256: context.contract_sha256.clone(),
+        autonomy_mode: input.autonomy_mode,
     };
 
     let agent_out = match execute_child_agent_run(
@@ -183,6 +245,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
     {
         match proposal {
             RunProposal::CodeChange(cc) => {
+                let proposed_change_kind = cc.change_kind;
                 let pub_out = publish_implement_effects(
                     ctx,
                     PublishImplementEffectsInput {
@@ -214,6 +277,9 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                             task_role: Some(AgentTaskRole::Implement),
                             pr_number_hint: context.existing_pr_number,
                             allow_force_with_lease_rebase: false,
+                            verification_contract: context.verification_contract.clone().map(Box::new),
+                            contract_sha256: context.contract_sha256.clone(),
+                            autonomy_mode: input.autonomy_mode,
                         },
                     },
                 )
@@ -265,6 +331,8 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                         s.halted = false;
                         s.last_fault_code = None;
                         s.last_coding_family = Some(coding_family);
+                        s.last_proposed_change_kind = Some(proposed_change_kind);
+                        s.force_human_merge |= pub_out.force_human_merge;
                         if let Some(br) = pub_out.branch_name.clone() {
                             s.branch_name = Some(br);
                         }

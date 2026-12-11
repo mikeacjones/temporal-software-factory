@@ -1,15 +1,24 @@
 //! Temporal activity implementations bound to `tsf-workflows` activity contracts
 //! via `#[activity(definition = ...)]` (ADR-0010).
 
+pub mod adversarial;
 pub mod agent;
+pub mod automerge;
 pub mod check;
+pub mod climb;
+pub mod decompose;
+pub mod explore;
 pub mod implement;
 pub mod inception;
 pub mod prune;
+pub mod public_release;
 pub mod reaper;
 pub mod review;
 pub mod rework;
 pub mod runner_common;
+pub mod scout_retro;
+pub mod telemetry;
+pub mod wayfinder;
 pub mod webhook;
 
 use std::future::Future;
@@ -21,35 +30,63 @@ use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
-use tsf_adapters::github::{
-    GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter,
-};
+use tsf_adapters::github::{GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
+use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::UsageStats;
+use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ClimbBaseScoreSnapshot,
+    ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
+    ExecuteAgentRunOutput, ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
+    FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
+    FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchExploreContextInput,
+    FetchExploreContextOutput, FetchRetroContextInput, FetchRetroContextOutput,
     FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
-    FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    LookupBaseCheckCacheInput, ProvisionRepositoryInput, ProvisionRepositoryOutput,
-    PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    FetchReworkContextOutput, FetchScheduledExploreTargetInput, FetchScheduledExploreTargetOutput,
+    FetchScoutContextInput, FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput,
+    FinalizeClimbCheckOutcomeOutput, FinalizePublicReleaseInput, FinalizePublicReleaseOutput,
+    IngestPublicIssueInput, IngestPublicIssueOutput, LookupBaseCheckCacheInput,
+    LookupClimbBaseScoreInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
+    ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
+    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
+    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishClimbEffectsInput,
+    PublishClimbEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
+    PublishExploreEffectsInput, PublishExploreEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
+    PublishPublicReleasePrOutput, PublishRetroEffectsInput, PublishRetroEffectsOutput,
     PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
+    PublishRunEffectsOutput, PublishScoutEffectsInput, PublishScoutEffectsOutput,
+    PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput, ReapOrphanRunInput,
+    ReapOrphanRunOutput, ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput,
+    RecordClimbBaseScoreInput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
+    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
 };
 
+use crate::adversarial::{
+    AdversarialEffectsPublisher, AdversarialStage1Executor, AdversarialStage2ContextFetcher,
+};
 use crate::agent::AgentRunExecutor;
+use crate::automerge::AutonomousMergeExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
+use crate::climb::ClimbExecutor;
+use crate::decompose::DecomposeExecutor;
+use crate::explore::{ExploreContextFetcher, ExploreEffectsPublisher};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
 use crate::prune::CacheArchivePruneExecutor;
+use crate::public_release::PublicReleaseExecutor;
 use crate::reaper::OrphanReconcileExecutor;
 use crate::review::{ReviewContextFetcher, ReviewEffectsPublisher};
 use crate::rework::ReworkContextFetcher;
+use crate::scout_retro::ScoutRetroExecutor;
+use crate::wayfinder::WayfinderExecutor;
 
 /// Convert a [`GitHubError`] from an Orchestrator activity into a Temporal [`ActivityError`],
 /// mapping HTTP `403`/`429` `Retry-After` / `x-ratelimit-reset` delays into
@@ -128,8 +165,10 @@ pub struct RunnerActivitiesImpl {
     drain_deadline_expired: Arc<AtomicBool>,
     executor: Option<Arc<dyn RunnerStepExecutor>>,
     check_executor: Option<Arc<dyn CheckRunExecutor>>,
+    adversarial_executor: Option<Arc<dyn AdversarialStage1Executor>>,
     agent_executor: Option<Arc<dyn AgentRunExecutor>>,
     reap_executor: Option<Arc<dyn ReapOrphanRunExecutor>>,
+    telemetry: Option<Arc<OtlpExporter>>,
 }
 
 impl Default for RunnerActivitiesImpl {
@@ -138,8 +177,10 @@ impl Default for RunnerActivitiesImpl {
             drain_deadline_expired: Arc::new(AtomicBool::new(false)),
             executor: None,
             check_executor: None,
+            adversarial_executor: None,
             agent_executor: None,
             reap_executor: None,
+            telemetry: None,
         }
     }
 }
@@ -151,8 +192,10 @@ impl RunnerActivitiesImpl {
             drain_deadline_expired,
             executor: None,
             check_executor: None,
+            adversarial_executor: None,
             agent_executor: None,
             reap_executor: None,
+            telemetry: None,
         }
     }
 
@@ -168,6 +211,15 @@ impl RunnerActivitiesImpl {
         self
     }
 
+    /// Attach a concrete `ExecuteAdversarialStage1Run` executor (`RunnerAdversarialStage1Executor` in production).
+    pub fn with_adversarial_executor(
+        mut self,
+        adversarial_executor: Arc<dyn AdversarialStage1Executor>,
+    ) -> Self {
+        self.adversarial_executor = Some(adversarial_executor);
+        self
+    }
+
     /// Attach a concrete `ExecuteAgentRun` executor (`RunnerAgentRunExecutor` in production).
     pub fn with_agent_executor(mut self, agent_executor: Arc<dyn AgentRunExecutor>) -> Self {
         self.agent_executor = Some(agent_executor);
@@ -177,6 +229,18 @@ impl RunnerActivitiesImpl {
     /// Attach a concrete `ReapAndClassifyOrphanRun` executor (`RunnerReapOrphanExecutor` in production).
     pub fn with_reap_executor(mut self, reap_executor: Arc<dyn ReapOrphanRunExecutor>) -> Self {
         self.reap_executor = Some(reap_executor);
+        self
+    }
+
+    /// Attach an opt-in host-side OTLP span exporter (`TSF_OTLP_ENDPOINT`, `#53`).
+    pub fn with_telemetry(mut self, exporter: Arc<OtlpExporter>) -> Self {
+        self.telemetry = Some(exporter);
+        self
+    }
+
+    /// Conditionally attach an opt-in host-side OTLP span exporter (`None` = zero-overhead no-op).
+    pub fn with_optional_telemetry(mut self, exporter: Option<Arc<OtlpExporter>>) -> Self {
+        self.telemetry = exporter;
         self
     }
 
@@ -223,29 +287,49 @@ impl RunnerActivitiesImpl {
         ctx: ActivityContext,
         input: ExecuteCheckRunInput,
     ) -> Result<ExecuteCheckRunOutput, ActivityError> {
-        if let Some(exec) = &self.check_executor {
-            return exec
-                .execute_check(ctx, input, self.drain_deadline_expired.clone())
-                .await;
-        }
+        let inbound_headers = self.telemetry.as_ref().map(|_| ctx.headers().clone());
+        let started_ms = current_unix_ms();
 
-        Ok(ExecuteCheckRunOutput {
-            run_id: input.run_id,
-            passed: false,
-            check_config_sha: String::new(),
-            flaky_reruns_allowed: 0,
-            failing_step: None,
-            exit_code: None,
-            raw_excerpt: "ExecuteCheckRun executor not configured on this worker".into(),
-            preflight_failure: None,
-            runner_failure: Some(RunnerFailureKind::StartFailed),
-            disk_floor_refused: None,
-            duration_ms: 0,
-            step_results: Vec::new(),
-            archive_path: None,
-            started_at_ms: 0,
-            finished_at_ms: 0,
-        })
+        let result = if let Some(exec) = &self.check_executor {
+            exec.execute_check(ctx, input.clone(), self.drain_deadline_expired.clone())
+                .await
+        } else {
+            Ok(ExecuteCheckRunOutput {
+                run_id: input.run_id,
+                passed: false,
+                check_config_sha: String::new(),
+                flaky_reruns_allowed: 0,
+                failing_step: None,
+                exit_code: None,
+                raw_excerpt: "ExecuteCheckRun executor not configured on this worker".into(),
+                preflight_failure: None,
+                runner_failure: Some(RunnerFailureKind::StartFailed),
+                disk_floor_refused: None,
+                duration_ms: 0,
+                step_results: Vec::new(),
+                archive_path: None,
+                started_at_ms: 0,
+                finished_at_ms: 0,
+                adversarial_enabled: false,
+                force_human_merge: false,
+                policy_floor_relaxations: Vec::new(),
+                forbidden_path_failure: None,
+                climb_measurement: None,
+            })
+        };
+
+        if let (Some(exporter), Some(headers)) = (&self.telemetry, &inbound_headers) {
+            let finished_ms = current_unix_ms();
+            crate::telemetry::export_check_run_span(
+                exporter,
+                headers,
+                &input,
+                &result,
+                started_ms,
+                finished_ms,
+            );
+        }
+        result
     }
 
     #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
@@ -254,37 +338,63 @@ impl RunnerActivitiesImpl {
         ctx: ActivityContext,
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
-        if let Some(exec) = &self.agent_executor {
-            return exec
-                .execute_agent(ctx, input, self.drain_deadline_expired.clone())
-                .await;
-        }
+        let inbound_headers = self.telemetry.as_ref().map(|_| ctx.headers().clone());
+        let started_ms = current_unix_ms();
 
-        Ok(ExecuteAgentRunOutput {
-            run_id: input.run_id,
-            succeeded: false,
-            harness: None,
-            model: None,
-            proposal: None,
-            failure_bucket: Some(FailureBucket::RunnerFault),
-            fault_code: Some(FaultCode::StartFailed),
-            error_detail: Some("ExecuteAgentRun executor not configured on this worker".into()),
-            quota_exhausted_reset_ms: None,
-            runner_failure: Some(RunnerFailureKind::StartFailed),
-            disk_floor_refused: None,
-            bundle_path: None,
-            proposal_path: None,
-            transcript_path: None,
-            hooks_path: None,
-            manifest_path: None,
-            staged_artifact_ids: Vec::new(),
-            discoveries_recorded: 0,
-            num_turns: 0,
-            usage: UsageStats::default(),
-            duration_ms: 0,
-            started_at_ms: 0,
-            finished_at_ms: 0,
-        })
+        let (result, recorded_tool_calls) = if let Some(exec) = &self.agent_executor {
+            let exec_cl = Arc::clone(exec);
+            let drain = self.drain_deadline_expired.clone();
+            let inp_cl = input.clone();
+            crate::telemetry::with_run_tool_call_tracker(async move {
+                exec_cl.execute_agent(ctx, inp_cl, drain).await
+            })
+            .await
+        } else {
+            (
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: false,
+                    harness: None,
+                    model: None,
+                    proposal: None,
+                    failure_bucket: Some(FailureBucket::RunnerFault),
+                    fault_code: Some(FaultCode::StartFailed),
+                    error_detail: Some(
+                        "ExecuteAgentRun executor not configured on this worker".into(),
+                    ),
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: Some(RunnerFailureKind::StartFailed),
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: Vec::new(),
+                    discoveries_recorded: 0,
+                    num_turns: 0,
+                    usage: UsageStats::default(),
+                    duration_ms: 0,
+                    started_at_ms: 0,
+                    finished_at_ms: 0,
+                }),
+                Some(0),
+            )
+        };
+
+        if let (Some(exporter), Some(headers)) = (&self.telemetry, &inbound_headers) {
+            let finished_ms = current_unix_ms();
+            crate::telemetry::export_agent_run_span(
+                exporter,
+                headers,
+                &input,
+                &result,
+                recorded_tool_calls,
+                started_ms,
+                finished_ms,
+            );
+        }
+        result
     }
 
     #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
@@ -304,6 +414,50 @@ impl RunnerActivitiesImpl {
             detail: input.error_detail,
         })
     }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAdversarialStage1Run)]
+    pub async fn execute_adversarial_stage1_run(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ExecuteAdversarialStage1Input,
+    ) -> Result<ExecuteAdversarialStage1Output, ActivityError> {
+        if let Some(exec) = &self.adversarial_executor {
+            return exec
+                .execute_adversarial_stage1(ctx, input, self.drain_deadline_expired.clone())
+                .await;
+        }
+
+        let msg = "ExecuteAdversarialStage1Run executor not configured on this worker".to_string();
+        Ok(ExecuteAdversarialStage1Output {
+            run_id: input.run_id,
+            passed: false,
+            evaluated_change_kind: ChangeKind::Bugfix,
+            untested_exempt: false,
+            base_executed_tests: None,
+            head_executed_tests: None,
+            red_on_base_exit_code: None,
+            red_on_base_classification: None,
+            deleted_assertions: Vec::new(),
+            newly_added_skips: Vec::new(),
+            transplanted_test_paths: Vec::new(),
+            expect_fail_on_base_results: Vec::new(),
+            summary: msg.clone(),
+            failure_reasons: vec![msg.clone()],
+            raw_excerpt: msg,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            preflight_failure: None,
+            runner_failure: Some(RunnerFailureKind::StartFailed),
+            disk_floor_refused: None,
+            archive_path: None,
+            duration_ms: 0,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+            stage2_required: false,
+            stage2_ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
+        })
+    }
 }
 
 /// Optional observer invoked whenever `OrchestratorActivitiesImpl::publish_run_effects` executes.
@@ -314,12 +468,22 @@ pub type PublishObserver = Arc<dyn Fn(&PublishRunEffectsInput) + Send + Sync>;
 pub struct OrchestratorActivitiesImpl {
     observer: Option<PublishObserver>,
     check_publisher: Option<Arc<dyn CheckEffectsPublisher>>,
+    adversarial_publisher: Option<Arc<dyn AdversarialEffectsPublisher>>,
     context_fetcher: Option<Arc<dyn WorkItemContextFetcher>>,
     implement_publisher: Option<Arc<dyn ImplementEffectsPublisher>>,
     review_context_fetcher: Option<Arc<dyn ReviewContextFetcher>>,
     review_publisher: Option<Arc<dyn ReviewEffectsPublisher>>,
     rework_context_fetcher: Option<Arc<dyn ReworkContextFetcher>>,
+    explore_context_fetcher: Option<Arc<dyn ExploreContextFetcher>>,
+    explore_publisher: Option<Arc<dyn ExploreEffectsPublisher>>,
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
+    public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
+    decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
+    wayfinder_executor: Option<Arc<dyn WayfinderExecutor>>,
+    scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
+    adversarial_stage2_context_fetcher: Option<Arc<dyn AdversarialStage2ContextFetcher>>,
+    autonomous_merge_executor: Option<Arc<dyn AutonomousMergeExecutor>>,
+    climb_executor: Option<Arc<dyn ClimbExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -344,6 +508,14 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_check_publisher(mut self, publisher: Arc<dyn CheckEffectsPublisher>) -> Self {
         self.check_publisher = Some(publisher);
+        self
+    }
+
+    pub fn with_adversarial_publisher(
+        mut self,
+        publisher: Arc<dyn AdversarialEffectsPublisher>,
+    ) -> Self {
+        self.adversarial_publisher = Some(publisher);
         self
     }
 
@@ -375,11 +547,68 @@ impl OrchestratorActivitiesImpl {
         self
     }
 
+    pub fn with_explore_context_fetcher(
+        mut self,
+        fetcher: Arc<dyn ExploreContextFetcher>,
+    ) -> Self {
+        self.explore_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_explore_publisher(mut self, publisher: Arc<dyn ExploreEffectsPublisher>) -> Self {
+        self.explore_publisher = Some(publisher);
+        self
+    }
+
     pub fn with_provision_repository(
         mut self,
         executor: Arc<dyn ProvisionRepositoryExecutor>,
     ) -> Self {
         self.provision_repository = Some(executor);
+        self
+    }
+
+    pub fn with_public_release_executor(
+        mut self,
+        executor: Arc<dyn PublicReleaseExecutor>,
+    ) -> Self {
+        self.public_release_executor = Some(executor);
+        self
+    }
+
+    pub fn with_decompose_executor(mut self, executor: Arc<dyn DecomposeExecutor>) -> Self {
+        self.decompose_executor = Some(executor);
+        self
+    }
+
+    pub fn with_wayfinder_executor(mut self, executor: Arc<dyn WayfinderExecutor>) -> Self {
+        self.wayfinder_executor = Some(executor);
+        self
+    }
+
+    pub fn with_scout_retro_executor(mut self, executor: Arc<dyn ScoutRetroExecutor>) -> Self {
+        self.scout_retro_executor = Some(executor);
+        self
+    }
+
+    pub fn with_adversarial_stage2_context_fetcher(
+        mut self,
+        fetcher: Arc<dyn AdversarialStage2ContextFetcher>,
+    ) -> Self {
+        self.adversarial_stage2_context_fetcher = Some(fetcher);
+        self
+    }
+
+    pub fn with_autonomous_merge_executor(
+        mut self,
+        executor: Arc<dyn AutonomousMergeExecutor>,
+    ) -> Self {
+        self.autonomous_merge_executor = Some(executor);
+        self
+    }
+
+    pub fn with_climb_executor(mut self, executor: Arc<dyn ClimbExecutor>) -> Self {
+        self.climb_executor = Some(executor);
         self
     }
 }
@@ -585,6 +814,384 @@ impl OrchestratorActivitiesImpl {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    // --- #46: Stage-1 0-token Adversarial verification ---
+    #[activity(definition = tsf_workflows::activities::PublishAdversarialEffects)]
+    pub async fn publish_adversarial_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishAdversarialEffectsInput,
+    ) -> Result<PublishAdversarialEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.adversarial_publisher {
+            return pub_impl.publish_adversarial_effects(input).await;
+        }
+        Ok(PublishAdversarialEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: None,
+            ledger_recorded: false,
+            event_recorded: false,
+            pinned_comment_id: None,
+        })
+    }
+
+    // --- #45: Fenced Public Companion Intake & Public Release ---
+    #[activity(definition = tsf_workflows::activities::IngestPublicIssue)]
+    pub async fn ingest_public_issue(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: IngestPublicIssueInput,
+    ) -> Result<IngestPublicIssueOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.ingest_public_issue(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PreparePublicReleaseTree)]
+    pub async fn prepare_public_release_tree(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PreparePublicReleaseTreeInput,
+    ) -> Result<PreparePublicReleaseTreeOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.prepare_public_release_tree(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::StageAndScanPublicRelease)]
+    pub async fn stage_and_scan_public_release(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: StageAndScanPublicReleaseInput,
+    ) -> Result<StageAndScanPublicReleaseOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.stage_and_scan_public_release(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishPublicReleasePr)]
+    pub async fn publish_public_release_pr(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishPublicReleasePrInput,
+    ) -> Result<PublishPublicReleasePrOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.publish_public_release_pr(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FinalizePublicRelease)]
+    pub async fn finalize_public_release(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FinalizePublicReleaseInput,
+    ) -> Result<FinalizePublicReleaseOutput, ActivityError> {
+        if let Some(exec) = &self.public_release_executor {
+            return exec.finalize_public_release(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublicReleaseExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    // --- #47: Read-only Explore Task & pre-code VerificationContract synthesis ---
+    #[activity(definition = tsf_workflows::activities::FetchExploreContext)]
+    pub async fn fetch_explore_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchExploreContextInput,
+    ) -> Result<FetchExploreContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.explore_context_fetcher {
+            return fetcher.fetch_explore_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "FetchExploreContext fetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishExploreEffects)]
+    pub async fn publish_explore_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishExploreEffectsInput,
+    ) -> Result<PublishExploreEffectsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.explore_publisher {
+            return pub_impl.publish_explore_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "PublishExploreEffects publisher not configured on this worker",
+            ),
+        )))
+    }
+
+    // --- #49: Decompose spec-to-sub-issue DAG planner & `/tsf approve-plan` ---
+    #[activity(definition = tsf_workflows::activities::FetchDecomposeContext)]
+    pub async fn fetch_decompose_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchDecomposeContextInput,
+    ) -> Result<FetchDecomposeContextOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.fetch_decompose_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishDecomposeEffects)]
+    pub async fn publish_decompose_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishDecomposeEffectsInput,
+    ) -> Result<PublishDecomposeEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.publish_decompose_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ApproveDecomposePlan)]
+    pub async fn approve_decompose_plan(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ApproveDecomposePlanInput,
+    ) -> Result<ApproveDecomposePlanOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.approve_decompose_plan(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    // --- #48: Stateless per-turn Wayfinder planning & parallel AFK research ---
+    #[activity(definition = tsf_workflows::activities::FetchWayfinderContext)]
+    pub async fn fetch_wayfinder_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchWayfinderContextInput,
+    ) -> Result<FetchWayfinderContextOutput, ActivityError> {
+        if let Some(exec) = &self.wayfinder_executor {
+            return exec.fetch_wayfinder_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("WayfinderExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishWayfinderEffects)]
+    pub async fn publish_wayfinder_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishWayfinderEffectsInput,
+    ) -> Result<PublishWayfinderEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.wayfinder_executor {
+            return exec.publish_wayfinder_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("WayfinderExecutor not configured on this worker"),
+        )))
+    }
+
+    // --- #50: Scheduled Scout & 1-in-10 Retro ---
+    #[activity(definition = tsf_workflows::activities::FetchScoutContext)]
+    pub async fn fetch_scout_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchScoutContextInput,
+    ) -> Result<FetchScoutContextOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.fetch_scout_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishScoutEffects)]
+    pub async fn publish_scout_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishScoutEffectsInput,
+    ) -> Result<PublishScoutEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.publish_scout_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchRetroContext)]
+    pub async fn fetch_retro_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchRetroContextInput,
+    ) -> Result<FetchRetroContextOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.fetch_retro_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishRetroEffects)]
+    pub async fn publish_retro_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishRetroEffectsInput,
+    ) -> Result<PublishRetroEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.scout_retro_executor {
+            return exec.publish_retro_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ScoutRetroExecutor not configured on this worker"),
+        )))
+    }
+
+    // --- #52: Stage-2 Cold `Adversarial verification` & Rung-3 `autonomous_squash` ---
+    #[activity(definition = tsf_workflows::activities::FetchAdversarialStage2Context)]
+    pub async fn fetch_adversarial_stage2_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchAdversarialStage2ContextInput,
+    ) -> Result<FetchAdversarialStage2ContextOutput, ActivityError> {
+        if let Some(fetcher) = &self.adversarial_stage2_context_fetcher {
+            return fetcher.fetch_adversarial_stage2_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "AdversarialStage2ContextFetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAutonomousMerge)]
+    pub async fn execute_autonomous_merge(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteAutonomousMergeInput,
+    ) -> Result<ExecuteAutonomousMergeOutput, ActivityError> {
+        if let Some(exec) = &self.autonomous_merge_executor {
+            return exec.execute_autonomous_merge(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "AutonomousMergeExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchClimbContext)]
+    pub async fn fetch_climb_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchClimbContextInput,
+    ) -> Result<FetchClimbContextOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.fetch_climb_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishClimbEffects)]
+    pub async fn publish_climb_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishClimbEffectsInput,
+    ) -> Result<PublishClimbEffectsOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.publish_climb_effects(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::LookupClimbBaseScore)]
+    pub async fn lookup_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: LookupClimbBaseScoreInput,
+    ) -> Result<Option<ClimbBaseScoreSnapshot>, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.lookup_climb_base_score(input).await;
+        }
+        Ok(None)
+    }
+
+    #[activity(definition = tsf_workflows::activities::RecordClimbBaseScore)]
+    pub async fn record_climb_base_score(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RecordClimbBaseScoreInput,
+    ) -> Result<bool, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            exec.record_climb_base_score(input).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[activity(definition = tsf_workflows::activities::FinalizeClimbCheckOutcome)]
+    pub async fn finalize_climb_check_outcome(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FinalizeClimbCheckOutcomeInput,
+    ) -> Result<FinalizeClimbCheckOutcomeOutput, ActivityError> {
+        if let Some(exec) = &self.climb_executor {
+            return exec.finalize_climb_check_outcome(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("ClimbExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchScheduledExploreTarget)]
+    pub async fn fetch_scheduled_explore_target(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchScheduledExploreTargetInput,
+    ) -> Result<FetchScheduledExploreTargetOutput, ActivityError> {
+        if let Some(fetcher) = &self.explore_context_fetcher {
+            return fetcher.fetch_scheduled_explore_target(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ExploreContextFetcher not configured on this worker",
+            ),
+        )))
     }
 }
 

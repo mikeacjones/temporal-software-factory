@@ -20,6 +20,7 @@ use tsf_policy::config::GitHubAppConfig;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode, FaultContext, classify_fault};
 use zeroize::Zeroizing;
 
+use crate::github_automerge::{SquashMergePullRequestOutcome, SquashMergePullRequestRequest};
 use crate::github_inception::InceptionIssueSummary;
 use crate::github_review::{
     ExistingPullRequestReview, ReviewPullRequestDetail, SubmitPullRequestReviewRequest,
@@ -27,6 +28,7 @@ use crate::github_review::{
 use crate::github_rework::{
     BlockedDependentIssue, PullRequestReviewDetail, PullRequestReviewInlineComment,
 };
+use crate::github_subissues::SubIssueSummary;
 use crate::keychain::{KeychainError, SecretStore};
 use crate::time::current_unix_secs;
 
@@ -221,9 +223,17 @@ struct AppResponse {
     slug: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InstallationAccountApi {
+    #[serde(default)]
+    login: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct InstallationResponse {
     id: u64,
+    #[serde(default)]
+    account: Option<InstallationAccountApi>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,6 +607,15 @@ impl GitHubAppClient {
             .await?;
         let app_resp = check_github_response(app_resp, now_secs).await?;
         let app_info: AppResponse = app_resp.json().await?;
+        if app_info.id != app_cfg.app_id {
+            return Err(GitHubError::Api {
+                status: 422,
+                message: format!(
+                    "JWT authenticated GitHub App id={} (slug='{}'), expected configured app_id={} for owner '{owner}'",
+                    app_info.id, app_info.slug, app_cfg.app_id
+                ),
+            });
+        }
 
         let inst_resp = self
             .http
@@ -611,6 +630,27 @@ impl GitHubAppClient {
             .await?;
         let inst_resp = check_github_response(inst_resp, now_secs).await?;
         let inst_info: InstallationResponse = inst_resp.json().await?;
+        if inst_info.id != app_cfg.installation_id {
+            return Err(GitHubError::Api {
+                status: 422,
+                message: format!(
+                    "GitHub returned installation id={}, expected configured installation_id={} for owner '{owner}'",
+                    inst_info.id, app_cfg.installation_id
+                ),
+            });
+        }
+        if let Some(acct) = &inst_info.account {
+            let acct_login = acct.login.trim();
+            if !acct_login.is_empty() && !acct_login.eq_ignore_ascii_case(owner.trim()) {
+                return Err(GitHubError::Api {
+                    status: 422,
+                    message: format!(
+                        "installation {} belongs to GitHub account '{acct_login}', expected configured owner '{owner}'",
+                        inst_info.id
+                    ),
+                });
+            }
+        }
 
         let (_tok, expires_at_secs) = self
             .installation_token_with_expiry(owner, &TokenScope::installation_wide(), now_secs)
@@ -830,8 +870,7 @@ fn unimplemented_surface_future<'a, T: Send + 'a>(
 }
 
 /// Boxed `Send` future returned by object-safe [`HumanSurface`] methods.
-pub type BoxGitHubFuture<'a, T> =
-    Pin<Box<dyn Future<Output = Result<T, GitHubError>> + Send + 'a>>;
+pub type BoxGitHubFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, GitHubError>> + Send + 'a>>;
 
 /// Unified Ticket tracker & Git host seam (ADR-0004).
 pub trait HumanSurface: Send + Sync {
@@ -934,6 +973,16 @@ pub trait HumanSurface: Send + Sync {
         _body: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestInfo, GitHubError>> + Send + 'a>> {
         unimplemented_surface_future("update_pull_request_body")
+    }
+
+    fn close_pull_request<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+        _comment: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn get_pull_request<'a>(
@@ -1146,6 +1195,106 @@ pub trait HumanSurface: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
         self.mint_contents_write_token(owner, repo)
     }
+
+    fn list_open_prs_matching_branch_prefix<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _branch_prefix: &'a str,
+    ) -> BoxGitHubFuture<'a, Vec<PullRequestInfo>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    // --- #49: Native GitHub Sub-issues & `blocked_by` dependency DAG ---
+
+    fn list_sub_issues<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _parent_issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("list_sub_issues")
+    }
+
+    fn list_repo_issues_detailed<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn create_sub_issue_ticket<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _title: &'a str,
+        _body: &'a str,
+        _labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("create_sub_issue_ticket")
+    }
+
+    fn update_issue_ticket<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _title: &'a str,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("update_issue_ticket")
+    }
+
+    fn add_sub_issue_link<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _parent_issue_number: u64,
+        _sub_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("add_sub_issue_link")
+    }
+
+    fn list_blocked_by_dependencies<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("list_blocked_by_dependencies")
+    }
+
+    fn add_blocked_by_dependency<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+        _blocking_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("add_blocked_by_dependency")
+    }
+
+    // --- #52: Rung-3 `autonomous_squash` pull request merge ---
+
+    fn merge_pull_request_squash<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+        _req: &'a SquashMergePullRequestRequest,
+    ) -> BoxGitHubFuture<'a, SquashMergePullRequestOutcome> {
+        unimplemented_surface_future("merge_pull_request_squash")
+    }
+
+    fn close_issue<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        unimplemented_surface_future("close_issue")
+    }
 }
 
 impl HumanSurface for GitHubAppClient {
@@ -1270,7 +1419,8 @@ impl HumanSurface for GitHubAppClient {
         owner: &'a str,
         repo: &'a str,
         issue_number: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<GitHubIssueComment>, GitHubError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<GitHubIssueComment>, GitHubError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let now_secs = current_unix_secs();
             let scope = TokenScope::for_repo(repo)
@@ -1408,7 +1558,8 @@ impl HumanSurface for GitHubAppClient {
         owner: &'a str,
         repo: &'a str,
         head_branch: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<PullRequestInfo>, GitHubError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let now_secs = current_unix_secs();
             let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
@@ -1495,6 +1646,37 @@ impl HumanSurface for GitHubAppClient {
             let resp = check_github_response(resp, now_secs).await?;
             let parsed: PullRequestResponseApi = resp.json().await?;
             Ok(pr_api_to_info(parsed))
+        })
+    }
+
+    fn close_pull_request<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+        comment: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(body) = comment.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = HumanSurface::create_comment(self, owner, repo, pr_number, body).await?;
+            }
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+            let resp = self
+                .http
+                .patch(format!(
+                    "{}/repos/{owner}/{repo}/pulls/{pr_number}",
+                    self.api_base_url
+                ))
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .json(&serde_json::json!({ "state": "closed" }))
+                .send()
+                .await?;
+            let _ = check_github_response(resp, now_secs).await?;
+            Ok(())
         })
     }
 
@@ -1764,6 +1946,126 @@ impl HumanSurface for GitHubAppClient {
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, GitHubError>> + Send + 'a>> {
         Box::pin(self.mint_git_write_token_wide_fallback(owner, repo))
+    }
+
+    fn list_open_prs_matching_branch_prefix<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        branch_prefix: &'a str,
+    ) -> BoxGitHubFuture<'a, Vec<PullRequestInfo>> {
+        Box::pin(async move {
+            let now_secs = current_unix_secs();
+            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "read");
+            let token = self.installation_token(owner, &scope, now_secs).await?;
+            let resp = self
+                .http
+                .get(format!("{}/repos/{owner}/{repo}/pulls", self.api_base_url))
+                .query(&[("state", "open"), ("per_page", "100")])
+                .bearer_auth(token.as_str())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+                .send()
+                .await?;
+            let resp = check_github_response(resp, now_secs).await?;
+            let items: Vec<PullRequestResponseApi> = resp.json().await?;
+            let prefix = branch_prefix
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or(branch_prefix.trim());
+            Ok(items
+                .into_iter()
+                .map(pr_api_to_info)
+                .filter(|pr| pr.head_ref.starts_with(prefix))
+                .collect())
+        })
+    }
+
+    fn list_sub_issues<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        parent_issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(self.fetch_sub_issues(owner, repo, parent_issue_number))
+    }
+
+    fn list_repo_issues_detailed<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(self.fetch_repo_issues_with_ids(owner, repo))
+    }
+
+    fn create_sub_issue_ticket<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        Box::pin(self.post_sub_issue_ticket(owner, repo, title, body, labels))
+    }
+
+    fn update_issue_ticket<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        title: &'a str,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>> {
+        Box::pin(self.patch_issue_ticket(owner, repo, issue_number, title, body))
+    }
+
+    fn add_sub_issue_link<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        parent_issue_number: u64,
+        sub_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(self.post_sub_issue_link(owner, repo, parent_issue_number, sub_issue_id))
+    }
+
+    fn list_blocked_by_dependencies<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(self.fetch_blocked_by_dependencies(owner, repo, issue_number))
+    }
+
+    fn add_blocked_by_dependency<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        blocking_issue_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(self.post_blocked_by_dependency(owner, repo, issue_number, blocking_issue_id))
+    }
+
+    fn merge_pull_request_squash<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+        req: &'a SquashMergePullRequestRequest,
+    ) -> BoxGitHubFuture<'a, SquashMergePullRequestOutcome> {
+        Box::pin(self.put_pull_request_squash_merge(owner, repo, pr_number, req))
+    }
+
+    fn close_issue<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(self.patch_close_issue(owner, repo, issue_number))
     }
 }
 
@@ -2059,7 +2361,10 @@ impl<H: HumanSurface, N: Notifier> OpsFaultReporter<H, N> {
         }
     }
 
-    pub async fn report_fault(&self, report: &OpsFaultReport) -> Result<OpsFaultOutcome, GitHubError> {
+    pub async fn report_fault(
+        &self,
+        report: &OpsFaultReport,
+    ) -> Result<OpsFaultOutcome, GitHubError> {
         let (owner, repo) = split_repo_slug(&self.ops_repo)?;
         let code = report.fault_code.as_str();
         let marker = ops_fault_dedupe_marker(report.fault_code);

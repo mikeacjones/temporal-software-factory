@@ -4,13 +4,22 @@
 //! deterministic pre-fix failure triage for the `Check` Brake, `8h` human-review
 //! stall timer, and proactive `Continue-As-New` (ADR-0003, Spec §1.2, §2.1, §2.3).
 
+mod adversarial;
 mod agent_lifecycle;
+mod automerge;
 mod check;
+pub mod climb;
+mod decompose;
+pub mod explore;
 mod implement;
 pub mod inception;
 mod mailbox;
+pub mod public_release;
+pub mod retro;
 mod review;
 mod rework;
+pub mod scout;
+mod wayfinder;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -18,16 +27,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::{
-    ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
-    WorkflowResult,
+    ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
 };
+use tsf_policy::adversarial::adversarial_idempotency_key;
 use tsf_policy::capacity::DEFAULT_MAX_PROJECT_WORKITEMS;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
+use tsf_policy::contract::VerificationContract;
+use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
-use tsf_policy::mcp::ReviewFinding;
+use tsf_policy::mcp::{ChangeKind, ReviewFinding};
 use tsf_policy::review::review_idempotency_key;
+use tsf_policy::wayfinder::WayfinderTicketMode;
 use tsf_policy::workitem::{
     BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, DEFAULT_STALL_WAKING_HOURS, WorkItemKind,
 };
@@ -39,8 +51,13 @@ use crate::activities::{
 };
 use crate::select::{RaceOutcome, race_biased};
 
+use adversarial::{run_adversarial_stage1_task, run_adversarial_stage2_task, run_skip_verify_task};
 use agent_lifecycle::ActiveChildRun;
+use automerge::run_autonomous_merge_task;
 use check::run_check_with_six_gate_triage;
+use climb::run_climb_issue_task;
+use decompose::{run_approve_plan_task, run_decompose_task};
+use explore::run_explore_task;
 use implement::{publish_implement_effects, run_implement_task};
 pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
 use review::{
@@ -49,6 +66,8 @@ use review::{
 };
 use rework::run_rework_task;
 pub use tsf_policy::inception::workitem_inception_workflow_id;
+pub use wayfinder::PendingWayfinder;
+use wayfinder::run_wayfinder_task;
 
 /// Canonical Workflow ID helpers (`workitem/<owner>/<repo>/issue/<n>` and `/pr/<m>`),
 /// defined once in `tsf_policy::webhook` and re-exported here.
@@ -113,6 +132,16 @@ pub struct WorkItemWorkflowInput {
     /// Optional greenfield Project inception specification (`WorkItemKind::Inception`, #35).
     #[serde(default)]
     pub inception: Option<InceptionWorkflowSpec>,
+    /// When `true` (set by production `TemporalTriggerClient` and `#47` tests), `tsf:explore`,
+    /// `/tsf explore`, `tsf:intake` triage, and pre-code `VerificationContract` synthesis on
+    /// prose `tsf:ready` tickets actively run `FetchExploreContext` -> `ExecuteAgentRun(Explore)`
+    /// -> `PublishExploreEffects`.
+    #[serde(default)]
+    pub enable_explore_execution: bool,
+    /// Mirrors `ProjectEntry::explore_auto_ready` (default `false`): only when `true` may
+    /// automatic `Explore` on `tsf:intake` promote `tsf:intake` -> `tsf:ready`.
+    #[serde(default)]
+    pub explore_auto_ready: bool,
 }
 
 const fn default_autonomy_mode() -> AutonomyMode {
@@ -256,6 +285,88 @@ pub struct WorkItemCarryOverState {
     pub companion_repos: BTreeMap<String, CompanionWorkItemState>,
     #[serde(default)]
     pub pending_companion_checks: Vec<PendingCheck>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub last_proposed_change_kind: Option<ChangeKind>,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    #[serde(default)]
+    pub adversarial_enabled: bool,
+    #[serde(default)]
+    pub adversarial_verified_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub pending_adversarial: Option<PendingAdversarial>,
+    #[serde(default)]
+    pub pending_skip_verify: Option<PendingSkipVerify>,
+    #[serde(default)]
+    pub last_adversarial_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub completed_adversarial_runs: u64,
+    #[serde(default)]
+    pub cancelled_adversarial_runs: u64,
+    #[serde(default)]
+    pub has_tsf_ready_label: bool,
+    #[serde(default)]
+    pub pending_explore: Option<PendingExplore>,
+    #[serde(default)]
+    pub quota_resume_explore: Option<PendingExplore>,
+    #[serde(default)]
+    pub last_explored_body_sha256: Option<String>,
+    #[serde(default)]
+    pub completed_explore_runs: u64,
+    #[serde(default)]
+    pub cancelled_explore_runs: u64,
+    #[serde(default)]
+    pub pending_decompose: Option<u64>,
+    #[serde(default)]
+    pub pending_approve_plan: Option<u64>,
+    #[serde(default)]
+    pub quota_resume_decompose: Option<u64>,
+    #[serde(default)]
+    pub last_halted_decompose: bool,
+    #[serde(default)]
+    pub completed_decompose_runs: u64,
+    #[serde(default)]
+    pub decomposed_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub pending_adversarial_stage2: Option<PendingAdversarial>,
+    #[serde(default)]
+    pub quota_resume_adversarial_stage2: Option<PendingAdversarial>,
+    #[serde(default)]
+    pub pending_automerge: Option<PendingAutonomousMerge>,
+    #[serde(default)]
+    pub merged_commit_sha: Option<String>,
+    #[serde(default)]
+    pub pending_climb: Option<PendingClimb>,
+    #[serde(default)]
+    pub active_climb_name: Option<String>,
+    #[serde(default)]
+    pub active_climb_hypothesis: Option<String>,
+    #[serde(default)]
+    pub active_climb_changed_paths: Vec<String>,
+    #[serde(default)]
+    pub wayfinder_mode: Option<WayfinderTicketMode>,
+    #[serde(default)]
+    pub pending_wayfinder: Option<PendingWayfinder>,
+    #[serde(default)]
+    pub awaiting_wayfinder_reply: bool,
+    #[serde(default)]
+    pub quota_resume_wayfinder: Option<PendingWayfinder>,
+    #[serde(default)]
+    pub last_halted_wayfinder: Option<PendingWayfinder>,
+    #[serde(default)]
+    pub completed_wayfinder_runs: u64,
+    #[serde(default)]
+    pub wayfinder_spawned_issues: Vec<u64>,
+    #[serde(default)]
+    pub wayfinder_research_branch: Option<String>,
+    #[serde(default)]
+    pub wayfinder_ready_for_decompose: bool,
+    #[serde(default)]
+    pub last_wayfinder_initial_sha: Option<String>,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -333,6 +444,30 @@ pub struct WorkItemSignal {
     /// into the project's primary `workitem/<owner>/<primary>/issue/<n>` workflow (`#34`).
     #[serde(default)]
     pub source_repo: Option<String>,
+    /// Optional delivery receipt timestamp (`ms` since Unix epoch) forwarded by `WebhookProcessor`.
+    #[serde(default)]
+    pub received_at_ms: Option<i64>,
+    #[serde(default)]
+    pub has_tsf_explore_label: Option<bool>,
+    #[serde(default)]
+    pub has_tsf_intake_label: Option<bool>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    /// True when the issue carries `tsf:decompose` (`issues.{opened,reopened,labeled}`, `#49`).
+    #[serde(default)]
+    pub has_tsf_decompose_label: Option<bool>,
+    /// Parsed `<name>` when an issue carries `tsf:climb:<name>` or a PR belongs to `tsf/climb-<name>-*` (`#51`).
+    #[serde(default)]
+    pub climb_name: Option<String>,
+    /// Hypothesis extracted from `<!-- tsf-climb: ... -->` on a climb PR webhook (`#51`).
+    #[serde(default)]
+    pub climb_hypothesis: Option<String>,
+    /// Candidate changed paths extracted from `<!-- tsf-climb: ... -->` on a climb PR webhook (`#51`).
+    #[serde(default)]
+    pub climb_changed_paths: Vec<String>,
+    /// Active `wayfinder:{map,grilling,research}` ticket classification (`#48`).
+    #[serde(default)]
+    pub wayfinder_mode: Option<WayfinderTicketMode>,
 }
 
 /// Queryable snapshot of a `WorkItemWorkflow`'s mailbox, active Check Brake state, and lifecycle status.
@@ -397,6 +532,38 @@ pub struct WorkItemWorkflowSnapshot {
     pub cancelled_rework_runs: u64,
     #[serde(default)]
     pub inception: Option<InceptionSnapshot>,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    #[serde(default)]
+    pub last_adversarial_conclusion: Option<CheckRunConclusion>,
+    #[serde(default)]
+    pub completed_adversarial_runs: u64,
+    #[serde(default)]
+    pub cancelled_adversarial_runs: u64,
+    #[serde(default)]
+    pub completed_explore_runs: u64,
+    #[serde(default)]
+    pub cancelled_explore_runs: u64,
+    #[serde(default)]
+    pub completed_decompose_runs: u64,
+    #[serde(default)]
+    pub decomposed_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub merged_commit_sha: Option<String>,
+    #[serde(default)]
+    pub active_climb_name: Option<String>,
+    #[serde(default)]
+    pub wayfinder_mode: Option<WayfinderTicketMode>,
+    #[serde(default)]
+    pub completed_wayfinder_runs: u64,
+    #[serde(default)]
+    pub wayfinder_spawned_issues: Vec<u64>,
+    #[serde(default)]
+    pub wayfinder_research_branch: Option<String>,
+    #[serde(default)]
+    pub wayfinder_ready_for_decompose: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +628,85 @@ pub struct PendingSkipReview {
     pub target_repo: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAdversarial {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub target_owner: Option<String>,
+    #[serde(default)]
+    pub target_repo: Option<String>,
+}
+
+impl PendingAdversarial {
+    pub(crate) fn is_companion(&self, primary_owner: &str, primary_repo: &str) -> bool {
+        let owner = self.target_owner.as_deref().unwrap_or(primary_owner);
+        let repo = self.target_repo.as_deref().unwrap_or(primary_repo);
+        !owner.eq_ignore_ascii_case(primary_owner) || !repo.eq_ignore_ascii_case(primary_repo)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExplore {
+    pub issue_number: u64,
+    pub mode: ExploreTriggerMode,
+    #[serde(default)]
+    pub proceed_to_implement_if_ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSkipVerify {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub reason: String,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub target_owner: Option<String>,
+    #[serde(default)]
+    pub target_repo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAutonomousMerge {
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+}
+
+pub(crate) fn scoped_adversarial_idempotency_key(
+    target_owner: Option<&str>,
+    target_repo: Option<&str>,
+    primary_owner: &str,
+    primary_repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> String {
+    let owner = target_owner.unwrap_or(primary_owner);
+    let repo = target_repo.unwrap_or(primary_repo);
+    if owner.eq_ignore_ascii_case(primary_owner) && repo.eq_ignore_ascii_case(primary_repo) {
+        adversarial_idempotency_key(pr_number, head_sha)
+    } else {
+        format!(
+            "{owner}/{repo}:{}",
+            adversarial_idempotency_key(pr_number, head_sha)
+        )
+    }
+}
+
 pub(crate) fn scoped_review_idempotency_key(
     target_owner: Option<&str>,
     target_repo: Option<&str>,
@@ -474,7 +720,10 @@ pub(crate) fn scoped_review_idempotency_key(
     if owner.eq_ignore_ascii_case(primary_owner) && repo.eq_ignore_ascii_case(primary_repo) {
         review_idempotency_key(pr_number, head_sha)
     } else {
-        format!("{owner}/{repo}:{}", review_idempotency_key(pr_number, head_sha))
+        format!(
+            "{owner}/{repo}:{}",
+            review_idempotency_key(pr_number, head_sha)
+        )
     }
 }
 
@@ -533,6 +782,12 @@ pub enum PendingLifecycleEffect {
         blocker_issue_number: u64,
         reason: BlockerCloseReason,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingClimb {
+    pub issue_number: u64,
+    pub climb_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,6 +870,54 @@ pub struct WorkItemWorkflow {
     pub(crate) companion_repos: BTreeMap<String, CompanionWorkItemState>,
     pub(crate) pending_companion_checks: Vec<PendingCheck>,
     pub(crate) inception_state: Option<InceptionSnapshot>,
+    // VerificationContract & Stage-1 Adversarial verification lifecycle state (#46)
+    pub(crate) verification_contract: Option<VerificationContract>,
+    pub(crate) contract_sha256: Option<String>,
+    pub(crate) last_proposed_change_kind: Option<ChangeKind>,
+    pub(crate) force_human_merge: bool,
+    pub(crate) adversarial_enabled: bool,
+    pub(crate) adversarial_verified_keys: BTreeSet<String>,
+    pub(crate) pending_adversarial: Option<PendingAdversarial>,
+    pub(crate) pending_skip_verify: Option<PendingSkipVerify>,
+    pub(crate) last_adversarial_conclusion: Option<CheckRunConclusion>,
+    pub(crate) completed_adversarial_runs: u64,
+    pub(crate) cancelled_adversarial_runs: u64,
+    // Read-only Explore & pre-code VerificationContract synthesis lifecycle state (#47)
+    pub(crate) explore_enabled: bool,
+    pub(crate) has_tsf_ready_label: bool,
+    pub(crate) pending_explore: Option<PendingExplore>,
+    pub(crate) quota_resume_explore: Option<PendingExplore>,
+    pub(crate) last_explored_body_sha256: Option<String>,
+    pub(crate) completed_explore_runs: u64,
+    pub(crate) cancelled_explore_runs: u64,
+    // Decompose DAG planner & `/tsf approve-plan` lifecycle state (#49)
+    pub(crate) pending_decompose: Option<u64>,
+    pub(crate) pending_approve_plan: Option<u64>,
+    pub(crate) quota_resume_decompose: Option<u64>,
+    pub(crate) last_halted_decompose: bool,
+    pub(crate) completed_decompose_runs: u64,
+    pub(crate) decomposed_child_issues: Vec<u64>,
+    // Stage-2 cold Adversarial verification & Rung-3 `autonomous_squash` state (#52)
+    pub(crate) pending_adversarial_stage2: Option<PendingAdversarial>,
+    pub(crate) quota_resume_adversarial_stage2: Option<PendingAdversarial>,
+    pub(crate) pending_automerge: Option<PendingAutonomousMerge>,
+    pub(crate) merged_commit_sha: Option<String>,
+    // Hill-Climbing Ratchet lifecycle state (#51)
+    pub(crate) pending_climb: Option<PendingClimb>,
+    pub(crate) active_climb_name: Option<String>,
+    pub(crate) active_climb_hypothesis: Option<String>,
+    pub(crate) active_climb_changed_paths: Vec<String>,
+    // Stateless per-turn Wayfinder planning & parallel AFK research lifecycle state (#48)
+    pub(crate) wayfinder_mode: Option<WayfinderTicketMode>,
+    pub(crate) pending_wayfinder: Option<PendingWayfinder>,
+    pub(crate) awaiting_wayfinder_reply: bool,
+    pub(crate) quota_resume_wayfinder: Option<PendingWayfinder>,
+    pub(crate) last_halted_wayfinder: Option<PendingWayfinder>,
+    pub(crate) completed_wayfinder_runs: u64,
+    pub(crate) wayfinder_spawned_issues: Vec<u64>,
+    pub(crate) wayfinder_research_branch: Option<String>,
+    pub(crate) wayfinder_ready_for_decompose: bool,
+    pub(crate) last_wayfinder_initial_sha: Option<String>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -641,7 +944,9 @@ impl WorkItemWorkflow {
             merged.append(&mut self.mailbox);
             self.mailbox = merged;
         }
-        self.received_signals = self.received_signals.saturating_add(carried.received_signals);
+        self.received_signals = self
+            .received_signals
+            .saturating_add(carried.received_signals);
         if self.last_delivery_id.is_none() {
             self.last_delivery_id = carried.last_delivery_id;
         }
@@ -699,6 +1004,47 @@ impl WorkItemWorkflow {
         self.pending_lifecycle_effects = carried.pending_lifecycle_effects;
         self.companion_repos = carried.companion_repos;
         self.pending_companion_checks = carried.pending_companion_checks;
+        self.verification_contract = carried.verification_contract;
+        self.contract_sha256 = carried.contract_sha256;
+        self.last_proposed_change_kind = carried.last_proposed_change_kind;
+        self.force_human_merge = carried.force_human_merge;
+        self.adversarial_enabled = carried.adversarial_enabled;
+        self.adversarial_verified_keys = carried.adversarial_verified_keys;
+        self.pending_adversarial = carried.pending_adversarial;
+        self.pending_skip_verify = carried.pending_skip_verify;
+        self.last_adversarial_conclusion = carried.last_adversarial_conclusion;
+        self.completed_adversarial_runs = carried.completed_adversarial_runs;
+        self.cancelled_adversarial_runs = carried.cancelled_adversarial_runs;
+        self.has_tsf_ready_label = carried.has_tsf_ready_label;
+        self.pending_explore = carried.pending_explore;
+        self.quota_resume_explore = carried.quota_resume_explore;
+        self.last_explored_body_sha256 = carried.last_explored_body_sha256;
+        self.completed_explore_runs = carried.completed_explore_runs;
+        self.cancelled_explore_runs = carried.cancelled_explore_runs;
+        self.pending_decompose = carried.pending_decompose;
+        self.pending_approve_plan = carried.pending_approve_plan;
+        self.quota_resume_decompose = carried.quota_resume_decompose;
+        self.last_halted_decompose = carried.last_halted_decompose;
+        self.completed_decompose_runs = carried.completed_decompose_runs;
+        self.decomposed_child_issues = carried.decomposed_child_issues;
+        self.pending_adversarial_stage2 = carried.pending_adversarial_stage2;
+        self.quota_resume_adversarial_stage2 = carried.quota_resume_adversarial_stage2;
+        self.pending_automerge = carried.pending_automerge;
+        self.merged_commit_sha = carried.merged_commit_sha;
+        self.pending_climb = carried.pending_climb;
+        self.active_climb_name = carried.active_climb_name;
+        self.active_climb_hypothesis = carried.active_climb_hypothesis;
+        self.active_climb_changed_paths = carried.active_climb_changed_paths;
+        self.wayfinder_mode = carried.wayfinder_mode;
+        self.pending_wayfinder = carried.pending_wayfinder;
+        self.awaiting_wayfinder_reply = carried.awaiting_wayfinder_reply;
+        self.quota_resume_wayfinder = carried.quota_resume_wayfinder;
+        self.last_halted_wayfinder = carried.last_halted_wayfinder;
+        self.completed_wayfinder_runs = carried.completed_wayfinder_runs;
+        self.wayfinder_spawned_issues = carried.wayfinder_spawned_issues;
+        self.wayfinder_research_branch = carried.wayfinder_research_branch;
+        self.wayfinder_ready_for_decompose = carried.wayfinder_ready_for_decompose;
+        self.last_wayfinder_initial_sha = carried.last_wayfinder_initial_sha;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -760,13 +1106,56 @@ impl WorkItemWorkflow {
             pending_lifecycle_effects: self.pending_lifecycle_effects.clone(),
             companion_repos: self.companion_repos.clone(),
             pending_companion_checks: self.pending_companion_checks.clone(),
+            verification_contract: self.verification_contract.clone(),
+            contract_sha256: self.contract_sha256.clone(),
+            last_proposed_change_kind: self.last_proposed_change_kind,
+            force_human_merge: self.force_human_merge,
+            adversarial_enabled: self.adversarial_enabled,
+            adversarial_verified_keys: self.adversarial_verified_keys.clone(),
+            pending_adversarial: self.pending_adversarial.clone(),
+            pending_skip_verify: self.pending_skip_verify.clone(),
+            last_adversarial_conclusion: self.last_adversarial_conclusion,
+            completed_adversarial_runs: self.completed_adversarial_runs,
+            cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            has_tsf_ready_label: self.has_tsf_ready_label,
+            pending_explore: self.pending_explore.clone(),
+            quota_resume_explore: self.quota_resume_explore.clone(),
+            last_explored_body_sha256: self.last_explored_body_sha256.clone(),
+            completed_explore_runs: self.completed_explore_runs,
+            cancelled_explore_runs: self.cancelled_explore_runs,
+            pending_decompose: self.pending_decompose,
+            pending_approve_plan: self.pending_approve_plan,
+            quota_resume_decompose: self.quota_resume_decompose,
+            last_halted_decompose: self.last_halted_decompose,
+            completed_decompose_runs: self.completed_decompose_runs,
+            decomposed_child_issues: self.decomposed_child_issues.clone(),
+            pending_adversarial_stage2: self.pending_adversarial_stage2.clone(),
+            quota_resume_adversarial_stage2: self.quota_resume_adversarial_stage2.clone(),
+            pending_automerge: self.pending_automerge.clone(),
+            merged_commit_sha: self.merged_commit_sha.clone(),
+            pending_climb: self.pending_climb.clone(),
+            active_climb_name: self.active_climb_name.clone(),
+            active_climb_hypothesis: self.active_climb_hypothesis.clone(),
+            active_climb_changed_paths: self.active_climb_changed_paths.clone(),
+            wayfinder_mode: self.wayfinder_mode,
+            pending_wayfinder: self.pending_wayfinder.clone(),
+            awaiting_wayfinder_reply: self.awaiting_wayfinder_reply,
+            quota_resume_wayfinder: self.quota_resume_wayfinder.clone(),
+            last_halted_wayfinder: self.last_halted_wayfinder.clone(),
+            completed_wayfinder_runs: self.completed_wayfinder_runs,
+            wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
+            wayfinder_research_branch: self.wayfinder_research_branch.clone(),
+            wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
+            last_wayfinder_initial_sha: self.last_wayfinder_initial_sha.clone(),
         }
     }
 
     pub(crate) fn enqueue_companion_check(&mut self, check: PendingCheck) {
-        if let Some(existing) = self.pending_companion_checks.iter_mut().find(|c| {
-            c.target_owner == check.target_owner && c.target_repo == check.target_repo
-        }) {
+        if let Some(existing) = self
+            .pending_companion_checks
+            .iter_mut()
+            .find(|c| c.target_owner == check.target_owner && c.target_repo == check.target_repo)
+        {
             *existing = check;
         } else {
             self.pending_companion_checks.push(check);
@@ -818,6 +1207,22 @@ impl WorkItemWorkflow {
             completed_rework_runs: self.completed_rework_runs,
             cancelled_rework_runs: self.cancelled_rework_runs,
             inception: self.inception_state.clone(),
+            contract_sha256: self.contract_sha256.clone(),
+            force_human_merge: self.force_human_merge,
+            last_adversarial_conclusion: self.last_adversarial_conclusion,
+            completed_adversarial_runs: self.completed_adversarial_runs,
+            cancelled_adversarial_runs: self.cancelled_adversarial_runs,
+            completed_explore_runs: self.completed_explore_runs,
+            cancelled_explore_runs: self.cancelled_explore_runs,
+            completed_decompose_runs: self.completed_decompose_runs,
+            decomposed_child_issues: self.decomposed_child_issues.clone(),
+            merged_commit_sha: self.merged_commit_sha.clone(),
+            active_climb_name: self.active_climb_name.clone(),
+            wayfinder_mode: self.wayfinder_mode,
+            completed_wayfinder_runs: self.completed_wayfinder_runs,
+            wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
+            wayfinder_research_branch: self.wayfinder_research_branch.clone(),
+            wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
         }
     }
 }
@@ -831,6 +1236,9 @@ impl WorkItemWorkflow {
     ) -> WorkflowResult<WorkItemWorkflowSnapshot> {
         if input.kind == WorkItemKind::Inception {
             return inception::run_inception(ctx, input).await;
+        }
+        if input.kind == WorkItemKind::PublicRelease {
+            return public_release::run_public_release_workitem(ctx, input).await;
         }
 
         let initial_kind = input.kind;
@@ -848,7 +1256,8 @@ impl WorkItemWorkflow {
             s.primary_owner = input.owner.clone();
             s.primary_repo = input.repo.clone();
             s.kind = Some(initial_kind);
-            s.pr_is_draft = initial_kind == WorkItemKind::Delivery;
+            s.explore_enabled = input.enable_explore_execution;
+            s.pr_is_draft = initial_kind.is_ticket_workitem();
             s.operator_login = if input.operator_login.is_empty() {
                 DEFAULT_OPERATOR_LOGIN.into()
             } else {
@@ -879,44 +1288,19 @@ impl WorkItemWorkflow {
                     .unwrap_err());
             }
 
-            let has_immediate_work = ctx.state(|s| {
-                !s.mailbox.is_empty()
-                    || !s.pending_lifecycle_effects.is_empty()
-                    || s.pending_check.is_some()
-                    || !s.pending_companion_checks.is_empty()
-                    || s.pending_review.is_some()
-                    || s.pending_skip_review.is_some()
-                    || s.pending_rework.is_some()
-                    || s.pending_pr_rework.is_some()
-                    || s.pending_implement.is_some()
-                    || s.pending_clarification_resumed.is_some()
-                    || s.pending_rejected_clarification.is_some()
-                    || s.quota_resume_at_ms.is_some()
-                    || s.closed
-            });
+            let has_immediate_work = ctx.state(Self::has_immediate_work);
 
             if !has_immediate_work {
                 if let Some(stall_deadline_ms) = ctx.state(|s| s.stall_deadline_ms) {
                     let now_ms = deterministic_workflow_time_ms(ctx);
                     let wait_ms = stall_deadline_ms.saturating_sub(now_ms);
                     let timer_fut = ctx.timer(Duration::from_millis(wait_ms));
-                    let wakeup_fut = ctx.wait_condition(|s| {
-                        !s.mailbox.is_empty()
-                            || !s.pending_lifecycle_effects.is_empty()
-                            || s.pending_check.is_some()
-                            || !s.pending_companion_checks.is_empty()
-                            || s.pending_review.is_some()
-                            || s.pending_skip_review.is_some()
-                            || s.pending_rework.is_some()
-                            || s.pending_pr_rework.is_some()
-                            || s.pending_implement.is_some()
-                            || s.pending_clarification_resumed.is_some()
-                            || s.pending_rejected_clarification.is_some()
-                            || s.quota_resume_at_ms.is_some()
-                            || s.closed
-                    });
+                    let wakeup_fut = ctx.wait_condition(Self::has_immediate_work);
 
-                    if matches!(race_biased(timer_fut, wakeup_fut).await, RaceOutcome::First(_)) {
+                    if matches!(
+                        race_biased(timer_fut, wakeup_fut).await,
+                        RaceOutcome::First(_)
+                    ) {
                         let (issue_num, pr_number, head_sha, base_sha, operator_login, epoch_id) =
                             ctx.state_mut(|s| {
                                 s.stall_deadline_ms = None;
@@ -995,22 +1379,7 @@ impl WorkItemWorkflow {
                         continue;
                     }
                 } else {
-                    ctx.wait_condition(|s| {
-                        !s.mailbox.is_empty()
-                            || !s.pending_lifecycle_effects.is_empty()
-                            || s.pending_check.is_some()
-                            || !s.pending_companion_checks.is_empty()
-                            || s.pending_review.is_some()
-                            || s.pending_skip_review.is_some()
-                            || s.pending_rework.is_some()
-                            || s.pending_pr_rework.is_some()
-                            || s.pending_implement.is_some()
-                            || s.pending_clarification_resumed.is_some()
-                            || s.pending_rejected_clarification.is_some()
-                            || s.quota_resume_at_ms.is_some()
-                            || s.closed
-                    })
-                    .await?;
+                    ctx.wait_condition(Self::has_immediate_work).await?;
                 }
             }
 
@@ -1056,7 +1425,10 @@ impl WorkItemWorkflow {
                         PendingLifecycleEffect::OperatorPaused {
                             issue_number,
                             pr_number,
-                        } => (issue_number, ImplementEffectKind::OperatorPaused { pr_number }),
+                        } => (
+                            issue_number,
+                            ImplementEffectKind::OperatorPaused { pr_number },
+                        ),
                         PendingLifecycleEffect::ClearLabels {
                             issue_number,
                             labels,
@@ -1199,6 +1571,7 @@ impl WorkItemWorkflow {
                     // M5/M6 inserted `AutomatedReview` (`fetch_review_context` -> child `RunWorkflow`
                     // -> `publish_review_effects`) and automated `Rework`.
                     if ctx.patched("m5-post-check-review-and-rework") {
+                        let p2b_adversarial = ctx.patched("p2b-post-check-adversarial-verify");
                         ctx.state_mut(|s| {
                             if s.paused {
                                 return;
@@ -1218,10 +1591,23 @@ impl WorkItemWorkflow {
                                     )
                                 };
                                 match initial_kind {
-                                    WorkItemKind::Delivery => {
+                                    WorkItemKind::Delivery | WorkItemKind::Planning => {
                                         if implement_enabled
                                             && let (Some(pr), Some(sha)) = (pr_num, head_sha)
                                         {
+                                            let require_adv = p2b_adversarial
+                                                && (s.adversarial_enabled
+                                                    || input.autonomy_mode
+                                                        == AutonomyMode::AutonomousSquash
+                                                    || s.active_climb_name.is_some());
+                                            let adv_key = scoped_adversarial_idempotency_key(
+                                                checked_target_owner.as_deref(),
+                                                checked_target_repo.as_deref(),
+                                                &input.owner,
+                                                &input.repo,
+                                                pr,
+                                                &sha,
+                                            );
                                             let key = scoped_review_idempotency_key(
                                                 checked_target_owner.as_deref(),
                                                 checked_target_repo.as_deref(),
@@ -1230,7 +1616,19 @@ impl WorkItemWorkflow {
                                                 pr,
                                                 &sha,
                                             );
-                                            if !s.reviewed_keys.contains(&key) {
+                                            if require_adv
+                                                && !s.adversarial_verified_keys.contains(&adv_key)
+                                            {
+                                                s.pending_adversarial = Some(PendingAdversarial {
+                                                    pr_number: pr,
+                                                    head_sha: sha,
+                                                    base_sha,
+                                                    issue_number: s.resolve_issue_number(None),
+                                                    force: false,
+                                                    target_owner: checked_target_owner,
+                                                    target_repo: checked_target_repo,
+                                                });
+                                            } else if !s.reviewed_keys.contains(&key) {
                                                 s.pending_review = Some(PendingReview {
                                                     pr_number: pr,
                                                     head_sha: sha,
@@ -1246,13 +1644,16 @@ impl WorkItemWorkflow {
                                                     CheckRunConclusion::Success
                                                         | CheckRunConclusion::Neutral
                                                 )
-                                            ) && input.autonomy_mode == AutonomyMode::HumanMerge
+                                            ) && (input.autonomy_mode
+                                                == AutonomyMode::HumanMerge
+                                                || s.force_human_merge)
                                             {
                                                 s.phase_label = "awaiting_human_review".into();
-                                                s.stall_deadline_ms = compute_review_stall_deadline_ms(
-                                                    now_ms,
-                                                    input.timing.stall_deadline_secs,
-                                                );
+                                                s.stall_deadline_ms =
+                                                    compute_review_stall_deadline_ms(
+                                                        now_ms,
+                                                        input.timing.stall_deadline_secs,
+                                                    );
                                                 s.stall_reminded = false;
                                             }
                                         }
@@ -1263,35 +1664,60 @@ impl WorkItemWorkflow {
                                         if implement_enabled
                                             && should_review
                                             && let (Some(pr), Some(sha)) = (pr_num, head_sha)
-                                            && !s.reviewed_keys.contains(
-                                                &scoped_review_idempotency_key(
-                                                    checked_target_owner.as_deref(),
-                                                    checked_target_repo.as_deref(),
-                                                    &input.owner,
-                                                    &input.repo,
-                                                    pr,
-                                                    &sha,
-                                                ),
-                                            )
                                         {
-                                            s.pending_review = Some(PendingReview {
-                                                pr_number: pr,
-                                                head_sha: sha,
-                                                base_sha,
-                                                issue_number: None,
-                                                force: false,
-                                                target_owner: checked_target_owner,
-                                                target_repo: checked_target_repo,
-                                            });
+                                            let require_adv =
+                                                p2b_adversarial && s.adversarial_enabled;
+                                            let adv_key = scoped_adversarial_idempotency_key(
+                                                checked_target_owner.as_deref(),
+                                                checked_target_repo.as_deref(),
+                                                &input.owner,
+                                                &input.repo,
+                                                pr,
+                                                &sha,
+                                            );
+                                            let rev_key = scoped_review_idempotency_key(
+                                                checked_target_owner.as_deref(),
+                                                checked_target_repo.as_deref(),
+                                                &input.owner,
+                                                &input.repo,
+                                                pr,
+                                                &sha,
+                                            );
+                                            if require_adv
+                                                && !s.adversarial_verified_keys.contains(&adv_key)
+                                            {
+                                                s.pending_adversarial = Some(PendingAdversarial {
+                                                    pr_number: pr,
+                                                    head_sha: sha,
+                                                    base_sha,
+                                                    issue_number: None,
+                                                    force: false,
+                                                    target_owner: checked_target_owner,
+                                                    target_repo: checked_target_repo,
+                                                });
+                                            } else if !s.reviewed_keys.contains(&rev_key) {
+                                                s.pending_review = Some(PendingReview {
+                                                    pr_number: pr,
+                                                    head_sha: sha,
+                                                    base_sha,
+                                                    issue_number: None,
+                                                    force: false,
+                                                    target_owner: checked_target_owner,
+                                                    target_repo: checked_target_repo,
+                                                });
+                                            } else {
+                                                s.phase_label = "report_only_idle".into();
+                                                s.stall_deadline_ms = None;
+                                            }
                                         } else {
                                             s.phase_label = "report_only_idle".into();
                                             s.stall_deadline_ms = None;
                                         }
                                     }
-                                    WorkItemKind::Inception => {}
+                                    WorkItemKind::Inception | WorkItemKind::PublicRelease => {}
                                 }
                             } else if rework_enabled
-                                && initial_kind == WorkItemKind::Delivery
+                                && initial_kind.is_ticket_workitem()
                                 && !s.halted
                                 && !s.awaiting_clarification
                                 && s.last_check_conclusion == Some(CheckRunConclusion::Failure)
@@ -1313,7 +1739,7 @@ impl WorkItemWorkflow {
                                 s.stall_deadline_ms = None;
                             }
                         });
-                    } else if implement_enabled && initial_kind == WorkItemKind::Delivery {
+                    } else if implement_enabled && initial_kind.is_ticket_workitem() {
                         ctx.state_mut(|s| {
                             if s.last_check_conclusion == Some(CheckRunConclusion::Success)
                                 && !s.halted
@@ -1323,15 +1749,37 @@ impl WorkItemWorkflow {
                                 && input.timing.stall_deadline_secs > 0
                             {
                                 s.phase_label = "awaiting_human_review".into();
-                                s.stall_deadline_ms = Some(
-                                    now_ms.saturating_add(
-                                        input.timing.stall_deadline_secs.saturating_mul(1_000),
-                                    ),
-                                );
+                                s.stall_deadline_ms = Some(now_ms.saturating_add(
+                                    input.timing.stall_deadline_secs.saturating_mul(1_000),
+                                ));
                                 s.stall_reminded = false;
                             }
                         });
                     }
+                }
+                continue;
+            }
+
+            // 3a. Operator `/tsf skip-verify <reason>` (`human_merge` Projects only, `#46` AC 4)
+            //     and Stage-1 `0`-token `Adversarial verification` Brake (`tsf/adversarial-verify`, P1 lease).
+            if let Some(skip_adv) = ctx.state_mut(|s| s.pending_skip_verify.take()) {
+                run_skip_verify_task(ctx, &input, skip_adv).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+            if let Some(pending_adv) = ctx.state_mut(|s| s.pending_adversarial.take()) {
+                run_adversarial_stage1_task(ctx, &input, pending_adv).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+            if let Some(pending_adv_s2) = ctx.state_mut(|s| s.pending_adversarial_stage2.take()) {
+                run_adversarial_stage2_task(ctx, &input, pending_adv_s2).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
                 }
                 continue;
             }
@@ -1354,11 +1802,26 @@ impl WorkItemWorkflow {
                 continue;
             }
 
+            // 3d. Synchronous Rung-3 `autonomous_squash` Draft-to-Ready + squash merge (`#52` AC 3).
+            if let Some(pending_merge) = ctx.state_mut(|s| s.pending_automerge.take()) {
+                run_autonomous_merge_task(ctx, &input, pending_merge).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+
             // 4. Zero-slot Temporal quota pause timer (`<= 24h` ceiling, 0 strikes).
             if let Some(resume_at_ms) = ctx.state(|s| s.quota_resume_at_ms)
                 && ctx.state(|s| {
                     s.pending_implement.is_none()
+                        && s.pending_explore.is_none()
+                        && s.pending_decompose.is_none()
+                        && s.pending_approve_plan.is_none()
+                        && s.pending_adversarial_stage2.is_none()
+                        && s.pending_wayfinder.is_none()
                         && s.pending_review.is_none()
+                        && s.pending_automerge.is_none()
                         && s.pending_rework.is_none()
                         && s.pending_pr_rework.is_none()
                 })
@@ -1370,21 +1833,38 @@ impl WorkItemWorkflow {
 
                 match race_biased(timer_fut, wakeup_fut).await {
                     RaceOutcome::First(_) => {
-                        let (issue_num, resume_review) = ctx.state_mut(|s| {
+                        let (issue_num, resume_non_implement) = ctx.state_mut(|s| {
                             s.quota_resume_at_ms = None;
+                            let adv_s2 = s.quota_resume_adversarial_stage2.take();
                             let rev = s.quota_resume_review.take();
                             let rw = s.quota_resume_rework.take();
+                            let exp = s.quota_resume_explore.take();
+                            let dec = s.quota_resume_decompose.take();
+                            let wf = s.quota_resume_wayfinder.take();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
-                            if let Some(r) = rev.clone() {
+                            let non_impl = adv_s2.is_some()
+                                || rev.is_some()
+                                || exp.is_some()
+                                || dec.is_some()
+                                || wf.is_some();
+                            if let Some(a2) = adv_s2 {
+                                s.pending_adversarial_stage2 = Some(a2);
+                            } else if let Some(r) = rev {
                                 s.pending_review = Some(r);
                             } else if let Some(rework_task) = rw {
                                 s.pending_rework = Some(rework_task);
+                            } else if let Some(explore_task) = exp {
+                                s.pending_explore = Some(explore_task);
+                            } else if let Some(wayfinder_task) = wf {
+                                s.pending_wayfinder = Some(wayfinder_task);
+                            } else if let Some(decompose_iss) = dec {
+                                s.pending_decompose = Some(decompose_iss);
                             } else if iss > 0 {
                                 s.pending_implement = Some(iss);
                             }
-                            (iss, rev)
+                            (iss, non_impl)
                         });
-                        if resume_review.is_none() && issue_num > 0 {
+                        if !resume_non_implement && issue_num > 0 {
                             let run_id = allocate_deterministic_run_id(ctx);
                             let epoch_id = ctx.state(|s| s.epoch_id);
                             publish_implement_effects(
@@ -1425,17 +1905,32 @@ impl WorkItemWorkflow {
                         }
                         if ctx.state(|s| {
                             s.pending_implement.is_some()
+                                || s.pending_explore.is_some()
+                                || s.pending_decompose.is_some()
+                                || s.pending_approve_plan.is_some()
+                                || s.pending_adversarial_stage2.is_some()
+                                || s.pending_wayfinder.is_some()
                                 || s.pending_review.is_some()
                                 || s.pending_rework.is_some()
                                 || s.pending_pr_rework.is_some()
                         }) {
                             let issue_num = ctx
-                                .state(|s| s.resolve_issue_number(s.pending_implement))
+                                .state(|s| {
+                                    s.resolve_issue_number(
+                                        s.pending_implement
+                                            .or(s.pending_decompose)
+                                            .or(s.pending_explore.as_ref().map(|e| e.issue_number)),
+                                    )
+                                })
                                 .unwrap_or(0);
                             ctx.state_mut(|s| {
                                 s.quota_resume_at_ms = None;
+                                s.quota_resume_adversarial_stage2 = None;
                                 s.quota_resume_review = None;
                                 s.quota_resume_rework = None;
+                                s.quota_resume_explore = None;
+                                s.quota_resume_decompose = None;
+                                s.quota_resume_wayfinder = None;
                             });
                             if issue_num > 0 {
                                 let run_id = allocate_deterministic_run_id(ctx);
@@ -1469,6 +1964,16 @@ impl WorkItemWorkflow {
                 continue;
             }
 
+            // 4a. Execute serialized read-only `Explore` Task (`tsf:explore`, `/tsf explore`, `tsf:intake`).
+            if let Some(pending_exp) = ctx.state_mut(|s| s.pending_explore.take()) {
+                ctx.state_mut(|s| s.stall_deadline_ms = None);
+                run_explore_task(ctx, &input, pending_exp).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+
             // 5. Execute serialized epoch-bounded `Rework` Task (`AgentTaskRole::Rework`, P2 lease).
             if let Some(rework) = ctx.state_mut(|s| s.pending_rework.take()) {
                 if !ctx.state(|s| s.paused) {
@@ -1494,6 +1999,54 @@ impl WorkItemWorkflow {
                     });
                     ctx.state_mut(|s| s.stall_deadline_ms = None);
                     run_rework_task(ctx, &input, unified).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5b. Execute `/tsf approve-plan` frontier batch-promotion (`#49` AC 3).
+            if let Some(parent_issue_num) = ctx.state_mut(|s| s.pending_approve_plan.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_approve_plan_task(ctx, &input, parent_issue_num).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5c. Execute serialized `Decompose` Task (`heavy` `--effort high`, P3 lease, `#49` AC 1–3).
+            if let Some(parent_issue_num) = ctx.state_mut(|s| s.pending_decompose.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_decompose_task(ctx, &input, parent_issue_num).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5d. Execute serialized stateless `Wayfinder` turn (`heavy` `--effort high`, P3 lease, `#48` AC 1–4).
+            if let Some(pending_wf) = ctx.state_mut(|s| s.pending_wayfinder.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_wayfinder_task(ctx, &input, pending_wf).await?;
+                    if ctx.state(|s| s.closed) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // 5e. Execute serialized ticket-triggered `Ratchet` (`tsf:climb:<name>`, P3 lease, `#51`).
+            if let Some(pending_climb) = ctx.state_mut(|s| s.pending_climb.take()) {
+                if !ctx.state(|s| s.paused) {
+                    ctx.state_mut(|s| s.stall_deadline_ms = None);
+                    run_climb_issue_task(ctx, &input, pending_climb).await?;
                     if ctx.state(|s| s.closed) {
                         break;
                     }
@@ -1543,6 +2096,37 @@ impl WorkItemWorkflow {
     /// Query the current Work item workflow snapshot.
     #[query(name = "snapshot")]
     pub fn snapshot(&self, _ctx: &WorkflowContextView) -> WorkItemWorkflowSnapshot {
-        self.snapshot_state(WorkItemKind::Delivery)
+        self.snapshot_state(self.kind.unwrap_or(WorkItemKind::Delivery))
     }
+}
+
+impl WorkItemWorkflow {
+    fn has_immediate_work(&self) -> bool {
+        !self.mailbox.is_empty()
+            || !self.pending_lifecycle_effects.is_empty()
+            || self.pending_check.is_some()
+            || !self.pending_companion_checks.is_empty()
+            || self.pending_adversarial.is_some()
+            || self.pending_adversarial_stage2.is_some()
+            || self.pending_skip_verify.is_some()
+            || self.pending_review.is_some()
+            || self.pending_skip_review.is_some()
+            || self.pending_automerge.is_some()
+            || self.pending_rework.is_some()
+            || self.pending_pr_rework.is_some()
+            || self.pending_explore.is_some()
+            || self.pending_implement.is_some()
+            || self.pending_decompose.is_some()
+            || self.pending_approve_plan.is_some()
+            || self.pending_climb.is_some()
+            || self.pending_wayfinder.is_some()
+            || self.pending_clarification_resumed.is_some()
+            || self.pending_rejected_clarification.is_some()
+            || self.quota_resume_at_ms.is_some()
+            || self.closed
+    }
+}
+
+pub(super) fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
 }

@@ -19,15 +19,26 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
+use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
+use tsf_policy::readiness::{
+    is_human_revert_commit_or_pr, is_retro_branch_or_pr, should_trigger_watermark_retro,
+};
+use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
     RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
-    route_github_webhook, workitem_issue_workflow_id,
+    route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
 };
-use tsf_policy::workitem::{BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+use tsf_policy::workitem::{
+    BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, SlashCommand, WorkItemKind, parse_slash_command,
+};
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput};
+use tsf_workflows::scheduled::{
+    ScheduledPostMergeBaseCheckInput, ScheduledRetroInput, ScheduledTaskKind,
+    ScheduledTriggerInput, ScheduledTriggerWorkflow,
+};
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -96,6 +107,26 @@ pub trait WebhookTriggerClient: Send + Sync {
         input: WorkItemWorkflowInput,
         signal: WorkItemSignal,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Start a `1-in-10` watermark `Retro` workflow (`sched/<project>/retro-watermark-<count>`)
+    /// idempotently (`#50` AC 4). Default no-op on lightweight unit-test stubs.
+    fn start_watermark_retro<'a>(
+        &'a self,
+        _workflow_id: String,
+        _input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Start a post-merge `base_branch` `Check` workflow (`sched/<project>/post-merge-base-check-<sha>`)
+    /// under `autonomous_squash` so post-merge `base_branch` breaks trip Circuit-Breaker #1 (`#52` AC 4).
+    fn start_post_merge_base_check<'a>(
+        &'a self,
+        _workflow_id: String,
+        _input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Live Temporal `signal_with_start_workflow` Trigger client targeting `WorkItemWorkflow` on `orchestrator`.
@@ -104,6 +135,7 @@ pub struct TemporalTriggerClient {
     client: Client,
     timing: WorkflowTimingConfig,
     coordinator_workflow_id: Option<String>,
+    enable_explore_execution: bool,
 }
 
 impl TemporalTriggerClient {
@@ -112,6 +144,7 @@ impl TemporalTriggerClient {
             client,
             timing: WorkflowTimingConfig::production(),
             coordinator_workflow_id: None,
+            enable_explore_execution: true,
         }
     }
 
@@ -124,6 +157,14 @@ impl TemporalTriggerClient {
     /// dispatched `WorkItemWorkflow`s actively run live `Check` Brake child `RunWorkflow`s.
     pub fn with_coordinator(mut self, coordinator_workflow_id: impl Into<String>) -> Self {
         self.coordinator_workflow_id = Some(coordinator_workflow_id.into());
+        self
+    }
+
+    /// Override whether `Explore` execution (`#47`) is enabled when a coordinator is attached.
+    /// Defaults to `true` for production `tsf ingress`; legacy pre-`#47` E2E harnesses that test
+    /// `Implement`/`Rework` directly on prose issues without Explore fetchers can pass `false`.
+    pub fn with_explore_execution(mut self, enabled: bool) -> Self {
+        self.enable_explore_execution = enabled;
         self
     }
 }
@@ -141,6 +182,7 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                 input.enable_check_execution = true;
                 input.enable_implement_execution = true;
                 input.enable_rework_execution = true;
+                input.enable_explore_execution = self.enable_explore_execution;
             }
             let workflow_id = input.workitem_id.clone();
             self.client
@@ -155,6 +197,43 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         })
+    }
+
+    fn start_watermark_retro<'a>(
+        &'a self,
+        workflow_id: String,
+        mut input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            input.timing = self.timing;
+            match self
+                .client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    input,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, workflow_id).build(),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("AlreadyExists") || msg.contains("already started") {
+                        Ok(())
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
+        })
+    }
+
+    fn start_post_merge_base_check<'a>(
+        &'a self,
+        workflow_id: String,
+        input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.start_watermark_retro(workflow_id, input)
     }
 }
 
@@ -179,6 +258,11 @@ pub enum WebhookProcessOutcome {
     Dispatched {
         workflow_id: String,
         workitem_kind: WorkItemKind,
+    },
+    BaseBranchSwept {
+        project_id: String,
+        repo: String,
+        stale_discoveries: Vec<String>,
     },
 }
 
@@ -271,6 +355,18 @@ impl BlockerDependencyResolver for LiveBlockerDependencyResolver {
     }
 }
 
+/// Injectable seam for reconciling Project `.tsf.toml` `[[schedules]]` into Temporal Schedules
+/// whenever a `base_branch` push modifies `.tsf.toml` (Spec §1.4).
+pub trait ProjectScheduleReconciler: Send + Sync {
+    fn reconcile_for_base_push<'a>(
+        &'a self,
+        project_id: &'a str,
+        owner: &'a str,
+        repo: &'a str,
+        after_sha: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
 /// Shared deduplication + routing + Temporal dispatch pipeline used by both
 /// `:7335` live webhook ingress and 3-minute `GET /app/hook/deliveries` replay.
 pub struct WebhookProcessor {
@@ -278,8 +374,11 @@ pub struct WebhookProcessor {
     projects: Arc<dyn ProjectsProvider>,
     trigger_client: Arc<dyn WebhookTriggerClient>,
     dependency_resolver: Option<Arc<dyn BlockerDependencyResolver>>,
+    schedule_reconciler: Option<Arc<dyn ProjectScheduleReconciler>>,
+    github: Option<Arc<dyn HumanSurface>>,
     operator_login: String,
     state_dir: Option<PathBuf>,
+    circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
 }
 
 impl WebhookProcessor {
@@ -293,9 +392,33 @@ impl WebhookProcessor {
             projects,
             trigger_client,
             dependency_resolver: None,
+            schedule_reconciler: None,
+            github: None,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
             state_dir: None,
+            circuit_breaker: None,
         }
+    }
+
+    pub fn with_github_surface(mut self, github: Arc<dyn HumanSurface>) -> Self {
+        self.github = Some(github);
+        self
+    }
+
+    pub fn with_schedule_reconciler(
+        mut self,
+        reconciler: Arc<dyn ProjectScheduleReconciler>,
+    ) -> Self {
+        self.schedule_reconciler = Some(reconciler);
+        self
+    }
+
+    pub fn with_circuit_breaker(
+        mut self,
+        breaker: Arc<crate::automerge::AutonomyCircuitBreakerController>,
+    ) -> Self {
+        self.circuit_breaker = Some(breaker);
+        self
     }
 
     pub fn with_operator_login(mut self, login: impl Into<String>) -> Self {
@@ -330,14 +453,28 @@ impl WebhookProcessor {
                 && let Ok(raw) = String::from_utf8(bytes)
                 && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
             {
-                return (
-                    cfg.runner.pool,
-                    cfg.git.base_branch,
-                    cfg.git.branch_prefix,
-                );
+                return (cfg.runner.pool, cfg.git.base_branch, cfg.git.branch_prefix);
             }
         }
         (RunnerPool::LinuxStandard, "main".into(), "tsf/".into())
+    }
+
+    fn lookup_mirror_base_branch(&self, payload: &Value) -> Option<String> {
+        let sd = self.state_dir.as_ref()?;
+        let owner = payload
+            .get("repository")
+            .and_then(|r| r.get("owner"))
+            .and_then(|o| o.get("login"))
+            .and_then(Value::as_str)?;
+        let repo = payload
+            .get("repository")
+            .and_then(|r| r.get("name"))
+            .and_then(Value::as_str)?;
+        let mirrors = BareMirrorStore::in_state_dir(sd);
+        let bytes = mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml").ok()??;
+        let raw = String::from_utf8(bytes).ok()?;
+        let cfg = RepoConfig::from_toml_str(&raw).ok()?;
+        Some(cfg.git.base_branch)
     }
 
     /// Check whether `delivery_guid` has already been recorded in `webhook_deliveries`.
@@ -356,40 +493,86 @@ impl WebhookProcessor {
             .load_projects()
             .map_err(WebhookProcessError::Projects)?;
 
-        let decision = route_github_webhook(
+        let base_branch_override = self.lookup_mirror_base_branch(&delivery.payload);
+        let decision = route_github_webhook_with_base_branch_override(
             &delivery.event_type,
             &delivery.payload,
             &projects,
             &self.operator_login,
+            base_branch_override.as_deref(),
         )?;
 
         let (repo_label, dispatched_workflow_id) = match &decision {
             WebhookRouteDecision::AcknowledgePing { .. } => ("_app".to_string(), None),
-            WebhookRouteDecision::Drop { .. } => {
-                (extract_repo_slug(&delivery.payload), None)
+            WebhookRouteDecision::Drop { .. } => (extract_repo_slug(&delivery.payload), None),
+            WebhookRouteDecision::Dispatch(routed) => {
+                (routed.source_repo.clone(), Some(routed.workflow_id.clone()))
             }
-            WebhookRouteDecision::Dispatch(routed) => (
-                routed.source_repo.clone(),
-                Some(routed.workflow_id.clone()),
-            ),
+            WebhookRouteDecision::BaseBranchPush(push) => (push.source_repo.clone(), None),
         };
 
-        // Atomically claim the delivery GUID and prune rows older than the 7d TTL.
-        let claimed = {
+        // Atomically claim the delivery GUID, reconcile against `:7334` `tsf ui` write-through
+        // echo keys (`#44`, Spec §1.6), and prune rows older than the 7d TTL.
+        let ui_echo_key = if matches!(decision, WebhookRouteDecision::Dispatch(_)) {
+            extract_ui_echo_key_from_webhook(&delivery.event_type, &delivery.payload)
+        } else {
+            None
+        };
+
+        let (claimed, matched_ui_echo, newly_claimed_immutable_echo) = {
             let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-            let cutoff_ms = delivery.received_at_ms.saturating_sub(WEBHOOK_DELIVERY_TTL_MS);
+            let cutoff_ms = delivery
+                .received_at_ms
+                .saturating_sub(WEBHOOK_DELIVERY_TTL_MS);
             let _ = guard.prune_webhook_deliveries(cutoff_ms);
-            guard.record_webhook_delivery(&WebhookDeliveryRow {
+            let claimed = guard.record_webhook_delivery(&WebhookDeliveryRow {
                 delivery_guid: delivery.delivery_guid.clone(),
                 owner_app: delivery.owner_app.clone(),
                 event_type: delivery.event_type.clone(),
-                repo: repo_label,
+                repo: repo_label.clone(),
                 received_at_ms: delivery.received_at_ms,
-                dispatched_workflow_id,
-            })?
+                dispatched_workflow_id: dispatched_workflow_id.clone(),
+            })?;
+            if !claimed {
+                (false, false, None)
+            } else {
+                match ui_echo_key {
+                    Some(UiWebhookEchoKey::Immutable(echo_guid)) => {
+                        if delivery.delivery_guid == echo_guid {
+                            (true, false, None)
+                        } else {
+                            let echo_inserted =
+                                guard.record_webhook_delivery(&WebhookDeliveryRow {
+                                    delivery_guid: echo_guid.clone(),
+                                    owner_app: delivery.owner_app.clone(),
+                                    event_type: delivery.event_type.clone(),
+                                    repo: repo_label,
+                                    received_at_ms: delivery.received_at_ms,
+                                    dispatched_workflow_id,
+                                })?;
+                            if echo_inserted {
+                                (true, false, Some(echo_guid))
+                            } else {
+                                (true, true, None)
+                            }
+                        }
+                    }
+                    Some(UiWebhookEchoKey::Consumable(echo_guid)) => {
+                        if delivery.delivery_guid == echo_guid {
+                            (true, false, None)
+                        } else if guard.has_webhook_delivery(&echo_guid)? {
+                            let _ = guard.delete_webhook_delivery(&echo_guid);
+                            (true, true, None)
+                        } else {
+                            (true, false, None)
+                        }
+                    }
+                    None => (true, false, None),
+                }
+            }
         };
 
-        if !claimed {
+        if !claimed || matched_ui_echo {
             return Ok(WebhookProcessOutcome::Duplicate);
         }
 
@@ -398,6 +581,108 @@ impl WebhookProcessor {
                 Ok(WebhookProcessOutcome::AcknowledgePing)
             }
             WebhookRouteDecision::Drop { reason } => Ok(WebhookProcessOutcome::Dropped { reason }),
+            WebhookRouteDecision::BaseBranchPush(push) => {
+                let is_human_revert =
+                    is_human_revert_base_push(&delivery.payload, push.sender.as_deref());
+                let stale_discoveries = {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    if is_human_revert {
+                        let _ = guard.record_human_revert(
+                            &push.project_id,
+                            push.after_sha.as_deref(),
+                            delivery.received_at_ms,
+                        );
+                    }
+                    guard.sweep_stale_discoveries_for_push(
+                        &push.project_id,
+                        &push.source_owner,
+                        &push.source_repo_name,
+                        &push.modified_paths,
+                    )?
+                };
+                if is_human_revert {
+                    if let Some(breaker) = &self.circuit_breaker {
+                        let _ = breaker
+                            .evaluate_and_trip_if_needed(
+                                &push.project_id,
+                                None,
+                                Some(
+                                    push.after_sha
+                                        .clone()
+                                        .unwrap_or_else(|| "base_branch".to_string()),
+                                ),
+                                None,
+                            )
+                            .await;
+                    }
+                } else if let Some(project) = projects
+                    .projects
+                    .iter()
+                    .find(|p| p.project_id == push.project_id && p.enabled)
+                    && let Some(after_sha) = push
+                        .after_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
+                {
+                    let (default_pool, _, _) = self.resolve_repo_workflow_defaults(
+                        &push.source_owner,
+                        &push.source_repo_name,
+                    );
+                    let short_sha = &after_sha[..after_sha.len().min(12)];
+                    let wf_id = format!(
+                        "sched/{}/post-merge-base-check-{short_sha}",
+                        push.project_id
+                    );
+                    let chk_input = ScheduledTriggerInput {
+                        schedule_name: format!("post-merge-base-check-{short_sha}"),
+                        project_id: push.project_id.clone(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: push.source_owner.clone(),
+                                repo: push.source_repo_name.clone(),
+                                base_sha: after_sha.to_string(),
+                                pool: default_pool,
+                                autonomy_mode: project.autonomy_mode,
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::default(),
+                    };
+                    let _ = self
+                        .trigger_client
+                        .start_post_merge_base_check(wf_id, chk_input)
+                        .await;
+                }
+
+                let touches_tsf_toml = push.modified_paths.is_empty()
+                    || push
+                        .modified_paths
+                        .iter()
+                        .any(|p| p.trim_start_matches("./") == ".tsf.toml");
+                if touches_tsf_toml
+                    && let Some(reconciler) = &self.schedule_reconciler
+                    && let Err(err) = reconciler
+                        .reconcile_for_base_push(
+                            &push.project_id,
+                            &push.source_owner,
+                            &push.source_repo_name,
+                            push.after_sha.as_deref(),
+                        )
+                        .await
+                {
+                    tracing::warn!(
+                        project_id = %push.project_id,
+                        repo = %push.source_repo,
+                        error = %err,
+                        "failed to reconcile Temporal schedules after base_branch .tsf.toml push"
+                    );
+                }
+                Ok(WebhookProcessOutcome::BaseBranchSwept {
+                    project_id: push.project_id,
+                    repo: push.source_repo,
+                    stale_discoveries,
+                })
+            }
             WebhookRouteDecision::Dispatch(routed) => {
                 let workflow_id = routed.workflow_id.clone();
                 let workitem_kind = routed.workitem_kind;
@@ -411,12 +696,19 @@ impl WebhookProcessor {
                 let max_project_workitems = project_entry
                     .map(|p| p.max_concurrent_workitems)
                     .unwrap_or(2);
+                let explore_auto_ready = project_entry.is_some_and(|p| p.explore_auto_ready);
 
                 let mut close_reason_opt: Option<BlockerCloseReason> = None;
+                let mut has_tsf_decompose_opt: Option<bool> = None;
+                let mut climb_name_opt: Option<String> = None;
+                let mut wayfinder_mode_opt = None;
                 let mut mergeable_opt: Option<bool> = None;
                 let mut review_id_opt: Option<u64> = None;
                 let mut review_state_opt: Option<String> = None;
                 let mut review_body_opt: Option<String> = None;
+                let mut has_tsf_explore_label_opt: Option<bool> = None;
+                let mut has_tsf_intake_label_opt: Option<bool> = None;
+                let mut contract_sha256_opt: Option<String> = None;
 
                 let (
                     pr_number,
@@ -435,10 +727,22 @@ impl WebhookProcessor {
                         issue_number,
                         label,
                         has_tsf_ready_label,
+                        has_tsf_explore_label,
+                        has_tsf_intake_label,
+                        has_tsf_decompose_label,
+                        climb_name,
+                        wayfinder_mode,
                         issue_body_sha256,
+                        contract_sha256,
                         close_reason,
                     } => {
                         close_reason_opt = *close_reason;
+                        has_tsf_explore_label_opt = Some(*has_tsf_explore_label);
+                        has_tsf_intake_label_opt = Some(*has_tsf_intake_label);
+                        contract_sha256_opt = contract_sha256.clone();
+                        has_tsf_decompose_opt = Some(*has_tsf_decompose_label);
+                        climb_name_opt = climb_name.clone();
+                        wayfinder_mode_opt = *wayfinder_mode;
                         (
                             None,
                             Some(*issue_number),
@@ -509,22 +813,33 @@ impl WebhookProcessor {
                         issue_number,
                         is_pr_comment,
                         linked_issue,
+                        wayfinder_mode,
                         issue_body_sha256,
+                        contract_sha256,
+                        has_tsf_ready_label,
+                        has_tsf_explore_label,
+                        has_tsf_intake_label,
                         comment_body,
                         ..
-                    } => (
-                        is_pr_comment.then_some(*issue_number),
-                        linked_issue.or((!is_pr_comment).then_some(*issue_number)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        issue_body_sha256.clone(),
-                        comment_body.clone(),
-                    ),
+                    } => {
+                        has_tsf_explore_label_opt = Some(*has_tsf_explore_label);
+                        has_tsf_intake_label_opt = Some(*has_tsf_intake_label);
+                        contract_sha256_opt = contract_sha256.clone();
+                        wayfinder_mode_opt = *wayfinder_mode;
+                        (
+                            is_pr_comment.then_some(*issue_number),
+                            linked_issue.or((!is_pr_comment).then_some(*issue_number)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(*has_tsf_ready_label),
+                            issue_body_sha256.clone(),
+                            comment_body.clone(),
+                        )
+                    }
                     RoutedWebhookDetail::CheckRerequested {
                         check_name,
                         head_branch,
@@ -545,14 +860,59 @@ impl WebhookProcessor {
                         None,
                         None,
                     ),
+                    RoutedWebhookDetail::PublicIssueIntake {
+                        public_issue_number,
+                        latest_comment,
+                        ..
+                    } => (
+                        None,
+                        Some(*public_issue_number),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        latest_comment.clone(),
+                    ),
+                    RoutedWebhookDetail::PublicReleaseTag { target_sha, .. } => (
+                        None,
+                        None,
+                        target_sha.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    RoutedWebhookDetail::PublicReleasePrClosed {
+                        pr_number,
+                        merge_commit_sha,
+                        ..
+                    } => (
+                        Some(*pr_number),
+                        None,
+                        merge_commit_sha.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
                 };
 
-                let by_human = routed
-                    .sender
-                    .as_deref()
-                    .map(|s| !s.ends_with("[bot]"));
+                let by_human = routed.sender.as_deref().map(|s| !s.ends_with("[bot]"));
                 let is_issue_closed =
                     routed.event_type == "issues" && routed.action.as_deref() == Some("closed");
+                let is_primary_source = !routed.is_companion_source();
                 let owner_clone = routed.owner.clone();
                 let repo_clone = routed.repo.clone();
                 let project_id_clone = routed.project_id.clone();
@@ -581,7 +941,23 @@ impl WebhookProcessor {
                     continue_as_new_event_threshold: None,
                     carried_state: None,
                     inception: None,
+                    enable_explore_execution: false,
+                    explore_auto_ready,
                 };
+                let raw_pr_body = delivery
+                    .payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("body"))
+                    .and_then(Value::as_str);
+                let climb_marker = raw_pr_body.and_then(parse_climb_pr_marker);
+                let climb_name = climb_name_opt
+                    .or_else(|| climb_marker.as_ref().map(|m| m.climb_name.clone()))
+                    .or_else(|| extract_climb_name_from_pr(head_branch.as_deref(), raw_pr_body));
+                let climb_hypothesis = climb_marker.as_ref().map(|m| m.hypothesis.clone());
+                let climb_changed_paths = climb_marker
+                    .map(|m| m.changed_paths)
+                    .unwrap_or_default();
+
                 let signal = WorkItemSignal {
                     delivery_id: delivery.delivery_guid.clone(),
                     event_type: routed.event_type,
@@ -609,7 +985,197 @@ impl WebhookProcessor {
                     review_body: review_body_opt,
                     source_owner: Some(routed.source_owner),
                     source_repo: Some(routed.source_repo_name),
+                    received_at_ms: Some(delivery.received_at_ms),
+                    has_tsf_explore_label: has_tsf_explore_label_opt,
+                    has_tsf_intake_label: has_tsf_intake_label_opt,
+                    contract_sha256: contract_sha256_opt,
+                    has_tsf_decompose_label: has_tsf_decompose_opt,
+                    climb_name,
+                    climb_hypothesis,
+                    climb_changed_paths,
+                    wayfinder_mode: wayfinder_mode_opt,
                 };
+
+                if is_issue_closed
+                    && is_primary_source
+                    && let Some(closed_num) = issue_number
+                {
+                    let dedupe_state = match close_reason_opt {
+                        Some(BlockerCloseReason::NotPlanned) => "not_planned",
+                        Some(BlockerCloseReason::Duplicate) => "duplicate",
+                        _ => "completed",
+                    };
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    let _ = guard.update_ticket_dedupe_issue_state_by_number(
+                        &project_id_clone,
+                        closed_num as i64,
+                        dedupe_state,
+                    );
+                }
+
+                // Mark scheduled / intake ticket as triaged (`open` -> `ready`) when promoted to `tsf:ready`.
+                if is_primary_source
+                    && signal.event_type == "issues"
+                    && signal.label.as_deref() == Some("tsf:ready")
+                    && signal.action.as_deref() != Some("unlabeled")
+                    && let Some(promoted_num) = issue_number
+                {
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    let _ = guard
+                        .mark_ticket_dedupe_triaged_ready(&project_id_clone, promoted_num as i64);
+                }
+
+                // Track human PR interventions (`changes_requested` reviews, `/tsf rework`, manual fixup commits)
+                // so Rung 3's `clean_human_merge` rate is computed honestly (`Spec §3.4`).
+                if is_primary_source
+                    && workitem_kind == WorkItemKind::Delivery
+                    && by_human == Some(true)
+                {
+                    if signal.event_type == "pull_request_review"
+                        && signal.action.as_deref() == Some("submitted")
+                        && signal
+                            .review_state
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("changes_requested"))
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.record_human_pr_intervention(
+                            &project_id_clone,
+                            &workflow_id,
+                            "human_changes_requested",
+                            delivery.received_at_ms,
+                        );
+                    } else if signal.event_type == "issue_comment"
+                        && signal.action.as_deref() == Some("created")
+                        && signal.comment_body.as_deref().is_some_and(|b| {
+                            matches!(parse_slash_command(b), Ok(SlashCommand::Rework { .. }))
+                        })
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.record_human_pr_intervention(
+                            &project_id_clone,
+                            &workflow_id,
+                            "operator_slash_rework",
+                            delivery.received_at_ms,
+                        );
+                    } else if signal.event_type == "pull_request"
+                        && signal.action.as_deref() == Some("synchronize")
+                        && let Some(sync_sha) = signal.head_sha.as_deref()
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        if guard
+                            .has_factory_coding_runs(&project_id_clone, &workflow_id)
+                            .unwrap_or(false)
+                            && !guard
+                                .is_known_factory_coding_sha(
+                                    &project_id_clone,
+                                    &workflow_id,
+                                    sync_sha,
+                                )
+                                .unwrap_or(false)
+                        {
+                            let _ = guard.record_human_pr_intervention(
+                                &project_id_clone,
+                                &workflow_id,
+                                "manual_fixup_commit",
+                                delivery.received_at_ms,
+                            );
+                        }
+                    }
+                }
+
+                // Record merged primary `Delivery` PRs (excluding `tsf/retro-*` PRs) and check `1-in-10` Retro watermark.
+                let pr_merged = signal.event_type == "pull_request"
+                    && signal.action.as_deref() == Some("closed")
+                    && delivery
+                        .payload
+                        .get("pull_request")
+                        .and_then(|p| p.get("merged"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let raw_pr_title = delivery
+                    .payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("title"))
+                    .and_then(Value::as_str);
+                let is_human_revert_pr = pr_merged
+                    && is_human_revert_commit_or_pr(
+                        sender_clone.as_deref(),
+                        &[raw_pr_title.unwrap_or(""), raw_pr_body.unwrap_or("")],
+                        signal.head_branch.as_deref(),
+                    );
+                if is_human_revert_pr {
+                    let merge_sha = delivery
+                        .payload
+                        .get("pull_request")
+                        .and_then(|p| p.get("merge_commit_sha"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.record_human_revert(
+                            &project_id_clone,
+                            merge_sha.as_deref(),
+                            delivery.received_at_ms,
+                        );
+                    }
+                    if let Some(breaker) = &self.circuit_breaker {
+                        let _ = breaker
+                            .evaluate_and_trip_if_needed(
+                                &project_id_clone,
+                                None,
+                                Some(merge_sha.unwrap_or_else(|| "revert-pr".into())),
+                                Some(workflow_id.clone()),
+                            )
+                            .await;
+                    }
+                }
+                let is_retro_pr =
+                    is_retro_branch_or_pr(signal.head_branch.as_deref(), raw_pr_body);
+                let mut retro_watermark_to_dispatch: Option<i64> = None;
+                if pr_merged
+                    && !is_human_revert_pr
+                    && is_primary_source
+                    && workitem_kind == WorkItemKind::Delivery
+                    && !is_retro_pr
+                    && let Some(merged_pr_num) = pr_number
+                {
+                    let mut clean_human_merge = {
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        !guard
+                            .has_unclean_human_merge_signals(
+                                &project_id_clone,
+                                &workflow_id,
+                                signal.head_sha.as_deref(),
+                            )
+                            .unwrap_or(false)
+                    };
+                    if clean_human_merge
+                        && let Some(gh) = &self.github
+                        && let Ok(reviews) = gh
+                            .list_pull_request_reviews(&owner_clone, &repo_clone, merged_pr_num)
+                            .await
+                        && reviews
+                            .iter()
+                            .any(|r| r.state.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+                    {
+                        clean_human_merge = false;
+                    }
+                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                    if let Ok(rollup) = guard.record_merged_delivery_pr(
+                        &project_id_clone,
+                        &workflow_id,
+                        merged_pr_num,
+                        clean_human_merge,
+                        delivery.received_at_ms,
+                    ) && should_trigger_watermark_retro(
+                        rollup.merged_delivery_prs,
+                        rollup.retro_watermark_pr_count,
+                        false,
+                    ) {
+                        retro_watermark_to_dispatch = Some(rollup.merged_delivery_prs);
+                    }
+                }
 
                 if let Err(message) = self
                     .trigger_client
@@ -619,10 +1185,43 @@ impl WebhookProcessor {
                     // Release deduplication claim on dispatch failure so retry or 3-minute replay recovers it.
                     let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
                     let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                    if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                        let _ = guard.delete_webhook_delivery(echo_guid);
+                    }
                     return Err(WebhookProcessError::Dispatch {
                         workflow_id,
                         message,
                     });
+                }
+
+                if let Some(merged_count) = retro_watermark_to_dispatch {
+                    let retro_wf_id =
+                        format!("sched/{project_id_clone}/retro-watermark-{merged_count}");
+                    let retro_input = ScheduledTriggerInput {
+                        schedule_name: format!("retro-watermark-{merged_count}"),
+                        project_id: project_id_clone.clone(),
+                        task_kind: ScheduledTaskKind::Retro(ScheduledRetroInput {
+                            owner: owner_clone.clone(),
+                            repo: repo_clone.clone(),
+                            trigger_label: format!("watermark-{merged_count}"),
+                            prompt_file: None,
+                            pool: None,
+                            is_scheduled_tick: false,
+                            manual_trigger: false,
+                        }),
+                        timing: WorkflowTimingConfig::default(),
+                    };
+                    if let Err(err) = self
+                        .trigger_client
+                        .start_watermark_retro(retro_wf_id.clone(), retro_input)
+                        .await
+                    {
+                        tracing::warn!(
+                            workflow_id = %retro_wf_id,
+                            error = %err,
+                            "failed to dispatch 1-in-10 watermark Retro workflow"
+                        );
+                    }
                 }
 
                 // Reverse-dependency wakeup on `issues.closed` (`#33` AC 3):
@@ -666,6 +1265,8 @@ impl WebhookProcessor {
                                     continue_as_new_event_threshold: None,
                                     carried_state: None,
                                     inception: None,
+                                    enable_explore_execution: false,
+                                    explore_auto_ready,
                                 };
                                 let dep_signal = WorkItemSignal {
                                     delivery_id: format!(
@@ -792,7 +1393,9 @@ impl GitHubWebhookReplayer {
                     } else {
                         has_non_rate_limit_error = true;
                     }
-                    errors.push(format!("owner '{owner}' list_hook_deliveries failed: {err}"));
+                    errors.push(format!(
+                        "owner '{owner}' list_hook_deliveries failed: {err}"
+                    ));
                     continue;
                 }
             };
@@ -836,8 +1439,7 @@ impl GitHubWebhookReplayer {
                     Err(err) => {
                         if let GitHubError::RateLimited { retry_after, .. } = &err {
                             max_retry_after = Some(
-                                max_retry_after
-                                    .map_or(*retry_after, |prev| prev.max(*retry_after)),
+                                max_retry_after.map_or(*retry_after, |prev| prev.max(*retry_after)),
                             );
                         } else {
                             has_non_rate_limit_error = true;
@@ -862,7 +1464,10 @@ impl GitHubWebhookReplayer {
                     .await;
 
                 match outcome {
-                    Ok(WebhookProcessOutcome::Dispatched { .. }) => {
+                    Ok(
+                        WebhookProcessOutcome::Dispatched { .. }
+                        | WebhookProcessOutcome::BaseBranchSwept { .. },
+                    ) => {
                         replayed = replayed.saturating_add(1);
                     }
                     Ok(WebhookProcessOutcome::Duplicate) => {
@@ -939,9 +1544,7 @@ impl WebhookReplayExecutor for GitHubWebhookReplayer {
         input: ReplayMissedWebhooksInput,
     ) -> Pin<Box<dyn Future<Output = Result<ReplayMissedWebhooksOutput, ActivityError>> + Send + 'a>>
     {
-        Box::pin(async move {
-            self.replay_at(input, current_unix_secs()).await
-        })
+        Box::pin(async move { self.replay_at(input, current_unix_secs()).await })
     }
 }
 
@@ -959,4 +1562,23 @@ fn extract_repo_slug(payload: &Value) -> String {
         (Some(o), Some(n)) => format!("{o}/{n}"),
         _ => "_unknown".to_string(),
     }
+}
+
+fn is_human_revert_base_push(payload: &Value, sender: Option<&str>) -> bool {
+    let mut messages = Vec::new();
+    if let Some(head_msg) = payload
+        .get("head_commit")
+        .and_then(|c| c.get("message"))
+        .and_then(Value::as_str)
+    {
+        messages.push(head_msg);
+    }
+    if let Some(commits) = payload.get("commits").and_then(Value::as_array) {
+        for c in commits {
+            if let Some(m) = c.get("message").and_then(Value::as_str) {
+                messages.push(m);
+            }
+        }
+    }
+    is_human_revert_commit_or_pr(sender, &messages, None)
 }

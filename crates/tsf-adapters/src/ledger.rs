@@ -26,6 +26,9 @@ pub enum LedgerError {
 
     #[error("unable to determine HOME directory for default runs-ledger.db path")]
     MissingHomeDir,
+
+    #[error("unsupported events.block_schema '{0}': must be one of the 9 Spec §1.6 schemas")]
+    UnsupportedBlockSchema(String),
 }
 
 /// One row of the `runs` table (Spec §1.6).
@@ -276,7 +279,9 @@ pub struct ProjectRollupRow {
 
 /// Schema-owned SQLite WAL + FTS5 handle for `runs-ledger.db`.
 pub struct RunsLedger {
-    conn: Connection,
+    pub(crate) conn: Connection,
+    pub(crate) ui_notify: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) ui_in_proc_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl RunsLedger {
@@ -316,7 +321,11 @@ impl RunsLedger {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        let ledger = Self { conn };
+        let ledger = Self {
+            conn,
+            ui_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            ui_in_proc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
         ledger.migrate()?;
         Ok(ledger)
     }
@@ -451,6 +460,7 @@ impl RunsLedger {
         }
 
         tx.commit()?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -638,6 +648,7 @@ impl RunsLedger {
                 row.source_run_ulid,
             ],
         )?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -767,6 +778,11 @@ impl RunsLedger {
 
     /// Append a typed event block and return its monotonically increasing `cursor_id`.
     pub fn append_event(&self, event: &EventInsert) -> Result<i64, LedgerError> {
+        if !tsf_policy::ui::UiBlockSchema::parse(&event.block_schema).is_known() {
+            return Err(LedgerError::UnsupportedBlockSchema(
+                event.block_schema.clone(),
+            ));
+        }
         self.conn.execute(
             "INSERT INTO events (
                 project_id, channel_path, thread_id, workitem_id, run_ulid,
@@ -786,7 +802,9 @@ impl RunsLedger {
                 event.created_at_ms,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let cursor_id = self.conn.last_insert_rowid();
+        self.bump_ui_change();
+        Ok(cursor_id)
     }
 
     /// List cursor-ordered event blocks strictly after `after_cursor`.
@@ -822,6 +840,7 @@ impl RunsLedger {
                 row.updated_at_ms,
             ],
         )?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -880,6 +899,7 @@ impl RunsLedger {
                 row.expires_at_ms,
             ],
         )?;
+        self.bump_ui_change();
         Ok(())
     }
 
@@ -924,6 +944,9 @@ impl RunsLedger {
             "UPDATE discoveries SET status = 'stale' WHERE discovery_id = ?1",
             params![discovery_id],
         )?;
+        if changed > 0 {
+            self.bump_ui_change();
+        }
         Ok(changed)
     }
 
@@ -945,7 +968,9 @@ impl RunsLedger {
                 row.recorded_at_ms,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let sighting_id = self.conn.last_insert_rowid();
+        self.bump_ui_change();
+        Ok(sighting_id)
     }
 
     pub fn list_ci_health(
@@ -1077,6 +1102,23 @@ impl RunsLedger {
             )
             .optional()
             .map_err(LedgerError::from)
+    }
+
+    /// Update `issue_state` for any `ticket_dedupe` row matching `(project_id, issue_number)`,
+    /// permanently preserving tombstoned `not_planned` closes (`#45` AC 1).
+    pub fn update_ticket_dedupe_issue_state_by_number(
+        &self,
+        project_id: &str,
+        issue_number: i64,
+        issue_state: &str,
+    ) -> Result<usize, LedgerError> {
+        let updated = self.conn.execute(
+            "UPDATE ticket_dedupe
+             SET issue_state = ?3
+             WHERE project_id = ?1 AND issue_number = ?2 AND LOWER(issue_state) != 'not_planned'",
+            params![project_id, issue_number, issue_state],
+        )?;
+        Ok(updated)
     }
 
     /// Record a webhook `delivery_guid`. Returns `Ok(true)` if newly inserted, or `Ok(false)` if already seen.
@@ -1244,7 +1286,7 @@ fn row_to_run_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     })
 }
 
-fn row_to_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+pub(crate) fn row_to_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     Ok(EventRow {
         cursor_id: row.get(0)?,
         project_id: row.get(1)?,

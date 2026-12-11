@@ -10,16 +10,19 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
-use temporalio_sdk::activities::ActivityError;
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::process::{OnSpawnCallback, SpawnedProcessInfo};
 use tsf_adapters::reaper::{ActiveRunLease, current_boot_session_uuid, write_active_run_lease};
+use tsf_adapters::runner::{ContainerExecOutput, Runner};
 use tsf_adapters::time::current_unix_secs;
 use tsf_policy::config::{ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole};
+use tsf_policy::fault::FaultCode;
 use tsf_policy::id::RunId;
 
 /// Filename under `<state_dir>/runs/<run_id>/` storing modified `companion_working` bundle metadata.
@@ -408,4 +411,101 @@ pub fn make_lease_pgid_updater(
         updated.pbi_start_tvsec = info.pbi_start_tvsec;
         let _ = write_active_run_lease(&cache_dir, &updated);
     })
+}
+
+/// When `(owner, repo)` is enrolled as `RepoRole::PublicRelease` in `<state_dir>/projects.toml`,
+/// return its paired `(primary_repo, public_owned_paths)` so Runner activities never mount
+/// working companions into a `public_release` container and can enforce `public_owned_paths`
+/// and `primary`'s `.tsf.toml` clean-room `[[checks]]` (`#45` AC 2 & AC 4).
+pub fn resolve_public_release_project_context(
+    state_dir: &Path,
+    project_id: &str,
+    owner: &str,
+    repo: &str,
+) -> Option<(ProjectRepoEntry, Vec<String>)> {
+    let raw = fs::read_to_string(state_dir.join("projects.toml")).ok()?;
+    let cfg = ProjectsConfig::from_toml_str(&raw).ok()?;
+    let proj = cfg
+        .projects
+        .iter()
+        .find(|p| p.project_id == project_id)
+        .or_else(|| {
+            cfg.projects.iter().find(|p| {
+                p.repos.iter().any(|r| {
+                    r.role == RepoRole::PublicRelease
+                        && r.owner.eq_ignore_ascii_case(owner)
+                        && r.name.eq_ignore_ascii_case(repo)
+                })
+            })
+        })?;
+    let is_public = proj.repos.iter().any(|r| {
+        r.role == RepoRole::PublicRelease
+            && r.owner.eq_ignore_ascii_case(owner)
+            && r.name.eq_ignore_ascii_case(repo)
+    });
+    if !is_public {
+        return None;
+    }
+    let primary = proj.primary_repo()?.clone();
+    let owned = proj
+        .public_sanitization
+        .as_ref()
+        .map(|s| s.public_owned_paths.clone())
+        .unwrap_or_default();
+    Some((primary, owned))
+}
+
+/// Parameters for executing an isolated shell command inside a disposable [`Runner`] while
+/// updating `active-runs/<ulid>/lease.json` PGID and honoring Temporal cancellation / Stage-A
+/// `DrainStalled` disambiguation (`ADR-0008`).
+pub struct CancellableExecParams<'a> {
+    pub runner: &'a Arc<dyn Runner>,
+    pub container_name: &'a str,
+    pub workdir: Option<&'a str>,
+    pub script: &'a str,
+    pub cache_dir: &'a Path,
+    pub active_lease: &'a ActiveRunLease,
+    pub ctx_and_drain: Option<&'a (ActivityContext, Arc<AtomicBool>)>,
+}
+
+/// Execute `p.script` via [`Runner::exec_shell_isolated`], racing against `ActivityContext::cancelled()`
+/// and disambiguating Stage-A `DrainStalled` expiry from normal superseded-SHA cancellation.
+pub async fn exec_cancellable_params(
+    p: CancellableExecParams<'_>,
+) -> Result<ContainerExecOutput, ActivityError> {
+    let on_spawn = make_lease_pgid_updater(p.cache_dir.to_path_buf(), p.active_lease.clone());
+    let run_fut = async {
+        p.runner
+            .exec_shell_isolated(p.container_name, p.workdir, p.script, Some(on_spawn))
+            .await
+            .map_err(|err| {
+                ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!("runner exec failed: {err}"))
+                        .type_name(FaultCode::RunnerReaped.as_str().to_string())
+                        .non_retryable(true)
+                        .build(),
+                ))
+            })
+    };
+    if let Some((ctx, drain_deadline_expired)) = p.ctx_and_drain {
+        tokio::select! {
+            res = run_fut => res,
+            _ = ctx.cancelled() => {
+                if drain_deadline_expired.load(Ordering::SeqCst) {
+                    Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::builder(
+                            "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
+                        )
+                        .type_name(FaultCode::RunnerReaped.as_str().to_string())
+                        .non_retryable(true)
+                        .build(),
+                    )))
+                } else {
+                    Err(ActivityError::Cancelled { details: None })
+                }
+            }
+        }
+    } else {
+        run_fut.await
+    }
 }

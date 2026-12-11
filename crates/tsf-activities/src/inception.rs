@@ -21,16 +21,23 @@ use tsf_adapters::github_inception::{
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::signing::SshCommitSigner;
 use tsf_adapters::time::current_unix_secs;
-use tsf_policy::config::{AutonomyMode, RepoRole};
+use tsf_policy::config::{AutonomyMode, RepoRole, RunnerPool};
 use tsf_policy::fault::FaultCode;
+use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::inception::{
     INCEPTION_WAYFINDER_LABEL, InceptionSeedSpec, inception_issue_dedupe_marker,
     render_inception_seed_files, render_wayfinder_seed_issue_body,
     render_wayfinder_seed_issue_title, validate_inception_repo_slug,
 };
+use tsf_policy::wayfinder::WayfinderTicketMode;
+use tsf_policy::webhook::workitem_issue_workflow_id;
+use tsf_policy::workitem::WorkItemKind;
+use tsf_workflows::WorkflowTimingConfig;
 use tsf_workflows::activities::{ProvisionRepositoryInput, ProvisionRepositoryOutput};
+use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
 
 use crate::github_error_to_activity_error;
+use crate::webhook::WebhookTriggerClient;
 
 /// Injectable execution seam for `OrchestratorActivities::provision_repository`.
 pub trait ProvisionRepositoryExecutor: Send + Sync {
@@ -62,6 +69,8 @@ pub struct LiveProvisionRepositoryConfig {
 pub struct LiveProvisionRepositoryExecutor {
     cfg: LiveProvisionRepositoryConfig,
     app_ids_by_owner: BTreeMap<String, u64>,
+    trigger_client: Option<Arc<dyn WebhookTriggerClient>>,
+    operator_login: String,
 }
 
 impl LiveProvisionRepositoryExecutor {
@@ -69,6 +78,8 @@ impl LiveProvisionRepositoryExecutor {
         Self {
             cfg,
             app_ids_by_owner: BTreeMap::new(),
+            trigger_client: None,
+            operator_login: "mikeacjones".into(),
         }
     }
 
@@ -78,6 +89,19 @@ impl LiveProvisionRepositoryExecutor {
             .into_iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v))
             .collect();
+        self
+    }
+
+    /// Attach a [`WebhookTriggerClient`] so greenfield `Inception` Issue `#1` (`wayfinder:map`)
+    /// immediately dispatches Round 1 of stateless `Wayfinder` planning upon completion (`#48` AC 1).
+    pub fn with_trigger_client(mut self, client: Arc<dyn WebhookTriggerClient>) -> Self {
+        self.trigger_client = Some(client);
+        self
+    }
+
+    /// Override the operator GitHub login passed to the dispatched `Wayfinder` Work item.
+    pub fn with_operator_login(mut self, login: impl Into<String>) -> Self {
+        self.operator_login = login.into();
         self
     }
 
@@ -516,6 +540,68 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     )
                 })
                 .await;
+            }
+
+            // Step 6: Immediately dispatch Round 1 of stateless `Wayfinder` planning on Issue `#1`
+            // (`workitem/<owner>/<slug>/issue/<n>`, `#48` AC 1). Any duplicate GitHub `issues.opened`
+            // webhook echo is deduplicated deterministically by `(by_human=false, issue_body_sha256)`.
+            if let Some(trigger) = &self.trigger_client {
+                let wf_id = workitem_issue_workflow_id(owner_str, &input.slug, wayfinder_issue.number);
+                let wf_input = WorkItemWorkflowInput {
+                    workitem_id: wf_id,
+                    project_id: input.slug.clone(),
+                    owner: owner_str.to_string(),
+                    repo: input.slug.clone(),
+                    kind: WorkItemKind::Planning,
+                    timing: WorkflowTimingConfig::default(),
+                    coordinator_workflow_id: None,
+                    enable_check_execution: true,
+                    enable_implement_execution: true,
+                    enable_rework_execution: true,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    default_pool: RunnerPool::LinuxStandard,
+                    max_project_workitems: 2,
+                    operator_login: self.operator_login.clone(),
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                    continue_as_new_event_threshold: None,
+                    carried_state: None,
+                    inception: None,
+                    enable_explore_execution: true,
+                    explore_auto_ready: false,
+                };
+                let wf_sig = WorkItemSignal {
+                    delivery_id: format!(
+                        "inception:{}:wayfinder-{}",
+                        input.inception_id, wayfinder_issue.number
+                    ),
+                    event_type: "issues".into(),
+                    action: Some("opened".into()),
+                    sender: Some("tsf-factory[bot]".into()),
+                    payload_summary: format!(
+                        "greenfield inception Wayfinder kickoff for #{}",
+                        wayfinder_issue.number
+                    ),
+                    issue_number: Some(wayfinder_issue.number),
+                    by_human: Some(false),
+                    label: Some(INCEPTION_WAYFINDER_LABEL.to_string()),
+                    wayfinder_mode: Some(WayfinderTicketMode::Map),
+                    issue_body_sha256: Some(compute_issue_body_sha256(&wayfinder_issue.body)),
+                    ..Default::default()
+                };
+                trigger
+                    .signal_with_start_workitem(wf_input, wf_sig)
+                    .await
+                    .map_err(|msg| {
+                        ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(format!(
+                                "failed to dispatch Wayfinder WorkItemWorkflow for '{full_repo} #{}': {msg}",
+                                wayfinder_issue.number
+                            ))
+                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                            .build(),
+                        ))
+                    })?;
             }
 
             let repo_url = format!("https://github.com/{owner_str}/{}", input.slug);

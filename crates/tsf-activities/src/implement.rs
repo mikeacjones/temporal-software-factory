@@ -12,18 +12,19 @@ use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth};
 use tsf_adapters::git_publish::{
     ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
-    inspect_bundle_changed_paths, ls_remote_branch_sha, publish_bundle_signed_and_guarded,
-    publish_staged_artifacts_branch,
+    inspect_bundle_against_base, inspect_bundle_changed_paths, ls_remote_branch_sha,
+    publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
 };
-use tsf_adapters::github::{
-    CreatePullRequestRequest, HumanSurface, OpsFaultReport,
-};
+use tsf_adapters::github::{CreatePullRequestRequest, HumanSurface, OpsFaultReport};
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::runner::RunArchiveManifest;
 use tsf_adapters::signing::SshCommitSigner;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
-use tsf_policy::config::RepoConfig;
+use tsf_policy::config::{AutonomyMode, RepoConfig};
+use tsf_policy::contract::{
+    evaluate_base_anchored_repo_config, validate_code_change_against_contract,
+};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, PromptPacketInput,
@@ -190,24 +191,21 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                         .resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
                         .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
                         .map_err(|e| {
-                            ActivityError::Application(Box::new(ApplicationFailure::builder(
-                                format!(
+                            ActivityError::Application(Box::new(
+                                ApplicationFailure::builder(format!(
                                     "unable to resolve base branch '{}' for {}/{}: {e}",
                                     input.base_branch, input.owner, input.repo
-                                ),
-                            )
-                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                            .build()))
+                                ))
+                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                .build(),
+                            ))
                         })?
                 }
             };
 
             // 5. Compute deterministic delivery branch name and check for any existing open PR.
-            let branch_name = build_delivery_branch_name(
-                input.issue_number,
-                &issue.title,
-                &input.branch_prefix,
-            );
+            let branch_name =
+                build_delivery_branch_name(input.issue_number, &issue.title, &input.branch_prefix);
             let existing_pr = self
                 .github
                 .find_open_pr_for_branch(&input.owner, &input.repo, &branch_name)
@@ -219,7 +217,9 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     .github
                     .get_branch_sha(&input.owner, &input.repo, &branch_name)
                     .await
-                    .map_err(|err| github_error_to_activity_error("get_branch_sha(delivery)", err))?,
+                    .map_err(|err| {
+                        github_error_to_activity_error("get_branch_sha(delivery)", err)
+                    })?,
             };
 
             let mut broker_commits = Vec::new();
@@ -250,7 +250,10 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     commits: broker_commits,
                     pr_prose: Vec::new(),
                     check_logs: BTreeMap::new(),
+                    ..Default::default()
                 },
+                contract_sha256: packet.contract_sha256,
+                verification_contract: packet.verification_contract,
             })
         })
     }
@@ -277,11 +280,23 @@ pub struct ImplementPublisherConfig {
 /// Production retryable `PublishImplementEffects` executor on `orchestrator` (Spec §2.1 #1, ADR-0004).
 pub struct LiveImplementEffectsPublisher {
     cfg: ImplementPublisherConfig,
+    circuit_breaker: Option<Arc<crate::automerge::AutonomyCircuitBreakerController>>,
 }
 
 impl LiveImplementEffectsPublisher {
     pub fn new(cfg: ImplementPublisherConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            circuit_breaker: None,
+        }
+    }
+
+    pub fn with_circuit_breaker(
+        mut self,
+        breaker: Arc<crate::automerge::AutonomyCircuitBreakerController>,
+    ) -> Self {
+        self.circuit_breaker = Some(breaker);
+        self
     }
 
     fn resolve_remote_url(&self, owner: &str, repo: &str) -> (String, bool) {
@@ -486,6 +501,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -502,6 +518,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     task_role,
                     pr_number_hint,
                     allow_force_with_lease_rebase,
+                    verification_contract,
+                    contract_sha256: _,
+                    autonomy_mode,
                 } => {
                     let is_rework = matches!(task_role, Some(AgentTaskRole::Rework));
                     let task_name = if is_rework { "rework" } else { "implement" };
@@ -512,10 +531,13 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         .state_dir
                         .join("runs")
                         .join(input.run_id.to_string());
-                    let resolved_bundle = bundle_path
-                        .as_deref()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| run_dir.join(format!("workspace-{}.bundle", input.repo)));
+                    let resolved_bundle =
+                        bundle_path
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| {
+                                run_dir.join(format!("workspace-{}.bundle", input.repo))
+                            });
                     let resolved_proposal_path = proposal_path
                         .as_deref()
                         .map(PathBuf::from)
@@ -661,6 +683,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             fault_detail: Some(detail),
                             observed_remote_head_sha: None,
                             published_repos: Vec::new(),
+                            force_human_merge: false,
                         });
                     }
 
@@ -680,19 +703,20 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         staged_artifact_ids.iter().cloned().collect();
                     let primary_slug = format!("{}/{}", input.owner, input.repo);
 
-                    // 2b. PREFLIGHT BEFORE ANY REMOTE PUSH (ADR-0006, ADR-0007):
-                    //     Verify `ForbiddenPath`, `.tsf.toml`, and `validate_required_screenshots`
+                    // 2b. PREFLIGHT BEFORE ANY REMOTE PUSH (ADR-0006, ADR-0007, ADR-0013):
+                    //     Verify `ForbiddenPath`, base-anchored `.tsf.toml` policy floors,
+                    //     `VerificationContract` boundaries, and `validate_required_screenshots`
                     //     across ALL modified working repositories before pushing a single branch!
+                    let mut force_human_merge = false;
+                    let mut all_cumulative_paths: Vec<String> = Vec::new();
                     for target in &targets {
                         let t_mirror_path = mirrors
                             .repo_mirror_path(&target.owner, &target.repo)
                             .map_err(|e| {
-                                ActivityError::Application(Box::new(
-                                    ApplicationFailure::non_retryable(format!(
-                                        "invalid repo mirror path: {e}"
-                                    )),
-                                ))
-                            })?;
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("invalid repo mirror path: {e}"),
+                            )))
+                        })?;
                         let preflight_paths = match inspect_bundle_changed_paths(
                             &t_mirror_path,
                             &target.bundle_path,
@@ -773,6 +797,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                     fault_detail: Some(detail),
                                     observed_remote_head_sha: None,
                                     published_repos: Vec::new(),
+                                    force_human_merge: false,
                                 });
                             }
                             Err(err) => {
@@ -831,8 +856,270 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 fault_detail: Some(detail),
                                 observed_remote_head_sha: None,
                                 published_repos: Vec::new(),
+                                force_human_merge: false,
                             });
                         }
+
+                        let base_inspection = inspect_bundle_against_base(
+                            &t_mirror_path,
+                            &target.bundle_path,
+                            input.run_id,
+                            &target.base_sha,
+                        )
+                        .map_err(|err| {
+                            ActivityError::Application(Box::new(
+                                ApplicationFailure::builder(format!(
+                                    "inspect_bundle_against_base failed: {err}"
+                                ))
+                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                .build(),
+                            ))
+                        })?;
+
+                        if target.is_primary {
+                            all_cumulative_paths
+                                .extend(base_inspection.cumulative_changed_paths.iter().cloned());
+                        } else {
+                            for p in &base_inspection.cumulative_changed_paths {
+                                all_cumulative_paths.push(p.clone());
+                                all_cumulative_paths.push(format!("{}/{p}", target.repo));
+                            }
+                        }
+
+                        if base_inspection
+                            .cumulative_changed_paths
+                            .iter()
+                            .any(|p| p == ".tsf.toml")
+                        {
+                            let base_cfg = mirrors
+                                .read_blob(
+                                    &target.owner,
+                                    &target.repo,
+                                    &target.base_sha,
+                                    ".tsf.toml",
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(|b| String::from_utf8(b).ok())
+                                .and_then(|s| RepoConfig::from_toml_str(&s).ok());
+                            match base_inspection
+                                .head_tsf_toml
+                                .as_deref()
+                                .and_then(|s| RepoConfig::from_toml_str(s).ok())
+                            {
+                                Some(head_cfg) => {
+                                    let floor = evaluate_base_anchored_repo_config(
+                                        base_cfg.as_ref(),
+                                        &head_cfg,
+                                        *autonomy_mode,
+                                    );
+                                    if floor.rejected_fault == Some(FaultCode::ForbiddenPath) {
+                                        let detail = format!(
+                                            "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                            floor.relaxations.join("; ")
+                                        );
+                                        let _ = self
+                                            .cfg
+                                            .github
+                                            .add_labels(
+                                                &input.owner,
+                                                &input.repo,
+                                                input.issue_number,
+                                                &["needs-human".into(), "tsf:fault".into()],
+                                            )
+                                            .await;
+                                        let pinned_id = self
+                                            .cfg
+                                            .github
+                                            .upsert_pinned_status_comment(
+                                                &input.owner,
+                                                &input.repo,
+                                                input.issue_number,
+                                                &input.workitem_id,
+                                                &format!(
+                                                    "`{task_display}` refused on base-anchored `.tsf.toml` floor (`ForbiddenPath`): {detail}\n\nNo branch was pushed."
+                                                ),
+                                            )
+                                            .await
+                                            .ok();
+                                        let _ = self
+                                            .cfg
+                                            .github
+                                            .create_comment(
+                                                &input.owner,
+                                                &input.repo,
+                                                input.issue_number,
+                                                &format!(
+                                                    "@mikeacjones `{task_display}` failed closed (`ForbiddenPath`): {detail}"
+                                                ),
+                                            )
+                                            .await;
+                                        self.record_ledger_run(
+                                            &input,
+                                            ImplementLedgerEntry {
+                                                task_name,
+                                                base_sha: Some(base_sha.clone()),
+                                                head_sha: None,
+                                                fault_code: Some(FaultCode::ForbiddenPath),
+                                                summary: &detail,
+                                                emit_ops_fault_event: false,
+                                            },
+                                        )?;
+                                        return Ok(PublishImplementEffectsOutput {
+                                            run_id: input.run_id,
+                                            published_pr: false,
+                                            pr_number: *pr_number_hint,
+                                            pr_url: None,
+                                            head_sha: None,
+                                            base_sha: Some(base_sha.clone()),
+                                            branch_name: Some(branch_name.clone()),
+                                            pinned_comment_id: pinned_id,
+                                            fault_code: Some(FaultCode::ForbiddenPath),
+                                            fault_detail: Some(detail),
+                                            observed_remote_head_sha: None,
+                                            published_repos: Vec::new(),
+                                            force_human_merge: false,
+                                        });
+                                    }
+                                    force_human_merge |= floor.force_human_merge;
+                                }
+                                None if base_cfg.is_some() => {
+                                    if *autonomy_mode == AutonomyMode::AutonomousSquash {
+                                        let detail =
+                                            "ForbiddenPath: .tsf.toml deleted relative to base_sha under autonomous_squash"
+                                                .to_string();
+                                        let _ = self
+                                            .cfg
+                                            .github
+                                            .add_labels(
+                                                &input.owner,
+                                                &input.repo,
+                                                input.issue_number,
+                                                &["needs-human".into(), "tsf:fault".into()],
+                                            )
+                                            .await;
+                                        let pinned_id = self
+                                            .cfg
+                                            .github
+                                            .upsert_pinned_status_comment(
+                                                &input.owner,
+                                                &input.repo,
+                                                input.issue_number,
+                                                &input.workitem_id,
+                                                &format!(
+                                                    "`{task_display}` refused (`ForbiddenPath`): {detail}\n\nNo branch was pushed."
+                                                ),
+                                            )
+                                            .await
+                                            .ok();
+                                        self.record_ledger_run(
+                                            &input,
+                                            ImplementLedgerEntry {
+                                                task_name,
+                                                base_sha: Some(base_sha.clone()),
+                                                head_sha: None,
+                                                fault_code: Some(FaultCode::ForbiddenPath),
+                                                summary: &detail,
+                                                emit_ops_fault_event: false,
+                                            },
+                                        )?;
+                                        return Ok(PublishImplementEffectsOutput {
+                                            run_id: input.run_id,
+                                            published_pr: false,
+                                            pr_number: *pr_number_hint,
+                                            pr_url: None,
+                                            head_sha: None,
+                                            base_sha: Some(base_sha.clone()),
+                                            branch_name: Some(branch_name.clone()),
+                                            pinned_comment_id: pinned_id,
+                                            fault_code: Some(FaultCode::ForbiddenPath),
+                                            fault_detail: Some(detail),
+                                            observed_remote_head_sha: None,
+                                            published_repos: Vec::new(),
+                                            force_human_merge: false,
+                                        });
+                                    }
+                                    force_human_merge = true;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+
+                    if let Some(contract) = verification_contract
+                        && let Err(failure) = validate_code_change_against_contract(
+                            &effective_proposal,
+                            &all_cumulative_paths,
+                            contract,
+                        )
+                    {
+                        let fault_code = failure.fault_code;
+                        let detail = failure.errors.join("; ");
+                        if fault_code == FaultCode::ForbiddenPath {
+                            let _ = self
+                                .cfg
+                                .github
+                                .add_labels(
+                                    &input.owner,
+                                    &input.repo,
+                                    input.issue_number,
+                                    &["needs-human".into(), "tsf:fault".into()],
+                                )
+                                .await;
+                            let _ = self
+                                .cfg
+                                .github
+                                .create_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    input.issue_number,
+                                    &format!(
+                                        "@mikeacjones `{task_display}` failed closed (`ForbiddenPath`): {detail}"
+                                    ),
+                                )
+                                .await;
+                        }
+                        let pinned_id = self
+                            .cfg
+                            .github
+                            .upsert_pinned_status_comment(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &input.workitem_id,
+                                &format!(
+                                    "`{task_display}` refused on `VerificationContract` (`{}`): {detail}\n\nNo branch was pushed.",
+                                    fault_code.as_str()
+                                ),
+                            )
+                            .await
+                            .ok();
+                        self.record_ledger_run(
+                            &input,
+                            ImplementLedgerEntry {
+                                task_name,
+                                base_sha: Some(base_sha.clone()),
+                                head_sha: None,
+                                fault_code: Some(fault_code),
+                                summary: &detail,
+                                emit_ops_fault_event: false,
+                            },
+                        )?;
+                        return Ok(PublishImplementEffectsOutput {
+                            run_id: input.run_id,
+                            published_pr: false,
+                            pr_number: *pr_number_hint,
+                            pr_url: None,
+                            head_sha: None,
+                            base_sha: Some(base_sha.clone()),
+                            branch_name: Some(branch_name.clone()),
+                            pinned_comment_id: pinned_id,
+                            fault_code: Some(fault_code),
+                            fault_detail: Some(detail),
+                            observed_remote_head_sha: None,
+                            published_repos: Vec::new(),
+                            force_human_merge: false,
+                        });
                     }
 
                     let mut published_repos: Vec<PublishedWorkingRepo> =
@@ -857,12 +1144,10 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         let t_mirror_path = mirrors
                             .repo_mirror_path(&target.owner, &target.repo)
                             .map_err(|e| {
-                                ActivityError::Application(Box::new(
-                                    ApplicationFailure::non_retryable(format!(
-                                        "invalid repo mirror path: {e}"
-                                    )),
-                                ))
-                            })?;
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("invalid repo mirror path: {e}"),
+                            )))
+                        })?;
 
                         // 3. Defense-in-depth validation + in-memory SSH commit signing + parent-tip-guarded push.
                         let pub_req = BundlePublishRequest {
@@ -881,36 +1166,35 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             immutable_globs: target.immutable_globs,
                         };
 
-                        let t_push_result =
-                            match publish_bundle_signed_and_guarded(&pub_req, &signer) {
-                                Ok(res) => res,
-                                Err(
-                                    err @ (GitPublishError::ForbiddenPath(_)
-                                    | GitPublishError::InvalidTsfToml(_)
-                                    | GitPublishError::NonAppendOnlyRework { .. }),
-                                ) => {
-                                    let fault_code = match &err {
-                                        GitPublishError::ForbiddenPath(_) => {
-                                            FaultCode::ForbiddenPath
-                                        }
-                                        GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
-                                        GitPublishError::NonAppendOnlyRework { .. } => {
-                                            FaultCode::SchemaProposalInvalid
-                                        }
-                                        _ => FaultCode::ForbiddenPath,
-                                    };
-                                    let detail = err.to_string();
-                                    let _ = self
-                                        .cfg
-                                        .github
-                                        .add_labels(
-                                            &input.owner,
-                                            &input.repo,
-                                            input.issue_number,
-                                            &["needs-human".into(), "tsf:fault".into()],
-                                        )
-                                        .await;
-                                    let pinned_id = self
+                        let t_push_result = match publish_bundle_signed_and_guarded(
+                            &pub_req, &signer,
+                        ) {
+                            Ok(res) => res,
+                            Err(
+                                err @ (GitPublishError::ForbiddenPath(_)
+                                | GitPublishError::InvalidTsfToml(_)
+                                | GitPublishError::NonAppendOnlyRework { .. }),
+                            ) => {
+                                let fault_code = match &err {
+                                    GitPublishError::ForbiddenPath(_) => FaultCode::ForbiddenPath,
+                                    GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
+                                    GitPublishError::NonAppendOnlyRework { .. } => {
+                                        FaultCode::SchemaProposalInvalid
+                                    }
+                                    _ => FaultCode::ForbiddenPath,
+                                };
+                                let detail = err.to_string();
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .add_labels(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &["needs-human".into(), "tsf:fault".into()],
+                                    )
+                                    .await;
+                                let pinned_id = self
                                         .cfg
                                         .github
                                         .upsert_pinned_status_comment(
@@ -925,7 +1209,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                         )
                                         .await
                                         .ok();
-                                    let _ = self
+                                let _ = self
                                         .cfg
                                         .github
                                         .create_comment(
@@ -938,109 +1222,111 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                             ),
                                         )
                                         .await;
-                                    self.record_ledger_run(
-                                        &input,
-                                        ImplementLedgerEntry {
-                                            task_name,
-                                            base_sha: Some(base_sha.clone()),
-                                            head_sha: None,
-                                            fault_code: Some(fault_code),
-                                            summary: &detail,
-                                            emit_ops_fault_event: false,
-                                        },
-                                    )?;
-                                    return Ok(PublishImplementEffectsOutput {
-                                        run_id: input.run_id,
-                                        published_pr: false,
-                                        pr_number: *pr_number_hint,
-                                        pr_url: None,
-                                        head_sha: None,
+                                self.record_ledger_run(
+                                    &input,
+                                    ImplementLedgerEntry {
+                                        task_name,
                                         base_sha: Some(base_sha.clone()),
-                                        branch_name: Some(branch_name.clone()),
-                                        pinned_comment_id: pinned_id,
+                                        head_sha: None,
                                         fault_code: Some(fault_code),
-                                        fault_detail: Some(detail),
-                                        observed_remote_head_sha: None,
-                                        published_repos: Vec::new(),
-                                    });
-                                }
-                                Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
-                                    let detail = err.to_string();
-                                    let observed_remote = match self
-                                        .cfg
-                                        .github
-                                        .get_branch_sha(&target.owner, &target.repo, branch_name)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                    {
-                                        Some(sha) => Some(sha),
-                                        None => ls_remote_branch_sha(
-                                            &t_mirror_path,
-                                            &t_remote_url,
-                                            branch_name,
-                                            &t_git_auth,
-                                        )
-                                        .ok()
-                                        .flatten(),
-                                    };
-                                    let status_msg = match &observed_remote {
-                                        Some(remote_sha) => format!(
-                                            "`{task_display}` push aborted safely by parent-tip guard (`{}` landed on `{branch_name}`); resetting epoch and re-entering at `tsf/check`.",
-                                            &remote_sha[..remote_sha.len().min(12)]
-                                        ),
-                                        None => format!(
-                                            "`{task_display}` push aborted by parent-tip guard (`NeedsClarification`): {detail}"
-                                        ),
-                                    };
-                                    let pinned_id = self
-                                        .cfg
-                                        .github
-                                        .upsert_pinned_status_comment(
-                                            &input.owner,
-                                            &input.repo,
-                                            input.issue_number,
-                                            &input.workitem_id,
-                                            &status_msg,
-                                        )
-                                        .await
-                                        .ok();
-                                    self.record_ledger_run(
-                                        &input,
-                                        ImplementLedgerEntry {
-                                            task_name,
-                                            base_sha: Some(base_sha.clone()),
-                                            head_sha: None,
-                                            fault_code: Some(FaultCode::NeedsClarification),
-                                            summary: &detail,
-                                            emit_ops_fault_event: false,
-                                        },
-                                    )?;
-                                    return Ok(PublishImplementEffectsOutput {
-                                        run_id: input.run_id,
-                                        published_pr: false,
-                                        pr_number: *pr_number_hint,
-                                        pr_url: None,
-                                        head_sha: None,
+                                        summary: &detail,
+                                        emit_ops_fault_event: false,
+                                    },
+                                )?;
+                                return Ok(PublishImplementEffectsOutput {
+                                    run_id: input.run_id,
+                                    published_pr: false,
+                                    pr_number: *pr_number_hint,
+                                    pr_url: None,
+                                    head_sha: None,
+                                    base_sha: Some(base_sha.clone()),
+                                    branch_name: Some(branch_name.clone()),
+                                    pinned_comment_id: pinned_id,
+                                    fault_code: Some(fault_code),
+                                    fault_detail: Some(detail),
+                                    observed_remote_head_sha: None,
+                                    published_repos: Vec::new(),
+                                    force_human_merge: false,
+                                });
+                            }
+                            Err(err @ GitPublishError::ParentTipMismatch { .. }) => {
+                                let detail = err.to_string();
+                                let observed_remote = match self
+                                    .cfg
+                                    .github
+                                    .get_branch_sha(&target.owner, &target.repo, branch_name)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                {
+                                    Some(sha) => Some(sha),
+                                    None => ls_remote_branch_sha(
+                                        &t_mirror_path,
+                                        &t_remote_url,
+                                        branch_name,
+                                        &t_git_auth,
+                                    )
+                                    .ok()
+                                    .flatten(),
+                                };
+                                let status_msg = match &observed_remote {
+                                    Some(remote_sha) => format!(
+                                        "`{task_display}` push aborted safely by parent-tip guard (`{}` landed on `{branch_name}`); resetting epoch and re-entering at `tsf/check`.",
+                                        &remote_sha[..remote_sha.len().min(12)]
+                                    ),
+                                    None => format!(
+                                        "`{task_display}` push aborted by parent-tip guard (`NeedsClarification`): {detail}"
+                                    ),
+                                };
+                                let pinned_id = self
+                                    .cfg
+                                    .github
+                                    .upsert_pinned_status_comment(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &input.workitem_id,
+                                        &status_msg,
+                                    )
+                                    .await
+                                    .ok();
+                                self.record_ledger_run(
+                                    &input,
+                                    ImplementLedgerEntry {
+                                        task_name,
                                         base_sha: Some(base_sha.clone()),
-                                        branch_name: Some(branch_name.clone()),
-                                        pinned_comment_id: pinned_id,
+                                        head_sha: None,
                                         fault_code: Some(FaultCode::NeedsClarification),
-                                        fault_detail: Some(detail),
-                                        observed_remote_head_sha: observed_remote,
-                                        published_repos: Vec::new(),
-                                    });
-                                }
-                                Err(err) => {
-                                    return Err(ActivityError::Application(Box::new(
-                                        ApplicationFailure::builder(format!(
-                                            "publish_bundle_signed_and_guarded failed: {err}"
-                                        ))
-                                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                                        .build(),
-                                    )));
-                                }
-                            };
+                                        summary: &detail,
+                                        emit_ops_fault_event: false,
+                                    },
+                                )?;
+                                return Ok(PublishImplementEffectsOutput {
+                                    run_id: input.run_id,
+                                    published_pr: false,
+                                    pr_number: *pr_number_hint,
+                                    pr_url: None,
+                                    head_sha: None,
+                                    base_sha: Some(base_sha.clone()),
+                                    branch_name: Some(branch_name.clone()),
+                                    pinned_comment_id: pinned_id,
+                                    fault_code: Some(FaultCode::NeedsClarification),
+                                    fault_detail: Some(detail),
+                                    observed_remote_head_sha: observed_remote,
+                                    published_repos: Vec::new(),
+                                    force_human_merge: false,
+                                });
+                            }
+                            Err(err) => {
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::builder(format!(
+                                        "publish_bundle_signed_and_guarded failed: {err}"
+                                    ))
+                                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                    .build(),
+                                )));
+                            }
+                        };
 
                         // 4. Open silent Draft PR idempotently (`draft: true`, `requested_reviewers: []`).
                         let empty_rewrites = BTreeMap::new();
@@ -1089,10 +1375,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 )
                                 .await
                                 .map_err(|err| {
-                                    github_error_to_activity_error(
-                                        "create_draft_pull_request",
-                                        err,
-                                    )
+                                    github_error_to_activity_error("create_draft_pull_request", err)
                                 })?,
                         };
 
@@ -1348,6 +1631,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: published_repo_effects,
+                        force_human_merge,
                     })
                 }
 
@@ -1380,12 +1664,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     );
                     self.cfg
                         .github
-                        .create_comment(
-                            &input.owner,
-                            &input.repo,
-                            input.issue_number,
-                            &loud_body,
-                        )
+                        .create_comment(&input.owner, &input.repo, input.issue_number, &loud_body)
                         .await
                         .map_err(|err| github_error_to_activity_error("create_comment", err))?;
 
@@ -1431,6 +1710,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: Some(question_md.clone()),
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1468,6 +1748,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1504,6 +1785,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1591,6 +1873,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: Some(reason.clone()),
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1632,6 +1915,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1674,6 +1958,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1724,9 +2009,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .await
                             .map_err(|err| github_error_to_activity_error("create_comment", err))?;
                     }
-                    if *trigger_global_ops
-                        && let Some(sink) = &self.cfg.ops_sink
-                    {
+                    if *trigger_global_ops && let Some(sink) = &self.cfg.ops_sink {
                         let _ = sink
                             .report_ops_fault(OpsFaultReport {
                                 fault_code: *fault_code,
@@ -1766,6 +2049,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: Some(message.clone()),
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1828,6 +2112,23 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             emit_ops_fault_event: false,
                         },
                     )?;
+                    if let Some(breaker) = &self.circuit_breaker {
+                        let now_ms = if input.finished_at_ms > 0 {
+                            input.finished_at_ms
+                        } else {
+                            current_unix_ms()
+                        };
+                        let _ = breaker
+                            .record_workitem_failure_and_trip_if_needed(
+                                &input.project_id,
+                                &input.workitem_id,
+                                input.epoch_id,
+                                FaultCode::ReworkCapReached,
+                                &msg,
+                                now_ms,
+                            )
+                            .await;
+                    }
                     Ok(PublishImplementEffectsOutput {
                         run_id: input.run_id,
                         published_pr: false,
@@ -1841,6 +2142,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: Some(msg),
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1882,6 +2184,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1924,6 +2227,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: None,
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
 
@@ -1984,6 +2288,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         fault_detail: Some(msg),
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     })
                 }
             }

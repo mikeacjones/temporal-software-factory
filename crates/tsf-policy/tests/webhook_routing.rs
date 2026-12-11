@@ -534,7 +534,7 @@ include_paths = ["SpokenShelf/**", "project.yml"]
 public_owned_paths = ["LICENSE", "README.md"]
 forbidden_patterns = ["audiobookshelf-ios", ".tsf.toml"]
 public_pages_urls = ["https://mikeacjones.github.io/SpokenShelf/"]
-ingest_public_issues = true
+ingest_public_issues = false
 "#,
     )
     .expect("valid spokenshelf projects.toml");
@@ -716,5 +716,308 @@ fn companion_repo_webhooks_preserve_source_owner_and_repo_distinct_from_primary_
             assert!(!d.is_companion_source());
         }
         other => panic!("expected primary PR dispatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn routes_public_issue_intake_release_tags_and_release_pr_merges_while_blocking_public_bot_actions()
+{
+    let projects = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "audiobookshelf-ios"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "audiobookshelf-ios"
+role = "primary"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "SpokenShelf"
+role = "public_release"
+
+[projects.public_sanitization]
+include_paths = ["SpokenShelf/**", "project.yml"]
+public_owned_paths = ["LICENSE", "README.md", "changelog.md"]
+forbidden_patterns = ["audiobookshelf-ios", ".tsf.toml"]
+public_pages_urls = ["https://mikeacjones.github.io/SpokenShelf/"]
+ingest_public_issues = true
+"#,
+    )
+    .expect("valid paired project config");
+
+    // 1. Public issue `opened` on SpokenShelf routes to dedicated public-intake workflow on primary
+    let pub_issue = json!({
+        "action": "opened",
+        "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+        "issue": {
+            "number": 1,
+            "title": "Audio stops after CarPlay handoff",
+            "body": "Steps to reproduce...",
+            "user": { "login": "external-user" }
+        },
+        "sender": { "login": "external-user" }
+    });
+    match route_github_webhook("issues", &pub_issue, &projects, DEFAULT_OPERATOR_LOGIN).unwrap() {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(
+                d.workflow_id,
+                "workitem/mikeacjones/audiobookshelf-ios/public-intake/mikeacjones/SpokenShelf/issue/1"
+            );
+            assert_eq!(d.owner, "mikeacjones");
+            assert_eq!(d.repo, "audiobookshelf-ios");
+            assert_eq!(d.source_owner, "mikeacjones");
+            assert_eq!(d.source_repo_name, "SpokenShelf");
+            assert_eq!(d.workitem_kind, WorkItemKind::PublicRelease);
+            assert_eq!(
+                d.detail,
+                RoutedWebhookDetail::PublicIssueIntake {
+                    public_issue_number: 1,
+                    title: "Audio stops after CarPlay handoff".into(),
+                    body: "Steps to reproduce...".into(),
+                    author_login: "external-user".into(),
+                    latest_comment: None,
+                }
+            );
+        }
+        other => panic!("expected PublicIssueIntake dispatch, got {other:?}"),
+    }
+
+    // 2. Normal public issue comment routes as supplemental update candidate, whereas `/tsf retry`
+    //    or external PRs / check_run / fork release-branch PRs on SpokenShelf drop passively.
+    let pub_comment = json!({
+        "action": "created",
+        "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+        "issue": {
+            "number": 1,
+            "title": "Audio stops after CarPlay handoff",
+            "body": "Steps to reproduce...",
+            "user": { "login": "external-user" }
+        },
+        "comment": {
+            "id": 91,
+            "body": "Happens on iOS 27.2 as well.",
+            "user": { "login": "external-user" }
+        },
+        "sender": { "login": "external-user" }
+    });
+    match route_github_webhook("issue_comment", &pub_comment, &projects, DEFAULT_OPERATOR_LOGIN)
+        .unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(
+                d.workflow_id,
+                "workitem/mikeacjones/audiobookshelf-ios/public-intake/mikeacjones/SpokenShelf/issue/1"
+            );
+            assert!(matches!(
+                d.detail,
+                RoutedWebhookDetail::PublicIssueIntake {
+                    public_issue_number: 1,
+                    latest_comment: Some(ref c),
+                    ..
+                } if c == "Happens on iOS 27.2 as well."
+            ));
+        }
+        other => panic!("expected PublicIssueIntake comment dispatch, got {other:?}"),
+    }
+
+    let slash_on_public = json!({
+        "action": "created",
+        "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+        "issue": { "number": 1, "title": "T", "body": "B" },
+        "comment": { "id": 92, "body": "/tsf retry", "user": { "login": "mikeacjones" } },
+        "sender": { "login": "mikeacjones" }
+    });
+    assert_eq!(
+        route_github_webhook("issue_comment", &slash_on_public, &projects, DEFAULT_OPERATOR_LOGIN)
+            .unwrap(),
+        WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        }
+    );
+
+    let spoofed_fork_release_close = json!({
+        "action": "closed",
+        "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+        "pull_request": {
+            "number": 5,
+            "title": "Release 1.2.0",
+            "merged": false,
+            "head": {
+                "ref": "release/v1.2.0",
+                "repo": { "full_name": "attacker/SpokenShelf" }
+            }
+        },
+        "sender": { "login": "attacker" }
+    });
+    assert_eq!(
+        route_github_webhook(
+            "pull_request",
+            &spoofed_fork_release_close,
+            &projects,
+            DEFAULT_OPERATOR_LOGIN
+        )
+        .unwrap(),
+        WebhookRouteDecision::Drop {
+            reason: WebhookDropReason::PassivePublicReleaseRepo,
+        }
+    );
+
+    // 3. Verified SemVer tag `v1.2.0` pushed on primary routes to `workitem/.../release/v1.2.0`
+    let tag_push = json!({
+        "ref": "refs/tags/v1.2.0",
+        "after": "9988776655443322110099887766554433221100",
+        "deleted": false,
+        "repository": { "name": "audiobookshelf-ios", "owner": { "login": "mikeacjones" } },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook("push", &tag_push, &projects, DEFAULT_OPERATOR_LOGIN).unwrap() {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(
+                d.workflow_id,
+                "workitem/mikeacjones/audiobookshelf-ios/release/v1.2.0"
+            );
+            assert_eq!(d.workitem_kind, WorkItemKind::PublicRelease);
+            assert_eq!(
+                d.detail,
+                RoutedWebhookDetail::PublicReleaseTag {
+                    tag: "v1.2.0".into(),
+                    target_sha: Some("9988776655443322110099887766554433221100".into()),
+                }
+            );
+        }
+        other => panic!("expected PublicReleaseTag dispatch, got {other:?}"),
+    }
+
+    // 4. Merged `Release 1.2.0` PR on SpokenShelf routes back to `workitem/.../release/v1.2.0` (Step 2)
+    let release_pr_merged = json!({
+        "action": "closed",
+        "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+        "pull_request": {
+            "number": 14,
+            "title": "Release 1.2.0",
+            "merged": true,
+            "merge_commit_sha": "aabbccddeeff00112233445566778899aabbccdd",
+            "head": {
+                "ref": "release/v1.2.0",
+                "sha": "1122334455667788990011223344556677889900",
+                "repo": { "full_name": "mikeacjones/SpokenShelf" }
+            }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook(
+        "pull_request",
+        &release_pr_merged,
+        &projects,
+        DEFAULT_OPERATOR_LOGIN,
+    )
+    .unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(
+                d.workflow_id,
+                "workitem/mikeacjones/audiobookshelf-ios/release/v1.2.0"
+            );
+            assert_eq!(d.owner, "mikeacjones");
+            assert_eq!(d.repo, "audiobookshelf-ios");
+            assert_eq!(d.source_repo_name, "SpokenShelf");
+            assert_eq!(d.workitem_kind, WorkItemKind::PublicRelease);
+            assert_eq!(
+                d.detail,
+                RoutedWebhookDetail::PublicReleasePrClosed {
+                    tag: "v1.2.0".into(),
+                    pr_number: 14,
+                    merged: true,
+                    merge_commit_sha: Some("aabbccddeeff00112233445566778899aabbccdd".into()),
+                }
+            );
+        }
+        other => panic!("expected PublicReleasePrClosed dispatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn planning_tickets_with_wayfinder_or_decompose_route_to_workitem_kind_planning() {
+    assert_eq!(
+        serde_json::to_string(&WorkItemKind::Planning).unwrap(),
+        "\"planning\""
+    );
+    let projects = sample_projects();
+
+    for label in [
+        "wayfinder:map",
+        "wayfinder:grilling",
+        "wayfinder:research",
+        "tsf:decompose",
+    ] {
+        let issue_event = json!({
+            "action": "labeled",
+            "label": { "name": label },
+            "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+            "issue": {
+                "number": 77,
+                "body": "# Planning Spec",
+                "labels": [{ "name": label }]
+            },
+            "sender": { "login": "mikeacjones" }
+        });
+        match route_github_webhook(
+            "issues",
+            &issue_event,
+            &projects,
+            DEFAULT_OPERATOR_LOGIN,
+        )
+        .unwrap()
+        {
+            WebhookRouteDecision::Dispatch(d) => {
+                assert_eq!(
+                    d.workitem_kind,
+                    WorkItemKind::Planning,
+                    "label '{label}' must route as WorkItemKind::Planning"
+                );
+            }
+            other => panic!("expected Dispatch for '{label}', got {other:?}"),
+        }
+    }
+
+    let comment_event = json!({
+        "action": "created",
+        "repository": { "name": "demo-primary", "owner": { "login": "mikeacjones" } },
+        "issue": {
+            "number": 77,
+            "body": "# Approved Planning Spec",
+            "labels": []
+        },
+        "comment": {
+            "id": 9001,
+            "body": "/tsf decompose",
+            "user": { "login": "mikeacjones" }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook(
+        "issue_comment",
+        &comment_event,
+        &projects,
+        DEFAULT_OPERATOR_LOGIN,
+    )
+    .unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(d.workitem_kind, WorkItemKind::Planning);
+        }
+        other => panic!("expected Dispatch for /tsf decompose, got {other:?}"),
     }
 }

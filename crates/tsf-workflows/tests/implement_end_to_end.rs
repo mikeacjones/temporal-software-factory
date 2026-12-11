@@ -119,6 +119,11 @@ impl ScriptedImplementActivities {
             archive_path: None,
             started_at_ms: 1000,
             finished_at_ms: 1015,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: None,
         })
     }
 
@@ -349,6 +354,8 @@ impl ScriptedImplementActivities {
             included_discoveries: 1,
             stripped_bot_comments: 1,
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -399,6 +406,7 @@ impl ScriptedImplementActivities {
                         fault_detail: Some(".github/workflows/ci.yml forbidden".into()),
                         observed_remote_head_sha: None,
                         published_repos: Vec::new(),
+                        force_human_merge: false,
                     });
                 }
                 Ok(PublishImplementEffectsOutput {
@@ -414,6 +422,7 @@ impl ScriptedImplementActivities {
                     fault_detail: None,
                     observed_remote_head_sha: None,
                     published_repos: Vec::new(),
+                    force_human_merge: false,
                 })
             }
             _ => Ok(PublishImplementEffectsOutput {
@@ -429,6 +438,7 @@ impl ScriptedImplementActivities {
                 fault_detail: None,
                 observed_remote_head_sha: None,
                 published_repos: Vec::new(),
+                force_human_merge: false,
             }),
         }
     }
@@ -496,6 +506,8 @@ impl ScriptedImplementActivities {
             has_tsf_toml_diff: false,
             prompt_packet_md: "# Cold Automated Review".into(),
             broker_context: Default::default(),
+            contract_sha256: None,
+            verification_contract: None,
         })
     }
 
@@ -588,6 +600,8 @@ fn delivery_input(issue_number: u64, timing: WorkflowTimingConfig) -> WorkItemWo
         continue_as_new_event_threshold: None,
         carried_state: None,
         inception: None,
+        enable_explore_execution: false,
+        explore_auto_ready: false,
     }
 }
 

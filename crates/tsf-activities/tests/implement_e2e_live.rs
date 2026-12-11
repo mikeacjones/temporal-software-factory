@@ -616,6 +616,9 @@ async fn live_implement_publisher_rejects_forbidden_path_and_empty_checks_withou
                 task_role: None,
                 pr_number_hint: None,
                 allow_force_with_lease_rebase: false,
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
             },
         },
     )
@@ -830,7 +833,7 @@ def mcp_exchange(messages):
     proc.wait(timeout=10)
     return out
 
-for denied in ["discoveries", "pr_threads", "pr_prose", "prior_attempts", "ci_health"]:
+for denied in ["discoveries", "pr_threads", "ci_health"]:
     res = mcp_exchange([
         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e-rev","version":"1"}}},
         {"jsonrpc":"2.0","method":"notifications/initialized"},
@@ -1140,6 +1143,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                         continue_as_new_event_threshold: None,
                         carried_state: None,
                         inception: None,
+                        enable_explore_execution: false,
+                        explore_auto_ready: false,
                     },
                     WorkItemWorkflow::on_trigger,
                     WorkItemSignal {

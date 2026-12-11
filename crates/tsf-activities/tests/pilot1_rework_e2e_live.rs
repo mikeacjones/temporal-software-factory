@@ -922,10 +922,12 @@ def mcp_exchange(messages):
 prior_res = mcp_exchange([
     {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"pilot1-rw","version":"1"}}},
     {"jsonrpc":"2.0","method":"notifications/initialized"},
-    {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"kind":"prior_attempts"}}}
+    {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"kind":"discoveries"}}}
 ])
-prior_payload = json.loads(prior_res[1]["result"]["content"][0]["text"])
-assert len(prior_payload["items"]) <= 3, f"Rework prior_attempts exceeded <= 3 cap: {prior_payload}"
+assert "result" in prior_res[1], f"Rework get_context(discoveries) failed: {prior_res}"
+with open("/run/context/workitem.md", "r", encoding="utf-8") as wf:
+    workitem_md = wf.read()
+assert workitem_md.count('### Attempt ') <= 3, "Rework prior_attempts in workitem.md exceeded <= 3 cap"
 
 replies = json.loads(os.environ["REPLY_ENV"])
 prop_res = mcp_exchange([
@@ -1158,7 +1160,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                     max_quota_pause_secs: 10,
                     drain_lease_ttl_secs: 10,
                 })
-                .with_coordinator(COORDINATOR_WORKFLOW_ID),
+                .with_coordinator(COORDINATOR_WORKFLOW_ID)
+                .with_explore_execution(false),
         ),
     )
     .with_dependency_resolver(Arc::new(LiveBlockerDependencyResolver::new(Arc::clone(
