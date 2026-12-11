@@ -133,22 +133,46 @@ impl AgyUsageRunner for HostAgyUsageRunner {
                 ));
             }
 
-            // Stage temporary isolated HOME with symlinks to the factory auth files so
-            // `agy usage --json` refreshes factory credentials in place without touching operator `~/.gemini/`.
+            // Stage temporary isolated HOME with copied `0600` factory auth files (NOT symlinks,
+            // because Go's `os.Rename` atomically unlinks symlinks inside `tmp_home` on OAuth refresh!)
+            // and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` so macOS `Security.framework` NEVER prompts
+            // for `$HOME/Library/Keychains/login.keychain-db` and refreshed tokens persist back to `auth_dir`.
+            let orig_tok = Zeroizing::new(fs::read(&token_src).map_err(|e| e.to_string())?);
+            let orig_scope = Zeroizing::new(fs::read(&scope_src).map_err(|e| e.to_string())?);
+
             let tmp_home = tempfile::TempDir::new().map_err(|e| e.to_string())?;
             let agy_cli_dir = tmp_home.path().join(".gemini").join("antigravity-cli");
-            let agy_cfg_dir = tmp_home.path().join(".config").join("antigravity");
+            let agy_xdg_dir = tmp_home.path().join(".config").join("antigravity");
+            let agy_macos_dir = tmp_home
+                .path()
+                .join("Library")
+                .join("Application Support")
+                .join("antigravity");
             fs::create_dir_all(&agy_cli_dir).map_err(|e| e.to_string())?;
-            fs::create_dir_all(&agy_cfg_dir).map_err(|e| e.to_string())?;
-            let _ =
-                std::os::unix::fs::symlink(&token_src, agy_cli_dir.join("antigravity-oauth-token"));
-            let _ =
-                std::os::unix::fs::symlink(&scope_src, agy_cfg_dir.join("credential-user-scope"));
+            fs::create_dir_all(&agy_xdg_dir).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&agy_macos_dir).map_err(|e| e.to_string())?;
+
+            let tmp_tok_path = agy_cli_dir.join("antigravity-oauth-token");
+            write_file_mode(&tmp_tok_path, &orig_tok, 0o600).map_err(|e| e.to_string())?;
+            write_file_mode(
+                &agy_xdg_dir.join("credential-user-scope"),
+                &orig_scope,
+                0o600,
+            )
+            .map_err(|e| e.to_string())?;
+            write_file_mode(
+                &agy_macos_dir.join("credential-user-scope"),
+                &orig_scope,
+                0o600,
+            )
+            .map_err(|e| e.to_string())?;
 
             let out = TokioCommand::new(&self.agy_bin)
                 .args(["usage", "--json"])
                 .env("HOME", tmp_home.path())
                 .env("XDG_CONFIG_HOME", tmp_home.path().join(".config"))
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .stdin(Stdio::null())
                 .output()
@@ -161,6 +185,17 @@ impl AgyUsageRunner for HostAgyUsageRunner {
                     out.status.code(),
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
+            }
+
+            if let Ok(refreshed_tok) = fs::read(&tmp_tok_path) {
+                let refreshed_tok = Zeroizing::new(refreshed_tok);
+                if !refreshed_tok.is_empty() && refreshed_tok.as_slice() != orig_tok.as_slice() {
+                    let pid = std::process::id();
+                    let tmp_persist = auth_dir.join(format!(".antigravity-oauth-token.tmp.{pid}"));
+                    if write_file_mode(&tmp_persist, &refreshed_tok, 0o600).is_ok() {
+                        let _ = fs::rename(&tmp_persist, &token_src);
+                    }
+                }
             }
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         })
@@ -412,10 +447,16 @@ pub fn stage_runner_home(
 
             let agy_cli_dir = home_dir.join(".gemini").join("antigravity-cli");
             let agy_cfg_dir = home_dir.join(".config").join("antigravity");
+            let agy_macos_cfg_dir = home_dir
+                .join("Library")
+                .join("Application Support")
+                .join("antigravity");
             fs::create_dir_all(&agy_cli_dir)?;
             fs::create_dir_all(&agy_cfg_dir)?;
+            fs::create_dir_all(&agy_macos_cfg_dir)?;
             let _ = fs::set_permissions(&agy_cli_dir, fs::Permissions::from_mode(0o700));
             let _ = fs::set_permissions(&agy_cfg_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&agy_macos_cfg_dir, fs::Permissions::from_mode(0o700));
 
             write_file_mode(
                 &agy_cli_dir.join("antigravity-oauth-token"),
@@ -424,6 +465,11 @@ pub fn stage_runner_home(
             )?;
             write_file_mode(
                 &agy_cfg_dir.join("credential-user-scope"),
+                &scope_bytes,
+                0o600,
+            )?;
+            write_file_mode(
+                &agy_macos_cfg_dir.join("credential-user-scope"),
                 &scope_bytes,
                 0o600,
             )?;
