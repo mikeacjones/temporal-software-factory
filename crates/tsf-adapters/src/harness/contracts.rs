@@ -1157,6 +1157,8 @@ async fn run_live_agy_usage_probe(opts: &LiveProbeOptions) -> ContractCheckResul
     let name = "live/agy-usage-json";
     let mut cmd = Command::new(&opts.agy_bin);
     cmd.args(["usage", "--json"])
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

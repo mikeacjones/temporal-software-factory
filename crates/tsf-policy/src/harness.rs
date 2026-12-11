@@ -680,6 +680,10 @@ pub fn build_agy_command(spec: &AgyInvocationSpec) -> CommandSpec {
         "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
         "true".to_string(),
     );
+    env_set.insert(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+        "true".to_string(),
+    );
     if let Some(deadline) = spec.run_deadline_epoch {
         env_set.insert("TSF_RUN_DEADLINE_EPOCH".to_string(), deadline.to_string());
     }
