@@ -2,6 +2,7 @@
 //!
 //! Physically excludes `temporalio-sdk` and `temporalio-workflow` (ADR-0010).
 
+pub mod archive_inspect;
 pub mod backup;
 pub mod crypto;
 pub mod gh_operator;
@@ -23,6 +24,7 @@ pub mod ledger_evidence;
 pub mod ledger_readiness;
 pub mod ledger_ui;
 pub mod mcp_broker;
+pub mod pr_inspect;
 pub mod process;
 pub mod prune;
 pub mod reaper;
