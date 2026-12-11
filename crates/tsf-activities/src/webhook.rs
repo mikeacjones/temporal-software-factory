@@ -19,6 +19,7 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::ledger::{LedgerError, RunsLedger, WebhookDeliveryRow};
 use tsf_adapters::time::{current_unix_secs, current_utc_rfc3339};
+use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
@@ -636,6 +637,8 @@ impl WebhookProcessor {
 
                 let mut close_reason_opt: Option<BlockerCloseReason> = None;
                 let mut has_tsf_decompose_opt: Option<bool> = None;
+                let mut climb_name_opt: Option<String> = None;
+                let mut wayfinder_mode_opt = None;
                 let mut mergeable_opt: Option<bool> = None;
                 let mut review_id_opt: Option<u64> = None;
                 let mut review_state_opt: Option<String> = None;
@@ -659,11 +662,15 @@ impl WebhookProcessor {
                         label,
                         has_tsf_ready_label,
                         has_tsf_decompose_label,
+                        climb_name,
+                        wayfinder_mode,
                         issue_body_sha256,
                         close_reason,
                     } => {
                         close_reason_opt = *close_reason;
                         has_tsf_decompose_opt = Some(*has_tsf_decompose_label);
+                        climb_name_opt = climb_name.clone();
+                        wayfinder_mode_opt = *wayfinder_mode;
                         (
                             None,
                             Some(*issue_number),
@@ -734,22 +741,26 @@ impl WebhookProcessor {
                         issue_number,
                         is_pr_comment,
                         linked_issue,
+                        wayfinder_mode,
                         issue_body_sha256,
                         comment_body,
                         ..
-                    } => (
-                        is_pr_comment.then_some(*issue_number),
-                        linked_issue.or((!is_pr_comment).then_some(*issue_number)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        issue_body_sha256.clone(),
-                        comment_body.clone(),
-                    ),
+                    } => {
+                        wayfinder_mode_opt = *wayfinder_mode;
+                        (
+                            is_pr_comment.then_some(*issue_number),
+                            linked_issue.or((!is_pr_comment).then_some(*issue_number)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            issue_body_sha256.clone(),
+                            comment_body.clone(),
+                        )
+                    }
                     RoutedWebhookDetail::CheckRerequested {
                         check_name,
                         head_branch,
@@ -852,6 +863,20 @@ impl WebhookProcessor {
                     carried_state: None,
                     inception: None,
                 };
+                let raw_pr_body = delivery
+                    .payload
+                    .get("pull_request")
+                    .and_then(|p| p.get("body"))
+                    .and_then(Value::as_str);
+                let climb_marker = raw_pr_body.and_then(parse_climb_pr_marker);
+                let climb_name = climb_name_opt
+                    .or_else(|| climb_marker.as_ref().map(|m| m.climb_name.clone()))
+                    .or_else(|| extract_climb_name_from_pr(head_branch.as_deref(), raw_pr_body));
+                let climb_hypothesis = climb_marker.as_ref().map(|m| m.hypothesis.clone());
+                let climb_changed_paths = climb_marker
+                    .map(|m| m.changed_paths)
+                    .unwrap_or_default();
+
                 let signal = WorkItemSignal {
                     delivery_id: delivery.delivery_guid.clone(),
                     event_type: routed.event_type,
@@ -881,6 +906,10 @@ impl WebhookProcessor {
                     source_repo: Some(routed.source_repo_name),
                     received_at_ms: Some(delivery.received_at_ms),
                     has_tsf_decompose_label: has_tsf_decompose_opt,
+                    climb_name,
+                    climb_hypothesis,
+                    climb_changed_paths,
+                    wayfinder_mode: wayfinder_mode_opt,
                 };
 
                 if is_issue_closed
@@ -921,11 +950,6 @@ impl WebhookProcessor {
                         .and_then(|p| p.get("merged"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                let raw_pr_body = delivery
-                    .payload
-                    .get("pull_request")
-                    .and_then(|p| p.get("body"))
-                    .and_then(Value::as_str);
                 let raw_pr_title = delivery
                     .payload
                     .get("pull_request")
@@ -963,7 +987,8 @@ impl WebhookProcessor {
                             .await;
                     }
                 }
-                let is_retro_pr = is_retro_branch_or_pr(signal.head_branch.as_deref(), raw_pr_body);
+                let is_retro_pr =
+                    is_retro_branch_or_pr(signal.head_branch.as_deref(), raw_pr_body);
                 let mut retro_watermark_to_dispatch: Option<i64> = None;
                 if pr_merged
                     && !is_human_revert_pr

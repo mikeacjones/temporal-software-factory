@@ -5,6 +5,7 @@
 
 pub mod adversarial;
 pub mod capacity;
+pub mod climb;
 pub mod config;
 pub mod contract;
 pub mod decompose;
@@ -23,6 +24,7 @@ pub mod rework;
 pub mod rulesets;
 pub mod triage;
 pub mod ui;
+pub mod wayfinder;
 pub mod webhook;
 pub mod workitem;
 

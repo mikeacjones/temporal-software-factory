@@ -62,6 +62,8 @@ pub struct RunCheckTaskInput {
     pub verification_contract: Option<VerificationContract>,
     #[serde(default = "default_autonomy_mode")]
     pub autonomy_mode: AutonomyMode,
+    #[serde(default)]
+    pub climb_name: Option<String>,
 }
 
 const fn default_linux_standard() -> RunnerPool {
@@ -353,6 +355,7 @@ fn synthetic_check_failure(
         force_human_merge: false,
         policy_floor_relaxations: Vec::new(),
         forbidden_path_failure: None,
+        climb_measurement: None,
     }
 }
 
@@ -602,6 +605,7 @@ impl RunWorkflow {
                     extra_refspecs: req.extra_refspecs.clone(),
                     verification_contract: req.verification_contract.clone(),
                     autonomy_mode: req.autonomy_mode,
+                    climb_name: req.climb_name.clone(),
                 };
 
                 let check_opts =

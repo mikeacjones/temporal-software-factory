@@ -12,7 +12,7 @@ use tsf_policy::adversarial::{
     Stage2UiRuntimeToolGrant,
 };
 use tsf_policy::capacity::CliSlotKind;
-use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy};
+use tsf_policy::config::{AutonomyMode, ClimbDirection, RunnerPool, ScheduledTicketPolicy};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
@@ -21,11 +21,12 @@ use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{
     AdversarialProbeProposal, AgentTaskRole, ChangeKind, CodeChangeProposal, DecomposePlanProposal,
-    ReviewFinding, ReviewVerdictProposal, RunProposal,
+    ReviewFinding, ReviewVerdictProposal, RunProposal, WayfinderTurnProposal,
 };
 use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::readiness::RecurringRetroClass;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
+use tsf_policy::wayfinder::{ReconciledWayfinderChildSummary, WayfinderTicketMode};
 use tsf_policy::workitem::{BlockerCloseReason, WorkItemKind};
 
 /// Input to `OrchestratorActivities::publish_run_effects` executed on `orchestrator`.
@@ -72,6 +73,8 @@ pub struct ExecuteCheckRunInput {
     pub verification_contract: Option<VerificationContract>,
     #[serde(default = "default_autonomy_mode")]
     pub autonomy_mode: AutonomyMode,
+    #[serde(default)]
+    pub climb_name: Option<String>,
 }
 
 const fn default_linux_standard() -> RunnerPool {
@@ -98,9 +101,24 @@ pub struct DiskFloorRefusal {
     pub floor_gib: u64,
 }
 
+/// Clean-room multi-sample `[[climbs]].metric_cmd` measurement captured by `ExecuteCheckRun` (`#51` AC 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClimbCheckMeasurement {
+    pub climb_name: String,
+    pub direction: ClimbDirection,
+    pub min_delta: f64,
+    #[serde(default)]
+    pub target_score: Option<f64>,
+    #[serde(default)]
+    pub samples: Vec<f64>,
+    pub median_score: f64,
+    #[serde(default)]
+    pub unit: String,
+}
+
 /// Structured output returned by `RunnerActivities::execute_check_run` for all expected
 /// policy, preflight, runner, and check outcomes (ADR-0003).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecuteCheckRunOutput {
     pub run_id: RunId,
     pub passed: bool,
@@ -138,6 +156,8 @@ pub struct ExecuteCheckRunOutput {
     pub policy_floor_relaxations: Vec<String>,
     #[serde(default)]
     pub forbidden_path_failure: Option<String>,
+    #[serde(default)]
+    pub climb_measurement: Option<ClimbCheckMeasurement>,
 }
 
 /// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.
@@ -1128,6 +1148,27 @@ impl OrchestratorActivities {
         unimplemented!()
     }
 
+    // --- #48: Stateless per-turn Wayfinder planning & parallel AFK research ---
+    /// Fetch Wayfinder ticket (`wayfinder:{map,grilling,research}`), existing sub-issues,
+    /// `GLOSSARY.md`, `docs/adr/` summaries, operator/research comments, and `<project>/discoveries` (`<= 32 KiB`).
+    #[activity(name = "fetch_wayfinder_context")]
+    pub fn fetch_wayfinder_context(
+        input: FetchWayfinderContextInput,
+    ) -> FetchWayfinderContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of one stateless `Wayfinder` turn (`ask_round` frontier questions stamped
+    /// with `(prompt_rev, issue_body_sha256)`, `resolve_ticket` `Verified` `GLOSSARY.md`/ADR/spec
+    /// commits or `research/<slug>` throwaway branch push, sub-issue spawning & parallel AFK research
+    /// kickoff, resolved grilling/research ticket closing, and self-contained destination spec update).
+    #[activity(name = "publish_wayfinder_effects")]
+    pub fn publish_wayfinder_effects(
+        input: PublishWayfinderEffectsInput,
+    ) -> PublishWayfinderEffectsOutput {
+        unimplemented!()
+    }
+
     // --- #50: Scheduled Scout & 1-in-10 Retro ---
     /// Preflight `projects.toml` (`schedules_enabled`, `max_scheduled_runs_per_day`), load
     /// `scout_cursors`, `<project>/discoveries`, `<project>/ci-health`, `.tsf/scouts/<prompt>.md`,
@@ -1159,6 +1200,47 @@ impl OrchestratorActivities {
     /// `tsf/retro-<ulid8>` Draft PR locked to `force_human_merge = true` (`#50` AC 4, ADR-0013).
     #[activity(name = "publish_retro_effects")]
     pub fn publish_retro_effects(input: PublishRetroEffectsInput) -> PublishRetroEffectsOutput {
+        unimplemented!()
+    }
+
+    // --- #51: Declarative Hill-Climbing ([[climbs]] / Ratchet) ---
+    /// Enforce Rung-1 readiness, `immutable_globs` coverage over `.tsf.toml` and `metric_cmd`,
+    /// open `tsf/climb-<name>-*` PR suppression, and assemble a `<= 32 KiB` `Ratchet` prompt packet.
+    #[activity(name = "fetch_climb_context")]
+    pub fn fetch_climb_context(input: FetchClimbContextInput) -> FetchClimbContextOutput {
+        unimplemented!()
+    }
+
+    /// Retryable publication of `Ratchet` agent outcomes (`ClimbOutcome::Noop` or SSH-signed
+    /// `tsf/climb-<name>-<ulid8>` Draft PR for `ClimbOutcome::Candidate`).
+    #[activity(name = "publish_climb_effects")]
+    pub fn publish_climb_effects(input: PublishClimbEffectsInput) -> PublishClimbEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Look up cached `score(base_sha)` in `climb_score_cache` keyed by
+    /// `(repo, sha, climb_name, check_config_sha)` (`#51` AC 2).
+    #[activity(name = "lookup_climb_base_score")]
+    pub fn lookup_climb_base_score(
+        input: LookupClimbBaseScoreInput,
+    ) -> Option<ClimbBaseScoreSnapshot> {
+        unimplemented!()
+    }
+
+    /// Persist a clean-room `base_sha` `metric_cmd` median into `climb_score_cache` (`#51` AC 2).
+    #[activity(name = "record_climb_base_score")]
+    pub fn record_climb_base_score(input: RecordClimbBaseScoreInput) -> bool {
+        unimplemented!()
+    }
+
+    /// Evaluate the directional `>= min_delta` Pareto gate for a `Ratchet` candidate PR:
+    /// discards broken/sub-threshold candidates (closes PR + deletes branch + records `dead_end`
+    /// `discovery@1` + `climb-result@1`), or publishes `tsf/check` `Success` + `climb-result@1`
+    /// so uphill candidates advance to `Adversarial verification` and `Automated review` (`#51` AC 3 & 4).
+    #[activity(name = "finalize_climb_check_outcome")]
+    pub fn finalize_climb_check_outcome(
+        input: FinalizeClimbCheckOutcomeInput,
+    ) -> FinalizeClimbCheckOutcomeOutput {
         unimplemented!()
     }
 
@@ -1780,6 +1862,149 @@ pub struct ApproveDecomposePlanOutput {
     pub pinned_comment_id: Option<u64>,
 }
 
+// --- #48: Stateless per-turn Wayfinder planning (`wayfinder:{map,grilling,research}`) ---
+
+/// Input to `OrchestratorActivities::fetch_wayfinder_context` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWayfinderContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    #[serde(default)]
+    pub mode_hint: Option<WayfinderTicketMode>,
+    #[serde(default)]
+    pub prompt_rev: u32,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+}
+
+/// Output from `OrchestratorActivities::fetch_wayfinder_context` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchWayfinderContextOutput {
+    pub issue_number: u64,
+    pub issue_title: String,
+    pub mode: WayfinderTicketMode,
+    #[serde(default)]
+    pub parent_issue_number: Option<u64>,
+    pub issue_body_sha256: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub existing_sub_issues_count: usize,
+    #[serde(default)]
+    pub included_discoveries: usize,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Tagged mutation payload handled by retryable `OrchestratorActivities::publish_wayfinder_effects` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WayfinderEffectKind {
+    Turn {
+        mode: WayfinderTicketMode,
+        #[serde(default)]
+        parent_issue_number: Option<u64>,
+        issue_title: String,
+        turn: WayfinderTurnProposal,
+        #[serde(default = "default_main_branch")]
+        base_branch: String,
+        base_sha: String,
+        #[serde(default)]
+        bundle_path: Option<String>,
+        #[serde(default = "default_autonomy_mode")]
+        autonomy_mode: AutonomyMode,
+        #[serde(default = "default_decompose_max_workitems")]
+        max_project_workitems: u32,
+        #[serde(default = "default_linux_standard")]
+        default_pool: RunnerPool,
+        #[serde(default = "default_tsf_branch_prefix")]
+        branch_prefix: String,
+        operator_login: String,
+        #[serde(default)]
+        prompt_rev: u32,
+        #[serde(default)]
+        issue_body_sha256: String,
+    },
+    QuotaPaused {
+        mode: WayfinderTicketMode,
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
+    Fault {
+        mode: WayfinderTicketMode,
+        fault_code: FaultCode,
+        message: String,
+        loud_escalation: bool,
+        operator_login: String,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+}
+
+/// Input to retryable `OrchestratorActivities::publish_wayfinder_effects` (`#48`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishWayfinderEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub usage: UsageStats,
+    pub effect: WayfinderEffectKind,
+}
+
+/// Output from `OrchestratorActivities::publish_wayfinder_effects` (`#48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishWayfinderEffectsOutput {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub committed_branch: Option<String>,
+    #[serde(default)]
+    pub committed_head_sha: Option<String>,
+    #[serde(default)]
+    pub docs_pr_number: Option<u64>,
+    #[serde(default)]
+    pub reconciled_children: Vec<ReconciledWayfinderChildSummary>,
+    #[serde(default)]
+    pub started_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub ticket_closed: bool,
+    #[serde(default)]
+    pub ready_for_decompose: bool,
+    #[serde(default)]
+    pub updated_issue_body_sha256: Option<String>,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    #[serde(default)]
+    pub fault_detail: Option<String>,
+}
+
 // --- #50: Scheduled Scout & 1-in-10 Retro ---
 
 /// Input to `OrchestratorActivities::fetch_scout_context` (`#50` AC 2 & AC 3).
@@ -1965,6 +2190,199 @@ pub struct PublishRetroEffectsOutput {
     pub base_branch_sweep_passed: bool,
     #[serde(default)]
     pub fault_code: Option<FaultCode>,
+    pub summary: String,
+}
+
+// --- #51: Declarative Hill-Climbing ([[climbs]] / Ratchet) ---
+
+/// Input to `OrchestratorActivities::fetch_climb_context` (`#51` AC 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchClimbContextInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub climb_name: String,
+    #[serde(default)]
+    pub schedule_name: Option<String>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub prompt_file: Option<String>,
+    #[serde(default)]
+    pub pool: Option<RunnerPool>,
+    #[serde(default)]
+    pub is_scheduled_tick: bool,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::fetch_climb_context`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FetchClimbContextOutput {
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub refusal_fault: Option<FaultCode>,
+    #[serde(default)]
+    pub rung1_passed: bool,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: u32,
+    #[serde(default)]
+    pub max_project_workitems: u32,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
+    #[serde(default)]
+    pub immutable_globs: Vec<String>,
+    #[serde(default)]
+    pub cached_base_score: Option<f64>,
+    #[serde(default)]
+    pub cached_base_unit: Option<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub prompt_packet_md: String,
+}
+
+/// Input to retryable `OrchestratorActivities::publish_climb_effects` (`#51` AC 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishClimbEffectsInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub climb_name: String,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub immutable_globs: Vec<String>,
+    pub agent_outcome: Box<ExecuteAgentRunOutput>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::publish_climb_effects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishClimbEffectsOutput {
+    pub run_id: RunId,
+    pub outcome: String,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub hypothesis: Option<String>,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub change_kind: Option<ChangeKind>,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    pub summary: String,
+}
+
+/// Input to `OrchestratorActivities::lookup_climb_base_score` (`climb_score_cache`, `#51` AC 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupClimbBaseScoreInput {
+    pub repo: String,
+    pub base_sha: String,
+    pub climb_name: String,
+    pub check_config_sha: String,
+}
+
+/// Cached baseline measurement retrieved from `climb_score_cache` (`#51` AC 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClimbBaseScoreSnapshot {
+    pub median_score: f64,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub samples: Vec<f64>,
+}
+
+/// Input to `OrchestratorActivities::record_climb_base_score` (`#51` AC 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordClimbBaseScoreInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub repo: String,
+    pub base_sha: String,
+    pub climb_name: String,
+    pub check_config_sha: String,
+    pub measurement: ClimbCheckMeasurement,
+    pub now_ms: i64,
+}
+
+/// Input to `OrchestratorActivities::finalize_climb_check_outcome` (`#51` AC 3 & AC 4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinalizeClimbCheckOutcomeInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    pub head_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    pub epoch_id: u32,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    pub climb_name: String,
+    #[serde(default)]
+    pub hypothesis: Option<String>,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    pub check_outcome: Box<ExecuteCheckRunOutput>,
+    #[serde(default)]
+    pub base_score_snapshot: Option<ClimbBaseScoreSnapshot>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::finalize_climb_check_outcome`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinalizeClimbCheckOutcomeOutput {
+    pub accepted: bool,
+    pub discarded: bool,
+    pub dead_end_recorded: bool,
+    #[serde(default)]
+    pub climb_result_event_id: Option<i64>,
+    #[serde(default)]
+    pub check_run_id: Option<u64>,
+    #[serde(default)]
+    pub improvement: Option<f64>,
+    #[serde(default)]
+    pub base_score: Option<f64>,
+    #[serde(default)]
+    pub candidate_score: Option<f64>,
+    #[serde(default)]
+    pub unit: Option<String>,
     pub summary: String,
 }
 

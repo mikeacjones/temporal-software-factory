@@ -903,3 +903,138 @@ pub fn publish_signed_seed_commit(
         pushed: true,
     })
 }
+
+/// Request to author and push a single `Verified` SSH-signed file commit parented on `base_sha`
+/// onto `refs/heads/<branch_name>` directly from the host bare mirror (used by AFK
+/// `wayfinder:research` Runs when synthesizing a `research/<slug>` report branch, `#48` AC 3).
+#[derive(Debug, Clone)]
+pub struct SignedFileCommitRequest {
+    pub mirror_path: PathBuf,
+    pub base_sha: String,
+    pub branch_name: String,
+    pub file_path: String,
+    pub content: Vec<u8>,
+    pub commit_message: String,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub timestamp_secs: i64,
+    pub remote_url: String,
+    pub auth: GitAuth,
+}
+
+/// Outcome of pushing a signed file commit onto `refs/heads/<branch_name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedFileCommitResult {
+    pub commit_sha: String,
+    pub branch_name: String,
+    pub pushed: bool,
+}
+
+/// Author a single file commit parented on `req.base_sha` inside `req.mirror_path` using an
+/// ephemeral `GIT_INDEX_FILE` (zero host `git worktree`s), sign it in memory via [`SshCommitSigner`],
+/// and push `refs/heads/<branch_name>` idempotently.
+pub fn publish_signed_file_commit_on_base(
+    req: &SignedFileCommitRequest,
+    signer: &SshCommitSigner,
+) -> Result<SignedFileCommitResult, GitPublishError> {
+    if !req.mirror_path.exists() {
+        return Err(GitPublishError::MirrorNotFound(req.mirror_path.clone()));
+    }
+    let clean_path = req.file_path.trim().trim_start_matches("./");
+    validate_changed_paths(&[clean_path.to_string()], &[])
+        .map_err(GitPublishError::ForbiddenPath)?;
+
+    let target_ref = format!(
+        "refs/heads/{}",
+        req.branch_name.trim_start_matches("refs/heads/")
+    );
+    let is_local = is_local_git_url(&req.remote_url);
+    let existing_remote =
+        ls_remote_ref(&req.mirror_path, &req.remote_url, &target_ref, &req.auth, is_local)?;
+
+    let temp = tempfile::TempDir::new()?;
+    let temp_index = temp.path().join("wayfinder.index");
+
+    {
+        let mut read_tree = git_cmd(&GitAuth::None, false);
+        read_tree
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["read-tree", &req.base_sha]);
+        run_git_checked(read_tree, "read-tree base_sha")?;
+    }
+
+    let blob_sha = write_blob_to_git_dir(&req.mirror_path, &req.content)?;
+
+    {
+        let mut update_idx = git_cmd(&GitAuth::None, false);
+        update_idx
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob_sha},{clean_path}"),
+            ]);
+        run_git_checked(update_idx, "update-index --add")?;
+    }
+
+    let tree_sha = {
+        let mut write_tree = git_cmd(&GitAuth::None, false);
+        write_tree
+            .arg("--git-dir")
+            .arg(&req.mirror_path)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .arg("write-tree");
+        run_git_checked(write_tree, "write-tree")?.trim().to_string()
+    };
+
+    let message = if req.commit_message.ends_with('\n') {
+        req.commit_message.clone()
+    } else {
+        format!("{}\n", req.commit_message)
+    };
+    let meta = CommitMetadata {
+        tree: tree_sha,
+        parents: vec![req.base_sha.clone()],
+        author_name: req.committer_name.clone(),
+        author_email: req.committer_email.clone(),
+        author_timestamp_secs: req.timestamp_secs,
+        author_tz: "+0000".into(),
+        committer_name: req.committer_name.clone(),
+        committer_email: req.committer_email.clone(),
+        committer_timestamp_secs: req.timestamp_secs,
+        committer_tz: "+0000".into(),
+        message,
+    };
+    let commit_sha = signer.write_signed_commit(&req.mirror_path, &meta)?;
+
+    if existing_remote.as_deref() == Some(commit_sha.as_str()) {
+        return Ok(SignedFileCommitResult {
+            commit_sha,
+            branch_name: req.branch_name.clone(),
+            pushed: false,
+        });
+    }
+
+    let lease_arg = match &existing_remote {
+        Some(prev) => format!("--force-with-lease={target_ref}:{prev}"),
+        None => format!("--force-with-lease={target_ref}:"),
+    };
+    let refspec = format!("{commit_sha}:{target_ref}");
+    let mut push_cmd = git_cmd(&req.auth, is_local);
+    push_cmd
+        .arg("--git-dir")
+        .arg(&req.mirror_path)
+        .args(["push", "--quiet", &lease_arg, &req.remote_url, &refspec]);
+    run_git_checked(push_cmd, "push signed file commit")?;
+
+    Ok(SignedFileCommitResult {
+        commit_sha,
+        branch_name: req.branch_name.clone(),
+        pushed: true,
+    })
+}

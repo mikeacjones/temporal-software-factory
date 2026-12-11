@@ -95,6 +95,7 @@ impl ScriptedAdvActivities {
                 force_human_merge: false,
                 policy_floor_relaxations: vec![msg.clone()],
                 forbidden_path_failure: Some(msg),
+                climb_measurement: None,
             });
         }
         Ok(ExecuteCheckRunOutput {
@@ -117,6 +118,7 @@ impl ScriptedAdvActivities {
             force_human_merge: false,
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
+            climb_measurement: None,
         })
     }
 

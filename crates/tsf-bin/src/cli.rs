@@ -585,6 +585,11 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     },
                 )));
 
+            let trigger_client: Arc<dyn tsf_activities::webhook::WebhookTriggerClient> =
+                Arc::new(
+                    TemporalTriggerClient::new(client.clone())
+                        .with_coordinator(COORDINATOR_WORKFLOW_ID),
+                );
             orch_impl = orch_impl
                 .with_context_fetcher(Arc::new(LiveWorkItemContextFetcher::new(
                     state_dir.clone(),
@@ -597,10 +602,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             state_dir: state_dir.clone(),
                             ledger: Arc::clone(&ledger),
                             github: Arc::clone(&human_surface),
-                            trigger_client: Some(Arc::new(
-                                tsf_activities::webhook::TemporalTriggerClient::new(client.clone())
-                                    .with_coordinator(tsf_workflows::COORDINATOR_WORKFLOW_ID),
-                            )),
+                            trigger_client: Some(Arc::clone(&trigger_client)),
                             ops_sink: ops_sink.clone(),
                         },
                     ),
@@ -636,7 +638,24 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             app_integration_id: None,
                         },
                     )
-                    .with_app_ids_by_owner(app_ids_by_owner),
+                    .with_app_ids_by_owner(app_ids_by_owner)
+                    .with_trigger_client(Arc::clone(&trigger_client)),
+                ));
+                orch_impl = orch_impl.with_wayfinder_executor(Arc::new(
+                    tsf_activities::wayfinder::LiveWayfinderExecutor::new(
+                        tsf_activities::wayfinder::LiveWayfinderConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                            trigger_client: Some(trigger_client),
+                            ops_sink: ops_sink.clone(),
+                        },
+                    ),
                 ));
                 orch_impl = orch_impl.with_public_release_executor(Arc::new(
                     tsf_activities::public_release::LivePublicReleaseExecutor::new(
@@ -658,6 +677,21 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     tsf_activities::scout_retro::LiveScoutRetroExecutor::new(
                         tsf_activities::scout_retro::LiveScoutRetroConfig {
                             state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                            sweep_runner: None,
+                        },
+                    ),
+                ));
+                orch_impl = orch_impl.with_climb_executor(Arc::new(
+                    tsf_activities::climb::LiveClimbExecutor::new(
+                        tsf_activities::climb::LiveClimbConfig {
+                            state_dir: state_dir.clone(),
                             ledger,
                             github: human_surface,
                             secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
@@ -665,7 +699,6 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             committer_name: hc.signing.committer_name.clone(),
                             committer_email: hc.signing.committer_email.clone(),
                             git_remote_base_url: None,
-                            sweep_runner: None,
                         },
                     ),
                 ));
