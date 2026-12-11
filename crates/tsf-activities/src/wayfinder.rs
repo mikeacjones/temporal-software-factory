@@ -790,6 +790,7 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                     }],
                     pr_prose: Vec::new(),
                     check_logs: BTreeMap::new(),
+                    stage2_ui_grant: Default::default(),
                 },
             })
         })

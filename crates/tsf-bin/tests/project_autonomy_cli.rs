@@ -1,0 +1,578 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use tempfile::TempDir;
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
+use tsf_adapters::ledger::{CiHealthRow, RunRecord, RunsLedger, TicketDedupeRow};
+use tsf_policy::config::{AutonomyMode, ProjectsConfig};
+use tsf_policy::readiness::SCOUT_DEDUPE_SOURCE_KIND;
+
+const TSF_BIN: &str = env!("CARGO_BIN_EXE_tsf");
+
+fn seed_origin_and_mirror(state_dir: &Path, owner: &str, repo: &str, tsf_toml: &str) {
+    let remote_bare = state_dir.join(format!("origin-{owner}-{repo}.git"));
+    if remote_bare.exists() {
+        fs::remove_dir_all(&remote_bare).unwrap();
+    }
+    let work = state_dir.join(format!("work-{owner}-{repo}"));
+    if work.exists() {
+        fs::remove_dir_all(&work).unwrap();
+    }
+    fs::create_dir_all(&work).unwrap();
+
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(&remote_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "--initial-branch=main"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (k, v) in [
+        ("user.name", "Test Seeder"),
+        ("user.email", "seeder@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(
+            Command::new("git")
+                .args(["config", k, v])
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fs::write(work.join(".tsf.toml"), tsf_toml).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "seed .tsf.toml"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let remote_url = format!("file://{}", remote_bare.display());
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    BareMirrorStore::in_state_dir(state_dir)
+        .sync_repo(&MirrorSyncRequest {
+            owner: owner.into(),
+            repo: repo.into(),
+            remote_url,
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: None,
+        })
+        .unwrap();
+}
+
+fn create_fake_gh(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let state_path = dir.join("gh_state.json");
+    let log_path = dir.join("gh_calls.ndjson");
+    let script_path = dir.join("fake_gh");
+
+    fs::write(&state_path, r#"{"next_id": 200, "repos": {}, "files": {}}"#).unwrap();
+    fs::write(&log_path, "").unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+STATE = {state:?}
+LOG = {log:?}
+
+def load_state():
+    with open(STATE, "r") as f:
+        return json.load(f)
+
+def save_state(st):
+    with open(STATE, "w") as f:
+        json.dump(st, f)
+
+def log_call(method, endpoint, body):
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "endpoint": endpoint, "body": body}}) + "\n")
+
+args = sys.argv[1:]
+if not args or args[0] != "api":
+    sys.stderr.write("unsupported gh subcommand\n")
+    sys.exit(2)
+
+method = "GET"
+read_stdin = False
+endpoint = None
+i = 1
+while i < len(args):
+    a = args[i]
+    if a in ("-X", "--method"):
+        method = args[i + 1].upper()
+        i += 2
+    elif a in ("-H", "--header"):
+        i += 2
+    elif a == "--input":
+        read_stdin = (args[i + 1] == "-")
+        i += 2
+    else:
+        endpoint = a.lstrip("/")
+        i += 1
+
+body = None
+if read_stdin:
+    raw = sys.stdin.read()
+    body = json.loads(raw) if raw.strip() else None
+
+log_call(method, endpoint, body)
+st = load_state()
+
+parts = endpoint.split("/")
+repo_key = f"{{parts[1]}}/{{parts[2]}}"
+repo = st["repos"].setdefault(repo_key, {{"rulesets": {{}}, "immutable_releases": False}})
+
+if parts[3] == "immutable-releases":
+    if method == "GET":
+        sys.stdout.write(json.dumps({{"enabled": repo["immutable_releases"]}}))
+        sys.exit(0)
+    if method == "PUT":
+        repo["immutable_releases"] = True
+        save_state(st)
+        sys.exit(0)
+
+if parts[3] == "rulesets":
+    if len(parts) == 4 and method == "GET":
+        summaries = [
+            {{"id": int(rid), "name": rs["name"], "target": rs["target"], "enforcement": rs["enforcement"]}}
+            for rid, rs in repo["rulesets"].items()
+        ]
+        sys.stdout.write(json.dumps(summaries))
+        sys.exit(0)
+    if len(parts) == 5 and method == "GET":
+        rid = parts[4]
+        full = dict(repo["rulesets"][rid])
+        full["id"] = int(rid)
+        full["node_id"] = f"RRS_{{rid}}"
+        sys.stdout.write(json.dumps(full))
+        sys.exit(0)
+    if len(parts) == 4 and method == "POST":
+        rid = st["next_id"]
+        st["next_id"] += 1
+        saved = dict(body)
+        saved["id"] = rid
+        repo["rulesets"][str(rid)] = saved
+        save_state(st)
+        sys.stdout.write(json.dumps(saved))
+        sys.exit(0)
+    if len(parts) == 5 and method == "PUT":
+        rid = parts[4]
+        saved = dict(body)
+        saved["id"] = int(rid)
+        repo["rulesets"][rid] = saved
+        save_state(st)
+        sys.stdout.write(json.dumps(saved))
+        sys.exit(0)
+
+sys.stderr.write(f"unhandled {{method}} {{endpoint}}\n")
+sys.exit(1)
+"#,
+        state = state_path.to_str().unwrap(),
+        log = log_path.to_str().unwrap()
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    (script_path, state_path, log_path)
+}
+
+fn read_calls(log_path: &Path) -> Vec<Value> {
+    fs::read_to_string(log_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn ctl_project_set_autonomy_enforces_rung3_sql_gate_and_reconciles_rulesets_for_graduation_and_demotion()
+ {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (fake_gh, gh_state_path, gh_log_path) = create_fake_gh(tmp.path());
+
+    fs::write(
+        state_dir.join("projects.toml"),
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 35
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = true
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo"
+role = "primary"
+"#,
+    )
+    .unwrap();
+
+    seed_origin_and_mirror(
+        &state_dir,
+        "mikeacjones",
+        "demo",
+        r#"
+version = 1
+
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+
+[adversarial]
+enabled = true
+test_globs = ["tests/**/*.rs"]
+probe = "autonomous_only"
+"#,
+    );
+
+    // Seed an empty ledger -> Rung 3 fails!
+    let _ = RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap();
+
+    // 1. Attempting `set-autonomy demo autonomous_squash` before Rung 3 passes MUST fail,
+    //    make ZERO `gh` calls, and leave `projects.toml` at `human_merge`.
+    let refused = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "demo",
+            "autonomous_squash",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "expected set-autonomy to refuse graduation when Rung 3 fails"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("Rung 3")
+            || stderr.contains("rung3")
+            || stderr.contains("merged_delivery_prs"),
+        "expected failed Rung-3 criteria in stderr, got: {stderr}"
+    );
+    assert!(
+        read_calls(&gh_log_path).is_empty(),
+        "must not call gh api when Rung-3 readiness fails"
+    );
+    let after_refused = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_refused.projects[0].autonomy_mode,
+        AutonomyMode::HumanMerge
+    );
+
+    // 2. Now populate `runs-ledger.db` to satisfy all Rung 1, Rung 2, and Rung 3 criteria:
+    //    - 30 clean merged delivery PRs (`>= 25`), 0 breaks, 0 reverts
+    //    - 10 accepted triaged scheduled tickets, 0 duplicate escapes
+    //    - 30 green check evaluations, 0 flakes
+    //    - 10 consecutive distinct PRs passing adversarial verification
+    {
+        let ledger = RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap();
+        let now_ms = 1_780_000_000_000_i64;
+        for pr in 1..=30_u64 {
+            ledger
+                .record_merged_delivery_pr(
+                    "demo",
+                    &format!("workitem/mikeacjones/demo/issue/{pr}"),
+                    200 + pr,
+                    true,
+                    now_ms - 60_000 + (pr as i64),
+                )
+                .unwrap();
+        }
+        for idx in 1..=30_u64 {
+            let run_ulid = format!("01JPR00000000000000000{:04}", idx);
+            ledger
+                .upsert_run(
+                    &RunRecord {
+                        run_ulid: run_ulid.clone(),
+                        workitem_id: format!("workitem/mikeacjones/demo/issue/{idx}"),
+                        project_id: "demo".into(),
+                        repo: "mikeacjones/demo".into(),
+                        task: "check".into(),
+                        tier: "deterministic".into(),
+                        runner_pool: "linux-standard".into(),
+                        harness: None,
+                        model: None,
+                        effort: None,
+                        epoch_id: 1,
+                        base_sha: Some("aaaa1111".into()),
+                        head_sha: Some(format!("bbbb{:04}", idx)),
+                        failure_bucket: None,
+                        fault_code: None,
+                        failure_sig_hash: None,
+                        duration_ms: Some(400),
+                        turns: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cache_read_tokens: None,
+                        thinking_tokens: None,
+                        landed_at_ms: None,
+                        archive_pruned_stage: 0,
+                        started_at_ms: now_ms - 50_000 + (idx as i64) * 10,
+                        finished_at_ms: Some(now_ms - 49_500 + (idx as i64) * 10),
+                    },
+                    None,
+                )
+                .unwrap();
+            ledger
+                .record_ci_health(&CiHealthRow {
+                    sighting_id: 0,
+                    project_id: "demo".into(),
+                    repo: "mikeacjones/demo".into(),
+                    step_name: "unit".into(),
+                    event_kind: "pass".into(),
+                    duration_ms: 400,
+                    failure_sig_hash: None,
+                    fault_code: None,
+                    run_ulid,
+                    recorded_at_ms: now_ms - 49_500 + (idx as i64) * 10,
+                })
+                .unwrap();
+        }
+        for adv in 21..=30_u64 {
+            ledger
+                .upsert_run(
+                    &RunRecord {
+                        run_ulid: format!("01JPRADV00000000000000{:04}", adv),
+                        workitem_id: format!("workitem/mikeacjones/demo/issue/{adv}"),
+                        project_id: "demo".into(),
+                        repo: "mikeacjones/demo".into(),
+                        task: "adversarial_verify".into(),
+                        tier: "cross-family-brake".into(),
+                        runner_pool: "linux-standard".into(),
+                        harness: Some("agy".into()),
+                        model: Some("gemini-2.5-pro".into()),
+                        effort: Some("high".into()),
+                        epoch_id: 1,
+                        base_sha: Some("aaaa1111".into()),
+                        head_sha: Some(format!("bbbb{:04}", adv)),
+                        failure_bucket: None,
+                        fault_code: None,
+                        failure_sig_hash: None,
+                        duration_ms: Some(500),
+                        turns: Some(3),
+                        input_tokens: Some(80),
+                        output_tokens: Some(40),
+                        cache_read_tokens: None,
+                        thinking_tokens: None,
+                        landed_at_ms: None,
+                        archive_pruned_stage: 0,
+                        started_at_ms: now_ms - 10_000 + (adv as i64) * 10,
+                        finished_at_ms: Some(now_ms - 9_500 + (adv as i64) * 10),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        for t in 1..=10_i64 {
+            ledger
+                .upsert_ticket_dedupe(&TicketDedupeRow {
+                    project_id: "demo".into(),
+                    source_kind: SCOUT_DEDUPE_SOURCE_KIND.into(),
+                    dedupe_key: format!("drift-v1.{t}.0"),
+                    issue_number: 500 + t,
+                    issue_state: "completed".into(),
+                    evidence_sha256: format!("sha-{t}"),
+                    created_at_ms: now_ms - 30_000 + t,
+                    last_supplemented_at_ms: None,
+                })
+                .unwrap();
+        }
+    }
+
+    // 3. Graduate to `autonomous_squash`!
+    let graduated = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "demo",
+            "autonomous_squash",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        graduated.status.success(),
+        "expected set-autonomy graduation to succeed, stderr: {}",
+        String::from_utf8_lossy(&graduated.stderr)
+    );
+    let grad_json: Value = serde_json::from_slice(&graduated.stdout).unwrap();
+    assert_eq!(grad_json["autonomy_mode"], "autonomous_squash");
+    assert_eq!(grad_json["previous_autonomy_mode"], "human_merge");
+
+    // Verify `projects.toml` updated to `autonomous_squash`.
+    let after_grad = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_grad.projects[0].autonomy_mode,
+        AutonomyMode::AutonomousSquash
+    );
+
+    // Verify `tsf-default-branch` ruleset in fake_gh state:
+    // - required_approving_review_count: 0
+    // - require_code_owner_review: false
+    // - require_last_push_approval: false
+    // - allowed_merge_methods: ["squash"]
+    // - zero bot bypass (only RepositoryRole 5)
+    // - required status checks: tsf/check, tsf/automated-review, tsf/adversarial-verify
+    let gh_state: Value =
+        serde_json::from_str(&fs::read_to_string(&gh_state_path).unwrap()).unwrap();
+    let rulesets = gh_state["repos"]["mikeacjones/demo"]["rulesets"]
+        .as_object()
+        .unwrap();
+    let default_branch_rs = rulesets
+        .values()
+        .find(|rs| rs["name"] == "tsf-default-branch")
+        .expect("expected tsf-default-branch ruleset");
+
+    let bypass = default_branch_rs["bypass_actors"].as_array().unwrap();
+    assert_eq!(bypass.len(), 1);
+    assert_eq!(bypass[0]["actor_type"], "RepositoryRole");
+    assert_eq!(bypass[0]["actor_id"], 5);
+
+    let rules = default_branch_rs["rules"].as_array().unwrap();
+    let pr_rule = rules
+        .iter()
+        .find(|r| r["type"] == "pull_request")
+        .expect("pull_request rule");
+    assert_eq!(pr_rule["parameters"]["required_approving_review_count"], 0);
+    assert_eq!(pr_rule["parameters"]["require_code_owner_review"], false);
+    assert_eq!(pr_rule["parameters"]["require_last_push_approval"], false);
+    assert_eq!(
+        pr_rule["parameters"]["allowed_merge_methods"],
+        serde_json::json!(["squash"])
+    );
+
+    let checks_rule = rules
+        .iter()
+        .find(|r| r["type"] == "required_status_checks")
+        .expect("required_status_checks rule");
+    let check_contexts: Vec<&str> = checks_rule["parameters"]["required_status_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["context"].as_str().unwrap())
+        .collect();
+    assert!(check_contexts.contains(&"tsf/check"));
+    assert!(check_contexts.contains(&"tsf/adversarial-verify"));
+    assert!(check_contexts.contains(&"tsf/automated-review"));
+
+    // 4. Demote back to `human_merge` -> restores `required_approving_review_count: 1`.
+    let demoted = Command::new(TSF_BIN)
+        .args([
+            "ctl",
+            "project",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "set-autonomy",
+            "demo",
+            "human_merge",
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(demoted.status.success());
+    let after_demote = ProjectsConfig::from_toml_str(
+        &fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_demote.projects[0].autonomy_mode,
+        AutonomyMode::HumanMerge
+    );
+
+    let gh_state_demoted: Value =
+        serde_json::from_str(&fs::read_to_string(&gh_state_path).unwrap()).unwrap();
+    let rs_demoted = gh_state_demoted["repos"]["mikeacjones/demo"]["rulesets"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|rs| rs["name"] == "tsf-default-branch")
+        .unwrap();
+    let pr_rule_demoted = rs_demoted["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "pull_request")
+        .unwrap();
+    assert_eq!(
+        pr_rule_demoted["parameters"]["required_approving_review_count"],
+        1
+    );
+}

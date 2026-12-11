@@ -9,6 +9,7 @@ pub mod doctor_host;
 pub mod history;
 pub mod ingress;
 pub mod project;
+pub mod project_autonomy;
 pub mod project_new;
 pub mod project_readiness;
 pub mod relay_assets;

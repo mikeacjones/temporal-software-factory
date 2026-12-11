@@ -9,10 +9,20 @@
 //! - `adversarial-proof@1` event payload builder.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::mcp::{ChangeKind, glob_match};
+use crate::config::{AdversarialConfig, AdversarialProbeMode, AutonomyMode, RunnerPool};
+use crate::contract::{
+    VerificationContract, render_contract_prompt_section, resolve_workitem_verification_contract,
+};
+use crate::implement::{
+    CLARIFICATION_MARKER_PREFIX, MAX_PROMPT_PACKET_BYTES, PromptCommentInput, is_bot_status_comment,
+};
+use crate::mcp::{AdversarialProbeOutcome, AdversarialProbeProposal, ChangeKind, glob_match};
+use crate::truncate_utf8_bytes;
+use crate::workitem::DEFAULT_OPERATOR_LOGIN;
 
 /// Canonical GitHub Check Run name for `Adversarial verification` (Spec §2.1 #6, §2.3).
 pub const ADVERSARIAL_VERIFY_CHECK_NAME: &str = "tsf/adversarial-verify";
@@ -770,9 +780,8 @@ pub fn evaluate_stage1_adversarial(
                     }
                     Some(tr) => {
                         if tr.transplanted_paths.is_empty() {
-                            failure_reasons.push(
-                                "new_feature change modified zero test_globs files".into(),
-                            );
+                            failure_reasons
+                                .push("new_feature change modified zero test_globs files".into());
                         } else {
                             if tr.failure_kind_on_base == RedOnBaseFailureKind::PassedUnexpectedly {
                                 failure_reasons.push(format!(
@@ -870,5 +879,518 @@ pub fn build_adversarial_proof_payload(
         "allow_untested_exempt": verdict.allow_untested_exempt,
         "deleted_assertions_count": verdict.tampering.deleted_assertions.len(),
         "added_skips_count": verdict.tampering.added_skips.len(),
+    })
+}
+
+// ── Stage-2 Cross-Family Cold `Adversarial verification` (`#52`, Spec §2.1 #6, ADR-0013) ────
+
+/// Fallback UI file globs inspected when `.tsf.toml` `[evidence].require_pr_screenshots_on_globs`
+/// is empty so UI-touching diffs still enable read-only runtime probing (`#52` AC 1).
+pub const DEFAULT_STAGE2_UI_PROBE_GLOBS: &[&str] = &[
+    "**/*View.swift",
+    "*View.swift",
+    "**/*ViewController.swift",
+    "**/*.storyboard",
+    "**/*.xib",
+    "**/*.tsx",
+    "*.tsx",
+    "**/*.jsx",
+    "*.jsx",
+    "**/*.vue",
+    "*.vue",
+    "**/*.svelte",
+    "*.svelte",
+    "**/ui/**/*.rs",
+    "**/*.html",
+    "*.html",
+    "**/*.css",
+    "*.css",
+];
+
+/// Read-only live Simulator (`MobileBuildMCP`) tool whitelist granted to Stage-2 cold
+/// `AdversarialVerify` on UI-touching `macos-xcode` diffs (excluding project-mutating / archive-export tools).
+pub const READ_ONLY_SIMULATOR_MCP_TOOLS: &[&str] = &[
+    "list_simulators",
+    "boot_sim",
+    "install_app_sim",
+    "launch_app_sim",
+    "launch_app",
+    "stop_app_sim",
+    "describe_ui",
+    "screenshot",
+    "tap",
+    "type_text",
+    "swipe",
+    "gesture",
+    "key_press",
+    "button",
+    "open_url_sim",
+    "get_app_logs",
+];
+
+/// Read-only headless Playwright runtime inspection tool whitelist granted to Stage-2 cold
+/// `AdversarialVerify` on UI-touching Linux/web diffs.
+pub const READ_ONLY_PLAYWRIGHT_MCP_TOOLS: &[&str] = &[
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+    "browser_select_option",
+    "browser_hover",
+    "browser_wait_for",
+    "browser_console_messages",
+    "browser_network_requests",
+    "browser_take_screenshot",
+];
+
+/// Determine whether Stage-2 cross-family cold `Adversarial verification` must run after Stage 1
+/// passes (`#52` AC 1, Spec §2.1 #6, ADR-0012):
+/// - Requires `[adversarial].enabled == true`,
+/// - Skips pure `allow_untested_globs` documentation-only diffs (`all_paths_allow_untested == true`),
+/// - Runs when `probe == Always` or (`probe == AutonomousOnly` and `autonomy_mode == AutonomousSquash`).
+pub fn should_run_stage2_adversarial_probe(
+    adversarial_cfg: Option<&AdversarialConfig>,
+    autonomy_mode: AutonomyMode,
+    all_paths_allow_untested: bool,
+) -> bool {
+    let Some(cfg) = adversarial_cfg else {
+        return false;
+    };
+    if !cfg.enabled || all_paths_allow_untested {
+        return false;
+    }
+    match cfg.probe {
+        AdversarialProbeMode::Always => true,
+        AdversarialProbeMode::AutonomousOnly => autonomy_mode == AutonomyMode::AutonomousSquash,
+        AdversarialProbeMode::Never => false,
+    }
+}
+
+/// Read-only live UI runtime tool grant computed for Stage-2 cold `AdversarialVerify` (`#52` AC 1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage2UiRuntimeToolGrant {
+    #[default]
+    None,
+    SimulatorReadOnly,
+    PlaywrightReadOnly,
+}
+
+impl Stage2UiRuntimeToolGrant {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SimulatorReadOnly => "simulator_read_only",
+            Self::PlaywrightReadOnly => "playwright_read_only",
+        }
+    }
+}
+
+/// Result of inspecting modified paths for Stage-2 live UI runtime probing (`#52` AC 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage2UiProbeDetection {
+    pub grant: Stage2UiRuntimeToolGrant,
+    pub matched_ui_paths: Vec<String>,
+}
+
+/// Detect whether `changed_paths` touch UI globs (`[evidence].require_pr_screenshots_on_globs`, or
+/// [`DEFAULT_STAGE2_UI_PROBE_GLOBS`] when `require_pr_screenshots_on_globs` is empty), granting
+/// read-only Simulator (`MobileBuildMCP`/`AXe`) tools on `MacosXcode` and read-only headless
+/// Playwright tools on Linux pools (`#52` AC 1).
+pub fn detect_stage2_ui_runtime_tools(
+    changed_paths: &[String],
+    require_pr_screenshots_on_globs: &[String],
+    pool: RunnerPool,
+) -> Stage2UiProbeDetection {
+    let patterns: Vec<&str> = if require_pr_screenshots_on_globs.is_empty() {
+        DEFAULT_STAGE2_UI_PROBE_GLOBS.to_vec()
+    } else {
+        require_pr_screenshots_on_globs
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .collect()
+    };
+
+    let mut matched_ui_paths = Vec::new();
+    for raw_path in changed_paths {
+        let path = raw_path.trim().trim_start_matches("./");
+        if path.is_empty() {
+            continue;
+        }
+        let repo_stripped = path.split_once('/').map(|(_, rest)| rest);
+        if patterns.iter().any(|pat| {
+            glob_match(pat, path) || repo_stripped.is_some_and(|sub| glob_match(pat, sub))
+        }) {
+            matched_ui_paths.push(path.to_string());
+        }
+    }
+
+    let grant = if matched_ui_paths.is_empty() {
+        Stage2UiRuntimeToolGrant::None
+    } else if pool == RunnerPool::MacosXcode {
+        Stage2UiRuntimeToolGrant::SimulatorReadOnly
+    } else {
+        Stage2UiRuntimeToolGrant::PlaywrightReadOnly
+    };
+
+    Stage2UiProbeDetection {
+        grant,
+        matched_ui_paths,
+    }
+}
+
+/// Origin metadata permitted across the Stage-2 cold `Adversarial verification` read barrier.
+///
+/// Physically excludes `<project>/discoveries`, `<project>/ci-health`, `prior_attempts`,
+/// prior review threads, and generator PR prose (`Spec §1.5`, `§2.1 #6`, `#52` AC 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Stage2AdversarialOrigin {
+    Delivery {
+        issue_number: u64,
+        issue_title: String,
+        issue_body: String,
+        #[serde(default)]
+        comments: Vec<PromptCommentInput>,
+    },
+    StandalonePr {
+        pr_number: u64,
+        pr_title: String,
+        pr_author: String,
+        #[serde(default)]
+        pr_author_is_bot: bool,
+        #[serde(default)]
+        pr_body: String,
+    },
+}
+
+/// Input to [`build_stage2_adversarial_prompt_packet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage2AdversarialPromptInput {
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub pool: RunnerPool,
+    pub origin: Stage2AdversarialOrigin,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub require_pr_screenshots_on_globs: Vec<String>,
+    #[serde(default)]
+    pub tsf_toml_diff: Option<String>,
+}
+
+/// Bounded `<= 32 KiB` cold Stage-2 `Adversarial verification` prompt packet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage2AdversarialPromptPacket {
+    pub markdown: String,
+    pub ui_probe: Stage2UiProbeDetection,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+    pub included_human_comments: usize,
+    pub stripped_bot_comments: usize,
+}
+
+/// Build the system prompt for Stage-2 cross-family cold `Adversarial verification` (`#52` AC 1).
+pub fn build_stage2_adversarial_system_prompt(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    base_sha: &str,
+    head_sha: &str,
+    ui_grant: Stage2UiRuntimeToolGrant,
+) -> String {
+    let ui_directive = match ui_grant {
+        Stage2UiRuntimeToolGrant::SimulatorReadOnly => {
+            " Because this diff touches UI paths on `macos-xcode`, read-only live Simulator tools \
+             (`MobileBuildMCP` and `AXe`) are granted: build/launch the live app on the booted Simulator, \
+             interact with every modified control (`tap`, `type_text`, `swipe`), and inspect post-action \
+             UI hierarchy/state (`describe_ui`, `screenshot`, `get_app_logs`) so display-only UI stubs, \
+             unwired handlers, or runtime crashes fail with `counterexample_found`."
+        }
+        Stage2UiRuntimeToolGrant::PlaywrightReadOnly => {
+            " Because this diff touches UI paths, read-only headless Playwright inspection tools \
+             are granted: launch the built application locally and drive every modified control in \
+             headless Playwright (`browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`, \
+             `browser_console_messages`, or `npx playwright test`) so display-only UI stubs, unwired \
+             event handlers, or console/runtime errors fail with `counterexample_found`."
+        }
+        Stage2UiRuntimeToolGrant::None => "",
+    };
+
+    format!(
+        "You are executing Stage-2 cross-family cold Adversarial verification (`tsf/adversarial-verify`) \
+         for {owner}/{repo} PR #{pr_number} (`{base_sha}`...`{head_sha}`). \
+         Test every positive and negative clause of the Work item's `VerificationContract.behavioral_criteria` \
+         against the clean-room checkout: author temporary uncommitted counterexample tests and execute them \
+         locally to falsify edge cases or spec omissions, but never commit probe edits to the PR branch \
+         (all dirty working-tree edits are discarded on exit).{ui_directive} \
+         Finish by calling `submit_proposal(AdversarialProbeResult)` with `outcome: \"survived\"` only if \
+         every clause holds at runtime, or `outcome: \"counterexample_found\"` with `test_diff`, \
+         `failing_step`, and `failure_excerpt`."
+    )
+}
+
+/// Assemble a stateless `<= 32 KiB` Stage-2 cold `Adversarial verification` prompt packet
+/// stripping all bot/generator prose, highlighting `contract.behavioral_criteria`, and injecting
+/// read-only live Simulator (`MobileBuildMCP`/`AXe`) or headless Playwright probing directives
+/// whenever UI globs are modified (`#52` AC 1, Spec §2.1 #6, ADR-0013).
+pub fn build_stage2_adversarial_prompt_packet(
+    input: &Stage2AdversarialPromptInput,
+) -> Stage2AdversarialPromptPacket {
+    let ui_probe = detect_stage2_ui_runtime_tools(
+        &input.changed_paths,
+        &input.require_pr_screenshots_on_globs,
+        input.pool,
+    );
+
+    let mut header = String::new();
+    let _ = writeln!(
+        &mut header,
+        "# Stage-2 Cold Adversarial Verification — `{}/{}` PR #{}\n",
+        input.owner, input.repo, input.pr_number
+    );
+    let _ = writeln!(
+        &mut header,
+        "- **Base**: `{}` (`{}`)",
+        input.base_branch, input.base_sha
+    );
+    let _ = writeln!(
+        &mut header,
+        "- **Head**: `{}` (`{}`)",
+        input.head_branch, input.head_sha
+    );
+    let _ = writeln!(
+        &mut header,
+        "- **Diff Command**: `git diff --merge-base {} {}`",
+        input.base_sha, input.head_sha
+    );
+    let _ = writeln!(
+        &mut header,
+        "- **Probe Isolation**: Do NOT `git commit` counterexample probes; working-tree edits are discarded automatically when the Runner exits.\n"
+    );
+
+    let mut ui_section = String::new();
+    match ui_probe.grant {
+        Stage2UiRuntimeToolGrant::SimulatorReadOnly => {
+            ui_section.push_str(
+                "## Live UI Runtime Probing Required (`MobileBuildMCP` / `AXe` Read-Only Simulator Tools)\n\n",
+            );
+            let _ = writeln!(
+                &mut ui_section,
+                "- **Modified UI Path(s)**: `{}`",
+                ui_probe.matched_ui_paths.join("`, `")
+            );
+            let _ = writeln!(
+                &mut ui_section,
+                "- **Granted Read-Only Simulator Tools**: `{}` (plus `axe` CLI)",
+                READ_ONLY_SIMULATOR_MCP_TOOLS.join("`, `")
+            );
+            ui_section.push_str(
+                "- **Mandate**: Build and launch the live app on the booted iOS/watchOS Simulator, trigger every modified control interactively, and assert real post-action state mutations (`describe_ui` / accessibility state / logs). Report `counterexample_found` on any display-only stub, unwired button/handler, or runtime failure.\n\n",
+            );
+        }
+        Stage2UiRuntimeToolGrant::PlaywrightReadOnly => {
+            ui_section.push_str(
+                "## Live UI Runtime Probing Required (Headless `Playwright` Read-Only Browser Tools)\n\n",
+            );
+            let _ = writeln!(
+                &mut ui_section,
+                "- **Modified UI Path(s)**: `{}`",
+                ui_probe.matched_ui_paths.join("`, `")
+            );
+            let _ = writeln!(
+                &mut ui_section,
+                "- **Granted Read-Only Browser Tools**: `{}`",
+                READ_ONLY_PLAYWRIGHT_MCP_TOOLS.join("`, `")
+            );
+            ui_section.push_str(
+                "- **Mandate**: Start the built UI locally and drive every modified control via headless Playwright, asserting real DOM/state transitions and zero console errors. Report `counterexample_found` on any display-only UI stub or unwired event handler.\n\n",
+            );
+        }
+        Stage2UiRuntimeToolGrant::None => {}
+    }
+
+    if let Some(diff) = input
+        .tsf_toml_diff
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ui_section.push_str("## `.tsf.toml` Diff Highlight\n\n```diff\n");
+        ui_section.push_str(truncate_utf8_bytes(diff, 4 * 1024));
+        ui_section.push_str("\n```\n\n");
+    }
+
+    let mut changed_section = String::new();
+    if !input.changed_paths.is_empty() {
+        changed_section.push_str("## Changed Paths\n\n");
+        for path in input.changed_paths.iter().take(200) {
+            let _ = writeln!(&mut changed_section, "- `{path}`");
+        }
+        if input.changed_paths.len() > 200 {
+            let _ = writeln!(
+                &mut changed_section,
+                "- ... ({} additional files)",
+                input.changed_paths.len() - 200
+            );
+        }
+        changed_section.push('\n');
+    }
+
+    let mut included_human_comments = 0usize;
+    let mut stripped_bot_comments = 0usize;
+    let mut contract_sha256 = None;
+    let mut verification_contract = None;
+    let mut criteria_section = String::new();
+    let mut spec_section = String::new();
+
+    match &input.origin {
+        Stage2AdversarialOrigin::Delivery {
+            issue_number,
+            issue_title,
+            issue_body,
+            comments,
+        } => {
+            if let Ok(Some(parsed)) =
+                resolve_workitem_verification_contract(issue_body, comments, DEFAULT_OPERATOR_LOGIN)
+            {
+                criteria_section.push_str(&render_contract_prompt_section(
+                    &parsed.contract,
+                    &parsed.contract_sha256,
+                ));
+                if !parsed.contract.behavioral_criteria.is_empty() {
+                    criteria_section.push_str(
+                        "### Behavioral Criteria Falsification Checklist\n\n\
+                         Attempt to break every positive and negative clause below with a concrete counterexample test or live UI interaction:\n\n",
+                    );
+                    for (idx, clause) in parsed.contract.behavioral_criteria.iter().enumerate() {
+                        let _ = writeln!(&mut criteria_section, "{}. {}", idx + 1, clause.trim());
+                    }
+                    criteria_section.push('\n');
+                }
+                contract_sha256 = Some(parsed.contract_sha256);
+                verification_contract = Some(parsed.contract);
+            }
+            let _ = writeln!(
+                &mut spec_section,
+                "## Originating Ticket #{}: {}\n\n{}\n",
+                issue_number,
+                issue_title.trim(),
+                issue_body.trim()
+            );
+
+            let mut human_comments = Vec::new();
+            for c in comments {
+                let is_bot_or_factory = c.is_bot
+                    || c.author.ends_with("[bot]")
+                    || is_bot_status_comment(&c.body)
+                    || c.body.contains(CLARIFICATION_MARKER_PREFIX);
+                if is_bot_or_factory {
+                    stripped_bot_comments += 1;
+                } else if !c.body.trim().is_empty() {
+                    human_comments.push(c);
+                }
+            }
+            if !human_comments.is_empty() {
+                spec_section.push_str("\n## Human Clarifications\n\n");
+                for c in human_comments {
+                    let _ = writeln!(
+                        &mut spec_section,
+                        "### @{} (comment #{})\n\n{}\n",
+                        c.author,
+                        c.id,
+                        c.body.trim()
+                    );
+                    included_human_comments += 1;
+                }
+            }
+        }
+        Stage2AdversarialOrigin::StandalonePr {
+            pr_number,
+            pr_title,
+            pr_author,
+            pr_author_is_bot,
+            pr_body,
+        } => {
+            let _ = writeln!(
+                &mut spec_section,
+                "## Standalone Pull Request #{}: {}\n\n- **Author**: `@{}`\n",
+                pr_number,
+                pr_title.trim(),
+                pr_author
+            );
+            let is_bot_prose = *pr_author_is_bot
+                || pr_author.ends_with("[bot]")
+                || pr_body.contains("<!-- tsf-workitem:");
+            if !is_bot_prose && !pr_body.trim().is_empty() {
+                let _ = writeln!(
+                    &mut spec_section,
+                    "### Human PR Context\n\n{}\n",
+                    pr_body.trim()
+                );
+            }
+        }
+    }
+
+    let mut markdown = String::new();
+    markdown.push_str(&header);
+    markdown.push_str(&ui_section);
+    markdown.push_str(&criteria_section);
+    markdown.push_str(&changed_section);
+
+    let remaining = MAX_PROMPT_PACKET_BYTES.saturating_sub(markdown.len());
+    if spec_section.len() <= remaining {
+        markdown.push_str(&spec_section);
+    } else {
+        let budget = remaining.saturating_sub(24);
+        markdown.push_str(truncate_utf8_bytes(&spec_section, budget));
+        markdown.push_str("\n...[truncated]\n");
+    }
+
+    if markdown.len() > MAX_PROMPT_PACKET_BYTES {
+        markdown = truncate_utf8_bytes(&markdown, MAX_PROMPT_PACKET_BYTES).to_string();
+    }
+
+    Stage2AdversarialPromptPacket {
+        markdown,
+        ui_probe,
+        contract_sha256,
+        verification_contract,
+        included_human_comments,
+        stripped_bot_comments,
+    }
+}
+
+/// Build the structured `adversarial-proof@1` JSON payload for Stage-2 cross-family cold probes.
+pub fn build_stage2_adversarial_proof_payload(
+    base_sha: &str,
+    head_sha: &str,
+    contract_sha256: Option<&str>,
+    ui_grant: Stage2UiRuntimeToolGrant,
+    proposal: &AdversarialProbeProposal,
+) -> serde_json::Value {
+    let passed = proposal.outcome == AdversarialProbeOutcome::Survived;
+    serde_json::json!({
+        "schema": ADVERSARIAL_PROOF_BLOCK_SCHEMA,
+        "stage": "stage2_cross_family_probe",
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "contract_sha256": contract_sha256,
+        "ui_runtime_grant": ui_grant.as_str(),
+        "outcome": proposal.outcome,
+        "passed": passed,
+        "failing_step": proposal.failing_step,
+        "test_diff": proposal.test_diff,
+        "failure_excerpt": proposal.failure_excerpt,
     })
 }

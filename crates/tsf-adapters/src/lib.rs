@@ -9,6 +9,7 @@ pub mod gh_rulesets;
 pub mod git_mirror;
 pub mod git_publish;
 pub mod github;
+pub mod github_automerge;
 pub mod github_inception;
 pub mod github_review;
 pub mod github_rework;

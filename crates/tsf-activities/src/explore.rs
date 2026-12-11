@@ -227,6 +227,7 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                     commits: Vec::new(),
                     pr_prose: Vec::new(),
                     check_logs: BTreeMap::new(),
+                    stage2_ui_grant: Default::default(),
                 },
                 existing_contract_sha256: packet.contract_sha256,
                 existing_verification_contract: packet.verification_contract,

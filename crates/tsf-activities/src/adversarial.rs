@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
-use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
+use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest, git_commit_exists};
 use tsf_adapters::github::{
-    CheckPublishSurface, CreateCheckRunRequest, GitHubAppClient, OpsFaultReport,
+    CheckPublishSurface, CreateCheckRunRequest, GitHubAppClient, HumanSurface, OpsFaultReport,
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
@@ -28,27 +28,37 @@ use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::adversarial::{
     ADVERSARIAL_PROOF_BLOCK_SCHEMA, ADVERSARIAL_VERIFY_CHECK_NAME, DiffTamperingReport,
     ExpectFailOnBaseResult, RedOnBaseFailureKind, Stage1AdversarialEvaluationInput,
-    Stage1AdversarialVerdict, TransplantExecutionResult, all_paths_allow_untested,
-    build_adversarial_proof_payload, classify_red_on_base_failure, evaluate_stage1_adversarial,
+    Stage1AdversarialVerdict, Stage2AdversarialOrigin, Stage2AdversarialPromptInput,
+    Stage2UiRuntimeToolGrant, TransplantExecutionResult, all_paths_allow_untested,
+    build_adversarial_proof_payload, build_stage2_adversarial_prompt_packet,
+    build_stage2_adversarial_proof_payload, build_stage2_adversarial_system_prompt,
+    classify_red_on_base_failure, detect_stage2_ui_runtime_tools, evaluate_stage1_adversarial,
     parse_executed_test_count, partition_test_glob_paths, scan_diff_for_test_tampering,
+    should_run_stage2_adversarial_probe,
 };
 use tsf_policy::capacity::runner_pool_as_str;
 use tsf_policy::config::{AutonomyMode, CheckStepConfig, RepoConfig, RunnerPool};
 use tsf_policy::contract::{evaluate_base_anchored_repo_config, prepend_greppable_error_summary};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
+use tsf_policy::implement::{
+    CLARIFICATION_MARKER_PREFIX, PromptCommentInput, is_bot_status_comment,
+};
 use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
-use tsf_policy::mcp::ChangeKind;
+use tsf_policy::mcp::{AdversarialProbeOutcome, AdversarialProbeProposal, ChangeKind};
 use tsf_policy::triage::{PreflightFailure, RunnerFailureKind};
+use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    AdversarialEffectKind, DiskFloorRefusal, ExecuteAdversarialStage1Input,
-    ExecuteAdversarialStage1Output, PublishAdversarialEffectsInput,
-    PublishAdversarialEffectsOutput,
+    AdversarialEffectKind, BrokerContextItemDto, BrokerContextSnapshot, DiskFloorRefusal,
+    ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output,
+    FetchAdversarialStage2ContextInput, FetchAdversarialStage2ContextOutput,
+    PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
 };
 
 use crate::check::{DEFAULT_FREE_SSD_FLOOR_GIB, RUNNER_HEARTBEAT_INTERVAL};
 use crate::runner_common::{
-    MirrorRunSyncParams, make_lease_pgid_updater, sync_bare_mirror_for_run,
+    CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
+    make_lease_pgid_updater, resolve_companion_mirror_state, sync_bare_mirror_for_run,
     write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
@@ -79,6 +89,20 @@ pub trait AdversarialEffectsPublisher: Send + Sync {
     >;
 }
 
+/// Injectable execution seam for `OrchestratorActivities::fetch_adversarial_stage2_context` (`#52` AC 1).
+pub trait AdversarialStage2ContextFetcher: Send + Sync {
+    fn fetch_adversarial_stage2_context<'a>(
+        &'a self,
+        input: FetchAdversarialStage2ContextInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<FetchAdversarialStage2ContextOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
 /// Configuration for [`RunnerAdversarialStage1Executor`].
 #[derive(Clone)]
 pub struct RunnerAdversarialStage1Config {
@@ -95,11 +119,7 @@ pub struct RunnerAdversarialStage1Config {
 }
 
 impl RunnerAdversarialStage1Config {
-    pub fn new(
-        state_dir: PathBuf,
-        cache_dir: PathBuf,
-        runner: impl Into<Arc<dyn Runner>>,
-    ) -> Self {
+    pub fn new(state_dir: PathBuf, cache_dir: PathBuf, runner: impl Into<Arc<dyn Runner>>) -> Self {
         Self {
             state_dir,
             cache_dir,
@@ -180,6 +200,8 @@ impl RunnerAdversarialStage1Executor {
                     duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
                     started_at_ms,
                     finished_at_ms,
+                    stage2_required: false,
+                    stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
                 });
             }
         }
@@ -374,6 +396,27 @@ impl RunnerAdversarialStage1Executor {
 
         // Short-circuit at 0 container cost if static diff tampering is detected OR if every
         // modified path is exempt under `base_sha`-anchored `allow_untested_globs`!
+        let mut effective_ui_globs = head_cfg
+            .evidence
+            .as_ref()
+            .map(|e| e.require_pr_screenshots_on_globs.clone())
+            .unwrap_or_default();
+        if let Some(ref b_cfg) = base_repo_cfg
+            && let Some(ref b_ev) = b_cfg.evidence
+        {
+            for g in &b_ev.require_pr_screenshots_on_globs {
+                if !effective_ui_globs.contains(g) {
+                    effective_ui_globs.push(g.clone());
+                }
+            }
+        }
+        let stage2_ui_grant = detect_stage2_ui_runtime_tools(
+            &changed_paths,
+            &effective_ui_globs,
+            head_cfg.runner.pool,
+        )
+        .grant;
+
         if !pre_tamper.is_clean() || pre_untested_exempt {
             let verdict = evaluate_stage1_adversarial(&Stage1AdversarialEvaluationInput {
                 expected_change_kind: evaluated_change_kind,
@@ -386,6 +429,11 @@ impl RunnerAdversarialStage1Executor {
                 expect_fail_on_base_results: Vec::new(),
                 transplant_result: None,
             });
+            let stage2_required = should_run_stage2_adversarial_probe(
+                floor.effective_adversarial.as_ref(),
+                input.autonomy_mode,
+                verdict.allow_untested_exempt,
+            );
             return Ok(self.build_verdict_output(VerdictOutputParams {
                 input: &input,
                 evaluated_change_kind,
@@ -400,6 +448,8 @@ impl RunnerAdversarialStage1Executor {
                 force_human_merge: floor.force_human_merge,
                 policy_floor_relaxations: floor.relaxations,
                 started_at_ms,
+                stage2_required,
+                stage2_ui_grant,
             }));
         }
 
@@ -756,10 +806,8 @@ impl RunnerAdversarialStage1Executor {
                     .collect();
                 if let Some(ref contract) = input.verification_contract {
                     for (idx, c) in contract.verifications.iter().enumerate() {
-                        verification_cmds.push((
-                            format!("contract:{}", c.effective_name(idx)),
-                            c.cmd.clone(),
-                        ));
+                        verification_cmds
+                            .push((format!("contract:{}", c.effective_name(idx)), c.cmd.clone()));
                     }
                 }
 
@@ -869,6 +917,12 @@ impl RunnerAdversarialStage1Executor {
             transplant_result,
         });
 
+        let stage2_required = should_run_stage2_adversarial_probe(
+            floor.effective_adversarial.as_ref(),
+            input.autonomy_mode,
+            verdict.allow_untested_exempt,
+        );
+
         Ok(self.build_verdict_output(VerdictOutputParams {
             input: &input,
             evaluated_change_kind,
@@ -883,6 +937,8 @@ impl RunnerAdversarialStage1Executor {
             force_human_merge: floor.force_human_merge,
             policy_floor_relaxations: floor.relaxations,
             started_at_ms,
+            stage2_required,
+            stage2_ui_grant,
         }))
     }
 
@@ -946,6 +1002,8 @@ impl RunnerAdversarialStage1Executor {
             duration_ms,
             started_at_ms,
             finished_at_ms,
+            stage2_required: false,
+            stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
         }
     }
 
@@ -953,18 +1011,9 @@ impl RunnerAdversarialStage1Executor {
         let finished_at_ms = current_unix_ms();
         let duration_ms = finished_at_ms.saturating_sub(p.started_at_ms) as u64;
         let (archive_log, raw_excerpt) = if !p.verdict.passed {
-            let reason_block = format!(
-                "{}\n{}",
-                p.verdict.failure_reasons.join("\n"),
-                p.full_log
-            );
-            let with_summary = prepend_greppable_error_summary(
-                "adversarial-stage1",
-                Some(1),
-                0,
-                1,
-                &reason_block,
-            );
+            let reason_block = format!("{}\n{}", p.verdict.failure_reasons.join("\n"), p.full_log);
+            let with_summary =
+                prepend_greppable_error_summary("adversarial-stage1", Some(1), 0, 1, &reason_block);
             let tail = truncate_tail(&reason_block, MAX_EXCERPT_BYTES.saturating_sub(2048));
             let excerpt_summary =
                 prepend_greppable_error_summary("adversarial-stage1", Some(1), 0, 1, &tail);
@@ -1030,6 +1079,8 @@ impl RunnerAdversarialStage1Executor {
             duration_ms,
             started_at_ms: p.started_at_ms,
             finished_at_ms,
+            stage2_required: p.stage2_required,
+            stage2_ui_grant: p.stage2_ui_grant,
         }
     }
 }
@@ -1048,6 +1099,8 @@ struct VerdictOutputParams<'a> {
     force_human_merge: bool,
     policy_floor_relaxations: Vec<String>,
     started_at_ms: i64,
+    stage2_required: bool,
+    stage2_ui_grant: Stage2UiRuntimeToolGrant,
 }
 
 impl AdversarialStage1Executor for RunnerAdversarialStage1Executor {
@@ -1066,6 +1119,280 @@ impl AdversarialStage1Executor for RunnerAdversarialStage1Executor {
     }
 }
 
+/// Production `FetchAdversarialStage2Context` executor enforcing the Rust cold read barrier
+/// (`#52` AC 1, Spec §1.5, §2.1 #6, ADR-0013).
+///
+/// Physically holds ZERO `RunsLedger` handle: never reads `<project>/discoveries`, `<project>/ci-health`,
+/// `prior_attempts`, prior PR review threads, or generator PR prose.
+pub struct LiveAdversarialStage2ContextFetcher {
+    state_dir: PathBuf,
+    github: Arc<dyn HumanSurface>,
+    github_app_client: Option<Arc<GitHubAppClient>>,
+    git_remote_base_url: Option<String>,
+}
+
+impl LiveAdversarialStage2ContextFetcher {
+    pub fn new(state_dir: PathBuf, github: Arc<dyn HumanSurface>) -> Self {
+        Self {
+            state_dir,
+            github,
+            github_app_client: None,
+            git_remote_base_url: None,
+        }
+    }
+
+    pub fn with_github_app_client(mut self, client: Arc<GitHubAppClient>) -> Self {
+        self.github_app_client = Some(client);
+        self
+    }
+
+    pub fn with_git_remote_base_url(mut self, url: impl Into<String>) -> Self {
+        self.git_remote_base_url = Some(url.into());
+        self
+    }
+}
+
+impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
+    fn fetch_adversarial_stage2_context<'a>(
+        &'a self,
+        input: FetchAdversarialStage2ContextInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<FetchAdversarialStage2ContextOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let pr = self
+                .github
+                .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                .await
+                .map_err(|err| github_error_to_activity_error("get_pull_request", err))?;
+
+            let head_sha = input
+                .head_sha_hint
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pr.head_sha.clone());
+            let base_sha = input
+                .base_sha_hint
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pr.base_sha.clone());
+
+            let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+            let mirror_dir = mirrors
+                .repo_mirror_path(&input.owner, &input.repo)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("invalid repository identifier: {e}"),
+                    )))
+                })?;
+
+            let needs_sync = !mirror_dir.exists()
+                || !git_commit_exists(&mirror_dir, &head_sha)
+                || !git_commit_exists(&mirror_dir, &base_sha);
+            if needs_sync
+                && (self.github_app_client.is_some() || self.git_remote_base_url.is_some())
+            {
+                let extra = vec![format!(
+                    "+refs/pull/{}/head:refs/pull/{}/head",
+                    pr.number, pr.number
+                )];
+                let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                    state_dir: &self.state_dir,
+                    github_client: self.github_app_client.as_ref(),
+                    git_remote_base_url: self.git_remote_base_url.as_deref(),
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    target_sha: &head_sha,
+                    extra_refspecs: &extra,
+                })
+                .await;
+            }
+
+            let mut changed_paths = read_git_changed_paths(&mirror_dir, &base_sha, &head_sha);
+            let tsf_toml_diff = read_git_file_diff(&mirror_dir, &base_sha, &head_sha, ".tsf.toml");
+
+            // Union `require_pr_screenshots_on_globs` across `base_sha` and `head_sha` so an agent
+            // cannot relax UI screenshot globs to evade Stage-2 runtime UI probing!
+            let mut ui_globs = Vec::new();
+            let mut effective_pool = input.pool;
+            for rev in [&base_sha, &head_sha] {
+                if let Ok(Some(bytes)) =
+                    mirrors.read_blob(&input.owner, &input.repo, rev, ".tsf.toml")
+                    && let Ok(raw) = String::from_utf8(bytes)
+                    && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
+                {
+                    effective_pool = cfg.runner.pool;
+                    if let Some(ev) = cfg.evidence {
+                        for g in ev.require_pr_screenshots_on_globs {
+                            if !ui_globs.contains(&g) {
+                                ui_globs.push(g);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for comp in load_companion_working_repos(
+                &self.state_dir,
+                &input.project_id,
+                &input.owner,
+                &input.repo,
+            ) {
+                if self.github_app_client.is_some() || self.git_remote_base_url.is_some() {
+                    let _ = sync_bare_mirror_for_run(MirrorRunSyncParams {
+                        state_dir: &self.state_dir,
+                        github_client: self.github_app_client.as_ref(),
+                        git_remote_base_url: self.git_remote_base_url.as_deref(),
+                        owner: &comp.owner,
+                        repo: &comp.name,
+                        target_sha: "HEAD",
+                        extra_refspecs: &["+refs/heads/*:refs/heads/*".into()],
+                    })
+                    .await;
+                }
+                if let Ok(CompanionMirrorState {
+                    checkout_sha: comp_head,
+                    base_sha: comp_base,
+                    existing_delivery_tip: Some(_),
+                    ..
+                }) = resolve_companion_mirror_state(
+                    &mirrors,
+                    &comp.owner,
+                    &comp.name,
+                    Some(&pr.head_ref),
+                ) && comp_head != comp_base
+                    && let Ok(comp_mirror) = mirrors.repo_mirror_path(&comp.owner, &comp.name)
+                {
+                    for p in read_git_changed_paths(&comp_mirror, &comp_base, &comp_head) {
+                        changed_paths.push(format!("{}/{p}", comp.name));
+                    }
+                }
+            }
+
+            let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
+                (WorkItemKind::Delivery, Some(issue_num)) => {
+                    let issue = self
+                        .github
+                        .get_issue(&input.owner, &input.repo, issue_num)
+                        .await
+                        .map_err(|err| github_error_to_activity_error("get_issue", err))?;
+                    let gh_comments = self
+                        .github
+                        .list_issue_comments(&input.owner, &input.repo, issue_num)
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("list_issue_comments", err)
+                        })?;
+
+                    let human_broker_comments: Vec<BrokerContextItemDto> = gh_comments
+                        .iter()
+                        .filter(|c| {
+                            !c.is_bot
+                                && !c.author.ends_with("[bot]")
+                                && !is_bot_status_comment(&c.body)
+                                && !c.body.contains(CLARIFICATION_MARKER_PREFIX)
+                        })
+                        .map(|c| {
+                            let trimmed = c.body.trim();
+                            let excerpt = if trimmed.len() > 1024 {
+                                format!("{}...", &trimmed[..trimmed.floor_char_boundary(1024)])
+                            } else {
+                                trimmed.to_string()
+                            };
+                            BrokerContextItemDto {
+                                id: format!("comment-{}", c.id),
+                                summary: format!("@{}: {excerpt}", c.author),
+                                unresolved: false,
+                            }
+                        })
+                        .collect();
+
+                    let prompt_comments: Vec<PromptCommentInput> = gh_comments
+                        .into_iter()
+                        .map(|c| PromptCommentInput {
+                            id: c.id,
+                            author: c.author,
+                            is_bot: c.is_bot,
+                            body: c.body,
+                        })
+                        .collect();
+
+                    (
+                        Stage2AdversarialOrigin::Delivery {
+                            issue_number: issue_num,
+                            issue_title: issue.title,
+                            issue_body: issue.body,
+                            comments: prompt_comments,
+                        },
+                        human_broker_comments,
+                    )
+                }
+                _ => (
+                    Stage2AdversarialOrigin::StandalonePr {
+                        pr_number: pr.number,
+                        pr_title: pr.title.clone(),
+                        pr_author: pr.author_login.clone(),
+                        pr_author_is_bot: pr.author_is_bot,
+                        pr_body: pr.body.clone(),
+                    },
+                    Vec::new(),
+                ),
+            };
+
+            let packet = build_stage2_adversarial_prompt_packet(&Stage2AdversarialPromptInput {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                pr_number: pr.number,
+                base_branch: pr.base_ref.clone(),
+                base_sha: base_sha.clone(),
+                head_branch: pr.head_ref.clone(),
+                head_sha: head_sha.clone(),
+                pool: effective_pool,
+                origin,
+                changed_paths: changed_paths.clone(),
+                require_pr_screenshots_on_globs: ui_globs,
+                tsf_toml_diff,
+            });
+            let system_prompt = build_stage2_adversarial_system_prompt(
+                &input.owner,
+                &input.repo,
+                pr.number,
+                &base_sha,
+                &head_sha,
+                packet.ui_probe.grant,
+            );
+            let ui_grant = packet.ui_probe.grant;
+
+            Ok(FetchAdversarialStage2ContextOutput {
+                pr_number: pr.number,
+                pr_title: pr.title,
+                pr_state: pr.state,
+                pr_is_draft: pr.draft,
+                head_branch: pr.head_ref,
+                head_sha,
+                base_branch: pr.base_ref,
+                base_sha,
+                changed_paths,
+                ui_grant,
+                matched_ui_paths: packet.ui_probe.matched_ui_paths,
+                system_prompt,
+                prompt_packet_md: packet.markdown,
+                broker_context: BrokerContextSnapshot {
+                    issue_comments: broker_issue_comments,
+                    stage2_ui_grant: ui_grant,
+                    ..Default::default()
+                },
+                contract_sha256: packet.contract_sha256,
+                verification_contract: packet.verification_contract,
+            })
+        })
+    }
+}
+
 /// Configuration for [`LiveAdversarialEffectsPublisher`].
 #[derive(Clone)]
 pub struct AdversarialPublisherConfig {
@@ -1074,14 +1401,56 @@ pub struct AdversarialPublisherConfig {
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
-/// Production retryable `PublishAdversarialEffects` implementation on `orchestrator` (`#46` AC 4).
+/// Production retryable `PublishAdversarialEffects` implementation on `orchestrator` (`#46` AC 4, `#52` AC 1).
 pub struct LiveAdversarialEffectsPublisher {
     cfg: AdversarialPublisherConfig,
+    state_dir: Option<PathBuf>,
 }
 
 impl LiveAdversarialEffectsPublisher {
     pub fn new(cfg: AdversarialPublisherConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            state_dir: None,
+        }
+    }
+
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
+        self
+    }
+
+    async fn publish_companion_check_runs(
+        &self,
+        gh: &Arc<dyn CheckPublishSurface>,
+        input: &PublishAdversarialEffectsInput,
+        primary_req: &CreateCheckRunRequest,
+    ) {
+        let Some(state_dir) = &self.state_dir else {
+            return;
+        };
+        let mirrors = BareMirrorStore::in_state_dir(state_dir);
+        let Ok(mirror_dir) = mirrors.repo_mirror_path(&input.owner, &input.repo) else {
+            return;
+        };
+        let Some(branch) = find_branch_at_sha(&mirror_dir, &input.head_sha) else {
+            return;
+        };
+        for comp in
+            load_companion_working_repos(state_dir, &input.project_id, &input.owner, &input.repo)
+        {
+            if let Ok(Some(comp_pr)) = gh
+                .find_open_pr_for_branch(&comp.owner, &comp.name, &branch)
+                .await
+                && !comp_pr.head_sha.is_empty()
+            {
+                let mut comp_req = primary_req.clone();
+                comp_req.head_sha = comp_pr.head_sha;
+                let _ = gh
+                    .create_check_run(&comp.owner, &comp.name, &comp_req)
+                    .await;
+            }
+        }
     }
 }
 
@@ -1236,9 +1605,7 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                             event_recorded = true;
                         }
 
-                        if *trigger_global_ops
-                            && let Some(fc) = fault_code
-                        {
+                        if *trigger_global_ops && let Some(fc) = fault_code {
                             let _ = guard.append_event(&EventInsert {
                                 project_id: input.project_id.clone(),
                                 channel_path: "ops/".into(),
@@ -1263,27 +1630,26 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                     let mut check_run_id = None;
                     let mut pinned_comment_id = None;
                     if let Some(gh) = &self.cfg.github {
+                        let primary_req = CreateCheckRunRequest {
+                            name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                            head_sha: input.head_sha.clone(),
+                            status: "completed".into(),
+                            conclusion: Some(*conclusion),
+                            external_id: Some(run_id_str),
+                            output_title: title.clone(),
+                            output_summary: summary.clone(),
+                            output_text: (!outcome.raw_excerpt.is_empty())
+                                .then(|| outcome.raw_excerpt.clone()),
+                        };
                         let resp = gh
-                            .create_check_run(
-                                &input.owner,
-                                &input.repo,
-                                &CreateCheckRunRequest {
-                                    name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
-                                    head_sha: input.head_sha.clone(),
-                                    status: "completed".into(),
-                                    conclusion: Some(*conclusion),
-                                    external_id: Some(run_id_str),
-                                    output_title: title.clone(),
-                                    output_summary: summary.clone(),
-                                    output_text: (!outcome.raw_excerpt.is_empty())
-                                        .then(|| outcome.raw_excerpt.clone()),
-                                },
-                            )
+                            .create_check_run(&input.owner, &input.repo, &primary_req)
                             .await
                             .map_err(|err| {
                                 github_error_to_activity_error("create_check_run", err)
                             })?;
                         check_run_id = Some(resp.id);
+                        self.publish_companion_check_runs(gh, &input, &primary_req)
+                            .await;
 
                         if !add_labels.is_empty() {
                             gh.add_labels(&input.owner, &input.repo, comment_target, add_labels)
@@ -1474,6 +1840,434 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                         pinned_comment_id,
                     })
                 }
+
+                AdversarialEffectKind::Stage1PassedPendingStage2 { outcome, summary } => {
+                    let now_ms = if outcome.finished_at_ms > 0 {
+                        outcome.finished_at_ms
+                    } else {
+                        current_unix_ms()
+                    };
+                    let started_at_ms = if outcome.started_at_ms > 0 {
+                        outcome.started_at_ms
+                    } else {
+                        now_ms
+                    };
+
+                    {
+                        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let already_recorded_proof = guard
+                            .get_run(&run_id_str)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|detail| {
+                                detail
+                                    .events
+                                    .iter()
+                                    .any(|e| e.block_schema == ADVERSARIAL_PROOF_BLOCK_SCHEMA)
+                            });
+
+                        let record = RunRecord {
+                            run_ulid: run_id_str.clone(),
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            repo: repo_slug,
+                            task: "adversarial_stage1".into(),
+                            tier: "0-token".into(),
+                            runner_pool: runner_pool_as_str(input.pool).into(),
+                            harness: None,
+                            model: None,
+                            effort: None,
+                            epoch_id: i64::from(input.epoch_id),
+                            base_sha: Some(input.base_sha.clone()),
+                            head_sha: Some(input.head_sha.clone()),
+                            failure_bucket: None,
+                            fault_code: None,
+                            failure_sig_hash: None,
+                            duration_ms: Some(outcome.duration_ms as i64),
+                            turns: Some(0),
+                            input_tokens: Some(0),
+                            output_tokens: Some(0),
+                            cache_read_tokens: Some(0),
+                            thinking_tokens: Some(0),
+                            landed_at_ms: None,
+                            archive_pruned_stage: 0,
+                            started_at_ms,
+                            finished_at_ms: Some(now_ms),
+                        };
+                        let fts = RunFtsEntry {
+                            summary_text: summary.clone(),
+                            findings_text: String::new(),
+                            check_excerpt: outcome.raw_excerpt.clone(),
+                            tool_signatures: String::new(),
+                        };
+                        guard.upsert_run(&record, Some(&fts)).map_err(|e| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("RunsLedger::upsert_run failed: {e}"),
+                            )))
+                        })?;
+
+                        if !already_recorded_proof {
+                            let synth_verdict = Stage1AdversarialVerdict {
+                                passed: true,
+                                summary: outcome.summary.clone(),
+                                failure_reasons: Vec::new(),
+                                tampering: DiffTamperingReport {
+                                    deleted_assertions: outcome.deleted_assertions.clone(),
+                                    added_skips: outcome.newly_added_skips.clone(),
+                                    added_test_declarations: 0,
+                                    removed_test_declarations: 0,
+                                },
+                                allow_untested_exempt: outcome.untested_exempt,
+                            };
+                            let mut payload = build_adversarial_proof_payload(
+                                &input.base_sha,
+                                &input.head_sha,
+                                outcome.evaluated_change_kind,
+                                &synth_verdict,
+                            );
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert(
+                                    "contract_sha256".into(),
+                                    serde_json::json!(input.contract_sha256),
+                                );
+                                obj.insert("stage2_pending".into(), serde_json::Value::Bool(true));
+                            }
+                            let _ = guard.append_event(&EventInsert {
+                                project_id: input.project_id.clone(),
+                                channel_path: format!("{}/prs", input.project_id),
+                                thread_id: input.workitem_id.clone(),
+                                workitem_id: Some(input.workitem_id.clone()),
+                                run_ulid: Some(run_id_str),
+                                block_schema: ADVERSARIAL_PROOF_BLOCK_SCHEMA.into(),
+                                actionable: false,
+                                prompt_rev: None,
+                                issue_body_sha256: input.issue_body_sha256.clone(),
+                                payload_json: payload.to_string(),
+                                created_at_ms: now_ms,
+                            });
+                        }
+                    }
+
+                    let mut pinned_comment_id = None;
+                    if let Some(gh) = &self.cfg.github {
+                        pinned_comment_id = gh
+                            .upsert_pinned_status_comment(
+                                &input.owner,
+                                &input.repo,
+                                comment_target,
+                                &input.workitem_id,
+                                summary,
+                            )
+                            .await
+                            .ok();
+                    }
+
+                    Ok(PublishAdversarialEffectsOutput {
+                        run_id: input.run_id,
+                        check_run_id: None,
+                        ledger_recorded: true,
+                        event_recorded: true,
+                        pinned_comment_id,
+                    })
+                }
+
+                AdversarialEffectKind::Stage2Outcome {
+                    proposal,
+                    ui_grant,
+                    harness,
+                    model,
+                    duration_ms,
+                    started_at_ms,
+                    finished_at_ms,
+                    usage,
+                    conclusion,
+                    fault_code,
+                    title,
+                    summary,
+                    pinned_status_message,
+                    loud_escalation_message,
+                    add_labels,
+                    trigger_global_ops,
+                } => {
+                    let now_ms = if *finished_at_ms > 0 {
+                        *finished_at_ms
+                    } else {
+                        current_unix_ms()
+                    };
+                    let start_ms = if *started_at_ms > 0 {
+                        *started_at_ms
+                    } else {
+                        now_ms
+                    };
+                    let excerpt_text = proposal
+                        .as_ref()
+                        .and_then(|p| p.failure_excerpt.clone())
+                        .unwrap_or_default();
+                    let diff_text = proposal
+                        .as_ref()
+                        .and_then(|p| p.test_diff.clone())
+                        .unwrap_or_default();
+
+                    {
+                        let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let already_recorded_proof = guard
+                            .get_run(&run_id_str)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|detail| {
+                                detail
+                                    .events
+                                    .iter()
+                                    .any(|e| e.block_schema == ADVERSARIAL_PROOF_BLOCK_SCHEMA)
+                            });
+
+                        let record = RunRecord {
+                            run_ulid: run_id_str.clone(),
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            repo: repo_slug,
+                            task: "adversarial_verify".into(),
+                            tier: "cross-family-brake".into(),
+                            runner_pool: runner_pool_as_str(input.pool).into(),
+                            harness: harness.map(|h| h.as_str().to_string()),
+                            model: model.clone(),
+                            effort: Some("high".into()),
+                            epoch_id: i64::from(input.epoch_id),
+                            base_sha: Some(input.base_sha.clone()),
+                            head_sha: Some(input.head_sha.clone()),
+                            failure_bucket: fault_code.map(|f| f.bucket().as_str().to_string()),
+                            fault_code: fault_code.map(|f| f.as_str().to_string()),
+                            failure_sig_hash: None,
+                            duration_ms: Some(*duration_ms as i64),
+                            turns: None,
+                            input_tokens: Some(usage.input_tokens as i64),
+                            output_tokens: Some(usage.output_tokens as i64),
+                            cache_read_tokens: Some(usage.cache_read_tokens as i64),
+                            thinking_tokens: Some(usage.thinking_tokens as i64),
+                            landed_at_ms: None,
+                            archive_pruned_stage: 0,
+                            started_at_ms: start_ms,
+                            finished_at_ms: Some(now_ms),
+                        };
+                        let fts = RunFtsEntry {
+                            summary_text: summary.clone(),
+                            findings_text: diff_text.clone(),
+                            check_excerpt: excerpt_text.clone(),
+                            tool_signatures: ui_grant.as_str().into(),
+                        };
+                        guard.upsert_run(&record, Some(&fts)).map_err(|e| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("RunsLedger::upsert_run failed: {e}"),
+                            )))
+                        })?;
+
+                        if !already_recorded_proof {
+                            let synth_proposal =
+                                proposal.clone().unwrap_or(AdversarialProbeProposal {
+                                    outcome: if *conclusion == CheckRunConclusion::Success {
+                                        AdversarialProbeOutcome::Survived
+                                    } else {
+                                        AdversarialProbeOutcome::CounterexampleFound
+                                    },
+                                    test_diff: None,
+                                    failing_step: None,
+                                    failure_excerpt: Some(summary.clone()),
+                                });
+                            let payload = build_stage2_adversarial_proof_payload(
+                                &input.base_sha,
+                                &input.head_sha,
+                                input.contract_sha256.as_deref(),
+                                *ui_grant,
+                                &synth_proposal,
+                            );
+                            let _ = guard.append_event(&EventInsert {
+                                project_id: input.project_id.clone(),
+                                channel_path: format!("{}/prs", input.project_id),
+                                thread_id: input.workitem_id.clone(),
+                                workitem_id: Some(input.workitem_id.clone()),
+                                run_ulid: Some(run_id_str.clone()),
+                                block_schema: ADVERSARIAL_PROOF_BLOCK_SCHEMA.into(),
+                                actionable: *conclusion != CheckRunConclusion::Success,
+                                prompt_rev: None,
+                                issue_body_sha256: input.issue_body_sha256.clone(),
+                                payload_json: payload.to_string(),
+                                created_at_ms: now_ms,
+                            });
+                        }
+
+                        if *trigger_global_ops && let Some(fc) = fault_code {
+                            let _ = guard.append_event(&EventInsert {
+                                project_id: input.project_id.clone(),
+                                channel_path: "ops/".into(),
+                                thread_id: input.workitem_id.clone(),
+                                workitem_id: Some(input.workitem_id.clone()),
+                                run_ulid: Some(run_id_str.clone()),
+                                block_schema: "ops-fault@1".into(),
+                                actionable: true,
+                                prompt_rev: None,
+                                issue_body_sha256: input.issue_body_sha256.clone(),
+                                payload_json: serde_json::json!({
+                                    "fault_code": fc.as_str(),
+                                    "summary": summary,
+                                })
+                                .to_string(),
+                                created_at_ms: now_ms,
+                            });
+                        }
+                    }
+
+                    let mut check_run_id = None;
+                    let mut pinned_comment_id = None;
+                    if let Some(gh) = &self.cfg.github {
+                        let combined_output_text = if !diff_text.is_empty()
+                            || !excerpt_text.is_empty()
+                        {
+                            Some(format!(
+                                "### Counterexample Test Diff\n```diff\n{diff_text}\n```\n\n### Runtime Failure Excerpt\n```\n{excerpt_text}\n```"
+                            ))
+                        } else {
+                            None
+                        };
+                        let primary_req = CreateCheckRunRequest {
+                            name: ADVERSARIAL_VERIFY_CHECK_NAME.into(),
+                            head_sha: input.head_sha.clone(),
+                            status: "completed".into(),
+                            conclusion: Some(*conclusion),
+                            external_id: Some(run_id_str),
+                            output_title: title.clone(),
+                            output_summary: summary.clone(),
+                            output_text: combined_output_text,
+                        };
+                        let resp = gh
+                            .create_check_run(&input.owner, &input.repo, &primary_req)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("create_check_run", err)
+                            })?;
+                        check_run_id = Some(resp.id);
+                        self.publish_companion_check_runs(gh, &input, &primary_req)
+                            .await;
+
+                        if !add_labels.is_empty() {
+                            gh.add_labels(&input.owner, &input.repo, comment_target, add_labels)
+                                .await
+                                .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+                        }
+                        if let Some(pinned_msg) = pinned_status_message {
+                            let cid = gh
+                                .upsert_pinned_status_comment(
+                                    &input.owner,
+                                    &input.repo,
+                                    comment_target,
+                                    &input.workitem_id,
+                                    pinned_msg,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error(
+                                        "upsert_pinned_status_comment",
+                                        err,
+                                    )
+                                })?;
+                            pinned_comment_id = Some(cid);
+                        }
+                        if let Some(loud_msg) = loud_escalation_message {
+                            gh.create_escalation_comment(
+                                &input.owner,
+                                &input.repo,
+                                comment_target,
+                                loud_msg,
+                            )
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("create_escalation_comment", err)
+                            })?;
+                        }
+                    }
+
+                    if *trigger_global_ops
+                        && let (Some(sink), Some(fc)) = (&self.cfg.ops_sink, fault_code)
+                    {
+                        let _ = sink
+                            .report_ops_fault(OpsFaultReport {
+                                fault_code: *fc,
+                                summary: title.clone(),
+                                detail: summary.clone(),
+                                occurred_at_utc: current_utc_rfc3339(),
+                            })
+                            .await;
+                    }
+
+                    Ok(PublishAdversarialEffectsOutput {
+                        run_id: input.run_id,
+                        check_run_id,
+                        ledger_recorded: true,
+                        event_recorded: true,
+                        pinned_comment_id,
+                    })
+                }
+
+                AdversarialEffectKind::QuotaPaused {
+                    resets_at_ms,
+                    escalate_needs_human,
+                    operator_login,
+                    reason,
+                } => {
+                    let mut pinned_comment_id = None;
+                    if let Some(gh) = &self.cfg.github {
+                        let mut labels = vec!["tsf:paused-quota".to_string()];
+                        if *escalate_needs_human {
+                            labels.push("needs-human".to_string());
+                        }
+                        gh.add_labels(&input.owner, &input.repo, comment_target, &labels)
+                            .await
+                            .map_err(|err| github_error_to_activity_error("add_labels", err))?;
+
+                        let reset_note = match resets_at_ms {
+                            Some(ms) => format!("reset timestamp `{ms}` (Unix ms)"),
+                            None => "unknown reset timestamp".into(),
+                        };
+                        let pinned_msg = format!(
+                            "Stage-2 `{ADVERSARIAL_VERIFY_CHECK_NAME}` paused on `QuotaExhausted` (`tsf:paused-quota`, 0 strikes) until {reset_note}: {reason}"
+                        );
+                        let cid = gh
+                            .upsert_pinned_status_comment(
+                                &input.owner,
+                                &input.repo,
+                                comment_target,
+                                &input.workitem_id,
+                                &pinned_msg,
+                            )
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("upsert_pinned_status_comment", err)
+                            })?;
+                        pinned_comment_id = Some(cid);
+
+                        if *escalate_needs_human {
+                            gh.create_escalation_comment(
+                                &input.owner,
+                                &input.repo,
+                                comment_target,
+                                &format!(
+                                    "@{operator_login} Stage-2 `{ADVERSARIAL_VERIFY_CHECK_NAME}` hit `QuotaExhausted` exceeding 24h ({reset_note}): {reason}"
+                                ),
+                            )
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error("create_escalation_comment", err)
+                            })?;
+                        }
+                    }
+
+                    Ok(PublishAdversarialEffectsOutput {
+                        run_id: input.run_id,
+                        check_run_id: None,
+                        ledger_recorded: false,
+                        event_recorded: false,
+                        pinned_comment_id,
+                    })
+                }
             }
         })
     }
@@ -1611,6 +2405,8 @@ fn adv_preflight_failed(
         duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
         started_at_ms,
         finished_at_ms,
+        stage2_required: false,
+        stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
     }
 }
 
@@ -1648,6 +2444,8 @@ fn adv_runner_failed(
         duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
         started_at_ms,
         finished_at_ms,
+        stage2_required: false,
+        stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
     }
 }
 
@@ -1692,6 +2490,66 @@ fn read_git_unified_diff(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> S
         return String::new();
     }
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn read_git_file_diff(
+    mirror_dir: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    rel_path: &str,
+) -> Option<String> {
+    if !mirror_dir.exists() || base_sha.is_empty() || head_sha.is_empty() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args([
+            "diff",
+            "--unified=3",
+            &format!("{base_sha}..{head_sha}"),
+            "--",
+            rel_path,
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn find_branch_at_sha(mirror_dir: &Path, head_sha: &str) -> Option<String> {
+    if !mirror_dir.exists() || head_sha.is_empty() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_dir)
+        .args([
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(branch), Some(sha)) = (parts.next(), parts.next())
+            && sha == head_sha
+            && branch != "main"
+            && branch != "master"
+        {
+            return Some(branch.to_string());
+        }
+    }
+    None
 }
 
 fn shell_single_quote(s: &str) -> String {

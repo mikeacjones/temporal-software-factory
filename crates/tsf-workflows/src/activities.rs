@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use temporalio_macros::activity_definitions;
 use tsf_policy::adversarial::{
     AddedSkipFinding, DeletedAssertionFinding, ExpectFailOnBaseResult, RedOnBaseFailureKind,
+    Stage2UiRuntimeToolGrant,
 };
 use tsf_policy::capacity::CliSlotKind;
 use tsf_policy::config::{AutonomyMode, ClimbDirection, RunnerPool, ScheduledTicketPolicy};
@@ -20,7 +21,8 @@ use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, CodeChangeProposal, DecomposePlanProposal, ExploreProposal,
+    AdversarialProbeProposal, AgentTaskRole, ChangeKind, CodeChangeProposal, DecomposePlanProposal,
+    ExploreProposal,
     ReviewFinding, ReviewVerdictProposal, RunProposal, WayfinderTurnProposal,
 };
 use tsf_policy::public_release::PublicIssueDedupeDecision;
@@ -203,6 +205,8 @@ pub struct BrokerContextSnapshot {
     pub pr_prose: Vec<BrokerContextItemDto>,
     #[serde(default)]
     pub check_logs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub stage2_ui_grant: Stage2UiRuntimeToolGrant,
 }
 
 /// Input to `RunnerActivities::execute_agent_run` (`maximum_attempts = 1` on `runner-linux` / `runner-macos`,
@@ -1006,9 +1010,7 @@ impl OrchestratorActivities {
     /// Fetch ticket spec, human clarifications (bot status stripped), native open `blocked_by`
     /// count, and active `<= 8 KiB` `<project>/discoveries` to build a `<= 32 KiB` prompt packet.
     #[activity(name = "fetch_workitem_context")]
-    pub fn fetch_workitem_context(
-        input: FetchWorkItemContextInput,
-    ) -> FetchWorkItemContextOutput {
+    pub fn fetch_workitem_context(input: FetchWorkItemContextInput) -> FetchWorkItemContextOutput {
         unimplemented!()
     }
 
@@ -1033,9 +1035,7 @@ impl OrchestratorActivities {
     /// Check Run, `event: "COMMENT"` anchored PR review threads, `review-finding@1` ledger
     /// events, and GraphQL `markPullRequestReadyForReview` -> REST `requested_reviewers` handoff).
     #[activity(name = "publish_review_effects")]
-    pub fn publish_review_effects(
-        input: PublishReviewEffectsInput,
-    ) -> PublishReviewEffectsOutput {
+    pub fn publish_review_effects(input: PublishReviewEffectsInput) -> PublishReviewEffectsOutput {
         unimplemented!()
     }
 
@@ -1265,6 +1265,28 @@ impl OrchestratorActivities {
     ) -> FinalizeClimbCheckOutcomeOutput {
         unimplemented!()
     }
+
+    // --- #52: Stage-2 Cold `Adversarial verification` & Rung-3 `autonomous_squash` ---
+    /// Fetch cold context for Stage-2 cross-family `Adversarial verification` (enforcing the
+    /// Rust cold read barrier — zero `discoveries`, `ci_health`, `prior_attempts`, `pr_threads`,
+    /// or generator PR prose — while resolving `contract.behavioral_criteria` and read-only UI
+    /// runtime tool grants) (`#52` AC 1).
+    #[activity(name = "fetch_adversarial_stage2_context")]
+    pub fn fetch_adversarial_stage2_context(
+        input: FetchAdversarialStage2ContextInput,
+    ) -> FetchAdversarialStage2ContextOutput {
+        unimplemented!()
+    }
+
+    /// Execute synchronous Rung-3 `autonomous_squash` PR handoff & squash merge (`GraphQL
+    /// markPullRequestReadyForReview` with zero reviewer noise + `PUT .../pulls/{n}/merge`
+    /// `merge_method: "squash"`, `sha: head_sha`) (`#52` AC 3).
+    #[activity(name = "execute_autonomous_merge")]
+    pub fn execute_autonomous_merge(
+        input: ExecuteAutonomousMergeInput,
+    ) -> ExecuteAutonomousMergeOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -1430,6 +1452,14 @@ pub struct ExecuteAdversarialStage1Output {
     pub started_at_ms: i64,
     #[serde(default)]
     pub finished_at_ms: i64,
+    /// Set `true` when `[adversarial].enabled == true`, the diff is not `allow_untested_globs`-exempt,
+    /// and `probe == "always"` or (`probe == "autonomous_only"` under `autonomous_squash`) (`#52` AC 1).
+    #[serde(default)]
+    pub stage2_required: bool,
+    /// Read-only live UI runtime tool grant (`SimulatorReadOnly` / `PlaywrightReadOnly`) when UI globs
+    /// are modified (`#52` AC 1).
+    #[serde(default)]
+    pub stage2_ui_grant: Stage2UiRuntimeToolGrant,
 }
 
 const fn default_bugfix_change_kind() -> ChangeKind {
@@ -1437,7 +1467,7 @@ const fn default_bugfix_change_kind() -> ChangeKind {
 }
 
 /// Variant of retryable `PublishAdversarialEffects` operation executed on `orchestrator`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdversarialEffectKind {
     Stage1Outcome {
@@ -1461,10 +1491,59 @@ pub enum AdversarialEffectKind {
         actor: String,
         operator_login: String,
     },
+    /// Records Stage-1 `adversarial_stage1` run & `adversarial-proof@1` (`stage1_zero_token`) in
+    /// `RunsLedger` without creating a premature green GitHub Check Run while Stage-2 is pending (`#52` AC 1).
+    Stage1PassedPendingStage2 {
+        outcome: Box<ExecuteAdversarialStage1Output>,
+        summary: String,
+    },
+    /// Publishes Stage-2 cross-family cold `Adversarial verification` (`adversarial_verify`)
+    /// outcome to `RunsLedger` (`adversarial-proof@1` `stage2_cross_family_probe`) and GitHub
+    /// `tsf/adversarial-verify` Check Run (`#52` AC 1).
+    Stage2Outcome {
+        #[serde(default)]
+        proposal: Option<AdversarialProbeProposal>,
+        #[serde(default)]
+        ui_grant: Stage2UiRuntimeToolGrant,
+        #[serde(default)]
+        harness: Option<HarnessKind>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        started_at_ms: i64,
+        #[serde(default)]
+        finished_at_ms: i64,
+        #[serde(default)]
+        usage: UsageStats,
+        conclusion: CheckRunConclusion,
+        #[serde(default)]
+        fault_code: Option<FaultCode>,
+        title: String,
+        summary: String,
+        #[serde(default)]
+        pinned_status_message: Option<String>,
+        #[serde(default)]
+        loud_escalation_message: Option<String>,
+        #[serde(default)]
+        add_labels: Vec<String>,
+        #[serde(default)]
+        trigger_global_ops: bool,
+    },
+    /// Records `QuotaExhausted` auto-pause (`tsf:paused-quota`, 0 strikes) on Stage-2 (`#52` AC 1).
+    QuotaPaused {
+        #[serde(default)]
+        resets_at_ms: Option<u64>,
+        #[serde(default)]
+        escalate_needs_human: bool,
+        operator_login: String,
+        reason: String,
+    },
 }
 
 /// Input to retryable `OrchestratorActivities::publish_adversarial_effects` (`orchestrator` Task Queue).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PublishAdversarialEffectsInput {
     pub run_id: RunId,
     pub workitem_id: String,
@@ -2469,4 +2548,111 @@ pub struct FinalizeClimbCheckOutcomeOutput {
     #[serde(default)]
     pub unit: Option<String>,
     pub summary: String,
+}
+
+// --- #52: Stage-2 Cold `Adversarial verification` & Rung-3 `autonomous_squash` ---
+
+/// Input to `OrchestratorActivities::fetch_adversarial_stage2_context` (`#52` AC 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchAdversarialStage2ContextInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub kind: WorkItemKind,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    #[serde(default)]
+    pub head_sha_hint: Option<String>,
+    #[serde(default)]
+    pub base_sha_hint: Option<String>,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+}
+
+/// Output from `OrchestratorActivities::fetch_adversarial_stage2_context` (`#52` AC 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchAdversarialStage2ContextOutput {
+    pub pr_number: u64,
+    pub pr_title: String,
+    pub pr_state: String,
+    pub pr_is_draft: bool,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub ui_grant: Stage2UiRuntimeToolGrant,
+    #[serde(default)]
+    pub matched_ui_paths: Vec<String>,
+    pub system_prompt: String,
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+    #[serde(default)]
+    pub contract_sha256: Option<String>,
+    #[serde(default)]
+    pub verification_contract: Option<VerificationContract>,
+}
+
+/// Input to retryable `OrchestratorActivities::execute_autonomous_merge` (`#52` AC 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteAutonomousMergeInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub issue_number: Option<u64>,
+    pub head_sha: String,
+    pub base_sha: String,
+    #[serde(default)]
+    pub head_branch_hint: Option<String>,
+    pub epoch_id: u32,
+    #[serde(default)]
+    pub force_human_merge: bool,
+    pub operator_login: String,
+}
+
+/// Disposition returned by `OrchestratorActivities::execute_autonomous_merge` (`#52` AC 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutonomousMergeDisposition {
+    Merged {
+        merge_commit_sha: String,
+        undrafted: bool,
+        #[serde(default)]
+        companion_merged_prs: Vec<u64>,
+        #[serde(default)]
+        retro_watermark_dispatched: Option<i64>,
+    },
+    AlreadyMerged,
+    MergeConflict {
+        base_branch: String,
+        base_sha: String,
+        detail: String,
+    },
+    SupersededHeadSha {
+        observed_head_sha: String,
+    },
+    DemotedToHumanMerge {
+        reason: String,
+    },
+    ForceHumanMerge {
+        reason: String,
+    },
+}
+
+/// Output from `OrchestratorActivities::execute_autonomous_merge` (`#52` AC 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteAutonomousMergeOutput {
+    pub run_id: RunId,
+    pub disposition: AutonomousMergeDisposition,
+    #[serde(default)]
+    pub pinned_comment_id: Option<u64>,
 }

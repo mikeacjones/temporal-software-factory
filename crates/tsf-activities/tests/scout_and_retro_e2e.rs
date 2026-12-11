@@ -11,9 +11,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use temporalio_client::{ClientOptions, WorkflowQueryOptions, WorkflowStartOptions};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use temporalio_sdk::testing::{
-    EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment,
-};
+use temporalio_sdk::testing::{EphemeralExe, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_activities::adversarial::AdversarialStage1Executor;
@@ -59,8 +57,7 @@ use tsf_workflows::scheduled::{
 };
 use tsf_workflows::workitem::WorkItemWorkflow;
 use tsf_workflows::{
-    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
-    WorkflowTimingConfig,
+    COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, WorkflowTimingConfig,
 };
 
 #[derive(Debug, Clone)]
@@ -388,6 +385,8 @@ impl AdversarialStage1Executor for AlwaysPassAdversarialExecutor {
                 duration_ms: 20,
                 started_at_ms: 0,
                 finished_at_ms: 0,
+                stage2_required: false,
+                stage2_ui_grant: tsf_policy::adversarial::Stage2UiRuntimeToolGrant::None,
             })
         })
     }
@@ -462,9 +461,8 @@ impl ReviewEffectsPublisher for SimpleReviewHarness {
     fn publish_review_effects<'a>(
         &'a self,
         input: PublishReviewEffectsInput,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>,
-    > {
+    ) -> Pin<Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let mut marked_ready = false;
             let mut requested = false;
@@ -583,7 +581,11 @@ pool = "linux-standard"
 
     for args in [
         &["config", "user.name", "Michael Jones"][..],
-        &["config", "user.email", "mikeacjones@users.noreply.github.com"],
+        &[
+            "config",
+            "user.email",
+            "mikeacjones@users.noreply.github.com",
+        ],
         &["add", "."],
         &["commit", "-m", "initial seed"],
     ] {
@@ -879,7 +881,8 @@ role = "primary"
                     ProposedTicket {
                         dedupe_key: "sdk-core:v1.4.0".into(),
                         title: "Re-propose already completed v1.4.0".into(),
-                        body_md: "Brand new wording that must still skip version-pinned completed!".into(),
+                        body_md: "Brand new wording that must still skip version-pinned completed!"
+                            .into(),
                         labels: vec![],
                         contract: sample_contract(),
                     },
@@ -999,8 +1002,8 @@ role = "primary"
                 .await
                 .unwrap();
 
-            let mk_scout_input = |override_policy: Option<ScheduledTicketPolicy>| {
-                ScheduledTriggerInput {
+            let mk_scout_input =
+                |override_policy: Option<ScheduledTicketPolicy>| ScheduledTriggerInput {
                     schedule_name: "weekly-sdk-core-drift".into(),
                     project_id: "temporal-sdk-zig".into(),
                     task_kind: ScheduledTaskKind::Scout(ScheduledScoutInput {
@@ -1012,8 +1015,7 @@ role = "primary"
                         manual_trigger: false,
                     }),
                     timing: WorkflowTimingConfig::fast_test(),
-                }
-            };
+                };
 
             // 1. Run 1: NoOp -> zero GitHub issues created, scout_cursors updated!
             let h1 = client
@@ -1068,7 +1070,11 @@ role = "primary"
                 assert_eq!(issues.len(), 3); // #42 + 2 newly filed
                 let unique_iss = &issues[1];
                 assert!(unique_iss.labels.contains(&"tsf:ready".to_string()));
-                assert!(parse_verification_contract(&unique_iss.body).unwrap().is_some());
+                assert!(
+                    parse_verification_contract(&unique_iss.body)
+                        .unwrap()
+                        .is_some()
+                );
 
                 let downgraded_iss = &issues[2];
                 assert!(downgraded_iss.labels.contains(&"tsf:intake".to_string()));

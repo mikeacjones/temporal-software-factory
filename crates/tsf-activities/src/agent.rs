@@ -39,11 +39,13 @@ use tsf_adapters::runner::{
 use tsf_adapters::stage_home::{
     AgyUsageRunner, HostAgyUsageRunner, StageRunnerHomeRequest, StagedRunnerHome,
     build_agy_workspace_hooks_json_for_hooks_path, build_agy_workspace_mcp_json_for_pool,
-    build_claude_mcp_json_for_pool, build_claude_settings_json_for_hooks_path, preflight_agy_quota,
-    stage_runner_home,
+    build_agy_workspace_mcp_json_for_stage2, build_claude_mcp_json_for_pool,
+    build_claude_mcp_json_for_stage2, build_claude_settings_json_for_hooks_path,
+    preflight_agy_quota, stage_runner_home,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
+use tsf_policy::adversarial::Stage2UiRuntimeToolGrant;
 use tsf_policy::config::{RepoConfig, RunnerPool, SimulatorDeviceConfig};
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, validate_code_change_against_contract,
@@ -535,12 +537,14 @@ impl RunnerAgentRunExecutor {
                 .map(|c| c.runner.caches.clone())
                 .unwrap_or_default();
             let effective_evidence = match (&base_repo_cfg, &repo_cfg) {
-                ( base_opt, Some(head_cfg)) => evaluate_base_anchored_repo_config(
-                    base_opt.as_ref(),
-                    head_cfg,
-                    input.autonomy_mode,
-                )
-                .effective_evidence,
+                (base_opt, Some(head_cfg)) => {
+                    evaluate_base_anchored_repo_config(
+                        base_opt.as_ref(),
+                        head_cfg,
+                        input.autonomy_mode,
+                    )
+                    .effective_evidence
+                }
                 (Some(base_cfg), None) => base_cfg.evidence.clone(),
                 (None, None) => None,
             };
@@ -693,7 +697,9 @@ impl RunnerAgentRunExecutor {
                 let mirrors_c = mirrors.clone();
                 let comp_tar = tokio::task::spawn_blocking(move || {
                     let mut buf = Vec::new();
-                    mirrors_c.stream_checkout_tar(&comp_req, &mut buf).map(|_| buf)
+                    mirrors_c
+                        .stream_checkout_tar(&comp_req, &mut buf)
+                        .map(|_| buf)
                 })
                 .await
                 .map_err(|e| {
@@ -1006,8 +1012,15 @@ impl RunnerAgentRunExecutor {
                     finished_at_ms: current_unix_ms(),
                 }));
             }
-            if input.role != AgentTaskRole::AutomatedReview
-                && input.role != AgentTaskRole::AdversarialVerify
+            let should_boot_simulators = match input.role {
+                AgentTaskRole::AutomatedReview => false,
+                AgentTaskRole::AdversarialVerify => {
+                    input.broker_context.stage2_ui_grant
+                        == Stage2UiRuntimeToolGrant::SimulatorReadOnly
+                }
+                _ => true,
+            };
+            if should_boot_simulators
                 && !simulator_devices.is_empty()
                 && let Err(pf_err) = provision_and_boot_simulators(
                     self.cfg.runner.as_ref(),
@@ -1073,17 +1086,44 @@ impl RunnerAgentRunExecutor {
             .clone()
             .unwrap_or_else(|| input.prompt.clone());
 
+        let (claude_mcp_json, agy_mcp_json) = if input.role == AgentTaskRole::AdversarialVerify {
+            let ui_grant = input.broker_context.stage2_ui_grant;
+            let playwright_mcp_installed =
+                if ui_grant == Stage2UiRuntimeToolGrant::PlaywrightReadOnly {
+                    self.cfg
+                        .runner
+                        .exec_shell(
+                            container_name,
+                            None,
+                            "command -v playwright-mcp >/dev/null 2>&1",
+                        )
+                        .await
+                        .is_ok_and(|o| o.exit_code == Some(0))
+                } else {
+                    false
+                };
+            (
+                build_claude_mcp_json_for_stage2(input.pool, ui_grant, playwright_mcp_installed),
+                build_agy_workspace_mcp_json_for_stage2(
+                    input.pool,
+                    ui_grant,
+                    playwright_mcp_installed,
+                ),
+            )
+        } else {
+            (
+                build_claude_mcp_json_for_pool(input.pool),
+                build_agy_workspace_mcp_json_for_pool(input.pool),
+            )
+        };
+
         for (path, content, mode) in [
             (
                 claude_settings_path.as_str(),
                 build_claude_settings_json_for_hooks_path(&hooks_ndjson_path),
                 "0644",
             ),
-            (
-                claude_mcp_path.as_str(),
-                build_claude_mcp_json_for_pool(input.pool),
-                "0644",
-            ),
+            (claude_mcp_path.as_str(), claude_mcp_json, "0644"),
             (
                 system_prompt_path.as_str(),
                 input.system_prompt.clone(),
@@ -1117,7 +1157,7 @@ impl RunnerAgentRunExecutor {
                 .stream_file_to_guest(
                     container_name,
                     &agents_mcp_path,
-                    build_agy_workspace_mcp_json_for_pool(input.pool).as_bytes(),
+                    agy_mcp_json.as_bytes(),
                     "0644",
                     guest_chown,
                 )
@@ -1157,8 +1197,7 @@ impl RunnerAgentRunExecutor {
 
         // 3. Populate `BrokerContextData` from `ExecuteAgentRunInput` + `RunsLedger` + archived check logs
         //    and start zero-port `McpRelaySession` (`TSFMCP01`).
-        let context_data =
-            build_broker_context_data(input, &self.cfg.ledger, &self.cfg.state_dir);
+        let context_data = build_broker_context_data(input, &self.cfg.ledger, &self.cfg.state_dir);
 
         let checkout_sha = input.head_sha.as_deref().unwrap_or(&input.base_sha);
         let companion_specs: Vec<CompanionCheckoutSpec> = companion_checkouts
@@ -1182,15 +1221,16 @@ impl RunnerAgentRunExecutor {
             );
         }
 
-        let proposal_validator: Arc<dyn GuestProposalValidator> =
-            if input.role == AgentTaskRole::Inception {
-                let gh_surface = self.cfg.inception_github_surface.clone().or_else(|| {
-                    self.cfg
-                        .github_client
-                        .as_ref()
-                        .map(|c| Arc::clone(c) as Arc<dyn HumanSurface>)
-                });
-                match (input.owner.parse::<InceptionOwner>(), gh_surface) {
+        let proposal_validator: Arc<dyn GuestProposalValidator> = if input.role
+            == AgentTaskRole::Inception
+        {
+            let gh_surface = self.cfg.inception_github_surface.clone().or_else(|| {
+                self.cfg
+                    .github_client
+                    .as_ref()
+                    .map(|c| Arc::clone(c) as Arc<dyn HumanSurface>)
+            });
+            match (input.owner.parse::<InceptionOwner>(), gh_surface) {
                     (Ok(owner), Some(surface)) => Arc::new(LiveInceptionProposalValidator::new(
                         owner,
                         self.cfg.state_dir.clone(),
@@ -1205,19 +1245,19 @@ impl RunnerAgentRunExecutor {
                                 .into(),
                     }),
                 }
-            } else {
-                Arc::new(
-                    RunnerGuestProposalValidator::new(
-                        Arc::clone(&self.cfg.runner),
-                        container_name,
-                        workdir,
-                        &input.base_sha,
-                    )
-                    .with_expected_repo(&input.owner, &input.repo)
-                    .with_head_sha(checkout_sha)
-                    .with_companion_checkouts(companion_specs),
+        } else {
+            Arc::new(
+                RunnerGuestProposalValidator::new(
+                    Arc::clone(&self.cfg.runner),
+                    container_name,
+                    workdir,
+                    &input.base_sha,
                 )
-            };
+                .with_expected_repo(&input.owner, &input.repo)
+                .with_head_sha(checkout_sha)
+                .with_companion_checkouts(companion_specs),
+            )
+        };
 
         let public_allowed_globs = if input.role == AgentTaskRole::PublicRelease {
             resolve_public_release_project_context(
@@ -1572,7 +1612,11 @@ impl RunnerAgentRunExecutor {
                             }
                         }
                         if let RunProposal::ReviewVerdict(ref verdict) = prop {
-                            for f in verdict.blocking.iter().chain(verdict.judgement_calls.iter()) {
+                            for f in verdict
+                                .blocking
+                                .iter()
+                                .chain(verdict.judgement_calls.iter())
+                            {
                                 if let Err(err) = proposal_validator
                                     .validate_review_anchor(
                                         &f.repo,
@@ -1624,9 +1668,8 @@ impl RunnerAgentRunExecutor {
                                 }
                             }
                             for comp_st in &fallback_comp_states {
-                                if let Some(comp_cfg) = companion_checkouts
-                                    .iter()
-                                    .find(|c| c.repo == comp_st.repo)
+                                if let Some(comp_cfg) =
+                                    companion_checkouts.iter().find(|c| c.repo == comp_st.repo)
                                     && let Err(errs) = validate_required_screenshots(
                                         &comp_st.git.changed_paths,
                                         &comp_cfg.require_pr_screenshots_on_globs,
@@ -1939,16 +1982,17 @@ pub fn build_broker_context_data(
     ledger: &Arc<Mutex<RunsLedger>>,
     state_dir: &Path,
 ) -> BrokerContextData {
-    let map_items = |items: &[tsf_workflows::activities::BrokerContextItemDto]| -> Vec<ContextItem> {
-        items
-            .iter()
-            .map(|i| ContextItem {
-                id: i.id.clone(),
-                summary: i.summary.clone(),
-                unresolved: i.unresolved,
-            })
-            .collect()
-    };
+    let map_items =
+        |items: &[tsf_workflows::activities::BrokerContextItemDto]| -> Vec<ContextItem> {
+            items
+                .iter()
+                .map(|i| ContextItem {
+                    id: i.id.clone(),
+                    summary: i.summary.clone(),
+                    unresolved: i.unresolved,
+                })
+                .collect()
+        };
 
     if input.role.is_cold_brake() {
         return BrokerContextData {
