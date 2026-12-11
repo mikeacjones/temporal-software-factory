@@ -48,10 +48,10 @@ use tsf_workflows::activities::{
 };
 
 use crate::runner_common::{
-    CancellableExecParams, CompanionMirrorState, MirrorRunSyncParams, exec_cancellable_params,
-    find_delivery_branch_at_sha, load_companion_working_repos, resolve_companion_mirror_state,
-    resolve_public_release_project_context, sync_bare_mirror_for_run,
-    write_initial_active_run_lease,
+    ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, MirrorRunSyncParams,
+    exec_cancellable_params, find_delivery_branch_at_sha, load_companion_working_repos,
+    resolve_companion_mirror_state, resolve_public_release_project_context,
+    sync_bare_mirror_for_run, write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -151,6 +151,11 @@ impl RunnerCheckRunExecutor {
         ctx_and_drain: Option<(ActivityContext, Arc<AtomicBool>)>,
     ) -> Result<ExecuteCheckRunOutput, ActivityError> {
         let started_at_ms = current_unix_ms();
+        let mut hb_guard = ActivityHeartbeatGuard::spawn(
+            ctx_and_drain.as_ref(),
+            self.cfg.heartbeat_interval,
+            "running-check",
+        );
 
         // 1. Check host free-SSD floor (`80 GiB` default) BEFORE starting any Runner!
         if let Ok(avail_bytes) = free_bytes_at(&self.cfg.state_dir) {
@@ -846,19 +851,6 @@ impl RunnerCheckRunExecutor {
             ));
         }
 
-        // Spawn periodic Temporal heartbeat task when running under an ActivityContext.
-        let hb_task = ctx_and_drain.as_ref().map(|(ctx, _)| {
-            let hb_ctx = ctx.clone();
-            let hb_interval = self.cfg.heartbeat_interval;
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(hb_interval);
-                loop {
-                    tick.tick().await;
-                    let _ = hb_ctx.record_heartbeat("running-check").await;
-                }
-            })
-        });
-
         let workspace_root = self.cfg.runner.guest_workspace_root();
         let workdir = format!("{workspace_root}/{}", input.repo);
         let mut full_log = String::new();
@@ -1328,9 +1320,7 @@ impl RunnerCheckRunExecutor {
             }
         }
 
-        if let Some(t) = hb_task {
-            t.abort();
-        }
+        hb_guard.stop();
 
         // 9. Always destroy disposable container and wipe `active-runs/<ulid>/`!
         let _ = self.cfg.runner.remove_container(&container_name).await;

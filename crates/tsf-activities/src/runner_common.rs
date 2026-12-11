@@ -12,10 +12,14 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
-use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists};
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::process::{OnSpawnCallback, SpawnedProcessInfo};
 use tsf_adapters::reaper::{ActiveRunLease, current_boot_session_uuid, write_active_run_lease};
@@ -366,6 +370,11 @@ pub async fn sync_bare_mirror_for_run(
         target_rev,
     };
 
+    let mirror_path_for_fallback = mirrors.repo_mirror_path(params.owner, params.repo).ok();
+    let target_sha_owned = params.target_sha.to_string();
+    let owner_owned = params.owner.to_string();
+    let repo_owned = params.repo.to_string();
+
     let sync_res = tokio::task::spawn_blocking(move || mirrors.sync_repo(&sync_req))
         .await
         .map_err(|e| {
@@ -374,7 +383,97 @@ pub async fn sync_bare_mirror_for_run(
             ))))
         })?;
 
-    Ok(sync_res.map(|_| ()).map_err(|err| err.to_string()))
+    match sync_res {
+        Ok(_) => Ok(Ok(())),
+        Err(err) => {
+            if is_full_commit_sha(&target_sha_owned)
+                && let Some(ref mirror_dir) = mirror_path_for_fallback
+                && git_commit_exists(mirror_dir, &target_sha_owned)
+            {
+                tracing::warn!(
+                    owner = %owner_owned,
+                    repo = %repo_owned,
+                    target_sha = %target_sha_owned,
+                    error = %err,
+                    "bare mirror remote fetch failed, proceeding with locally cached immutable commit SHA"
+                );
+                return Ok(Ok(()));
+            }
+            Ok(Err(err.to_string()))
+        }
+    }
+}
+
+fn is_full_commit_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// RAII Temporal activity heartbeat guard spawned at `t = 0` on entry to Runner activities
+/// (`ExecuteCheckRun`, `ExecuteAdversarialStage1Run`, `ExecuteAgentRun`) so pre-container
+/// setup (`agy` quota preflight, bare-mirror git fetch, tar streaming, and cold APFS Tart
+/// macOS VM clone/boot) heartbeats continuously and never triggers false `TIMEOUT_TYPE_HEARTBEAT`
+/// -> `RunnerFault:RunnerReaped` kills. Automatically aborts the background task on `Drop`.
+pub struct ActivityHeartbeatGuard(Option<JoinHandle<()>>);
+
+impl ActivityHeartbeatGuard {
+    pub fn spawn(
+        ctx_and_drain: Option<&(ActivityContext, Arc<AtomicBool>)>,
+        interval: Duration,
+        label: &'static str,
+    ) -> Self {
+        let handle = ctx_and_drain.map(|(ctx, _)| {
+            let hb_ctx = ctx.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                loop {
+                    tick.tick().await;
+                    let _ = hb_ctx.record_heartbeat(label).await;
+                }
+            })
+        });
+        Self(handle)
+    }
+
+    pub fn spawn_with_channel(
+        ctx_and_drain: Option<&(ActivityContext, Arc<AtomicBool>)>,
+        interval: Duration,
+        label: &'static str,
+    ) -> (Self, mpsc::UnboundedSender<String>) {
+        let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<String>();
+        let handle = ctx_and_drain.map(|(ctx, _)| {
+            let hb_ctx = ctx.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            let _ = hb_ctx.record_heartbeat(label).await;
+                        }
+                        msg = hb_rx.recv() => {
+                            if let Some(detail) = msg {
+                                let _ = hb_ctx.record_heartbeat(detail).await;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        });
+        (Self(handle), hb_tx)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for ActivityHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Create and persist the initial `active-runs/<ulid>/lease.json` BEFORE spawning any host child

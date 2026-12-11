@@ -336,6 +336,11 @@ impl RunnerAgentRunExecutor {
         ctx_and_drain: Option<(ActivityContext, Arc<AtomicBool>)>,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
         let started_at_ms = current_unix_ms();
+        let (mut hb_guard, hb_tx) = crate::runner_common::ActivityHeartbeatGuard::spawn_with_channel(
+            ctx_and_drain.as_ref(),
+            self.cfg.heartbeat_interval,
+            "running-agent",
+        );
 
         // 1. Check host free-SSD floor (`80 GiB` default) BEFORE starting any Runner.
         if let Ok(avail_bytes) = free_bytes_at(&self.cfg.state_dir) {
@@ -848,30 +853,6 @@ impl RunnerAgentRunExecutor {
             }));
         }
 
-        // Channel so `record_discovery` triggers an immediate Temporal heartbeat alongside the 15s ticker.
-        let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<String>();
-        let hb_task = ctx_and_drain.as_ref().map(|(ctx, _)| {
-            let hb_ctx = ctx.clone();
-            let hb_interval = self.cfg.heartbeat_interval;
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(hb_interval);
-                loop {
-                    tokio::select! {
-                        _ = tick.tick() => {
-                            let _ = hb_ctx.record_heartbeat("running-agent").await;
-                        }
-                        msg = hb_rx.recv() => {
-                            if let Some(detail) = msg {
-                                let _ = hb_ctx.record_heartbeat(detail).await;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })
-        });
-
         let workspace_root = self.cfg.runner.guest_workspace_root().to_string();
         let workdir = if input.role == AgentTaskRole::Inception {
             workspace_root
@@ -900,9 +881,7 @@ impl RunnerAgentRunExecutor {
             })
             .await;
 
-        if let Some(t) = hb_task {
-            t.abort();
-        }
+        hb_guard.stop();
 
         // ALWAYS destroy container and immediately wipe staged credentials & active-runs/<ulid>/!
         let _ = self.cfg.runner.remove_container(&container_name).await;
