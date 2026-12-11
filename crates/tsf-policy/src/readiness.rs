@@ -39,9 +39,6 @@ pub const SCOUT_DEDUPE_SOURCE_KIND: &str = "scout";
 /// Canonical `source_kind` stored in `runs-ledger.db` `ticket_dedupe` for `Retro` latent-occurrence tickets.
 pub const RETRO_DEDUPE_SOURCE_KIND: &str = "retro";
 
-/// Typed `events.block_schema` emitted for each `Scout` Run digest (`Spec §1.6`).
-pub const SCOUT_DIGEST_BLOCK_SCHEMA: &str = "scout-digest@1";
-
 /// Minimum elapsed time (`7 days` in milliseconds) required between supplemental comments on an
 /// open `Scout` ticket (`<= 1` supplement per `7d`, Spec §2.2 #3).
 pub const SCOUT_SUPPLEMENT_COOLDOWN_MS: i64 = 7 * 24 * 60 * 60 * 1_000;

@@ -354,7 +354,7 @@ pub async fn run_ingress_daemon(
             .with_coordinator(COORDINATOR_WORKFLOW_ID),
     );
     let ui_orchestrator = Arc::new(
-        TemporalUiOrchestratorClient::new(temporal_client)
+        TemporalUiOrchestratorClient::new(temporal_client.clone())
             .with_coordinator(COORDINATOR_WORKFLOW_ID),
     );
     let secret_store: Arc<dyn SecretStore> = Arc::clone(&kc) as Arc<dyn SecretStore>;
@@ -376,15 +376,25 @@ pub async fn run_ingress_daemon(
             host_cfg.github.app_ids_by_owner(),
         ),
     );
+    let mut sched_reconciler =
+        crate::schedule::TemporalProjectScheduleReconciler::new(temporal_client, state_dir.clone());
+    if let Some(gh) = &gh_client {
+        sched_reconciler = sched_reconciler.with_github(Arc::clone(gh));
+    }
     let mut processor_builder =
         WebhookProcessor::new(Arc::clone(&ledger), Arc::clone(&projects), trigger_client)
             .with_state_dir(state_dir.clone())
-            .with_circuit_breaker(circuit_breaker);
+            .with_circuit_breaker(circuit_breaker)
+            .with_schedule_reconciler(Arc::new(sched_reconciler));
     if let Some(gh) = &gh_client {
+        let gh_surface: Arc<dyn tsf_adapters::github::HumanSurface> =
+            Arc::clone(gh) as Arc<dyn tsf_adapters::github::HumanSurface>;
         let resolver = Arc::new(tsf_activities::webhook::LiveBlockerDependencyResolver::new(
-            Arc::clone(gh) as Arc<dyn tsf_adapters::github::HumanSurface>,
+            Arc::clone(&gh_surface),
         ));
-        processor_builder = processor_builder.with_dependency_resolver(resolver);
+        processor_builder = processor_builder
+            .with_dependency_resolver(resolver)
+            .with_github_surface(gh_surface);
     }
     let processor = Arc::new(processor_builder);
 

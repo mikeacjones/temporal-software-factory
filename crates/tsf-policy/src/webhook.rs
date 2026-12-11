@@ -666,6 +666,12 @@ pub fn route_github_webhook_with_base_branch_override(
                 workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
             let payload_summary = render_summary(&detail);
 
+            let workitem_kind = if wayfinder_mode.is_some() || has_tsf_decompose_label {
+                WorkItemKind::Planning
+            } else {
+                WorkItemKind::Delivery
+            };
+
             Ok(WebhookRouteDecision::Dispatch(Box::new(RoutedWebhookDispatch {
                 workflow_id,
                 project_id: project.project_id.clone(),
@@ -674,7 +680,7 @@ pub fn route_github_webhook_with_base_branch_override(
                 source_owner,
                 source_repo_name,
                 source_repo,
-                workitem_kind: WorkItemKind::Delivery,
+                workitem_kind,
                 event_type: event_type.into(),
                 action,
                 sender,
@@ -1018,12 +1024,35 @@ pub fn route_github_webhook_with_base_branch_override(
             } else {
                 let wf_id =
                     workitem_issue_workflow_id(&primary_repo.0, &primary_repo.1, issue_number);
+                let issue_labels_vec: Vec<String> = payload
+                    .get("issue")
+                    .and_then(|i| i.get("labels"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|l| l.get("name").and_then(Value::as_str))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let is_planning_comment = classify_wayfinder_issue_labels(&issue_labels_vec)
+                    .is_some()
+                    || issue_labels_vec.iter().any(|l| l == "tsf:decompose")
+                    || matches!(
+                        slash_command,
+                        Some(SlashCommand::Decompose | SlashCommand::ApprovePlan)
+                    );
+                let kind = if is_planning_comment {
+                    WorkItemKind::Planning
+                } else {
+                    WorkItemKind::Delivery
+                };
                 (
                     Some(issue_number),
                     primary_repo.0,
                     primary_repo.1,
                     wf_id,
-                    WorkItemKind::Delivery,
+                    kind,
                 )
             };
 

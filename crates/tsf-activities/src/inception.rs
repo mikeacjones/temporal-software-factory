@@ -552,7 +552,7 @@ impl ProvisionRepositoryExecutor for LiveProvisionRepositoryExecutor {
                     project_id: input.slug.clone(),
                     owner: owner_str.to_string(),
                     repo: input.slug.clone(),
-                    kind: WorkItemKind::Delivery,
+                    kind: WorkItemKind::Planning,
                     timing: WorkflowTimingConfig::default(),
                     coordinator_workflow_id: None,
                     enable_check_execution: true,

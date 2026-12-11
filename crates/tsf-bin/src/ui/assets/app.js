@@ -610,17 +610,6 @@
         }
         break;
       }
-      case "clarification-request@1": {
-        wrap.appendChild(el("div", "card-headline", p.question_md || "Clarification needed"));
-        if (Array.isArray(p.options) && p.options.length) {
-          const ul = el("ul", "slug-list");
-          p.options.forEach((opt, idx) => {
-            ul.appendChild(el("li", "slug-option", (idx + 1) + ". " + opt));
-          });
-          wrap.appendChild(ul);
-        }
-        break;
-      }
       case "release-gate@1": {
         wrap.appendChild(
           el("div", "card-headline", "Public Release Merge Gate · " + (p.tag || p.version || "vX.Y.Z"))
@@ -704,7 +693,7 @@
     }
 
     if (wiRef && wiRef.kind === "issue") {
-      if (evt.block_schema === "clarification-request@1" && hasConcurrency) {
+      if (hasConcurrency) {
         const input = el("input", "text-input inline-input");
         input.type = "text";
         input.placeholder = "Answer clarification as mikeacjones…";

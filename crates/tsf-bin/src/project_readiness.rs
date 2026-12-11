@@ -7,7 +7,7 @@ use clap::Args;
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::ledger::RunsLedger;
 use tsf_policy::config::{
-    AdversarialProbeMode, ConfigError, ProjectsConfig, RepoConfig, RepoRole,
+    AdversarialProbeMode, AutonomyMode, ConfigError, ProjectsConfig, RepoConfig, RepoRole,
 };
 use tsf_policy::readiness::{
     ProjectReadinessReport, RungReadinessVerdict, evaluate_project_readiness,
@@ -81,10 +81,14 @@ pub fn evaluate_enrolled_project_readiness(
                 let adv_s1 = repo_cfg.adversarial.as_ref().is_some_and(|a| a.enabled);
                 let adv_s2 = repo_cfg.adversarial.as_ref().is_some_and(|a| {
                     a.enabled
-                        && matches!(
-                            a.probe,
-                            AdversarialProbeMode::AutonomousOnly | AdversarialProbeMode::Always
-                        )
+                        && match project.autonomy_mode {
+                            AutonomyMode::HumanMerge => a.probe == AdversarialProbeMode::Always,
+                            AutonomyMode::AutonomousSquash => matches!(
+                                a.probe,
+                                AdversarialProbeMode::AutonomousOnly
+                                    | AdversarialProbeMode::Always
+                            ),
+                        }
                 });
                 adversarial_stage1_enabled &= adv_s1;
                 adversarial_stage2_enabled &= adv_s2;

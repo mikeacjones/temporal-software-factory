@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
+use temporalio_workflow::{
+    ActivityOptions, ChildWorkflowOptions, WorkflowContext, WorkflowResult,
+};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::contract::{VerificationContract, compute_contract_sha256};
 use tsf_policy::explore::ExploreTriggerMode;
@@ -15,12 +17,16 @@ use tsf_policy::harness::{RoutingTier, preferred_cli_slot};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{AgentTaskRole, ExploreOutcome, RunProposal};
 
-use crate::ORCHESTRATOR_TASK_QUEUE;
+use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE};
 use crate::activities::{
-    ExploreEffectKind, FetchExploreContextInput, FetchExploreContextOutput,
-    OrchestratorActivities, PublishExploreEffectsInput, PublishExploreEffectsOutput,
+    ExecuteAgentRunOutput, ExploreEffectKind, FetchExploreContextInput, FetchExploreContextOutput,
+    FetchScheduledExploreTargetInput, OrchestratorActivities, PublishExploreEffectsInput,
+    PublishExploreEffectsOutput,
 };
-use crate::run::RunAgentTaskInput;
+use crate::run::{RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
+use crate::scheduled::{
+    ScheduledExploreInput, ScheduledTriggerInput, ScheduledTriggerOutput, ScheduledTriggerWorkflow,
+};
 
 use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::{
@@ -534,4 +540,235 @@ pub(crate) async fn run_pre_code_explore_synthesis(
         true,
     )
     .await
+}
+
+/// Execute a scheduled or manually-triggered `Explore` Run inside [`ScheduledTriggerWorkflow`]
+/// (`[[schedules]] task = "explore"`, Spec §1.4).
+pub async fn execute_scheduled_explore(
+    ctx: &mut WorkflowContext<ScheduledTriggerWorkflow>,
+    run_id: tsf_policy::id::RunId,
+    now_ms: u64,
+    trigger: &ScheduledTriggerInput,
+    explore: ScheduledExploreInput,
+) -> WorkflowResult<ScheduledTriggerOutput> {
+    let child_workflow_id = run_id.workflow_id();
+    let orch_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+
+    let target = ctx
+        .execute_activity(
+            OrchestratorActivities::fetch_scheduled_explore_target,
+            FetchScheduledExploreTargetInput {
+                run_id,
+                project_id: trigger.project_id.clone(),
+                owner: explore.owner.clone(),
+                repo: explore.repo.clone(),
+                schedule_name: trigger.schedule_name.clone(),
+                prompt_file: explore.prompt_file.clone(),
+                pool: explore.pool,
+                schedule_ticket_policy: explore.ticket_policy,
+                manual_trigger: explore.manual_trigger,
+                now_ms: now_ms as i64,
+            },
+            orch_opts.clone(),
+        )
+        .await?;
+
+    if let Some(skip_reason) = target.skip_reason {
+        return Ok(ScheduledTriggerOutput {
+            run_id,
+            child_workflow_id,
+            succeeded: true,
+            detail: Some(skip_reason),
+            skipped: true,
+            opened_pr_number: None,
+            created_issue_numbers: Vec::new(),
+            force_human_merge: false,
+            fault_code: None,
+        });
+    }
+
+    let Some(explore_ctx) = target.context else {
+        return Ok(ScheduledTriggerOutput {
+            run_id,
+            child_workflow_id,
+            succeeded: true,
+            detail: Some("no untriaged intake or explore tickets found".into()),
+            skipped: true,
+            opened_pr_number: None,
+            created_issue_numbers: Vec::new(),
+            force_human_merge: false,
+            fault_code: None,
+        });
+    };
+    let issue_number = target
+        .target_issue_number
+        .unwrap_or(explore_ctx.issue_number);
+    let workitem_id = format!("sched/{}/{}", trigger.project_id, trigger.schedule_name);
+    let tier = RoutingTier::Standard;
+    let user_prompt = format!(
+        "Explore issue #{}: {}\n\nFull context packet is staged at /run/context/workitem.md and inline below:\n\n{}",
+        explore_ctx.issue_number, explore_ctx.issue_title, explore_ctx.prompt_packet_md
+    );
+
+    let agent_task = RunAgentTaskInput {
+        owner: explore.owner.clone(),
+        repo: explore.repo.clone(),
+        role: AgentTaskRole::Explore,
+        tier,
+        base_sha: explore_ctx.base_sha.clone(),
+        head_sha: None,
+        system_prompt: explore_ctx.system_prompt,
+        prompt: user_prompt,
+        context_markdown: Some(explore_ctx.prompt_packet_md),
+        pool: target.pool,
+        timeout_minutes: (target.timeout_minutes > 0).then_some(target.timeout_minutes),
+        extra_refspecs: Vec::new(),
+        immutable_globs: Vec::new(),
+        max_screenshots: Some(0),
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot(tier)),
+        broker_context: Box::new(explore_ctx.broker_context),
+        priority: LeasePriority::P4,
+        max_project_workitems: target.max_project_workitems.max(1),
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: target.autonomy_mode,
+    };
+
+    let started = ctx
+        .start_child_workflow(
+            RunWorkflow::run,
+            RunWorkflowInput {
+                run_id,
+                workitem_id: Some(workitem_id.clone()),
+                project_id: trigger.project_id.clone(),
+                task_kind: RunTaskKind::Agent(agent_task),
+                coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
+                timing: trigger.timing,
+            },
+            ChildWorkflowOptions::builder()
+                .workflow_id(child_workflow_id.clone())
+                .task_queue(ORCHESTRATOR_TASK_QUEUE.to_string())
+                .build(),
+        )
+        .await?;
+
+    let run_outcome = started.result().await?;
+    let agent_out = run_outcome.agent_outcome.unwrap_or(ExecuteAgentRunOutput {
+        run_id,
+        succeeded: run_outcome.succeeded,
+        harness: None,
+        model: None,
+        proposal: None,
+        failure_bucket: None,
+        fault_code: None,
+        error_detail: run_outcome.error_summary.clone(),
+        quota_exhausted_reset_ms: None,
+        runner_failure: None,
+        disk_floor_refused: None,
+        bundle_path: None,
+        proposal_path: None,
+        transcript_path: None,
+        hooks_path: None,
+        manifest_path: None,
+        staged_artifact_ids: Vec::new(),
+        discoveries_recorded: 0,
+        num_turns: 0,
+        usage: Default::default(),
+        duration_ms: 0,
+        started_at_ms: now_ms as i64,
+        finished_at_ms: now_ms as i64,
+    });
+
+    let operator_login = if target.operator_login.trim().is_empty() {
+        tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN.to_string()
+    } else {
+        target.operator_login
+    };
+
+    let (effect, fault) = match (agent_out.succeeded, agent_out.proposal) {
+        (true, Some(RunProposal::ExploreProposal(exp))) => {
+            let prompt_rev = u32::from(matches!(
+                exp.outcome,
+                ExploreOutcome::NeedsClarification | ExploreOutcome::RecommendClose
+            ));
+            (
+                ExploreEffectKind::Proposal {
+                    proposal: Box::new(exp),
+                    mode: ExploreTriggerMode::IntakeTriage,
+                    explore_auto_ready: target.explore_auto_ready,
+                    has_tsf_intake_label: explore_ctx.has_tsf_intake_label,
+                    has_tsf_ready_label: explore_ctx.has_tsf_ready_label,
+                    prompt_rev,
+                    issue_body_sha256: explore_ctx.issue_body_sha256,
+                    base_sha: explore_ctx.base_sha,
+                    operator_login,
+                },
+                None,
+            )
+        }
+        _ => {
+            let fc = agent_out
+                .fault_code
+                .unwrap_or(FaultCode::SchemaProposalInvalid);
+            let msg = agent_out
+                .error_detail
+                .unwrap_or_else(|| format!("scheduled Explore failed with {}", fc.as_str()));
+            (
+                ExploreEffectKind::Fault {
+                    fault_code: fc,
+                    message: msg,
+                    loud_escalation: false,
+                    operator_login,
+                    add_labels: Vec::new(),
+                    trigger_global_ops: false,
+                },
+                Some(fc),
+            )
+        }
+    };
+
+    let pub_out = ctx
+        .execute_activity(
+            OrchestratorActivities::publish_explore_effects,
+            PublishExploreEffectsInput {
+                run_id,
+                workitem_id,
+                project_id: trigger.project_id.clone(),
+                owner: explore.owner,
+                repo: explore.repo,
+                issue_number,
+                epoch_id: 1,
+                pool: target.pool,
+                harness: agent_out.harness,
+                model: agent_out.model,
+                discoveries_recorded: agent_out.discoveries_recorded,
+                num_turns: agent_out.num_turns,
+                duration_ms: agent_out.duration_ms,
+                started_at_ms: agent_out.started_at_ms,
+                finished_at_ms: agent_out.finished_at_ms,
+                usage: agent_out.usage,
+                effect,
+            },
+            orch_opts,
+        )
+        .await?;
+
+    Ok(ScheduledTriggerOutput {
+        run_id,
+        child_workflow_id,
+        succeeded: fault.is_none(),
+        detail: Some(format!(
+            "explored issue #{issue_number} (promoted_to_ready={})",
+            pub_out.promoted_to_ready
+        )),
+        skipped: false,
+        opened_pr_number: None,
+        created_issue_numbers: Vec::new(),
+        force_human_merge: false,
+        fault_code: fault,
+    })
 }

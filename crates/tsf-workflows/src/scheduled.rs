@@ -18,7 +18,8 @@ use crate::activities::{
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::workitem::{
-    climb::execute_scheduled_ratchet, retro::execute_scheduled_retro, scout::execute_scheduled_scout,
+    climb::execute_scheduled_ratchet, explore::execute_scheduled_explore,
+    retro::execute_scheduled_retro, scout::execute_scheduled_scout,
 };
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -70,8 +71,27 @@ pub struct ScheduledRatchetInput {
     pub manual_trigger: bool,
 }
 
+/// Payload for a scheduled or manually-triggered `Explore` Run (`tsf-sched/<project>/<repo>/<name>`, Spec §1.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledExploreInput {
+    pub owner: String,
+    pub repo: String,
+    #[serde(default)]
+    pub prompt_file: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub ticket_policy: Option<ScheduledTicketPolicy>,
+    #[serde(default)]
+    pub manual_trigger: bool,
+}
+
+const fn default_human_merge() -> AutonomyMode {
+    AutonomyMode::HumanMerge
+}
+
 /// Payload for a post-merge `base_branch` `Check` Run verifying `base_branch` health under
-/// `autonomous_squash` and tripping Circuit-Breaker #1 on failure (`#52` AC 4).
+/// both `human_merge` and `autonomous_squash` (tripping Circuit-Breaker #1 when `autonomous_squash`, Spec §2.1 #2, §2.3, §3.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledPostMergeBaseCheckInput {
     pub owner: String,
@@ -79,6 +99,8 @@ pub struct ScheduledPostMergeBaseCheckInput {
     pub base_sha: String,
     #[serde(default = "default_linux_standard")]
     pub pool: RunnerPool,
+    #[serde(default = "default_human_merge")]
+    pub autonomy_mode: AutonomyMode,
 }
 
 /// Maintenance or project task triggered by a Temporal Schedule (or `1-in-10` `Retro` watermark).
@@ -90,6 +112,7 @@ pub enum ScheduledTaskKind {
     ReconcileOrphans(ReconcileOrphanResourcesInput),
     PruneCachesAndArchives(PruneCachesAndArchivesInput),
     Scout(ScheduledScoutInput),
+    Explore(ScheduledExploreInput),
     Retro(ScheduledRetroInput),
     Ratchet(ScheduledRatchetInput),
     PostMergeBaseCheck(ScheduledPostMergeBaseCheckInput),
@@ -161,6 +184,9 @@ impl ScheduledTriggerWorkflow {
             ),
             ScheduledTaskKind::Scout(scout) => {
                 return execute_scheduled_scout(ctx, run_id, now_ms, &input, scout).await;
+            }
+            ScheduledTaskKind::Explore(explore) => {
+                return execute_scheduled_explore(ctx, run_id, now_ms, &input, explore).await;
             }
             ScheduledTaskKind::Retro(retro) => {
                 return execute_scheduled_retro(ctx, run_id, now_ms, &input, retro).await;
@@ -239,7 +265,7 @@ async fn execute_post_merge_base_check(
             priority: LeasePriority::P1,
             max_project_workitems: 2,
             verification_contract: None,
-            autonomy_mode: AutonomyMode::AutonomousSquash,
+            autonomy_mode: base_chk.autonomy_mode,
             climb_name: None,
         }),
         coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.to_string()),
@@ -340,7 +366,7 @@ async fn execute_post_merge_base_check(
                 pinned_status_message: None,
                 loud_escalation_message: None,
                 add_labels: Vec::new(),
-                trigger_global_ops: !passed,
+                trigger_global_ops: false,
             },
             orch_opts,
         )

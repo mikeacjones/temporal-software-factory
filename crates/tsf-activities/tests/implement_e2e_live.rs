@@ -833,7 +833,7 @@ def mcp_exchange(messages):
     proc.wait(timeout=10)
     return out
 
-for denied in ["discoveries", "pr_threads", "pr_prose", "prior_attempts", "ci_health"]:
+for denied in ["discoveries", "pr_threads", "ci_health"]:
     res = mcp_exchange([
         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e-rev","version":"1"}}},
         {"jsonrpc":"2.0","method":"notifications/initialized"},

@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
-use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
+use tsf_adapters::reaper::wipe_active_run_dir;
 use tsf_adapters::runner::{
     EgressGuardStatus, RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError,
     write_check_archive_zst,
@@ -57,8 +57,8 @@ use tsf_workflows::activities::{
 
 use crate::check::{DEFAULT_FREE_SSD_FLOOR_GIB, RUNNER_HEARTBEAT_INTERVAL};
 use crate::runner_common::{
-    CompanionMirrorState, MirrorRunSyncParams, load_companion_working_repos,
-    make_lease_pgid_updater, resolve_companion_mirror_state, sync_bare_mirror_for_run,
+    CancellableExecParams, CompanionMirrorState, MirrorRunSyncParams, exec_cancellable_params,
+    load_companion_working_repos, resolve_companion_mirror_state, sync_bare_mirror_for_run,
     write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
@@ -604,7 +604,7 @@ impl RunnerAdversarialStage1Executor {
                 "git checkout --force {} >/dev/null 2>&1 && git clean -fdx >/dev/null 2>&1",
                 shell_single_quote(&input.head_sha)
             );
-            let _ = exec_adv_cmd(AdvExecParams {
+            let _ = exec_cancellable_params(CancellableExecParams {
                 runner: &self.cfg.runner,
                 container_name: &container_name,
                 workdir: Some(&workdir),
@@ -618,7 +618,7 @@ impl RunnerAdversarialStage1Executor {
             match run_checks_and_count_tests(
                 &floor.effective_checks,
                 "head",
-                AdvExecParams {
+                CancellableExecParams {
                     runner: &self.cfg.runner,
                     container_name: &container_name,
                     workdir: Some(&workdir),
@@ -650,7 +650,7 @@ impl RunnerAdversarialStage1Executor {
                         head_expect_pass_by_idx.push(true);
                         continue;
                     }
-                    match exec_adv_cmd(AdvExecParams {
+                    match exec_cancellable_params(CancellableExecParams {
                         runner: &self.cfg.runner,
                         container_name: &container_name,
                         workdir: Some(&workdir),
@@ -684,7 +684,7 @@ impl RunnerAdversarialStage1Executor {
                 "git checkout --force {} >/dev/null 2>&1 && git clean -fdx >/dev/null 2>&1",
                 shell_single_quote(&input.base_sha)
             );
-            let _ = exec_adv_cmd(AdvExecParams {
+            let _ = exec_cancellable_params(CancellableExecParams {
                 runner: &self.cfg.runner,
                 container_name: &container_name,
                 workdir: Some(&workdir),
@@ -702,7 +702,7 @@ impl RunnerAdversarialStage1Executor {
             match run_checks_and_count_tests(
                 base_checks,
                 "base",
-                AdvExecParams {
+                CancellableExecParams {
                     runner: &self.cfg.runner,
                     container_name: &container_name,
                     workdir: Some(&workdir),
@@ -733,7 +733,7 @@ impl RunnerAdversarialStage1Executor {
                         continue;
                     }
                     let passed_on_head = head_expect_pass_by_idx.get(idx).copied().unwrap_or(false);
-                    match exec_adv_cmd(AdvExecParams {
+                    match exec_cancellable_params(CancellableExecParams {
                         runner: &self.cfg.runner,
                         container_name: &container_name,
                         workdir: Some(&workdir),
@@ -785,7 +785,7 @@ impl RunnerAdversarialStage1Executor {
                         shell_single_quote(tp),
                     ));
                 }
-                let _ = exec_adv_cmd(AdvExecParams {
+                let _ = exec_cancellable_params(CancellableExecParams {
                     runner: &self.cfg.runner,
                     container_name: &container_name,
                     workdir: Some(&workdir),
@@ -812,7 +812,7 @@ impl RunnerAdversarialStage1Executor {
                 }
 
                 for (step_name, cmd) in &verification_cmds {
-                    match exec_adv_cmd(AdvExecParams {
+                    match exec_cancellable_params(CancellableExecParams {
                         runner: &self.cfg.runner,
                         container_name: &container_name,
                         workdir: Some(&workdir),
@@ -1274,7 +1274,7 @@ impl AdversarialStage2ContextFetcher for LiveAdversarialStage2ContextFetcher {
             }
 
             let (origin, broker_issue_comments) = match (input.kind, input.issue_number) {
-                (WorkItemKind::Delivery, Some(issue_num)) => {
+                (WorkItemKind::Delivery | WorkItemKind::Planning, Some(issue_num)) => {
                     let issue = self
                         .github
                         .get_issue(&input.owner, &input.repo, issue_num)
@@ -2273,60 +2273,10 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
     }
 }
 
-struct AdvExecParams<'a> {
-    runner: &'a Arc<dyn Runner>,
-    container_name: &'a str,
-    workdir: Option<&'a str>,
-    script: &'a str,
-    cache_dir: &'a PathBuf,
-    active_lease: &'a ActiveRunLease,
-    ctx_and_drain: Option<&'a (ActivityContext, Arc<AtomicBool>)>,
-}
-
-async fn exec_adv_cmd(
-    p: AdvExecParams<'_>,
-) -> Result<tsf_adapters::runner::ContainerExecOutput, ActivityError> {
-    let on_spawn = make_lease_pgid_updater(p.cache_dir.clone(), p.active_lease.clone());
-    let run_fut = async {
-        p.runner
-            .exec_shell_isolated(p.container_name, p.workdir, p.script, Some(on_spawn))
-            .await
-            .map_err(|err| {
-                ActivityError::Application(Box::new(
-                    ApplicationFailure::builder(format!("runner exec failed: {err}"))
-                        .type_name(FaultCode::RunnerReaped.as_str().to_string())
-                        .non_retryable(true)
-                        .build(),
-                ))
-            })
-    };
-    if let Some((ctx, drain_deadline_expired)) = p.ctx_and_drain {
-        tokio::select! {
-            res = run_fut => res,
-            _ = ctx.cancelled() => {
-                if drain_deadline_expired.load(Ordering::SeqCst) {
-                    Err(ActivityError::Application(Box::new(
-                        ApplicationFailure::builder(
-                            "DrainStalled: RunnerFault:RunnerReaped after Stage-A drain deadline expired",
-                        )
-                        .type_name(FaultCode::RunnerReaped.as_str().to_string())
-                        .non_retryable(true)
-                        .build(),
-                    )))
-                } else {
-                    Err(ActivityError::Cancelled { details: None })
-                }
-            }
-        }
-    } else {
-        run_fut.await
-    }
-}
-
 async fn run_checks_and_count_tests(
     checks: &[CheckStepConfig],
     phase_label: &str,
-    base_params: AdvExecParams<'_>,
+    base_params: CancellableExecParams<'_>,
     full_log: &mut String,
 ) -> Result<(bool, Option<u64>, bool), ActivityError> {
     let mut all_passed = true;
@@ -2335,7 +2285,7 @@ async fn run_checks_and_count_tests(
     let mut saw_oom = false;
 
     for step in checks {
-        let out = exec_adv_cmd(AdvExecParams {
+        let out = exec_cancellable_params(CancellableExecParams {
             runner: base_params.runner,
             container_name: base_params.container_name,
             workdir: base_params.workdir,

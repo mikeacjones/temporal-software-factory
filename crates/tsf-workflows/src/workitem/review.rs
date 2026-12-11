@@ -261,7 +261,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 let is_clean = verdict.blocking.is_empty();
                 let (is_paused, force_human_merge) = ctx.state(|s| (s.paused, s.force_human_merge));
                 let is_retro = is_retro_branch_or_pr(Some(&context.head_branch), None);
-                let handoff_to_human_review = input.kind == WorkItemKind::Delivery
+                let handoff_to_human_review = input.kind.is_ticket_workitem()
                     && (input.autonomy_mode == AutonomyMode::HumanMerge
                         || force_human_merge
                         || is_retro)
@@ -327,7 +327,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                             s.phase_label = "report_only_idle".into();
                             s.stall_deadline_ms = None;
                         }
-                        WorkItemKind::Delivery => {
+                        WorkItemKind::Delivery | WorkItemKind::Planning => {
                             if is_clean {
                                 s.halted = false;
                                 s.last_fault_code = None;
@@ -589,7 +589,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     s.phase_label = "report_only_idle".into();
                     s.stall_deadline_ms = None;
                 }
-                WorkItemKind::Delivery => {
+                WorkItemKind::Delivery | WorkItemKind::Planning => {
                     if s.rework_attempts_in_epoch >= MAX_REWORK_ATTEMPTS_PER_EPOCH {
                         s.halted = true;
                         s.phase_label = "halted".into();
@@ -696,7 +696,7 @@ pub(crate) async fn run_skip_review_task(
             s.paused,
         )
     });
-    let handoff = input.kind == WorkItemKind::Delivery && check_passed && !is_paused;
+    let handoff = input.kind.is_ticket_workitem() && check_passed && !is_paused;
 
     publish_review_effects(
         ctx,
