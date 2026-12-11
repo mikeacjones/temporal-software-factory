@@ -925,7 +925,13 @@ async fn autonomous_squash_caps_pre_merge_conflict_rework_at_1_per_epoch_and_exc
                     )
                     .await
                     .unwrap();
-                if s.halted {
+                let effect_published = state
+                    .lock()
+                    .unwrap()
+                    .published_implements
+                    .iter()
+                    .any(|p| matches!(p.effect, ImplementEffectKind::ReworkCapReached { .. }));
+                if s.halted && effect_published {
                     halted_snap = Some(s);
                     break;
                 }
