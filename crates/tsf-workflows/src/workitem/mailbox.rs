@@ -292,6 +292,9 @@ impl WorkItemWorkflow {
                 if let Some(branch) = &sig.head_branch
                     && !branch.is_empty()
                 {
+                    if tsf_policy::readiness::is_retro_branch_or_pr(Some(branch), None) {
+                        self.force_human_merge = true;
+                    }
                     self.branch_name = Some(branch.clone());
                 }
                 if let Some(draft) = sig.is_draft {
@@ -314,7 +317,7 @@ impl WorkItemWorkflow {
             if companion.is_none()
                 && sig.event_type == "pull_request"
                 && action == "closed"
-                && self.kind == Some(WorkItemKind::PrReview)
+                && (self.kind == Some(WorkItemKind::PrReview) || self.last_issue_number.is_none())
             {
                 self.closed = true;
                 self.phase_label = "completed".into();
