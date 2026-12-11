@@ -50,7 +50,8 @@ use zeroize::Zeroizing;
 
 use crate::temporal::connect_temporal_client;
 use crate::ui::{
-    TemporalUiOrchestratorClient, UiConsoleConfig, UiConsoleState, build_console_router,
+    TemporalUiOrchestratorClient, TemporalUiScheduleClient, UiConsoleConfig, UiConsoleState,
+    build_console_router,
 };
 use crate::worker::spawn_unix_shutdown_listener;
 
@@ -378,8 +379,10 @@ pub async fn run_ingress_daemon(
             host_cfg.github.app_ids_by_owner(),
         ),
     );
-    let mut sched_reconciler =
-        crate::schedule::TemporalProjectScheduleReconciler::new(temporal_client, state_dir.clone());
+    let mut sched_reconciler = crate::schedule::TemporalProjectScheduleReconciler::new(
+        temporal_client.clone(),
+        state_dir.clone(),
+    );
     if let Some(gh) = &gh_client {
         sched_reconciler = sched_reconciler.with_github(Arc::clone(gh));
     }
@@ -401,20 +404,33 @@ pub async fn run_ingress_daemon(
     let processor = Arc::new(processor_builder);
 
     let ui_allowed_cidrs_parsed = CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
-    let ui_console = Arc::new(
-        UiConsoleState::new(UiConsoleConfig {
-            ledger,
-            projects: projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
-            secret_store,
-            ui_allowed_cidrs: ui_allowed_cidrs_parsed,
-            quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
-            poll_interval_ms: 200,
-            default_long_poll_timeout_ms: 25_000,
-        })
-        .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
-        .with_webhook_processor(Arc::clone(&processor))
-        .with_orchestrator(ui_orchestrator),
-    );
+    let mut ui_console_builder = UiConsoleState::new(UiConsoleConfig {
+        ledger,
+        projects: projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+        secret_store,
+        ui_allowed_cidrs: ui_allowed_cidrs_parsed,
+        quota_reserves: tsf_policy::harness::QuotaReserves::from(&host_cfg.capacity),
+        poll_interval_ms: 200,
+        default_long_poll_timeout_ms: 25_000,
+    })
+    .with_state_dir(state_dir.clone())
+    .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
+    .with_webhook_processor(Arc::clone(&processor))
+    .with_orchestrator(ui_orchestrator)
+    .with_ruleset_reconciler(Arc::new(
+        tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
+    ))
+    .with_app_ids_by_owner(host_cfg.github.app_ids_by_owner())
+    .with_schedules(Arc::new(TemporalUiScheduleClient::new(
+        temporal_client,
+        state_dir,
+    )));
+    if let Some(gh) = &gh_client {
+        ui_console_builder = ui_console_builder.with_pr_github(
+            Arc::clone(gh) as Arc<dyn tsf_adapters::pr_inspect::PrInspectionGitHubSource>
+        );
+    }
+    let ui_console = Arc::new(ui_console_builder);
 
     let startup_replayer = match (!args.skip_startup_replay, gh_client) {
         (true, Some(gh_client)) => {
