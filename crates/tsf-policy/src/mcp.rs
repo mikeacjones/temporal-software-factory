@@ -1063,8 +1063,157 @@ pub fn validate_tsf_toml_update(raw_tsf_toml: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Simple deterministic glob matcher supporting `**`, `*`, and `?` over POSIX `/` paths.
+/// Maximum number of expanded patterns produced by `{a,b}` brace alternation in a single glob.
+pub const MAX_GLOB_BRACE_EXPANSIONS: usize = 256;
+
+/// Maximum brace nesting depth permitted in a single glob pattern.
+pub const MAX_GLOB_BRACE_DEPTH: usize = 8;
+
+/// Validate a repository-relative glob pattern (`**`, `*`, `?`, and bounded `{a,b}` brace alternation).
+pub fn validate_glob_pattern(pattern: &str) -> Result<(), String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("glob pattern must not be empty".into());
+    }
+    expand_glob_braces(trimmed).map(|_| ())
+}
+
+fn expand_glob_braces(pattern: &str) -> Result<Vec<String>, String> {
+    expand_glob_braces_inner(pattern, 0, MAX_GLOB_BRACE_EXPANSIONS)
+}
+
+fn expand_glob_braces_inner(
+    pattern: &str,
+    depth: usize,
+    max_expansions: usize,
+) -> Result<Vec<String>, String> {
+    if depth > MAX_GLOB_BRACE_DEPTH {
+        return Err(format!(
+            "glob brace nesting exceeds maximum depth of {MAX_GLOB_BRACE_DEPTH}"
+        ));
+    }
+
+    let bytes = pattern.as_bytes();
+    let mut open_idx = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            open_idx = Some(idx);
+            break;
+        }
+        if b == b'}' {
+            return Err("unmatched closing '}' in glob pattern".into());
+        }
+    }
+
+    let Some(start) = open_idx else {
+        return Ok(vec![pattern.to_string()]);
+    };
+
+    if depth + 1 > MAX_GLOB_BRACE_DEPTH {
+        return Err(format!(
+            "glob brace nesting exceeds maximum depth of {MAX_GLOB_BRACE_DEPTH}"
+        ));
+    }
+
+    let mut level = 0usize;
+    let mut close_idx = None;
+    let mut branch_start = start + 1;
+    let mut branches: Vec<&str> = Vec::new();
+
+    for (idx, &b) in bytes.iter().enumerate().skip(start + 1) {
+        match b {
+            b'{' => {
+                level += 1;
+            }
+            b'}' => {
+                if level == 0 {
+                    branches.push(&pattern[branch_start..idx]);
+                    close_idx = Some(idx);
+                    break;
+                }
+                level -= 1;
+            }
+            b',' if level == 0 => {
+                branches.push(&pattern[branch_start..idx]);
+                branch_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    let Some(end) = close_idx else {
+        return Err("unclosed '{' in glob pattern".into());
+    };
+
+    if start + 1 == end {
+        return Err("empty brace group '{}' in glob pattern".into());
+    }
+
+    let prefix = &pattern[..start];
+    let suffix = &pattern[end + 1..];
+
+    let expanded_suffixes = expand_glob_braces_inner(suffix, depth, max_expansions)?;
+    let suffix_count = expanded_suffixes.len().max(1);
+
+    let mut expanded_branches: Vec<String> = Vec::new();
+    for branch in branches {
+        let remaining_branch_budget = max_expansions / suffix_count;
+        if remaining_branch_budget == 0 || expanded_branches.len() >= remaining_branch_budget {
+            return Err(format!(
+                "glob brace expansion exceeds maximum of {MAX_GLOB_BRACE_EXPANSIONS} variants"
+            ));
+        }
+        let sub = expand_glob_braces_inner(
+            branch,
+            depth + 1,
+            remaining_branch_budget - expanded_branches.len(),
+        )?;
+        if expanded_branches
+            .len()
+            .saturating_add(sub.len())
+            .saturating_mul(suffix_count)
+            > max_expansions
+        {
+            return Err(format!(
+                "glob brace expansion exceeds maximum of {MAX_GLOB_BRACE_EXPANSIONS} variants"
+            ));
+        }
+        expanded_branches.extend(sub);
+    }
+
+    let total = expanded_branches.len().saturating_mul(expanded_suffixes.len());
+    if total > max_expansions {
+        return Err(format!(
+            "glob brace expansion exceeds maximum of {MAX_GLOB_BRACE_EXPANSIONS} variants"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(total);
+    for b in &expanded_branches {
+        for s in &expanded_suffixes {
+            let mut combined = String::with_capacity(prefix.len() + b.len() + s.len());
+            combined.push_str(prefix);
+            combined.push_str(b);
+            combined.push_str(s);
+            out.push(combined);
+        }
+    }
+    Ok(out)
+}
+
+/// Simple deterministic glob matcher supporting `**`, `*`, `?`, and bounded `{a,b}` brace
+/// alternation over POSIX `/` paths.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
+    if !pattern.contains('{') && !pattern.contains('}') {
+        return glob_match_no_braces(pattern, path);
+    }
+    let Ok(expanded) = expand_glob_braces(pattern) else {
+        return false;
+    };
+    expanded.iter().any(|p| glob_match_no_braces(p, path))
+}
+
+fn glob_match_no_braces(pattern: &str, path: &str) -> bool {
     let p_chars: Vec<char> = pattern.chars().collect();
     let s_chars: Vec<char> = path.chars().collect();
     glob_match_slice(&p_chars, &s_chars)

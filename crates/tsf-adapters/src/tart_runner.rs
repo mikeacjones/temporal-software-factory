@@ -34,8 +34,9 @@ use crate::process::{
     run_child_with_deadline_yield_opts,
 };
 use crate::runner::{
-    ContainerExecOutput, RunnerContainerSpec, DockerOomInspect, EgressGuardStatus, Runner,
-    RunnerCliExecRequest, RunnerError,
+    ContainerExecOutput, DEFAULT_RUNNER_FILE_IO_TIMEOUT, DEFAULT_RUNNER_TAR_IO_TIMEOUT,
+    DockerOomInspect, EgressGuardStatus, Runner, RunnerCliExecRequest, RunnerContainerSpec,
+    RunnerError, run_child_with_timeout,
 };
 
 /// Default pre-migrated golden Tart VM base image (`macOS 27.2` + `Xcode 27.2` + `iOS 27.2` + `AXe` + `MobileBuildMCP`).
@@ -126,6 +127,8 @@ type VmCacheMap = BTreeMap<String, Vec<RunnerCache>>;
 #[derive(Clone)]
 pub struct TartRunner {
     config: TartRunnerConfig,
+    file_io_timeout: Duration,
+    tar_io_timeout: Duration,
     running_vms: Arc<AsyncMutex<BTreeMap<String, RunningTartVm>>>,
     vm_envs: Arc<Mutex<VmEnvMap>>,
     vm_caches: Arc<Mutex<VmCacheMap>>,
@@ -143,10 +146,23 @@ impl TartRunner {
     pub fn new(config: TartRunnerConfig) -> Self {
         Self {
             config,
+            file_io_timeout: DEFAULT_RUNNER_FILE_IO_TIMEOUT,
+            tar_io_timeout: DEFAULT_RUNNER_TAR_IO_TIMEOUT,
             running_vms: Arc::new(AsyncMutex::new(BTreeMap::new())),
             vm_envs: Arc::new(Mutex::new(BTreeMap::new())),
             vm_caches: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Override bounded timeouts applied to guest file and tar setup I/O operations (`#69`).
+    pub fn with_io_timeouts(
+        mut self,
+        file_io_timeout: Duration,
+        tar_io_timeout: Duration,
+    ) -> Self {
+        self.file_io_timeout = file_io_timeout;
+        self.tar_io_timeout = tar_io_timeout;
+        self
     }
 
     pub fn config(&self) -> &TartRunnerConfig {
@@ -568,29 +584,41 @@ impl TartRunner {
             Some(own) if needs_sudo => format!(" && chown {own} {quoted_path}"),
             _ => String::new(),
         };
-        let script = format!(
-            "mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
-        );
 
         let mut cmd = TokioCommand::new(&self.config.tart_bin);
-        cmd.args(["exec", "-i", container_name]);
-        if needs_sudo {
-            cmd.arg("sudo");
-        }
-        cmd.args(["sh", "-ec", &script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let (stdin_bytes, op) = if bytes.is_empty() {
+            let script = format!(
+                "mkdir -p \"$(dirname {quoted_path})\" && : > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
+            );
+            cmd.args(["exec", container_name]);
+            if needs_sudo {
+                cmd.arg("sudo");
+            }
+            cmd.args(["sh", "-ec", &script]);
+            (
+                None,
+                format!("exec {container_name} create_empty_file {translated}"),
+            )
+        } else {
+            let script = format!(
+                "mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
+            );
+            cmd.args(["exec", "-i", container_name]);
+            if needs_sudo {
+                cmd.arg("sudo");
+            }
+            cmd.args(["sh", "-ec", &script]);
+            (
+                Some(bytes),
+                format!("exec -i {container_name} stream_file {translated}"),
+            )
+        };
 
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes).await?;
-            stdin.shutdown().await?;
-        }
-        let output = child.wait_with_output().await?;
+        let output =
+            run_child_with_timeout(cmd, stdin_bytes, self.file_io_timeout, op.clone()).await?;
         if !output.status.success() {
             return Err(RunnerError::TartCommandFailed {
-                args: format!("exec -i {container_name} stream_file {translated}"),
+                args: op,
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
@@ -608,21 +636,14 @@ impl TartRunner {
         let quoted_dir = shell_single_quote(&translated_dir);
         let script = format!("mkdir -p {quoted_dir} && tar -xf - -C {quoted_dir}");
 
-        let mut child = TokioCommand::new(&self.config.tart_bin)
-            .args(["exec", "-i", container_name, "sh", "-ec", &script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(tar_bytes).await?;
-            stdin.shutdown().await?;
-        }
-        let output = child.wait_with_output().await?;
+        let mut cmd = TokioCommand::new(&self.config.tart_bin);
+        cmd.args(["exec", "-i", container_name, "sh", "-ec", &script]);
+        let op = format!("exec -i {container_name} tar -xf - -C {translated_dir}");
+        let output =
+            run_child_with_timeout(cmd, Some(tar_bytes), self.tar_io_timeout, op.clone()).await?;
         if !output.status.success() {
             return Err(RunnerError::TartCommandFailed {
-                args: format!("exec -i {container_name} tar -xf - -C {translated_dir}"),
+                args: op,
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
@@ -639,17 +660,14 @@ impl TartRunner {
         let quoted_path = shell_single_quote(&translated);
         let limit = max_bytes.saturating_add(1);
         let script = format!("test -f {quoted_path} && head -c {limit} {quoted_path}");
-        let output = TokioCommand::new(&self.config.tart_bin)
-            .args(["exec", container_name, "sh", "-ec", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+        let mut cmd = TokioCommand::new(&self.config.tart_bin);
+        cmd.args(["exec", container_name, "sh", "-ec", &script]);
+        let op = format!("exec {container_name} read {translated}");
+        let output = run_child_with_timeout(cmd, None, self.file_io_timeout, op.clone()).await?;
 
         if !output.status.success() {
             return Err(RunnerError::TartCommandFailed {
-                args: format!("exec {container_name} read {translated}"),
+                args: op,
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }

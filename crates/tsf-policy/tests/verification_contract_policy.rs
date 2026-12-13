@@ -479,5 +479,146 @@ error[E0308]: mismatched types
     assert!(err_pos < raw_pos, "ERROR summary must appear ahead of raw logs");
 }
 
+#[test]
+fn glob_match_supports_brace_alternation_nested_multiple_and_empty_branches() {
+    use tsf_policy::mcp::{glob_match, validate_glob_pattern};
+
+    // Exact regression from #68 (temporal-sdk-zig#477)
+    let pat = "src/{workflow_api_test.zig,workflow/Instance.zig}";
+    assert!(validate_glob_pattern(pat).is_ok());
+    assert!(glob_match(pat, "src/workflow_api_test.zig"));
+    assert!(glob_match(pat, "src/workflow/Instance.zig"));
+    assert!(!glob_match(pat, "src/worker.zig"));
+    assert!(!glob_match(pat, "src/workflow/Other.zig"));
+
+    // Multi-group brace alternation
+    let multi = "{src,tests}/{foo,bar}.{rs,zig}";
+    assert!(validate_glob_pattern(multi).is_ok());
+    assert!(glob_match(multi, "src/foo.rs"));
+    assert!(glob_match(multi, "tests/bar.zig"));
+    assert!(!glob_match(multi, "docs/foo.rs"));
+
+    // Nested brace alternation + wildcards
+    let nested = "src/{worker.zig,workflow/{Instance,Runner}*.zig}";
+    assert!(validate_glob_pattern(nested).is_ok());
+    assert!(glob_match(nested, "src/worker.zig"));
+    assert!(glob_match(nested, "src/workflow/Instance.zig"));
+    assert!(glob_match(nested, "src/workflow/RunnerTest.zig"));
+    assert!(!glob_match(nested, "src/workflow/Client.zig"));
+
+    // Empty alternative inside braces (e.g. optional subdirectory or suffix)
+    assert!(validate_glob_pattern("src/{,sub/}main.zig").is_ok());
+    assert!(glob_match("src/{,sub/}main.zig", "src/main.zig"));
+    assert!(glob_match("src/{,sub/}main.zig", "src/sub/main.zig"));
+    assert!(!glob_match("src/{,sub/}main.zig", "src/other/main.zig"));
+
+    // Malformed & pathological brace patterns fail closed
+    for bad in [
+        "src/{unclosed.zig",
+        "src/unmatched}.zig",
+        "src/{a,b}}.zig",
+        "src/{}.zig",
+        // Pathological expansion (> 256 variants: 2^9 = 512)
+        "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}",
+        // Excessive nesting (> depth 8)
+        "{{{{{{{{{a}}}}}}}}}",
+    ] {
+        assert!(
+            validate_glob_pattern(bad).is_err(),
+            "expected invalid glob pattern to be rejected: {bad}"
+        );
+        assert!(
+            !glob_match(bad, "src/unclosed.zig") && !glob_match(bad, "aaaaaaaaa"),
+            "malformed/pathological glob must fail closed: {bad}"
+        );
+    }
+}
+
+#[test]
+fn verification_contract_validates_brace_globs_at_explore_time_and_matches_in_code_change() {
+    // 1. Valid brace alternation in both must_touch_globs and must_not_modify_globs passes validate().
+    let contract = VerificationContract {
+        expected_change_kind: ChangeKind::Bugfix,
+        verifications: vec![ContractCheck {
+            name: "zig-test".into(),
+            cmd: "zig build test".into(),
+            tier: CheckTier::Hermetic,
+            expect_fail_on_base: false,
+        }],
+        must_touch_globs: vec![
+            "src/worker.zig".into(),
+            "src/{workflow_api_test.zig,workflow/Instance.zig}".into(),
+        ],
+        must_not_modify_globs: vec!["deps/{sdk-core,proto}/**".into()],
+        behavioral_criteria: vec!["Touches workflow test or Instance".into()],
+    };
+    assert!(contract.validate().is_ok());
+
+    let proposal = CodeChangeProposal {
+        pr_title: "Fix workflow instance".into(),
+        summary_md: "Updated worker and Instance.".into(),
+        evidence_md: "zig build test passed.".into(),
+        merge_danger_md: "Low.".into(),
+        change_kind: ChangeKind::Bugfix,
+        review_replies: Vec::new(),
+    };
+
+    // Matching either branch of the brace alternation satisfies must_touch_globs.
+    assert!(
+        validate_code_change_against_contract(
+            &proposal,
+            &["src/worker.zig".into(), "src/workflow/Instance.zig".into()],
+            &contract,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_code_change_against_contract(
+            &proposal,
+            &["src/worker.zig".into(), "src/workflow_api_test.zig".into()],
+            &contract,
+        )
+        .is_ok()
+    );
+
+    // Matching a branch in must_not_modify_globs is rejected with ForbiddenPath.
+    let forbidden = validate_code_change_against_contract(
+        &proposal,
+        &[
+            "src/worker.zig".into(),
+            "src/workflow/Instance.zig".into(),
+            "deps/sdk-core/Cargo.toml".into(),
+        ],
+        &contract,
+    )
+    .unwrap_err();
+    assert_eq!(forbidden.fault_code, FaultCode::ForbiddenPath);
+
+    // 2. Malformed brace globs are rejected at VerificationContract::validate() (Explore submission time).
+    let bad_touch = VerificationContract {
+        must_touch_globs: vec!["src/{workflow_api_test.zig,workflow/Instance.zig".into()],
+        ..contract.clone()
+    };
+    let errs = bad_touch.validate().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("must_touch_globs[0]") && e.contains("unclosed")),
+        "unexpected validation errors: {errs:?}"
+    );
+
+    let bad_forbid = VerificationContract {
+        must_not_modify_globs: vec!["deps/sdk-core}/**".into()],
+        ..contract
+    };
+    let errs2 = bad_forbid.validate().unwrap_err();
+    assert!(
+        errs2
+            .iter()
+            .any(|e| e.contains("must_not_modify_globs[0]") && e.contains("unmatched")),
+        "unexpected validation errors: {errs2:?}"
+    );
+}
+
+
 
 

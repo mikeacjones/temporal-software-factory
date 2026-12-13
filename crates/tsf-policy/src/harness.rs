@@ -16,6 +16,10 @@ use crate::fault::{FailureBucket, FailureClassification, FaultCode};
 /// Default autocompact token threshold for native 1M-context `claude` runs (ADR-0006).
 pub const CLAUDE_DEFAULT_AUTOCOMPACT_TOKENS: u32 = 400_000;
 
+/// Built-in wakeup/cron tools disabled in headless `claude -p` Runs so stray timers cannot hold
+/// a completed Runner open waiting for a scheduled wakeup (`#63`).
+pub const CLAUDE_HEADLESS_DISALLOWED_TOOLS: &str = "ScheduleWakeup,CronCreate,CronDelete,CronList";
+
 /// Default `AGY_CLI_AUTO_COMPACT_OVERRIDE` value for native 1M-context `agy` runs (ADR-0006).
 pub const AGY_DEFAULT_AUTO_COMPACT_OVERRIDE: &str = "400K";
 
@@ -563,6 +567,8 @@ pub fn build_claude_command(spec: &ClaudeInvocationSpec) -> CommandSpec {
         "none".to_string(),
         "--setting-sources".to_string(),
         "user,project,local".to_string(),
+        "--disallowedTools".to_string(),
+        CLAUDE_HEADLESS_DISALLOWED_TOOLS.to_string(),
         "--model".to_string(),
         spec.model.clone(),
         "--effort".to_string(),
@@ -613,6 +619,7 @@ pub fn build_claude_command(spec: &ClaudeInvocationSpec) -> CommandSpec {
         "15000".to_string(),
     );
     env_set.insert("BASH_MAX_TIMEOUT_MS".to_string(), "300000".to_string());
+    env_set.insert("CLAUDE_CODE_DISABLE_CRON".to_string(), "1".to_string());
     env_set.insert("DISABLE_AUTOUPDATER".to_string(), "1".to_string());
     if let Some(deadline) = spec.run_deadline_epoch {
         env_set.insert("TSF_RUN_DEADLINE_EPOCH".to_string(), deadline.to_string());

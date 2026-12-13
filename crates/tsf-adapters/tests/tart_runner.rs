@@ -810,3 +810,94 @@ esac
     assert_eq!(verify.combined_output.trim(), "swiftpm-pkg-v1|cargo-crate-v1");
     runner.remove_container(&vm2).await.unwrap();
 }
+
+#[tokio::test]
+async fn tart_stream_file_to_guest_empty_bytes_omits_dash_i_and_enforces_io_timeout() {
+    use std::time::Instant;
+
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("tart-args.log");
+    let fake_tart = tmp.path().join("fake-tart-io");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  *hang-target*)
+    sleep 30
+    ;;
+esac
+exit 0
+"#,
+        log = log_path.display()
+    );
+    write_executable(&fake_tart, &script);
+
+    let runner = TartRunner::new(TartRunnerConfig {
+        tart_bin: fake_tart,
+        ..TartRunnerConfig::default()
+    })
+    .with_io_timeouts(Duration::from_millis(150), Duration::from_millis(150));
+
+    // 1. Empty bytes fast path must omit `-i` and `cat >` and use `: >` while preserving chmod/chown.
+    runner
+        .stream_file_to_guest("tsf-run-tart-empty", "/run/agy-cli.log", &[], "0666", None)
+        .await
+        .expect("empty tart stream_file_to_guest succeeds");
+
+    // 2. Non-empty bytes still passes `-i` and `cat >`.
+    runner
+        .stream_file_to_guest(
+            "tsf-run-tart-empty",
+            "/usr/local/bin/tsf-mcp-relay",
+            b"elf",
+            "0755",
+            Some("root:wheel"),
+        )
+        .await
+        .expect("non-empty tart stream_file_to_guest succeeds");
+
+    let logged = fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 tart invocations:\n{logged}");
+
+    let empty_line = lines[0];
+    assert!(
+        !empty_line.contains(" -i "),
+        "empty tart stream_file_to_guest must NOT pass -i: {empty_line}"
+    );
+    assert!(
+        !empty_line.contains("cat >"),
+        "empty tart stream_file_to_guest must NOT invoke `cat >`: {empty_line}"
+    );
+    assert!(
+        empty_line.contains(": > '/Users/admin/.tsf-run/agy-cli.log'")
+            && empty_line.contains("chmod 0666 '/Users/admin/.tsf-run/agy-cli.log'"),
+        "empty tart stream_file_to_guest must truncate via `: >` with chmod: {empty_line}"
+    );
+
+    let nonempty_line = lines[1];
+    assert!(
+        nonempty_line.contains(" -i ")
+            && nonempty_line.contains("cat > '/usr/local/bin/tsf-mcp-relay'")
+            && nonempty_line.contains("chown root:wheel '/usr/local/bin/tsf-mcp-relay'"),
+        "non-empty tart stream_file_to_guest must use `-i`, `cat >`, and sudo chown: {nonempty_line}"
+    );
+
+    // 3. Hung tart setup I/O must time out promptly with RunnerError::SetupIoTimeout.
+    let started = Instant::now();
+    let err = runner
+        .stream_file_to_guest("tsf-run-tart-empty", "/run/hang-target.log", &[], "0666", None)
+        .await
+        .expect_err("hung tart setup command must time out");
+    assert!(
+        matches!(err, RunnerError::SetupIoTimeout { .. }),
+        "expected RunnerError::SetupIoTimeout, got: {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "tart setup I/O timeout took too long: {:?}",
+        started.elapsed()
+    );
+}
+

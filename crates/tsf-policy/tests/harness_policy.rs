@@ -467,3 +467,48 @@ fn runner_commands_strip_host_tsf_otlp_endpoint_inside_disposable_runners() {
     assert!(claude_cmd.env_unset.contains("TSF_OTLP_ENDPOINT"));
 }
 
+#[test]
+fn build_claude_command_disables_schedule_wakeup_and_cron_tools() {
+    let spec = ClaudeInvocationSpec::new("opus", "Implement fix");
+    let cmd = build_claude_command(&spec);
+
+    let disallowed: Vec<&str> = cmd
+        .args
+        .windows(2)
+        .filter(|w| w[0] == "--disallowedTools")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(disallowed.len(), 1, "expected --disallowedTools flag");
+    let denied: Vec<&str> = disallowed[0].split(',').collect();
+    for tool in ["ScheduleWakeup", "CronCreate", "CronDelete", "CronList"] {
+        assert!(
+            denied.contains(&tool),
+            "expected {tool} in --disallowedTools, got {:?}",
+            disallowed[0]
+        );
+    }
+
+    // Ensure --disallowedTools is followed by another flag (e.g. --model) so variadic parsing
+    // never consumes the trailing positional prompt.
+    let flag_pos = cmd
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .unwrap();
+    assert!(
+        cmd.args
+            .get(flag_pos + 2)
+            .is_some_and(|next| next.starts_with("--")),
+        "expected a subsequent --flag after --disallowedTools value, got {:?}",
+        cmd.args.get(flag_pos + 2)
+    );
+    assert_eq!(cmd.args.last().map(String::as_str), Some("Implement fix"));
+    assert_eq!(
+        cmd.env_set
+            .get("CLAUDE_CODE_DISABLE_CRON")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+

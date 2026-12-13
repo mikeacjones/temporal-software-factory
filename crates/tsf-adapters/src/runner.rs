@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command as TokioCommand;
 use tsf_policy::config::{RunnerCache, RunnerPool};
 use tsf_policy::harness::CommandSpec;
@@ -38,6 +38,14 @@ pub const EGRESS_GUARD_COMMENT: &str = "tsf-egress-guard";
 
 /// Container label marking disposable factory-managed containers for `ReconcileOrphanResources`.
 pub const TSF_MANAGED_LABEL: &str = "tsf.managed=true";
+
+/// Default bounded timeout for single-file guest setup/read I/O (`stream_file_to_guest`,
+/// `read_file_from_guest`, `#69`).
+pub const DEFAULT_RUNNER_FILE_IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default bounded timeout for archive guest setup I/O (`stream_tar_to_workspace`,
+/// `stream_tar_to_path`, `#69`).
+pub const DEFAULT_RUNNER_TAR_IO_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Exact `iptables` + `ip6tables` reconciliation script executed in the OrbStack Linux VM namespace
 /// (ADR-0005, verified in spike #16).
@@ -76,6 +84,12 @@ pub enum RunnerError {
         vm_name: String,
         timeout: Duration,
         detail: String,
+    },
+
+    #[error("runner setup I/O timed out after {timeout:?} (`{operation}`)")]
+    SetupIoTimeout {
+        operation: String,
+        timeout: Duration,
     },
 
     #[error("runner I/O error: {0}")]
@@ -468,11 +482,28 @@ pub trait Runner: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct DockerRunner {
     config: DockerRunnerConfig,
+    file_io_timeout: Duration,
+    tar_io_timeout: Duration,
 }
 
 impl DockerRunner {
     pub fn new(config: DockerRunnerConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            file_io_timeout: DEFAULT_RUNNER_FILE_IO_TIMEOUT,
+            tar_io_timeout: DEFAULT_RUNNER_TAR_IO_TIMEOUT,
+        }
+    }
+
+    /// Override bounded timeouts applied to guest file and tar setup I/O operations (`#69`).
+    pub fn with_io_timeouts(
+        mut self,
+        file_io_timeout: Duration,
+        tar_io_timeout: Duration,
+    ) -> Self {
+        self.file_io_timeout = file_io_timeout;
+        self.tar_io_timeout = tar_io_timeout;
+        self
     }
 
     pub fn config(&self) -> &DockerRunnerConfig {
@@ -583,39 +614,35 @@ impl DockerRunner {
         container_name: &str,
         tar_bytes: &[u8],
     ) -> Result<(), RunnerError> {
-        let mut child = TokioCommand::new(&self.config.docker_bin)
-            .args([
-                "exec",
-                "-i",
-                "-u",
-                "root",
-                container_name,
-                "sh",
-                "-ec",
-                "mkdir -p /workspace && tar -xf - -C /workspace && if id -u runner >/dev/null 2>&1; then chown -R runner:runner /workspace; fi",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(tar_bytes).await?;
-            stdin.shutdown().await?;
-        }
-
-        let output = child.wait_with_output().await?;
+        let mut cmd = TokioCommand::new(&self.config.docker_bin);
+        cmd.args([
+            "exec",
+            "-i",
+            "-u",
+            "root",
+            container_name,
+            "sh",
+            "-ec",
+            "mkdir -p /workspace && tar -xf - -C /workspace && if id -u runner >/dev/null 2>&1; then chown -R runner:runner /workspace; fi",
+        ]);
+        let op = format!("exec -i {container_name} tar -xf - -C /workspace");
+        let output =
+            run_child_with_timeout(cmd, Some(tar_bytes), self.tar_io_timeout, op.clone()).await?;
         if !output.status.success() {
             return Err(RunnerError::DockerCommandFailed {
-                args: format!("exec -i {container_name} tar -xf - -C /workspace"),
+                args: op,
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
         Ok(())
     }
 
-    /// Stream raw file bytes into `guest_path` over `docker exec -i -u root` (NEVER `docker cp`
+    /// Stream raw file bytes into `guest_path` over `docker exec -u root` (NEVER `docker cp`
     /// into `--tmpfs /tmp`), setting exact file mode and optional `owner:group`.
+    ///
+    /// Fast path (`#69`): when `bytes.is_empty()`, omits `-i` and `cat >` (using `: > <path>` with
+    /// `Stdio::null()`) so closing an empty host stdin pipe before `docker exec -i` attaches can
+    /// never drop EOF and wedge the guest `cat` process.
     pub async fn stream_file_to_guest(
         &self,
         container_name: &str,
@@ -629,26 +656,30 @@ impl DockerRunner {
             Some(own) => format!(" && chown {own} {quoted_path}"),
             None => String::new(),
         };
-        let script = format!(
-            "mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
-        );
 
-        let mut child = TokioCommand::new(&self.config.docker_bin)
-            .args(["exec", "-i", "-u", "root", container_name, "sh", "-ec", &script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut cmd = TokioCommand::new(&self.config.docker_bin);
+        let (stdin_bytes, op) = if bytes.is_empty() {
+            let script = format!(
+                "mkdir -p \"$(dirname {quoted_path})\" && : > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
+            );
+            cmd.args(["exec", "-u", "root", container_name, "sh", "-ec", &script]);
+            (None, format!("exec {container_name} create_empty_file {guest_path}"))
+        } else {
+            let script = format!(
+                "mkdir -p \"$(dirname {quoted_path})\" && cat > {quoted_path} && chmod {mode} {quoted_path}{owner_cmd}"
+            );
+            cmd.args(["exec", "-i", "-u", "root", container_name, "sh", "-ec", &script]);
+            (
+                Some(bytes),
+                format!("exec -i {container_name} stream_file {guest_path}"),
+            )
+        };
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes).await?;
-            stdin.shutdown().await?;
-        }
-
-        let output = child.wait_with_output().await?;
+        let output =
+            run_child_with_timeout(cmd, stdin_bytes, self.file_io_timeout, op.clone()).await?;
         if !output.status.success() {
             return Err(RunnerError::DockerCommandFailed {
-                args: format!("exec -i {container_name} stream_file {guest_path}"),
+                args: op,
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
@@ -670,22 +701,14 @@ impl DockerRunner {
         };
         let script = format!("mkdir -p {quoted_dir} && tar -xf - -C {quoted_dir}{owner_cmd}");
 
-        let mut child = TokioCommand::new(&self.config.docker_bin)
-            .args(["exec", "-i", "-u", "root", container_name, "sh", "-ec", &script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(tar_bytes).await?;
-            stdin.shutdown().await?;
-        }
-
-        let output = child.wait_with_output().await?;
+        let mut cmd = TokioCommand::new(&self.config.docker_bin);
+        cmd.args(["exec", "-i", "-u", "root", container_name, "sh", "-ec", &script]);
+        let op = format!("exec -i {container_name} tar -xf - -C {target_dir}");
+        let output =
+            run_child_with_timeout(cmd, Some(tar_bytes), self.tar_io_timeout, op.clone()).await?;
         if !output.status.success() {
             return Err(RunnerError::DockerCommandFailed {
-                args: format!("exec -i {container_name} tar -xf - -C {target_dir}"),
+                args: op,
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
@@ -703,17 +726,14 @@ impl DockerRunner {
         // Read at most `max_bytes + 1` bytes so oversized files fail closed without OOMing host.
         let limit = max_bytes.saturating_add(1);
         let script = format!("test -f {quoted_path} && head -c {limit} {quoted_path}");
-        let output = TokioCommand::new(&self.config.docker_bin)
-            .args(["exec", container_name, "sh", "-ec", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+        let mut cmd = TokioCommand::new(&self.config.docker_bin);
+        cmd.args(["exec", container_name, "sh", "-ec", &script]);
+        let op = format!("exec {container_name} read {guest_path}");
+        let output = run_child_with_timeout(cmd, None, self.file_io_timeout, op.clone()).await?;
 
         if !output.status.success() {
             return Err(RunnerError::DockerCommandFailed {
-                args: format!("exec {container_name} read {guest_path}"),
+                args: op,
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
@@ -1067,6 +1087,76 @@ impl Runner for DockerRunner {
 
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// Spawn `cmd` with optional stdin bytes and bounded `timeout`, concurrently draining stdout/stderr
+/// and killing + reaping the child process if the timeout expires (`#69`).
+pub(crate) async fn run_child_with_timeout(
+    mut cmd: TokioCommand,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    operation: String,
+) -> Result<std::process::Output, RunnerError> {
+    cmd.kill_on_drop(true);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let io_fut = async {
+        let write_fut = async {
+            if let (Some(mut stdin), Some(bytes)) = (child_stdin, stdin_bytes) {
+                if let Err(err) = stdin.write_all(bytes).await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(err);
+                }
+                let _ = stdin.shutdown().await;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let read_stdout_fut = async {
+            let mut buf = Vec::new();
+            if let Some(mut out) = child_stdout {
+                out.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_stderr_fut = async {
+            let mut buf = Vec::new();
+            if let Some(mut err_r) = child_stderr {
+                err_r.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+
+        let (write_res, stdout_res, stderr_res) =
+            tokio::join!(write_fut, read_stdout_fut, read_stderr_fut);
+        let status = child.wait().await?;
+        write_res?;
+        Ok::<std::process::Output, std::io::Error>(std::process::Output {
+            status,
+            stdout: stdout_res?,
+            stderr: stderr_res?,
+        })
+    };
+
+    match tokio::time::timeout(timeout, io_fut).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(io_err)) => Err(RunnerError::Io(io_err)),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(RunnerError::SetupIoTimeout { operation, timeout })
+        }
+    }
 }
 
 /// Persisted `runs/<ulid>/manifest.json` summary written atomically alongside `check.log.zst` (Spec §1.4).

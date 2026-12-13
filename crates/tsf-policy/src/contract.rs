@@ -18,7 +18,7 @@ use crate::config::{
 };
 use crate::fault::FaultCode;
 use crate::implement::{PromptCommentInput, is_bot_status_comment};
-use crate::mcp::{ChangeKind, CodeChangeProposal, glob_match};
+use crate::mcp::{ChangeKind, CodeChangeProposal, glob_match, validate_glob_pattern};
 use crate::triage::sha256_hex;
 
 /// HTML comment prefix embedding an immutable JSON `VerificationContract` in a ticket body or
@@ -95,12 +95,20 @@ impl VerificationContract {
                 errors.push(format!(
                     "VerificationContract.must_touch_globs[{idx}] must not be empty"
                 ));
+            } else if let Err(err) = validate_glob_pattern(g) {
+                errors.push(format!(
+                    "VerificationContract.must_touch_globs[{idx}] invalid glob '{g}': {err}"
+                ));
             }
         }
         for (idx, g) in self.must_not_modify_globs.iter().enumerate() {
             if g.trim().is_empty() {
                 errors.push(format!(
                     "VerificationContract.must_not_modify_globs[{idx}] must not be empty"
+                ));
+            } else if let Err(err) = validate_glob_pattern(g) {
+                errors.push(format!(
+                    "VerificationContract.must_not_modify_globs[{idx}] invalid glob '{g}': {err}"
                 ));
             }
         }

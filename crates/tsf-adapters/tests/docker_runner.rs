@@ -390,3 +390,111 @@ async fn isolated_process_group_spawn_assigns_distinct_pgid_and_graceful_deadlin
         outcome.stdout
     );
 }
+
+#[tokio::test]
+async fn docker_stream_file_to_guest_empty_bytes_omits_dash_i_and_enforces_io_timeout() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+    use tsf_adapters::runner::RunnerError;
+
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("docker-args.log");
+    let fake_docker = tmp.path().join("fake-docker");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{log}'
+case "$*" in
+  *hang-target*)
+    sleep 30
+    ;;
+esac
+exit 0
+"#,
+        log = log_path.display()
+    );
+    std::fs::write(&fake_docker, script).unwrap();
+    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runner = DockerRunner::new(DockerRunnerConfig {
+        docker_bin: fake_docker,
+        image: DEFAULT_LINUX_RUNNER_IMAGE.into(),
+    })
+    .with_io_timeouts(Duration::from_millis(150), Duration::from_millis(150));
+
+    // 1. Empty bytes fast path must NEVER pass `-i` or `cat >`, and must preserve chmod + chown.
+    runner
+        .stream_file_to_guest(
+            "tsf-run-empty-test",
+            "/run/agy-cli.log",
+            &[],
+            "0666",
+            Some("runner:runner"),
+        )
+        .await
+        .expect("empty stream_file_to_guest succeeds");
+
+    // 2. Non-empty bytes still streams via `-i` and `cat >`.
+    runner
+        .stream_file_to_guest(
+            "tsf-run-empty-test",
+            "/run/settings.json",
+            b"{}",
+            "0644",
+            Some("runner:runner"),
+        )
+        .await
+        .expect("non-empty stream_file_to_guest succeeds");
+
+    let logged = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 docker invocations:\n{logged}");
+
+    let empty_line = lines[0];
+    assert!(
+        !empty_line.contains(" -i "),
+        "empty stream_file_to_guest must NOT pass -i: {empty_line}"
+    );
+    assert!(
+        !empty_line.contains("cat >"),
+        "empty stream_file_to_guest must NOT invoke `cat >`: {empty_line}"
+    );
+    assert!(
+        empty_line.contains(": > '/run/agy-cli.log'"),
+        "empty stream_file_to_guest must truncate via `: >`: {empty_line}"
+    );
+    assert!(
+        empty_line.contains("chmod 0666 '/run/agy-cli.log'")
+            && empty_line.contains("chown runner:runner '/run/agy-cli.log'"),
+        "empty stream_file_to_guest must preserve chmod & chown: {empty_line}"
+    );
+
+    let nonempty_line = lines[1];
+    assert!(
+        nonempty_line.contains(" -i ") && nonempty_line.contains("cat > '/run/settings.json'"),
+        "non-empty stream_file_to_guest must still use `-i` and `cat >`: {nonempty_line}"
+    );
+
+    // 3. Hung setup command must time out promptly with RunnerError::SetupIoTimeout.
+    let started = Instant::now();
+    let err = runner
+        .stream_file_to_guest(
+            "tsf-run-empty-test",
+            "/run/hang-target.log",
+            &[],
+            "0666",
+            None,
+        )
+        .await
+        .expect_err("hung setup command must time out");
+    assert!(
+        matches!(err, RunnerError::SetupIoTimeout { .. }),
+        "expected RunnerError::SetupIoTimeout, got: {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "setup I/O timeout took too long: {:?}",
+        started.elapsed()
+    );
+}
+

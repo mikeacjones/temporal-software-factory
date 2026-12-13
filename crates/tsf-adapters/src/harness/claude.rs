@@ -541,6 +541,22 @@ impl Harness for ClaudeHarness {
         }
 
         if !saw_any_line {
+            if input.deadline_exceeded {
+                out.outcome = HarnessOutcome::Failure(if input.exit_code == Some(137) {
+                    HarnessFailure::with_bucket(
+                        FailureBucket::RunnerFault,
+                        FaultCode::RunnerOom,
+                        "claude process killed with exit code 137 (OOM/SIGKILL)",
+                    )
+                } else {
+                    HarnessFailure::with_bucket(
+                        FailureBucket::TaskFailure,
+                        FaultCode::TimeoutExceeded,
+                        "claude wall-clock deadline exceeded before emitting any output",
+                    )
+                });
+                return out;
+            }
             return contract_parse_failure(&mut out, "claude NDJSON stream was empty");
         }
 
@@ -549,6 +565,22 @@ impl Harness for ClaudeHarness {
         }
 
         let Some(res_frame) = terminal_result else {
+            if input.deadline_exceeded {
+                out.outcome = HarnessOutcome::Failure(if input.exit_code == Some(137) {
+                    HarnessFailure::with_bucket(
+                        FailureBucket::RunnerFault,
+                        FaultCode::RunnerOom,
+                        "claude process killed with exit code 137 (OOM/SIGKILL)",
+                    )
+                } else {
+                    HarnessFailure::with_bucket(
+                        FailureBucket::TaskFailure,
+                        FaultCode::TimeoutExceeded,
+                        "claude wall-clock deadline exceeded before terminal result frame",
+                    )
+                });
+                return out;
+            }
             return contract_parse_failure(
                 &mut out,
                 "claude NDJSON stream ended without a terminal result frame",
@@ -651,9 +683,6 @@ impl Harness for ClaudeHarness {
         }
 
         match input.exit_code {
-            Some(0) | None => {
-                out.outcome = HarnessOutcome::Success;
-            }
             Some(137) => {
                 out.outcome = HarnessOutcome::Failure(HarnessFailure::with_bucket(
                     FailureBucket::RunnerFault,
@@ -661,12 +690,37 @@ impl Harness for ClaudeHarness {
                     "claude process killed with exit code 137 (OOM/SIGKILL)",
                 ));
             }
+            Some(0) | None => {
+                // #75: When the wall-clock deadline fires (SIGINT/SIGTERM), `claude -p` can trap
+                // the signal and emit a graceful `subtype: "success"` summary without
+                // `structured_output`. Preserve `TimeoutExceeded` rather than letting downstream
+                // fallback extraction misclassify it as `SchemaProposalInvalid`.
+                if input.deadline_exceeded && out.structured_output.is_none() {
+                    out.outcome = HarnessOutcome::Failure(HarnessFailure::with_bucket(
+                        FailureBucket::TaskFailure,
+                        FaultCode::TimeoutExceeded,
+                        "claude wall-clock deadline exceeded (interrupted before structured_output)",
+                    ));
+                } else {
+                    out.outcome = HarnessOutcome::Success;
+                }
+            }
             Some(code) => {
-                out.outcome = HarnessOutcome::Failure(HarnessFailure::with_bucket(
-                    FailureBucket::RunnerFault,
-                    FaultCode::RunnerReaped,
-                    format!("claude exited with non-zero status {code} despite success frame"),
-                ));
+                if input.deadline_exceeded {
+                    out.outcome = HarnessOutcome::Failure(HarnessFailure::with_bucket(
+                        FailureBucket::TaskFailure,
+                        FaultCode::TimeoutExceeded,
+                        format!(
+                            "claude wall-clock deadline exceeded (exited with status {code} after signal)"
+                        ),
+                    ));
+                } else {
+                    out.outcome = HarnessOutcome::Failure(HarnessFailure::with_bucket(
+                        FailureBucket::RunnerFault,
+                        FaultCode::RunnerReaped,
+                        format!("claude exited with non-zero status {code} despite success frame"),
+                    ));
+                }
             }
         }
 

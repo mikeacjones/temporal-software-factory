@@ -20,8 +20,7 @@ use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::reaper::wipe_active_run_dir;
 use tsf_adapters::runner::{
-    EgressGuardStatus, RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError,
-    write_check_archive_zst,
+    RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError, write_check_archive_zst,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
@@ -57,9 +56,9 @@ use tsf_workflows::activities::{
 
 use crate::check::{DEFAULT_FREE_SSD_FLOOR_GIB, RUNNER_HEARTBEAT_INTERVAL};
 use crate::runner_common::{
-    CancellableExecParams, CompanionMirrorState, MirrorRunSyncParams, exec_cancellable_params,
-    load_companion_working_repos, resolve_companion_mirror_state, sync_bare_mirror_for_run,
-    write_initial_active_run_lease,
+    CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
+    ensure_egress_guard, exec_cancellable_params, load_companion_working_repos,
+    resolve_companion_mirror_state, sync_bare_mirror_for_run, write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -211,11 +210,12 @@ impl RunnerAdversarialStage1Executor {
             }
         }
 
-        // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet` SUID!
+        // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet`
+        //    SUID, reconciling volatile rules once if missing (`#77`).
         if self.cfg.verify_egress_guard {
-            match self.cfg.runner.verify_egress_guard().await {
-                Ok(EgressGuardStatus::Verified) => {}
-                Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+            match ensure_egress_guard(self.cfg.runner.as_ref()).await {
+                Ok(()) => {}
+                Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail)) => {
                     return Ok(adv_preflight_failed(
                         input.run_id,
                         evaluated_change_kind,
@@ -224,24 +224,12 @@ impl RunnerAdversarialStage1Executor {
                         started_at_ms,
                     ));
                 }
-                Ok(EgressGuardStatus::Missing { missing_rules }) => {
+                Err(EgressGuardPreflightError::Missing(detail)) => {
                     return Ok(adv_preflight_failed(
                         input.run_id,
                         evaluated_change_kind,
                         PreflightFailure::EgressGuardMissing,
-                        format!(
-                            "DOCKER-USER tsf-egress-guard missing: {}",
-                            missing_rules.join("; ")
-                        ),
-                        started_at_ms,
-                    ));
-                }
-                Err(err) => {
-                    return Ok(adv_preflight_failed(
-                        input.run_id,
-                        evaluated_change_kind,
-                        PreflightFailure::EgressGuardMissing,
-                        format!("failed to verify Runner egress guard: {err}"),
+                        detail,
                         started_at_ms,
                     ));
                 }

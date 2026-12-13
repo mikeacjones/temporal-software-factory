@@ -240,3 +240,66 @@ fn claude_empty_or_malformed_ndjson_fails_closed_as_contract_parse_failed() {
     assert_eq!(failure.bucket, FailureBucket::RunnerFault);
     assert_eq!(failure.fault_code, FaultCode::ContractParseFailed);
 }
+
+#[test]
+fn claude_wall_clock_timeout_trapped_sigterm_without_structured_output_maps_to_timeout_exceeded() {
+    // Regression for #75: `claude -p` traps SIGTERM on wall-clock timeout and emits an interrupted
+    // user message followed by a `subtype: "success"` summary WITHOUT `structured_output`.
+    let interrupted_stream = concat!(
+        r#"{"type":"system","subtype":"init","session_id":"s-timeout","model":"claude-opus"}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":12,"duration_ms":1505677,"stop_reason":"end_turn","result":""}"#
+    );
+
+    // Graceful exit 0 after SIGTERM trap
+    let res_exit0 = ClaudeHarness.parse_run(&HarnessRunOutput {
+        stdout_ndjson: interrupted_stream.into(),
+        hooks_ndjson: None,
+        stderr: String::new(),
+        exit_code: Some(0),
+        deadline_exceeded: true,
+        observed_at_ms: 1_797_000_000_000,
+    });
+    let f0 = res_exit0
+        .failure()
+        .expect("timed-out claude without structured_output must fail");
+    assert_eq!(f0.bucket, FailureBucket::TaskFailure);
+    assert_eq!(f0.fault_code, FaultCode::TimeoutExceeded);
+    assert_eq!(res_exit0.num_turns, 12);
+    assert_eq!(res_exit0.duration_ms, Some(1_505_677));
+
+    // Exit 143 (SIGTERM) with partial summary also maps to TimeoutExceeded (not RunnerReaped)
+    let res_sigterm = ClaudeHarness.parse_run(&HarnessRunOutput {
+        stdout_ndjson: interrupted_stream.into(),
+        hooks_ndjson: None,
+        stderr: String::new(),
+        exit_code: Some(143),
+        deadline_exceeded: true,
+        observed_at_ms: 1_797_000_000_000,
+    });
+    let f143 = res_sigterm
+        .failure()
+        .expect("SIGTERM exit 143 after deadline must fail");
+    assert_eq!(f143.bucket, FailureBucket::TaskFailure);
+    assert_eq!(f143.fault_code, FaultCode::TimeoutExceeded);
+
+    // Stream truncated before terminal result frame after deadline maps to TimeoutExceeded
+    let truncated_stream =
+        r#"{"type":"system","subtype":"init","session_id":"s-trunc","model":"claude-opus"}"#;
+    let res_trunc = ClaudeHarness.parse_run(&HarnessRunOutput {
+        stdout_ndjson: truncated_stream.into(),
+        hooks_ndjson: None,
+        stderr: String::new(),
+        exit_code: Some(143),
+        deadline_exceeded: true,
+        observed_at_ms: 1_797_000_000_000,
+    });
+    let f_trunc = res_trunc
+        .failure()
+        .expect("truncated stream after deadline must fail");
+    assert_eq!(f_trunc.bucket, FailureBucket::TaskFailure);
+    assert_eq!(f_trunc.fault_code, FaultCode::TimeoutExceeded);
+}
+

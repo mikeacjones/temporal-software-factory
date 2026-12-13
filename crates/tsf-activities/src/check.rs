@@ -22,8 +22,7 @@ use tsf_adapters::ledger::{
 };
 use tsf_adapters::reaper::wipe_active_run_dir;
 use tsf_adapters::runner::{
-    EgressGuardStatus, RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError,
-    write_check_archive_zst,
+    RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError, write_check_archive_zst,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
@@ -48,10 +47,11 @@ use tsf_workflows::activities::{
 };
 
 use crate::runner_common::{
-    ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, MirrorRunSyncParams,
-    exec_cancellable_params, find_delivery_branch_at_sha, load_companion_working_repos,
-    resolve_companion_mirror_state, resolve_public_release_project_context,
-    sync_bare_mirror_for_run, write_initial_active_run_lease,
+    ActivityHeartbeatGuard, CancellableExecParams, CompanionMirrorState, EgressGuardPreflightError,
+    MirrorRunSyncParams, ensure_egress_guard, exec_cancellable_params, find_delivery_branch_at_sha,
+    load_companion_working_repos, resolve_companion_mirror_state,
+    resolve_public_release_project_context, sync_bare_mirror_for_run,
+    write_initial_active_run_lease,
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
@@ -194,11 +194,12 @@ impl RunnerCheckRunExecutor {
             }
         }
 
-        // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet` SUID!
+        // 2. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet`
+        //    SUID, reconciling volatile rules once if missing (`#77`).
         if self.cfg.verify_egress_guard {
-            match self.cfg.runner.verify_egress_guard().await {
-                Ok(EgressGuardStatus::Verified) => {}
-                Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+            match ensure_egress_guard(self.cfg.runner.as_ref()).await {
+                Ok(()) => {}
+                Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail)) => {
                     let finished_at_ms = current_unix_ms();
                     return Ok(preflight_failed_output(
                         input.run_id,
@@ -208,25 +209,12 @@ impl RunnerCheckRunExecutor {
                         finished_at_ms,
                     ));
                 }
-                Ok(EgressGuardStatus::Missing { missing_rules }) => {
+                Err(EgressGuardPreflightError::Missing(detail)) => {
                     let finished_at_ms = current_unix_ms();
                     return Ok(preflight_failed_output(
                         input.run_id,
                         PreflightFailure::EgressGuardMissing,
-                        format!(
-                            "DOCKER-USER tsf-egress-guard missing: {}",
-                            missing_rules.join("; ")
-                        ),
-                        started_at_ms,
-                        finished_at_ms,
-                    ));
-                }
-                Err(err) => {
-                    let finished_at_ms = current_unix_ms();
-                    return Ok(preflight_failed_output(
-                        input.run_id,
-                        PreflightFailure::EgressGuardMissing,
-                        format!("failed to verify Runner egress guard: {err}"),
+                        detail,
                         started_at_ms,
                         finished_at_ms,
                     ));
@@ -714,7 +702,7 @@ impl RunnerCheckRunExecutor {
                 &input.repo,
             )
         };
-        let mut companion_checkouts: Vec<(String, Vec<u8>, Option<RepoConfig>, bool)> = Vec::new();
+        let mut companion_checkouts: Vec<CompanionCheckCheckout> = Vec::new();
         for comp in &companion_entries {
             if self.cfg.sync_mirror_before_checkout {
                 let sync_res = sync_bare_mirror_for_run(MirrorRunSyncParams {
@@ -745,8 +733,8 @@ impl RunnerCheckRunExecutor {
                 checkout_sha: comp_sha,
                 base_sha: comp_base,
                 existing_delivery_tip: existing_tip,
+                base_branch: comp_base_branch,
                 repo_cfg: comp_cfg,
-                ..
             }) = resolve_companion_mirror_state(
                 &mirrors,
                 &comp.owner,
@@ -760,7 +748,7 @@ impl RunnerCheckRunExecutor {
                     repo: comp.name.clone(),
                     commit_sha: comp_sha.clone(),
                     extra_shas: if comp_sha != comp_base {
-                        vec![comp_base]
+                        vec![comp_base.clone()]
                     } else {
                         vec![]
                     },
@@ -781,12 +769,14 @@ impl RunnerCheckRunExecutor {
                     )))
                 })?;
                 match comp_tar {
-                    Ok(bytes) => companion_checkouts.push((
-                        comp.name.clone(),
-                        bytes,
-                        comp_cfg,
+                    Ok(bytes) => companion_checkouts.push(CompanionCheckCheckout {
+                        name: comp.name.clone(),
+                        tar_bytes: bytes,
+                        repo_cfg: comp_cfg,
                         modified_on_branch,
-                    )),
+                        base_branch: comp_base_branch,
+                        base_sha: comp_base,
+                    }),
                     Err(err) => {
                         let finished_at_ms = current_unix_ms();
                         return Ok(runner_failed_output(
@@ -816,10 +806,20 @@ impl RunnerCheckRunExecutor {
             started_at_ms,
         );
 
+        let primary_base_ref_sha = input
+            .base_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| input.is_base_check.then_some(input.head_sha.as_str()));
+
         let mut container_env = vec![
             ("CI".into(), "true".into()),
             ("TSF_CHECK".into(), "1".into()),
         ];
+        if let Some(base_sha) = primary_base_ref_sha {
+            container_env.push(("TSF_BASE_SHA".into(), base_sha.to_string()));
+        }
         if repo_cfg.runner.pool == RunnerPool::MacosXcode {
             for (k, v) in simulator_adhoc_signing_env() {
                 container_env.push((k.to_string(), v.to_string()));
@@ -872,18 +872,66 @@ impl RunnerCheckRunExecutor {
             full_log.push_str(&format!("stream_tar_to_workspace failed: {err}\n"));
         }
         if runner_failure.is_none() {
-            for (comp_name, comp_tar, _, _) in &companion_checkouts {
+            for comp in &companion_checkouts {
                 if let Err(err) = self
                     .cfg
                     .runner
-                    .stream_tar_to_workspace(&container_name, comp_tar)
+                    .stream_tar_to_workspace(&container_name, &comp.tar_bytes)
                     .await
                 {
                     runner_failure = Some(RunnerFailureKind::StartFailed);
                     full_log.push_str(&format!(
-                        "stream_tar_to_workspace ({comp_name}) failed: {err}\n"
+                        "stream_tar_to_workspace ({}) failed: {err}\n",
+                        comp.name
                     ));
                     break;
+                }
+            }
+        }
+
+        // 6a. Stage `refs/heads/<base_branch>` and `refs/remotes/origin/<base_branch>` at `base_sha`
+        //     inside clean-room `Check` containers so `VerificationContract` / `[[checks]]` commands
+        //     like `git diff --quiet origin/main -- <path>` or `git diff main` succeed (`#71`).
+        if runner_failure.is_none()
+            && let Some(base_sha) = primary_base_ref_sha
+            && let Some(stage_refs_cmd) =
+                build_stage_base_refs_script(&repo_cfg.git.base_branch, base_sha)
+        {
+            match self
+                .cfg
+                .runner
+                .exec_shell(&container_name, Some(&workdir), &stage_refs_cmd)
+                .await
+            {
+                Ok(out) if out.exit_code == Some(0) => {}
+                Ok(out) => {
+                    full_log.push_str(&format!(
+                        "[check:base-refs] warning: staging '{}' refs at {} exited {:?}: {}\n",
+                        repo_cfg.git.base_branch,
+                        base_sha,
+                        out.exit_code,
+                        out.combined_output.trim()
+                    ));
+                }
+                Err(err) => {
+                    full_log.push_str(&format!(
+                        "[check:base-refs] warning: failed to stage '{}' refs at {}: {err}\n",
+                        repo_cfg.git.base_branch, base_sha
+                    ));
+                }
+            }
+        }
+        if runner_failure.is_none() {
+            for comp in &companion_checkouts {
+                if let Some(stage_refs_cmd) =
+                    build_stage_base_refs_script(&comp.base_branch, &comp.base_sha)
+                {
+                    let comp_workdir = format!("{workspace_root}/{}", comp.name);
+                    let _ = self
+                        .cfg
+                        .runner
+                        .exec_shell(&container_name, Some(&comp_workdir), &stage_refs_cmd)
+                        .await;
                 }
             }
         }
@@ -1073,13 +1121,14 @@ impl RunnerCheckRunExecutor {
             && cancelled_err.is_none()
             && failing_step.is_none()
         {
-            for (comp_name, _, comp_cfg_opt, modified_on_branch) in &companion_checkouts {
-                if !*modified_on_branch {
+            for comp in &companion_checkouts {
+                if !comp.modified_on_branch {
                     continue;
                 }
-                let Some(comp_cfg) = comp_cfg_opt else {
+                let Some(comp_cfg) = &comp.repo_cfg else {
                     continue;
                 };
+                let comp_name = &comp.name;
                 let comp_workdir = format!("{workspace_root}/{comp_name}");
                 for step in &comp_cfg.checks {
                     let step_label = format!("{comp_name}:{}", step.name);
@@ -1949,6 +1998,39 @@ fn runner_failed_output(
         forbidden_path_failure: None,
         climb_measurement: None,
     }
+}
+
+struct CompanionCheckCheckout {
+    name: String,
+    tar_bytes: Vec<u8>,
+    repo_cfg: Option<RepoConfig>,
+    modified_on_branch: bool,
+    base_branch: String,
+    base_sha: String,
+}
+
+/// Build the shell command that stages `refs/heads/<base_branch>` and
+/// `refs/remotes/origin/<base_branch>` at `base_sha` inside a clean-room `Check` checkout so
+/// `VerificationContract` / `[[checks]]` commands comparing against `<base_branch>` or
+/// `origin/<base_branch>` (e.g. `git diff --quiet origin/main -- <path>`) resolve cleanly (`#71`).
+pub fn build_stage_base_refs_script(base_branch: &str, base_sha: &str) -> Option<String> {
+    let branch = base_branch.trim().trim_start_matches("refs/heads/");
+    let sha = base_sha.trim();
+    if branch.is_empty() || sha.is_empty() {
+        return None;
+    }
+    let head_ref = format!("refs/heads/{branch}");
+    let origin_ref = format!("refs/remotes/origin/{branch}");
+    let q_sha = shell_single_quote(sha);
+    let q_head = shell_single_quote(&head_ref);
+    let q_origin = shell_single_quote(&origin_ref);
+    Some(format!(
+        "base_commit=\"$(git -c safe.directory='*' rev-parse --verify --quiet {q_sha}^{{commit}} 2>/dev/null || true)\"; \
+         if [ -n \"$base_commit\" ]; then \
+             git -c safe.directory='*' update-ref {q_head} \"$base_commit\" && \
+             git -c safe.directory='*' update-ref {q_origin} \"$base_commit\"; \
+         fi"
+    ))
 }
 
 fn shell_single_quote(s: &str) -> String {

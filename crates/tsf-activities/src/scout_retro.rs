@@ -25,7 +25,7 @@ use tsf_adapters::ledger::{
     RunFtsEntry, RunRecord, RunsLedger, ScoutCursorRow, TicketDedupeRow,
 };
 use tsf_adapters::runner::{
-    DockerRunner, DockerRunnerConfig, EgressGuardStatus, Runner, RunnerContainerSpec,
+    DockerRunner, DockerRunnerConfig, Runner, RunnerContainerSpec,
 };
 use tsf_adapters::signing::SshCommitSigner;
 use tsf_policy::config::{
@@ -56,6 +56,7 @@ use tsf_workflows::activities::{
 };
 
 use crate::github_error_to_activity_error;
+use crate::runner_common::{EgressGuardPreflightError, ensure_egress_guard};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
@@ -175,35 +176,15 @@ impl RetroBaseSweepRunner for DisposableRunnerRetroBaseSweep {
             };
 
             // 1. Gate-0 Runner egress guard verification (reconcile once if missing, refuse if unverified).
-            match runner.verify_egress_guard().await {
-                Ok(EgressGuardStatus::Verified) => {}
-                Ok(EgressGuardStatus::Missing { .. }) => {
-                    runner
-                        .reconcile_egress_guard()
-                        .await
-                        .map_err(|e| format!("Runner egress guard reconcile failed: {e}"))?;
-                    match runner.verify_egress_guard().await {
-                        Ok(EgressGuardStatus::Verified) => {}
-                        Ok(other) => {
-                            return Err(format!(
-                                "Runner Gate-0 egress guard remained unverified after reconcile: {other:?}"
-                            ));
-                        }
-                        Err(e) => {
-                            return Err(format!(
-                                "Runner Gate-0 egress guard re-verify failed: {e}"
-                            ));
-                        }
-                    }
-                }
-                Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
-                    return Err(format!(
+            if let Err(err) = ensure_egress_guard(runner.as_ref()).await {
+                return Err(match err {
+                    EgressGuardPreflightError::SoftnetPermissionsInvalid(detail) => format!(
                         "Runner Gate-0 egress guard softnet permissions invalid: {detail}"
-                    ));
-                }
-                Err(e) => {
-                    return Err(format!("Runner Gate-0 egress guard verification failed: {e}"));
-                }
+                    ),
+                    EgressGuardPreflightError::Missing(detail) => {
+                        format!("Runner Gate-0 egress guard failed: {detail}")
+                    }
+                });
             }
 
             // 2. Stage candidate bundle into bare mirror temporary ref and stream checkout tar in memory.

@@ -23,7 +23,7 @@ use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest, git_
 use tsf_adapters::github::{GitHubAppClient, TokenScope};
 use tsf_adapters::process::{OnSpawnCallback, SpawnedProcessInfo};
 use tsf_adapters::reaper::{ActiveRunLease, current_boot_session_uuid, write_active_run_lease};
-use tsf_adapters::runner::{ContainerExecOutput, Runner};
+use tsf_adapters::runner::{ContainerExecOutput, EgressGuardStatus, Runner};
 use tsf_adapters::time::current_unix_secs;
 use tsf_policy::config::{ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole};
 use tsf_policy::fault::FaultCode;
@@ -552,6 +552,59 @@ pub fn resolve_public_release_project_context(
         .map(|s| s.public_owned_paths.clone())
         .unwrap_or_default();
     Some((primary, owned))
+}
+
+/// Error returned by [`ensure_egress_guard`] when Gate-0 Runner egress isolation remains invalid
+/// after one automatic reconciliation attempt (`#77`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgressGuardPreflightError {
+    SoftnetPermissionsInvalid(String),
+    Missing(String),
+}
+
+/// Gate-0 Runner egress guard check used across `Agent`, `Check`, `Adversarial`, and `Retro`
+/// Runs (`#77`).
+///
+/// When `verify_egress_guard()` reports missing rules (e.g., volatile `DOCKER-USER` iptables
+/// rules cleared by an OrbStack VM restart), reconciles once via `runner.reconcile_egress_guard()`
+/// and re-verifies before failing Gate 0.
+pub async fn ensure_egress_guard(runner: &dyn Runner) -> Result<(), EgressGuardPreflightError> {
+    match runner.verify_egress_guard().await {
+        Ok(EgressGuardStatus::Verified) => Ok(()),
+        Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+            Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail))
+        }
+        Ok(EgressGuardStatus::Missing { missing_rules }) => {
+            tracing::warn!(
+                missing_rules = %missing_rules.join("; "),
+                "Gate-0 egress guard rules missing; attempting automatic reconciliation"
+            );
+            if let Err(reconcile_err) = runner.reconcile_egress_guard().await {
+                return Err(EgressGuardPreflightError::Missing(format!(
+                    "DOCKER-USER tsf-egress-guard missing ({}); automatic reconciliation failed: {reconcile_err}",
+                    missing_rules.join("; ")
+                )));
+            }
+            match runner.verify_egress_guard().await {
+                Ok(EgressGuardStatus::Verified) => Ok(()),
+                Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+                    Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail))
+                }
+                Ok(EgressGuardStatus::Missing {
+                    missing_rules: still_missing,
+                }) => Err(EgressGuardPreflightError::Missing(format!(
+                    "DOCKER-USER tsf-egress-guard missing after reconcile: {}",
+                    still_missing.join("; ")
+                ))),
+                Err(err) => Err(EgressGuardPreflightError::Missing(format!(
+                    "failed to re-verify Runner egress guard after reconcile: {err}"
+                ))),
+            }
+        }
+        Err(err) => Err(EgressGuardPreflightError::Missing(format!(
+            "failed to verify Runner egress guard: {err}"
+        ))),
+    }
 }
 
 /// Parameters for executing an isolated shell command inside a disposable [`Runner`] while

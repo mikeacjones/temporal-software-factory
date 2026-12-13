@@ -33,8 +33,8 @@ use tsf_adapters::mcp_broker::{
 };
 use tsf_adapters::reaper::{ActiveRunLease, wipe_active_run_dir};
 use tsf_adapters::runner::{
-    AgentArchiveInput, EgressGuardStatus, RunArchiveManifest, Runner, RunnerCliExecRequest,
-    RunnerContainerSpec, RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
+    AgentArchiveInput, RunArchiveManifest, Runner, RunnerCliExecRequest, RunnerContainerSpec,
+    RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
 };
 use tsf_adapters::stage_home::{
     AgyUsageRunner, HostAgyUsageRunner, StageRunnerHomeRequest, StagedRunnerHome,
@@ -71,8 +71,9 @@ use tsf_policy::wayfinder::{
 use tsf_workflows::activities::{DiskFloorRefusal, ExecuteAgentRunInput, ExecuteAgentRunOutput};
 
 use crate::runner_common::{
-    CompanionMirrorState, MirrorRunSyncParams, PersistedCompanionBundleMeta,
-    find_delivery_branch_at_sha, load_companion_working_repos, make_lease_pgid_updater,
+    CompanionMirrorState, EgressGuardPreflightError, MirrorRunSyncParams,
+    PersistedCompanionBundleMeta, ensure_egress_guard, find_delivery_branch_at_sha,
+    load_companion_working_repos, make_lease_pgid_updater,
     resolve_companion_mirror_state, resolve_public_release_project_context,
     sync_bare_mirror_for_run, write_companion_bundles_atomic, write_initial_active_run_lease,
 };
@@ -425,11 +426,12 @@ impl RunnerAgentRunExecutor {
             }
         };
 
-        // 3. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet` SUID.
+        // 3. Gate-0 preflight: verify OrbStack `DOCKER-USER` `tsf-egress-guard` or macOS `softnet`
+        //    SUID, reconciling volatile rules once if missing (`#77`).
         if self.cfg.verify_egress_guard {
-            match self.cfg.runner.verify_egress_guard().await {
-                Ok(EgressGuardStatus::Verified) => {}
-                Ok(EgressGuardStatus::SoftnetPermissionsInvalid { detail }) => {
+            match ensure_egress_guard(self.cfg.runner.as_ref()).await {
+                Ok(()) => {}
+                Err(EgressGuardPreflightError::SoftnetPermissionsInvalid(detail)) => {
                     return Ok(failed_agent_output(FailedAgentOutputSpec {
                         run_id: input.run_id,
                         harness: Some(selected.harness),
@@ -444,32 +446,14 @@ impl RunnerAgentRunExecutor {
                         finished_at_ms: current_unix_ms(),
                     }));
                 }
-                Ok(EgressGuardStatus::Missing { missing_rules }) => {
+                Err(EgressGuardPreflightError::Missing(detail)) => {
                     return Ok(failed_agent_output(FailedAgentOutputSpec {
                         run_id: input.run_id,
                         harness: Some(selected.harness),
                         model: Some(selected.model),
                         failure_bucket: FailureBucket::PolicyStop,
                         fault_code: FaultCode::CiRefused,
-                        detail: format!(
-                            "DOCKER-USER tsf-egress-guard missing: {}",
-                            missing_rules.join("; ")
-                        ),
-                        quota_exhausted_reset_ms: None,
-                        runner_failure: None,
-                        disk_floor_refused: None,
-                        started_at_ms,
-                        finished_at_ms: current_unix_ms(),
-                    }));
-                }
-                Err(err) => {
-                    return Ok(failed_agent_output(FailedAgentOutputSpec {
-                        run_id: input.run_id,
-                        harness: Some(selected.harness),
-                        model: Some(selected.model),
-                        failure_bucket: FailureBucket::PolicyStop,
-                        fault_code: FaultCode::CiRefused,
-                        detail: format!("failed to verify Runner egress guard: {err}"),
+                        detail,
                         quota_exhausted_reset_ms: None,
                         runner_failure: None,
                         disk_floor_refused: None,
@@ -1836,6 +1820,24 @@ impl RunnerAgentRunExecutor {
                     Some(FailureBucket::PolicyStop),
                     Some(FaultCode::ForbiddenPath),
                     fallback_error,
+                    None,
+                    None,
+                )
+            } else if cli_out.deadline_exceeded {
+                // #75: Never misclassify a wall-clock deadline timeout as SchemaProposalInvalid
+                // when the CLI trapped SIGINT/SIGTERM and exited without a valid proposal.
+                (
+                    false,
+                    Some(FailureBucket::TaskFailure),
+                    Some(FaultCode::TimeoutExceeded),
+                    Some(
+                        fallback_error
+                            .map(|e| format!("wall-clock deadline exceeded ({e})"))
+                            .unwrap_or_else(|| {
+                                "wall-clock deadline exceeded before agent submitted a valid proposal"
+                                    .into()
+                            }),
+                    ),
                     None,
                     None,
                 )
