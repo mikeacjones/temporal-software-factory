@@ -120,11 +120,72 @@ pub struct RunnerConfig {
     pub task_pools: BTreeMap<String, RunnerPool>,
 }
 
+/// GitHub pull request merge strategy (`#76`).
+///
+/// - `rebase` (**default**): Fast-forwards or replays PR commits onto `base_branch` while
+///   preserving the human `Author` identity (zero `tsf-factory[bot]` author entries on `main`).
+///   Note on GitHub's `required_signatures` ruleset: GitHub's server-side `rebase` leaves
+///   rewritten commits unsigned whenever `base_branch` has moved ahead of the PR's base SHA, so
+///   `required_signatures` requires the single SSH-signed PR commit to be strictly
+///   fast-forwardable onto current `base_branch` before a `rebase` merge.
+/// - `merge`: Creates a merge commit preserving the PR's SSH-signed human commits verbatim. On
+///   `human_merge` PRs (`gh pr merge --merge`), GitHub attributes the GitHub-signed merge commit
+///   to the human merger (`Author = human`, `Committer = GitHub`) with zero `tsf-factory[bot]` in
+///   history even when `base_branch` has moved ahead under `required_signatures`.
+/// - `squash`: Opt-in squash merge. Note that GitHub's REST `merge_method: "squash"` always
+///   attributes the squash commit's Git `Author` to the PR opener (`tsf-factory[bot]` on
+///   App-opened PRs) and replaces the SSH signature with GitHub's `web-flow` signature.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    #[default]
+    Rebase,
+    Merge,
+    Squash,
+}
+
+impl MergeMethod {
+    /// Canonical `.tsf.toml` and GitHub REST API `merge_method` string (`"rebase"`, `"merge"`, `"squash"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+        }
+    }
+}
+
+impl fmt::Display for MergeMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MergeMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rebase" => Ok(Self::Rebase),
+            "merge" => Ok(Self::Merge),
+            "squash" => Ok(Self::Squash),
+            other => Err(format!(
+                "unsupported merge_method '{other}'; expected 'rebase', 'merge', or 'squash'"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GitConfig {
     pub base_branch: String,
     pub branch_prefix: String,
+    /// Pull request merge method (`"rebase"`, `"merge"`, or `"squash"`). Defaults to `"rebase"` so
+    /// App-opened PRs preserve the SSH-signed human `Author` instead of attributing commits to
+    /// `tsf-factory[bot]` (`#76`).
+    #[serde(default)]
+    pub merge_method: MergeMethod,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

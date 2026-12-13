@@ -18,7 +18,7 @@ pub use projects::{
 };
 pub use repo::{
     AdversarialConfig, AdversarialProbeMode, CheckStepConfig, CheckTier, ClimbConfig,
-    ClimbDirection, EvidenceConfig, GitConfig, PreflightConfig, RepoConfig, RunnerCache,
-    RunnerConfig, RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig, SimulatorDeviceConfig,
-    TriageConfig, repo_config_json_schema,
+    ClimbDirection, EvidenceConfig, GitConfig, MergeMethod, PreflightConfig, RepoConfig,
+    RunnerCache, RunnerConfig, RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig,
+    SimulatorDeviceConfig, TriageConfig, repo_config_json_schema,
 };

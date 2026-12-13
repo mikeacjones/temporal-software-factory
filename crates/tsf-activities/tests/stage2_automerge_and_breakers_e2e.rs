@@ -1706,3 +1706,145 @@ role = "primary"
         "only PR #1 merged cleanly without human changes_requested, /tsf rework, or manual fixup commits"
     );
 }
+
+#[tokio::test]
+async fn autonomous_merge_executor_respects_repo_merge_method_rebase_merge_and_squash() {
+    use tsf_policy::config::MergeMethod;
+
+    for (repo_name, tsf_toml_merge_line, expected_method) in [
+        ("repo-default", "", MergeMethod::Rebase),
+        ("repo-rebase", r#"merge_method = "rebase""#, MergeMethod::Rebase),
+        ("repo-merge", r#"merge_method = "merge""#, MergeMethod::Merge),
+        ("repo-squash", r#"merge_method = "squash""#, MergeMethod::Squash),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("projects.toml"),
+            format!(
+                r#"
+version = 1
+[[projects]]
+project_id = "{repo_name}"
+enabled = true
+autonomy_mode = "autonomous_squash"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 2
+scheduled_ticket_policy = "intake"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "{repo_name}"
+role = "primary"
+"#
+            ),
+        )
+        .unwrap();
+
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@e.com")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@e.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&seed, &["init", "--initial-branch=main"]);
+        fs::write(
+            seed.join(".tsf.toml"),
+            format!(
+                r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 25
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+{tsf_toml_merge_line}
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#
+            ),
+        )
+        .unwrap();
+        run_git(&seed, &["add", "."]);
+        run_git(&seed, &["commit", "-m", "init"]);
+        let base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+
+        let mirror_path = tsf_adapters::git_mirror::BareMirrorStore::in_state_dir(&state_dir)
+            .repo_mirror_path("mikeacjones", repo_name)
+            .unwrap();
+        fs::create_dir_all(mirror_path.parent().unwrap()).unwrap();
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "--bare",
+                seed.to_str().unwrap(),
+                mirror_path.to_str().unwrap(),
+            ],
+        );
+
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+        ));
+        let gh = Arc::new(MockGitHubSurface {
+            pr_draft: Mutex::new(false),
+            pr_mergeable: Mutex::new(Some(true)),
+            pr_head_ref: Mutex::new("tsf/issue-76-merge".into()),
+            pr_head_sha: Mutex::new("head_sha_7676".into()),
+            pr_base_sha: Mutex::new(base_sha.clone()),
+            pr_body: Mutex::new("Delivery PR".into()),
+            ..Default::default()
+        });
+        let executor = LiveAutonomousMergeExecutor::new(LiveAutonomousMergeExecutorConfig {
+            state_dir: state_dir.clone(),
+            ledger,
+            github: Arc::clone(&gh) as Arc<dyn HumanSurface>,
+            trigger_client: None,
+        });
+
+        let out = executor
+            .execute_autonomous_merge(ExecuteAutonomousMergeInput {
+                run_id: RunId::from_parts(1_780_300_000_000, 1),
+                workitem_id: format!("workitem/mikeacjones/{repo_name}/issue/76"),
+                project_id: repo_name.into(),
+                owner: "mikeacjones".into(),
+                repo: repo_name.into(),
+                pr_number: 76,
+                issue_number: Some(76),
+                head_sha: "head_sha_7676".into(),
+                base_sha,
+                head_branch_hint: Some("tsf/issue-76-merge".into()),
+                epoch_id: 1,
+                force_human_merge: false,
+                operator_login: "mikeacjones".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            out.disposition,
+            AutonomousMergeDisposition::Merged { .. }
+        ));
+        let merges = gh.squash_merges.lock().unwrap();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            merges[0].1.merge_method,
+            Some(expected_method),
+            "repo {repo_name} expected merge_method {expected_method:?}"
+        );
+    }
+}

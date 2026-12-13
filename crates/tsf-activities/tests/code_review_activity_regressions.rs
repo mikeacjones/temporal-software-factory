@@ -1911,3 +1911,204 @@ async fn webhook_processor_tags_companion_source_repo_and_provision_repository_r
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn publish_implement_effects_refuses_empty_and_corrupt_bundles_deterministically_without_network_blip_retry()
+ {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let remotes_root = tmp.path().join("remotes");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&remotes_root).unwrap();
+
+    let (_remote_bare, seed, base_sha) = setup_bare_remote_and_mirror(
+        &remotes_root,
+        &state_dir,
+        "mikeacjones",
+        "bundle-test",
+        r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 25
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#,
+    );
+
+    // Commit an initial PR commit (`pr_tip`), push to remote + mirror, then add an empty commit on top
+    // so `git bundle create ... base_sha..HEAD` succeeds, while `inspect_bundle_changed_paths` against
+    // `expected_remote_tip = Some(pr_tip)` hits `GitPublishError::EmptyDiff`!
+    fs::write(seed.join("README.md"), "# updated\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "feat: initial PR commit"]);
+    let pr_tip = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", "origin", "HEAD:refs/heads/tsf/issue-320-rework"]);
+    let mirror = BareMirrorStore::in_state_dir(&state_dir)
+        .repo_mirror_path("mikeacjones", "bundle-test")
+        .unwrap();
+    run_git(
+        &mirror,
+        &[
+            "fetch",
+            remotes_root
+                .join("mikeacjones/bundle-test.git")
+                .to_str()
+                .unwrap(),
+            "refs/heads/tsf/issue-320-rework:refs/heads/tsf/issue-320-rework",
+        ],
+    );
+    run_git(&seed, &["commit", "--allow-empty", "-m", "noop rework"]);
+
+    let run_id_empty = RunId::from_parts(1_765_700_000_000, 1);
+    let run_dir_empty = state_dir.join("runs").join(run_id_empty.to_string());
+    fs::create_dir_all(&run_dir_empty).unwrap();
+    let empty_bundle = run_dir_empty.join("workspace-bundle-test.bundle");
+    run_git(
+        &seed,
+        &[
+            "bundle",
+            "create",
+            empty_bundle.to_str().unwrap(),
+            &format!("{base_sha}..HEAD"),
+        ],
+    );
+
+    let gh_state = Arc::new(Mutex::new(MockGhState::default()));
+    let (api_url, srv) = start_mock_github(Arc::clone(&gh_state)).await;
+    let gh = make_github_client(&api_url);
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let keypair = generate_ed25519_signing_key("tsf-test").unwrap();
+    secrets
+        .set_secret("signing-key", keypair.private_key_openssh_pem.as_bytes())
+        .unwrap();
+
+    let publisher = LiveImplementEffectsPublisher::new(ImplementPublisherConfig {
+        state_dir: state_dir.clone(),
+        ledger: Arc::clone(&ledger),
+        github: gh,
+        secret_store: secrets,
+        signing_key_account: "signing-key".into(),
+        committer_name: "TSF".into(),
+        committer_email: "tsf@example.com".into(),
+        git_remote_base_url: Some(remotes_root.display().to_string()),
+        raw_artifact_url_base: None,
+        ops_sink: None,
+    });
+
+    let proposal = CodeChangeProposal {
+        pr_title: "fix: rework with empty diff".into(),
+        summary_md: "Noop rework".into(),
+        evidence_md: "Checked".into(),
+        merge_danger_md: "None".into(),
+        change_kind: ChangeKind::Bugfix,
+        review_replies: Vec::new(),
+    };
+
+    // 1. Empty diff ahead of existing PR tip -> structured SchemaProposalInvalid refusal (NEVER retryable NetworkBlip!).
+    let out_empty = publisher
+        .publish_implement_effects(PublishImplementEffectsInput {
+            run_id: run_id_empty,
+            workitem_id: "workitem/mikeacjones/bundle-test/issue/320".into(),
+            project_id: "bundle-test".into(),
+            owner: "mikeacjones".into(),
+            repo: "bundle-test".into(),
+            issue_number: 320,
+            epoch_id: 2,
+            pool: RunnerPool::LinuxStandard,
+            task_role: Some(AgentTaskRole::Rework),
+            harness: Some(HarnessKind::Claude),
+            model: Some("claude-opus-4-6".into()),
+            duration_ms: 500,
+            started_at_ms: 1_765_700_000_000,
+            finished_at_ms: 1_765_700_000_500,
+            usage: UsageStats::default(),
+            effect: ImplementEffectKind::CodeChange {
+                proposal: Box::new(proposal.clone()),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                branch_name: "tsf/issue-320-rework".into(),
+                expected_remote_tip: Some(pr_tip.clone()),
+                bundle_path: Some(empty_bundle.display().to_string()),
+                proposal_path: None,
+                staged_artifact_ids: Vec::new(),
+                immutable_globs: Vec::new(),
+                task_role: Some(AgentTaskRole::Rework),
+                pr_number_hint: Some(741),
+                allow_force_with_lease_rebase: false,
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+            },
+        })
+        .await
+        .expect("empty bundle must return structured refusal, NOT retryable NetworkBlip Err");
+    assert!(!out_empty.published_pr);
+    assert_eq!(out_empty.fault_code, Some(FaultCode::SchemaProposalInvalid));
+    assert!(
+        out_empty
+            .fault_detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("zero commits ahead"),
+        "expected empty-diff detail, got: {:?}",
+        out_empty.fault_detail
+    );
+
+    // 2. Corrupt bundle file -> structured SchemaProposalInvalid refusal (NEVER retryable NetworkBlip!).
+    let run_id_corrupt = RunId::from_parts(1_765_700_001_000, 2);
+    let run_dir_corrupt = state_dir.join("runs").join(run_id_corrupt.to_string());
+    fs::create_dir_all(&run_dir_corrupt).unwrap();
+    let corrupt_bundle = run_dir_corrupt.join("workspace-bundle-test.bundle");
+    fs::write(&corrupt_bundle, b"definitely-not-a-valid-git-bundle").unwrap();
+
+    let out_corrupt = publisher
+        .publish_implement_effects(PublishImplementEffectsInput {
+            run_id: run_id_corrupt,
+            workitem_id: "workitem/mikeacjones/bundle-test/issue/320".into(),
+            project_id: "bundle-test".into(),
+            owner: "mikeacjones".into(),
+            repo: "bundle-test".into(),
+            issue_number: 320,
+            epoch_id: 2,
+            pool: RunnerPool::LinuxStandard,
+            task_role: Some(AgentTaskRole::Implement),
+            harness: Some(HarnessKind::Claude),
+            model: Some("claude-opus-4-6".into()),
+            duration_ms: 500,
+            started_at_ms: 1_765_700_001_000,
+            finished_at_ms: 1_765_700_001_500,
+            usage: UsageStats::default(),
+            effect: ImplementEffectKind::CodeChange {
+                proposal: Box::new(proposal),
+                base_branch: "main".into(),
+                base_sha,
+                branch_name: "tsf/issue-320-rework".into(),
+                expected_remote_tip: None,
+                bundle_path: Some(corrupt_bundle.display().to_string()),
+                proposal_path: None,
+                staged_artifact_ids: Vec::new(),
+                immutable_globs: Vec::new(),
+                task_role: Some(AgentTaskRole::Implement),
+                pr_number_hint: None,
+                allow_force_with_lease_rebase: false,
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+            },
+        })
+        .await
+        .expect("corrupt bundle must return structured refusal, NOT retryable NetworkBlip Err");
+    assert!(!out_corrupt.published_pr);
+    assert_eq!(out_corrupt.fault_code, Some(FaultCode::SchemaProposalInvalid));
+
+    srv.abort();
+}

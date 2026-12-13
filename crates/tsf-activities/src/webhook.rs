@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use temporalio_client::{Client, WorkflowStartOptions};
+use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use thiserror::Error;
@@ -28,8 +28,8 @@ use tsf_policy::readiness::{
 };
 use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
-    RoutedWebhookDetail, WebhookDropReason, WebhookRouteDecision, WebhookRouteError,
-    route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
+    RoutedWebhookDetail, RoutedWebhookDispatch, WebhookDropReason, WebhookRouteDecision,
+    WebhookRouteError, route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
 };
 use tsf_policy::workitem::{
     BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, SlashCommand, WorkItemKind, parse_slash_command,
@@ -100,13 +100,27 @@ impl ProjectsProvider for FileProjectsProvider {
     }
 }
 
-/// Trait seam for delivering routed Triggers into Temporal `WorkItemWorkflow` via `signal_with_start`.
+/// Trait seam for delivering routed Triggers into Temporal `WorkItemWorkflow` via
+/// `signal_with_start` (enrolling triggers) or signal-only (non-enrolling / terminal triggers).
 pub trait WebhookTriggerClient: Send + Sync {
     fn signal_with_start_workitem<'a>(
         &'a self,
         input: WorkItemWorkflowInput,
         signal: WorkItemSignal,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Send a signal to an already-running `WorkItemWorkflow` **without** starting a new execution.
+    ///
+    /// Returns `Ok(true)` if the signal was delivered to a running workflow, `Ok(false)` if no
+    /// running workflow exists (`NotFound` / `WorkflowExecutionAlreadyCompleted`), or `Err(msg)` on
+    /// transient Temporal transport failure (`#70`, `#73`).
+    fn signal_existing_workitem<'a>(
+        &'a self,
+        _workflow_id: String,
+        _signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
 
     /// Start a `1-in-10` watermark `Retro` workflow (`sched/<project>/retro-watermark-<count>`)
     /// idempotently (`#50` AC 4). Default no-op on lightweight unit-test stubs.
@@ -199,6 +213,36 @@ impl WebhookTriggerClient for TemporalTriggerClient {
         })
     }
 
+    fn signal_existing_workitem<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<WorkItemWorkflow>(workflow_id);
+            match handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    signal,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+            {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if is_temporal_workflow_not_running_error(&msg) {
+                        Ok(false)
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
+        })
+    }
+
     fn start_watermark_retro<'a>(
         &'a self,
         workflow_id: String,
@@ -258,6 +302,11 @@ pub enum WebhookProcessOutcome {
     Dispatched {
         workflow_id: String,
         workitem_kind: WorkItemKind,
+    },
+    /// Signal-only delivery (terminal `*.closed` or non-enrolling event) found no running
+    /// `WorkItemWorkflow` and was safely ignored without spawning a zombie workflow (`#70`, `#73`).
+    IgnoredNoRunningWorkflow {
+        workflow_id: String,
     },
     BaseBranchSwept {
         project_id: String,
@@ -684,6 +733,7 @@ impl WebhookProcessor {
                 })
             }
             WebhookRouteDecision::Dispatch(routed) => {
+                let enroll_via_signal_with_start = should_signal_with_start(&routed);
                 let workflow_id = routed.workflow_id.clone();
                 let workitem_kind = routed.workitem_kind;
                 let project_entry = projects
@@ -1177,22 +1227,44 @@ impl WebhookProcessor {
                     }
                 }
 
-                if let Err(message) = self
-                    .trigger_client
-                    .signal_with_start_workitem(input, signal)
-                    .await
-                {
-                    // Release deduplication claim on dispatch failure so retry or 3-minute replay recovers it.
-                    let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
-                    let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
-                    if let Some(echo_guid) = &newly_claimed_immutable_echo {
-                        let _ = guard.delete_webhook_delivery(echo_guid);
+                let delivered_to_workflow = if enroll_via_signal_with_start {
+                    if let Err(message) = self
+                        .trigger_client
+                        .signal_with_start_workitem(input, signal)
+                        .await
+                    {
+                        // Release deduplication claim on dispatch failure so retry or 3-minute replay recovers it.
+                        let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                        let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                        if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                            let _ = guard.delete_webhook_delivery(echo_guid);
+                        }
+                        return Err(WebhookProcessError::Dispatch {
+                            workflow_id,
+                            message,
+                        });
                     }
-                    return Err(WebhookProcessError::Dispatch {
-                        workflow_id,
-                        message,
-                    });
-                }
+                    true
+                } else {
+                    match self
+                        .trigger_client
+                        .signal_existing_workitem(workflow_id.clone(), signal)
+                        .await
+                    {
+                        Ok(delivered) => delivered,
+                        Err(message) => {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+                            if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                                let _ = guard.delete_webhook_delivery(echo_guid);
+                            }
+                            return Err(WebhookProcessError::Dispatch {
+                                workflow_id,
+                                message,
+                            });
+                        }
+                    }
+                };
 
                 if let Some(merged_count) = retro_watermark_to_dispatch {
                     let retro_wf_id =
@@ -1315,10 +1387,14 @@ impl WebhookProcessor {
                     }
                 }
 
-                Ok(WebhookProcessOutcome::Dispatched {
-                    workflow_id,
-                    workitem_kind,
-                })
+                if delivered_to_workflow {
+                    Ok(WebhookProcessOutcome::Dispatched {
+                        workflow_id,
+                        workitem_kind,
+                    })
+                } else {
+                    Ok(WebhookProcessOutcome::IgnoredNoRunningWorkflow { workflow_id })
+                }
             }
         }
     }
@@ -1475,7 +1551,8 @@ impl GitHubWebhookReplayer {
                     }
                     Ok(
                         WebhookProcessOutcome::AcknowledgePing
-                        | WebhookProcessOutcome::Dropped { .. },
+                        | WebhookProcessOutcome::Dropped { .. }
+                        | WebhookProcessOutcome::IgnoredNoRunningWorkflow { .. },
                     ) => {}
                     Err(err) => {
                         has_non_rate_limit_error = true;
@@ -1581,4 +1658,78 @@ fn is_human_revert_base_push(payload: &Value, sender: Option<&str>) -> bool {
         }
     }
     is_human_revert_commit_or_pr(sender, &messages, None)
+}
+
+fn is_enrolling_issue_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.starts_with("tsf:") || trimmed.starts_with("wayfinder:")
+}
+
+/// Determine whether a routed GitHub webhook is an **enrolling** trigger that should call
+/// Temporal `signal_with_start_workflow`, or a **signal-only** update (`#70`, `#73`).
+///
+/// - Terminal close/delete events (`issues.closed`, `issues.deleted`, `pull_request.closed`,
+///   `PublicReleasePrClosed`) NEVER call `signal_with_start` so late-arriving close events cannot
+///   respawn an idle zombie `WorkItemWorkflow` (`#70`).
+/// - Non-enrolling issue events (plain `issue_comment.created` without a `/tsf` slash command,
+///   `issue_comment.edited`, `issues.edited`, `issues.unlabeled`, non-`tsf:*` `issues.labeled`,
+///   and unlabeled `issues.opened`) NEVER call `signal_with_start` so human conversations on
+///   unlabeled issues do not spawn permanent `idle` workflows (`#73`).
+pub fn should_signal_with_start(routed: &RoutedWebhookDispatch) -> bool {
+    let action = routed.action.as_deref().unwrap_or("");
+    match &routed.detail {
+        RoutedWebhookDetail::Issue {
+            label,
+            has_tsf_ready_label,
+            has_tsf_explore_label,
+            has_tsf_intake_label,
+            has_tsf_decompose_label,
+            wayfinder_mode,
+            climb_name,
+            ..
+        } => {
+            if matches!(action, "closed" | "deleted" | "unlabeled" | "edited") {
+                return false;
+            }
+            if action == "labeled" {
+                return label.as_deref().is_some_and(is_enrolling_issue_label);
+            }
+            // `opened` / `reopened`: enroll only when the issue already carries a factory trigger label.
+            *has_tsf_ready_label
+                || *has_tsf_explore_label
+                || *has_tsf_intake_label
+                || *has_tsf_decompose_label
+                || wayfinder_mode.is_some()
+                || climb_name.is_some()
+        }
+        RoutedWebhookDetail::PullRequest {
+            label,
+            has_tsf_review_label,
+            ..
+        } => {
+            if matches!(action, "closed" | "unlabeled" | "edited" | "converted_to_draft") {
+                return false;
+            }
+            if action == "labeled" {
+                return *has_tsf_review_label
+                    || label.as_deref().is_some_and(|l| l.trim().starts_with("tsf:"));
+            }
+            matches!(action, "opened" | "reopened" | "synchronize" | "ready_for_review")
+        }
+        RoutedWebhookDetail::PullRequestReview { .. } => true,
+        RoutedWebhookDetail::IssueComment { slash_command, .. } => slash_command.is_some(),
+        RoutedWebhookDetail::CheckRerequested { .. } => true,
+        RoutedWebhookDetail::PublicIssueIntake { .. } => true,
+        RoutedWebhookDetail::PublicReleaseTag { .. } => true,
+        RoutedWebhookDetail::PublicReleasePrClosed { .. } => false,
+    }
+}
+
+fn is_temporal_workflow_not_running_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("notfound")
+        || lower.contains("already completed")
+        || lower.contains("workflowexecutionalreadycompleted")
+        || lower.contains("workflow execution already completed")
 }

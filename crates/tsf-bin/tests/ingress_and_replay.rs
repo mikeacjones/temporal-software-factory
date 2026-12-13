@@ -159,7 +159,7 @@ async fn webhook_listener_enforces_peer_ip_raw_hmac_before_json_dedupe_and_404_i
     }
 
     // 2. Untrusted peer IP returns 403 Forbidden even with valid signature
-    let valid_body = br#"{"action":"opened","repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":10}}"#;
+    let valid_body = br#"{"action":"labeled","label":{"name":"tsf:ready"},"repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":10,"labels":[{"name":"tsf:ready"}]}}"#;
     let valid_sig = compute_github_webhook_signature(secret, valid_body);
     let resp = router
         .clone()
@@ -416,8 +416,9 @@ async fn live_dual_listener_dispatches_signal_with_start_replays_idempotently_an
                 headers: BTreeMap::new(),
                 payload: json!({
                     "action": "labeled",
+                    "label": { "name": "tsf:ready" },
                     "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
-                    "issue": { "number": 27 },
+                    "issue": { "number": 27, "labels": [{ "name": "tsf:ready" }] },
                     "sender": { "login": "mikeacjones" }
                 }),
             },
@@ -563,7 +564,7 @@ async fn live_dual_listener_dispatches_signal_with_start_replays_idempotently_an
         assert_eq!(ui_wh_resp.status(), 404);
 
         // 3. Deliver signed webhook to :7335 -> signal_with_start starts workitem/mikeacjones/demo-repo/issue/27
-        let payload_bytes = br#"{"action":"labeled","repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":27},"sender":{"login":"mikeacjones"}}"#;
+        let payload_bytes = br#"{"action":"labeled","label":{"name":"tsf:ready"},"repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":27,"labels":[{"name":"tsf:ready"}]},"sender":{"login":"mikeacjones"}}"#;
         let sig = compute_github_webhook_signature(secret, payload_bytes);
 
         let live_resp = http
@@ -718,7 +719,7 @@ async fn startup_reconciliation_replays_missed_delivery_and_doctor_verify_live_p
                 payload: json!({
                     "action": "opened",
                     "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
-                    "issue": { "number": 88 },
+                    "issue": { "number": 88, "labels": [{ "name": "tsf:ready" }] },
                     "sender": { "login": "mikeacjones" }
                 }),
             },
@@ -802,4 +803,206 @@ async fn startup_reconciliation_replays_missed_delivery_and_doctor_verify_live_p
 
     let _ = shutdown_tx.send(());
     let _ = bound.server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_temporal_closed_and_non_enrolling_webhooks_never_spawn_zombie_workitems() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal dev server");
+
+    let client = env.client().clone();
+    let dir = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(dir.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let trigger_client = Arc::new(
+        TemporalTriggerClient::new(client.clone())
+            .with_timing(WorkflowTimingConfig::fast_test()),
+    );
+    let processor = Arc::new(WebhookProcessor::new(
+        ledger,
+        Arc::new(StaticProjectsProvider::new(sample_projects())),
+        trigger_client,
+    ));
+
+    let (worker_ready_tx, worker_ready_rx) = oneshot::channel();
+    let (worker_shutdown_tx, worker_shutdown_rx) = oneshot::channel();
+    let mut worker_cfg = WorkerSupervisorConfig::production(
+        "0.1.0+zombietest".into(),
+        "factory".into(),
+        dir.path().to_path_buf(),
+    );
+    worker_cfg.cache_dir = dir.path().join("cache");
+    worker_cfg.contracts_dir = None;
+    worker_cfg.enable_runner_macos = false;
+    worker_cfg.reconcile_egress_guard_on_startup = false;
+    worker_cfg.reconcile_orphans_on_startup = false;
+    worker_cfg.reconcile_hot_backups_schedule = false;
+    worker_cfg.reconcile_webhook_replay_schedule = false;
+    worker_cfg.reconcile_orphans_schedule = false;
+    worker_cfg.runner_graceful_shutdown_period = Duration::from_secs(10);
+    worker_cfg.orchestrator_graceful_shutdown_period = Duration::from_secs(10);
+    worker_cfg.coordinator_timing = WorkflowTimingConfig::fast_test();
+
+    let worker_client = client.clone();
+    let driver = tokio::spawn(async move {
+        worker_ready_rx.await.expect("worker ready");
+
+        let secret = b"zombie-test-secret";
+        let (ingress_shutdown_tx, ingress_shutdown_rx) = oneshot::channel();
+        let bound = run_ingress_servers(
+            IngressRuntimeConfig {
+                webhook_bind: "127.0.0.1:0".into(),
+                ui_bind: "127.0.0.1:0".into(),
+                trusted_webhook_proxies: vec!["127.0.0.1".into()],
+                ui_allowed_cidrs: vec!["127.0.0.0/8".into()],
+                webhook_secrets: vec![("mikeacjones".into(), Zeroizing::new(secret.to_vec()))],
+                processor,
+                startup_replayer: None,
+                startup_replay_lookback_minutes: 120,
+            },
+            ingress_shutdown_rx,
+        )
+        .await
+        .expect("start dual-listener ingress");
+
+        let webhook_url = format!("http://{}/webhooks/github", bound.webhook_addr);
+        let http = reqwest::Client::new();
+
+        // 1. (#73) Plain human comment on unlabeled issue #398 -> 202 ignored_no_running_workflow, ZERO workflow started.
+        let comment_398 = br#"{"action":"created","repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":398,"state":"open","body":"Discussion","labels":[]},"comment":{"id":991,"body":"Just chatting about this issue","user":{"login":"mikeacjones"}},"sender":{"login":"mikeacjones"}}"#;
+        let sig_398 = compute_github_webhook_signature(secret, comment_398);
+        let resp_398 = http
+            .post(&webhook_url)
+            .header("X-Hub-Signature-256", &sig_398)
+            .header("X-GitHub-Event", "issue_comment")
+            .header("X-GitHub-Delivery", "guid-live-73-comment-398")
+            .body(comment_398.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_398.status(), 202);
+        let body_398: Value = resp_398.json().await.unwrap();
+        assert_eq!(body_398["status"], "ignored_no_running_workflow");
+
+        let wf_398 = client
+            .get_workflow_handle::<WorkItemWorkflow>("workitem/mikeacjones/demo-repo/issue/398");
+        assert!(
+            wf_398
+                .describe(Default::default())
+                .await
+                .is_err(),
+            "plain comment on unlabeled issue #398 must NOT create a WorkItemWorkflow"
+        );
+
+        // 2. (#70) Enroll issue #655 via `tsf:ready`, close via `issues.closed` (workflow completes),
+        //    then deliver `pull_request.closed` -> MUST NOT respawn a new running workflow!
+        let enroll_655 = br#"{"action":"labeled","label":{"name":"tsf:ready"},"repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":655,"state":"open","labels":[{"name":"tsf:ready"}]},"sender":{"login":"mikeacjones"}}"#;
+        let sig_enroll = compute_github_webhook_signature(secret, enroll_655);
+        let resp_enroll = http
+            .post(&webhook_url)
+            .header("X-Hub-Signature-256", &sig_enroll)
+            .header("X-GitHub-Event", "issues")
+            .header("X-GitHub-Delivery", "guid-live-70-enroll-655")
+            .body(enroll_655.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_enroll.status(), 202);
+
+        // Plain comment on already-running #655 IS delivered via signal-only!
+        let comment_655 = br#"{"action":"created","repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":655,"state":"open","labels":[{"name":"tsf:ready"}]},"comment":{"id":992,"body":"Clarification answer","user":{"login":"mikeacjones"}},"sender":{"login":"mikeacjones"}}"#;
+        let sig_c655 = compute_github_webhook_signature(secret, comment_655);
+        let resp_c655 = http
+            .post(&webhook_url)
+            .header("X-Hub-Signature-256", &sig_c655)
+            .header("X-GitHub-Event", "issue_comment")
+            .header("X-GitHub-Delivery", "guid-live-73-comment-655")
+            .body(comment_655.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_c655.status(), 202);
+        let body_c655: Value = resp_c655.json().await.unwrap();
+        assert_eq!(body_c655["status"], "dispatched");
+
+        let wf_655 = client
+            .get_workflow_handle::<WorkItemWorkflow>("workitem/mikeacjones/demo-repo/issue/655");
+        let snap = wf_655
+            .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+            .await
+            .expect("query #655 before close");
+        assert_eq!(snap.received_signals, 2);
+
+        // Close #655 via `issues.closed` and wait for the workflow execution to complete.
+        let close_655 = br#"{"action":"closed","repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"issue":{"number":655,"state":"closed","state_reason":"completed","labels":[{"name":"tsf:ready"}]},"sender":{"login":"mikeacjones"}}"#;
+        let sig_close = compute_github_webhook_signature(secret, close_655);
+        let resp_close = http
+            .post(&webhook_url)
+            .header("X-Hub-Signature-256", &sig_close)
+            .header("X-GitHub-Event", "issues")
+            .header("X-GitHub-Delivery", "guid-live-70-close-655")
+            .body(close_655.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_close.status(), 202);
+        wf_655
+            .get_result(Default::default())
+            .await
+            .expect("issue #655 workflow should complete cleanly after issues.closed");
+
+        // Now deliver `pull_request.closed` linked to #655 -> 202 ignored_no_running_workflow, ZERO running execution!
+        let pr_close_655 = br#"{"action":"closed","repository":{"name":"demo-repo","owner":{"login":"mikeacjones"}},"pull_request":{"number":729,"merged":true,"body":"Closes #655\n\n<!-- tsf-workitem: issue/655 -->","head":{"ref":"tsf/issue-655-fix","sha":"abc655"},"base":{"ref":"main","sha":"base000"}},"sender":{"login":"mikeacjones"}}"#;
+        let sig_pr_close = compute_github_webhook_signature(secret, pr_close_655);
+        let resp_pr_close = http
+            .post(&webhook_url)
+            .header("X-Hub-Signature-256", &sig_pr_close)
+            .header("X-GitHub-Event", "pull_request")
+            .header("X-GitHub-Delivery", "guid-live-70-pr-close-729")
+            .body(pr_close_655.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_pr_close.status(), 202);
+        let body_pr_close: Value = resp_pr_close.json().await.unwrap();
+        assert_eq!(body_pr_close["status"], "ignored_no_running_workflow");
+
+        let desc = wf_655
+            .describe(Default::default())
+            .await
+            .expect("describe completed #655 workflow");
+        assert_eq!(
+            desc.status(),
+            temporalio_client::WorkflowExecutionStatus::Completed,
+            "pull_request.closed after issues.closed must NOT respawn a Running zombie workflow"
+        );
+
+        let _ = ingress_shutdown_tx.send(());
+        let _ = bound.server_task.await;
+        let _ = worker_shutdown_tx.send(());
+    });
+
+    let sup_report = run_worker_supervisor(
+        worker_client,
+        worker_cfg,
+        OrchestratorActivitiesImpl::default(),
+        MaintenanceActivitiesImpl::default(),
+        RunnerActivitiesImpl::default(),
+        Some(worker_ready_tx),
+        worker_shutdown_rx,
+    )
+    .await
+    .expect("worker supervisor clean shutdown");
+    assert!(!sup_report.drain_stalled);
+    driver.await.expect("driver assertions passed");
+    env.shutdown().await.unwrap();
 }

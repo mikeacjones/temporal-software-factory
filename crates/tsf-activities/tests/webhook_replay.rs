@@ -182,8 +182,9 @@ async fn processor_deduplicates_prunes_7d_ttl_and_rolls_back_on_dispatch_failure
 
     let payload = json!({
         "action": "labeled",
+        "label": { "name": "tsf:ready" },
         "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
-        "issue": { "number": 7 },
+        "issue": { "number": 7, "labels": [{ "name": "tsf:ready" }] },
         "sender": { "login": "mikeacjones" }
     });
 
@@ -333,8 +334,9 @@ async fn replayer_replays_unseen_recent_deliveries_skips_seen_and_old_and_report
                 headers: BTreeMap::new(),
                 payload: json!({
                     "action": "labeled",
+                    "label": { "name": "tsf:ready" },
                     "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
-                    "issue": { "number": 27 },
+                    "issue": { "number": 27, "labels": [{ "name": "tsf:ready" }] },
                     "sender": { "login": "mikeacjones" }
                 }),
             },
@@ -657,4 +659,317 @@ async fn processor_deduplicates_tsf_ui_write_through_echoes_and_consumes_one_sho
         WebhookProcessOutcome::Dispatched { .. }
     ));
     assert_eq!(trigger_client.calls.lock().unwrap().len(), 1);
+}
+
+#[derive(Default)]
+struct SplitModeTriggerClient {
+    started: Mutex<Vec<(String, String, Option<String>)>>,
+    signaled_existing: Mutex<Vec<(String, String, Option<String>)>>,
+    running_workflows: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl WebhookTriggerClient for SplitModeTriggerClient {
+    fn signal_with_start_workitem<'a>(
+        &'a self,
+        input: WorkItemWorkflowInput,
+        signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.running_workflows
+                .lock()
+                .unwrap()
+                .insert(input.workitem_id.clone());
+            self.started
+                .lock()
+                .unwrap()
+                .push((input.workitem_id, signal.event_type, signal.action));
+            Ok(())
+        })
+    }
+
+    fn signal_existing_workitem<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.signaled_existing.lock().unwrap().push((
+                workflow_id.clone(),
+                signal.event_type,
+                signal.action,
+            ));
+            Ok(self.running_workflows.lock().unwrap().contains(&workflow_id))
+        })
+    }
+}
+
+#[tokio::test]
+async fn terminal_closed_webhooks_use_signal_only_and_never_respawn_completed_workitem() {
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let trigger = Arc::new(SplitModeTriggerClient::default());
+    let processor = WebhookProcessor::new(
+        ledger,
+        Arc::new(StaticProjectsProvider::new(sample_projects())),
+        trigger.clone(),
+    );
+    let now_ms = 1_800_100_000_000i64;
+
+    // 1. `issues.closed` on an issue with no running workflow -> signal-only, IgnoredNoRunningWorkflow (NEVER signal_with_start).
+    let out_issue_closed = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-70-issue-closed".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issues".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 655, "state": "closed", "state_reason": "completed", "labels": [{ "name": "tsf:ready" }] },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out_issue_closed,
+        WebhookProcessOutcome::IgnoredNoRunningWorkflow {
+            workflow_id: "workitem/mikeacjones/demo-repo/issue/655".into(),
+        }
+    );
+
+    // 2. `pull_request.closed` arriving milliseconds later for PR linked to #655 -> signal-only, NEVER respawns zombie!
+    let out_pr_closed = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-70-pr-closed".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "pull_request": {
+                    "number": 729,
+                    "merged": true,
+                    "body": "Closes #655\n\n<!-- tsf-workitem: issue/655 -->",
+                    "head": { "ref": "tsf/issue-655-fix", "sha": "abc655" },
+                    "base": { "ref": "main", "sha": "base000" }
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 50,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out_pr_closed,
+        WebhookProcessOutcome::IgnoredNoRunningWorkflow {
+            workflow_id: "workitem/mikeacjones/demo-repo/issue/655".into(),
+        }
+    );
+    assert!(
+        trigger.started.lock().unwrap().is_empty(),
+        "terminal closed webhooks must NEVER invoke signal_with_start_workitem"
+    );
+    assert_eq!(trigger.signaled_existing.lock().unwrap().len(), 2);
+
+    // 3. When a workflow IS still running, `issues.closed` is delivered via signal_existing_workitem -> Dispatched!
+    trigger
+        .running_workflows
+        .lock()
+        .unwrap()
+        .insert("workitem/mikeacjones/demo-repo/issue/656".into());
+    let out_running_close = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-70-running-close".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issues".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 656, "state": "closed", "labels": [] },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 100,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_running_close,
+        WebhookProcessOutcome::Dispatched { ref workflow_id, .. }
+            if workflow_id == "workitem/mikeacjones/demo-repo/issue/656"
+    ));
+    assert!(trigger.started.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn non_enrolling_webhooks_on_unlabeled_issues_use_signal_only_while_ready_label_and_slash_commands_enroll()
+ {
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let trigger = Arc::new(SplitModeTriggerClient::default());
+    let processor = WebhookProcessor::new(
+        ledger,
+        Arc::new(StaticProjectsProvider::new(sample_projects())),
+        trigger.clone(),
+    );
+    let now_ms = 1_800_200_000_000i64;
+
+    // 1. Plain human comment on unlabeled issue #398 -> signal-only, no workflow started!
+    let plain_comment = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-73-plain-comment".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 398, "state": "open", "body": "Human discussion", "labels": [] },
+                "comment": { "id": 9001, "body": "Looks good, let's discuss tomorrow.", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        plain_comment,
+        WebhookProcessOutcome::IgnoredNoRunningWorkflow {
+            workflow_id: "workitem/mikeacjones/demo-repo/issue/398".into(),
+        }
+    );
+
+    // 2. `issues.edited`, `issues.unlabeled`, unlabeled `issues.opened`, and non-tsf `issues.labeled` -> all signal-only!
+    for (guid, payload) in [
+        (
+            "guid-73-edited",
+            json!({
+                "action": "edited",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 398, "state": "open", "body": "Edited body", "labels": [] },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+        (
+            "guid-73-unlabeled",
+            json!({
+                "action": "unlabeled",
+                "label": { "name": "bug" },
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 398, "state": "open", "body": "Edited body", "labels": [] },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+        (
+            "guid-73-opened-unlabeled",
+            json!({
+                "action": "opened",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 399, "state": "open", "body": "Regular bug report", "labels": [{ "name": "bug" }] },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+        (
+            "guid-73-labeled-bug",
+            json!({
+                "action": "labeled",
+                "label": { "name": "bug" },
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 399, "state": "open", "body": "Regular bug report", "labels": [{ "name": "bug" }] },
+                "sender": { "login": "mikeacjones" }
+            }),
+        ),
+    ] {
+        let out = processor
+            .process_delivery(IncomingWebhookDelivery {
+                delivery_guid: guid.into(),
+                owner_app: "mikeacjones".into(),
+                event_type: "issues".into(),
+                payload,
+                received_at_ms: now_ms + 10,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, WebhookProcessOutcome::IgnoredNoRunningWorkflow { .. }),
+            "non-enrolling event {guid} must not start workflow, got {out:?}"
+        );
+    }
+    assert!(
+        trigger.started.lock().unwrap().is_empty(),
+        "zero workflows should have been started by non-enrolling events"
+    );
+
+    // 3. Adding `tsf:ready` label DOES enroll via `signal_with_start_workitem`!
+    let ready_out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-73-ready-label".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issues".into(),
+            payload: json!({
+                "action": "labeled",
+                "label": { "name": "tsf:ready" },
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 398, "state": "open", "body": "Ready spec", "labels": [{ "name": "tsf:ready" }] },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 20,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        ready_out,
+        WebhookProcessOutcome::Dispatched { ref workflow_id, .. }
+            if workflow_id == "workitem/mikeacjones/demo-repo/issue/398"
+    ));
+    assert_eq!(trigger.started.lock().unwrap().len(), 1);
+
+    // 4. Plain human comment on ALREADY-RUNNING workflow #398 (e.g. answering NeedsClarification) IS delivered via signal-only!
+    let reply_out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-73-clarification-reply".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 398, "state": "open", "body": "Ready spec", "labels": [{ "name": "tsf:ready" }] },
+                "comment": { "id": 9002, "body": "Use option 1 please.", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 30,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply_out,
+        WebhookProcessOutcome::Dispatched { ref workflow_id, .. }
+            if workflow_id == "workitem/mikeacjones/demo-repo/issue/398"
+    ));
+    assert_eq!(
+        trigger.started.lock().unwrap().len(),
+        1,
+        "clarification reply must use signal_existing_workitem, not signal_with_start_workitem"
+    );
+
+    // 5. Explicit `/tsf retry` slash command on issue #400 DOES enroll via `signal_with_start_workitem`!
+    let slash_out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-73-slash-cmd".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 400, "state": "open", "body": "Spec", "labels": [] },
+                "comment": { "id": 9003, "body": "/tsf retry", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 40,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        slash_out,
+        WebhookProcessOutcome::Dispatched { ref workflow_id, .. }
+            if workflow_id == "workitem/mikeacjones/demo-repo/issue/400"
+    ));
+    assert_eq!(trigger.started.lock().unwrap().len(), 2);
 }

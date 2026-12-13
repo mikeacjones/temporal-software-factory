@@ -72,6 +72,44 @@ pub struct PromptDiscoveryInput {
     pub summary: String,
 }
 
+/// One deterministic repository `[[checks]]` step from `.tsf.toml` surfaced in the
+/// `Implement` prompt packet so the agent knows what clean-room `tsf/check` runs automatically
+/// right after `Implement` (`#67`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCheckInput {
+    pub name: String,
+    pub cmd: String,
+}
+
+/// Render the `[[checks]]`-aware time-budget guidance section included in `Implement` prompt
+/// packets so agents run targeted unit/contract tests (`-Dtest-filter`, single-crate tests, `fmt`,
+/// `lint`) instead of burning their 25-minute timeout on redundant full multi-mode test suites
+/// already executed automatically by clean-room `tsf/check` (`#67`).
+pub fn render_implement_time_budget_section(repo_checks: &[PromptCheckInput]) -> String {
+    let mut out = String::new();
+    out.push_str("## Verification & Time-Budget Guidance (`tsf/check`)\n\n");
+    out.push_str(
+        "You are operating under a strict wall-clock budget (~25 minutes). Clean-room `tsf/check` \
+         automatically runs the repository's full `[[checks]]` matrix (and any `VerificationContract` \
+         checks) immediately after you commit and call `mcp__tsf__submit_proposal`.\n",
+    );
+    if !repo_checks.is_empty() {
+        out.push_str("\n`tsf/check` will automatically run these `[[checks]]` commands:\n");
+        for check in repo_checks {
+            let _ = writeln!(&mut out, "- `{}`: `{}`", check.name.trim(), check.cmd.trim());
+        }
+    }
+    out.push_str(
+        "\nInside `Implement`, run only fast **targeted** verification covering your change \
+         (for example `-Dtest-filter`, single-crate/single-test invocations, `fmt`, and `lint`) \
+         rather than burning your timeout on redundant full multi-mode test suites (such as full \
+         Debug + full ReleaseSafe runs) that `tsf/check` already executes. Once targeted tests \
+         and formatting/lint checks pass, commit your changes and call `mcp__tsf__submit_proposal` \
+         promptly.\n\n",
+    );
+    out
+}
+
 /// Input to [`build_implement_prompt_packet`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptPacketInput {
@@ -103,9 +141,20 @@ pub struct PromptPacket {
 
 /// Build a deterministic `<= 32 KiB` prompt packet containing:
 /// - Ticket title and body (`issue_body_sha256` computed over raw `input.body`),
+/// - `[[checks]]`-aware `tsf/check` time-budget guidance (`#67`),
 /// - Human clarifications (with bot pinned status comments stripped), and
 /// - Active `<project>/discoveries` capped at `<= 20` entries and `<= 8 KiB`.
 pub fn build_implement_prompt_packet(input: &PromptPacketInput) -> PromptPacket {
+    build_implement_prompt_packet_with_checks(input, &[])
+}
+
+/// Build a deterministic `<= 32 KiB` `Implement` prompt packet enriched with the repository's
+/// `.tsf.toml` `[[checks]]` commands so the coding agent avoids duplicating full multi-mode test
+/// suites that clean-room `tsf/check` runs automatically (`#67`).
+pub fn build_implement_prompt_packet_with_checks(
+    input: &PromptPacketInput,
+    repo_checks: &[PromptCheckInput],
+) -> PromptPacket {
     let issue_body_sha256 = compute_issue_body_sha256(&input.body);
     let parsed_contract = resolve_workitem_verification_contract(
         &input.body,
@@ -156,6 +205,7 @@ pub fn build_implement_prompt_packet(input: &PromptPacketInput) -> PromptPacket 
     } else {
         let _ = writeln!(&mut header, "- **Issue Body SHA-256**: `{issue_body_sha256}`\n");
     }
+    header.push_str(&render_implement_time_budget_section(repo_checks));
     header.push_str("## Ticket Specification\n\n");
 
     let mut comments_section = String::new();

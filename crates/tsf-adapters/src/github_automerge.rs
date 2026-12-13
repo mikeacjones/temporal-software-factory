@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tsf_policy::config::MergeMethod;
 
 use crate::github::{
     GITHUB_API_VERSION, GitHubAppClient, GitHubError, TokenScope, check_github_response,
@@ -13,7 +14,7 @@ use crate::github::{
 };
 use crate::time::current_unix_secs;
 
-/// Request payload for `PUT /repos/{owner}/{repo}/pulls/{pr_number}/merge` (`#52` AC 3).
+/// Request payload for `PUT /repos/{owner}/{repo}/pulls/{pr_number}/merge` (`#52` AC 3, `#76`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SquashMergePullRequestRequest {
     /// Mandatory expected head commit SHA; GitHub rejects the merge with HTTP `409` if the PR
@@ -23,6 +24,12 @@ pub struct SquashMergePullRequestRequest {
     pub commit_title: Option<String>,
     #[serde(default)]
     pub commit_message: Option<String>,
+    /// Pull request merge method (`"rebase"`, `"merge"`, or `"squash"`).
+    /// When `None`, defaults to `"squash"` for backwards compatibility with low-level callers;
+    /// `LiveAutonomousMergeExecutor` resolves `[git].merge_method` from `.tsf.toml` (default
+    /// `"rebase"`) and passes `Some(...)` explicitly (`#76`).
+    #[serde(default)]
+    pub merge_method: Option<MergeMethod>,
 }
 
 /// Classified outcome of `PUT /repos/{owner}/{repo}/pulls/{pr_number}/merge` (`#52` AC 3).
@@ -67,8 +74,8 @@ fn is_head_sha_mismatch_message(message: &str) -> bool {
 }
 
 impl GitHubAppClient {
-    /// Execute `PUT /repos/{owner}/{repo}/pulls/{pr_number}/merge` strictly with
-    /// `merge_method: "squash"` and `sha: req.sha` (`#52` AC 3, Spec §2.1 #3).
+    /// Execute `PUT /repos/{owner}/{repo}/pulls/{pr_number}/merge` with the configured
+    /// `merge_method` (`"rebase"`, `"merge"`, or `"squash"`) and `sha: req.sha` (`#52` AC 3, `#76`).
     pub async fn put_pull_request_squash_merge(
         &self,
         owner: &str,
@@ -82,25 +89,28 @@ impl GitHubAppClient {
             .with_permission("contents", "write");
         let token = self.installation_token(owner, &scope, now_secs).await?;
 
+        let effective_method = req.merge_method.unwrap_or(MergeMethod::Squash);
         let mut payload = serde_json::json!({
-            "merge_method": "squash",
+            "merge_method": effective_method.as_str(),
             "sha": req.sha,
         });
-        if let Some(title) = req
-            .commit_title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            payload["commit_title"] = Value::String(title.to_string());
-        }
-        if let Some(msg) = req
-            .commit_message
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            payload["commit_message"] = Value::String(msg.to_string());
+        if effective_method != MergeMethod::Rebase {
+            if let Some(title) = req
+                .commit_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                payload["commit_title"] = Value::String(title.to_string());
+            }
+            if let Some(msg) = req
+                .commit_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                payload["commit_message"] = Value::String(msg.to_string());
+            }
         }
 
         let resp = self

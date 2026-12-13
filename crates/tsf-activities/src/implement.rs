@@ -27,9 +27,9 @@ use tsf_policy::contract::{
 };
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::{
-    MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, PromptPacketInput,
-    append_standalone_pr_screenshots_body, build_delivery_branch_name,
-    build_implement_prompt_packet, is_bot_status_comment, render_clarification_comment,
+    MAX_DISCOVERIES_COUNT, PromptCheckInput, PromptCommentInput, PromptDiscoveryInput,
+    PromptPacketInput, append_standalone_pr_screenshots_body, build_delivery_branch_name,
+    build_implement_prompt_packet_with_checks, is_bot_status_comment, render_clarification_comment,
     render_coordinated_draft_pr_body, render_draft_pr_body,
 };
 use tsf_policy::mcp::{
@@ -139,8 +139,58 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                     .collect()
             };
 
-            // 3. Build deterministic `<= 32 KiB` prompt packet (bot status stripped, `<= 8 KiB` discoveries)
-            //    and populate structured `BrokerContextSnapshot` for live `HostMcpBroker` queries.
+            // 3. Resolve base branch tip SHA (GitHub API first, local bare mirror fallback) and
+            //    load `.tsf.toml` `[[checks]]` so the `Implement` prompt packet lists the full
+            //    checks clean-room `tsf/check` runs automatically (`#67`).
+            let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
+            let base_sha = match self
+                .github
+                .get_branch_sha(&input.owner, &input.repo, &input.base_branch)
+                .await
+                .map_err(|err| github_error_to_activity_error("get_branch_sha", err))?
+            {
+                Some(sha) => sha,
+                None => mirrors
+                    .resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
+                    .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(
+                            ApplicationFailure::builder(format!(
+                                "unable to resolve base branch '{}' for {}/{}: {e}",
+                                input.base_branch, input.owner, input.repo
+                            ))
+                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                            .build(),
+                        ))
+                    })?,
+            };
+
+            let repo_checks: Vec<PromptCheckInput> = mirrors
+                .read_blob(&input.owner, &input.repo, &base_sha, ".tsf.toml")
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    mirrors
+                        .read_blob(&input.owner, &input.repo, "HEAD", ".tsf.toml")
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|raw| RepoConfig::from_toml_str(&raw).ok())
+                .map(|cfg| {
+                    cfg.checks
+                        .into_iter()
+                        .map(|c| PromptCheckInput {
+                            name: c.name,
+                            cmd: c.cmd,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // 4. Build deterministic `<= 32 KiB` prompt packet (bot status stripped, `<= 8 KiB`
+            //    discoveries, `[[checks]]`-aware time-budget guidance) and populate structured
+            //    `BrokerContextSnapshot` for live `HostMcpBroker` queries.
             let broker_issue_comments: Vec<BrokerContextItemDto> = gh_comments
                 .iter()
                 .filter(|c| !c.is_bot && !is_bot_status_comment(&c.body))
@@ -159,49 +209,26 @@ impl WorkItemContextFetcher for LiveWorkItemContextFetcher {
                 })
                 .collect();
 
-            let packet = build_implement_prompt_packet(&PromptPacketInput {
-                owner: input.owner.clone(),
-                repo: input.repo.clone(),
-                issue_number: input.issue_number,
-                title: issue.title.clone(),
-                body: issue.body.clone(),
-                comments: gh_comments
-                    .into_iter()
-                    .map(|c| PromptCommentInput {
-                        id: c.id,
-                        author: c.author,
-                        is_bot: c.is_bot,
-                        body: c.body,
-                    })
-                    .collect(),
-                discoveries,
-            });
-
-            // 4. Resolve base branch tip SHA (GitHub API first, local bare mirror fallback).
-            let base_sha = match self
-                .github
-                .get_branch_sha(&input.owner, &input.repo, &input.base_branch)
-                .await
-                .map_err(|err| github_error_to_activity_error("get_branch_sha", err))?
-            {
-                Some(sha) => sha,
-                None => {
-                    let mirrors = BareMirrorStore::in_state_dir(&self.state_dir);
-                    mirrors
-                        .resolve_commit_sha(&input.owner, &input.repo, &input.base_branch)
-                        .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, "HEAD"))
-                        .map_err(|e| {
-                            ActivityError::Application(Box::new(
-                                ApplicationFailure::builder(format!(
-                                    "unable to resolve base branch '{}' for {}/{}: {e}",
-                                    input.base_branch, input.owner, input.repo
-                                ))
-                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                                .build(),
-                            ))
-                        })?
-                }
-            };
+            let packet = build_implement_prompt_packet_with_checks(
+                &PromptPacketInput {
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    issue_number: input.issue_number,
+                    title: issue.title.clone(),
+                    body: issue.body.clone(),
+                    comments: gh_comments
+                        .into_iter()
+                        .map(|c| PromptCommentInput {
+                            id: c.id,
+                            author: c.author,
+                            is_bot: c.is_bot,
+                            body: c.body,
+                        })
+                        .collect(),
+                    discoveries,
+                },
+                &repo_checks,
+            );
 
             // 5. Compute deterministic delivery branch name and check for any existing open PR.
             let branch_name =
@@ -728,11 +755,16 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             Ok(paths) => paths,
                             Err(
                                 err @ (GitPublishError::ForbiddenPath(_)
-                                | GitPublishError::InvalidTsfToml(_)),
+                                | GitPublishError::InvalidTsfToml(_)
+                                | GitPublishError::EmptyDiff { .. }
+                                | GitPublishError::BundleNotFound(_)
+                                | GitPublishError::NonAppendOnlyRework { .. }
+                                | GitPublishError::GitCommandFailed { .. }),
                             ) => {
                                 let fault_code = match &err {
                                     GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
-                                    _ => FaultCode::ForbiddenPath,
+                                    GitPublishError::ForbiddenPath(_) => FaultCode::ForbiddenPath,
+                                    _ => FaultCode::SchemaProposalInvalid,
                                 };
                                 let detail = err.to_string();
                                 let _ = self
@@ -803,9 +835,10 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             Err(err) => {
                                 return Err(ActivityError::Application(Box::new(
                                     ApplicationFailure::builder(format!(
-                                        "inspect_bundle_changed_paths failed: {err}"
+                                        "inspect_bundle_changed_paths failed (deterministic local error): {err}"
                                     ))
-                                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                                    .type_name(FaultCode::SchemaProposalInvalid.as_str().to_string())
+                                    .non_retryable(true)
                                     .build(),
                                 )));
                             }
@@ -860,21 +893,94 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             });
                         }
 
-                        let base_inspection = inspect_bundle_against_base(
+                        let base_inspection = match inspect_bundle_against_base(
                             &t_mirror_path,
                             &target.bundle_path,
                             input.run_id,
                             &target.base_sha,
-                        )
-                        .map_err(|err| {
-                            ActivityError::Application(Box::new(
-                                ApplicationFailure::builder(format!(
-                                    "inspect_bundle_against_base failed: {err}"
-                                ))
-                                .type_name(FaultCode::NetworkBlip.as_str().to_string())
-                                .build(),
-                            ))
-                        })?;
+                        ) {
+                            Ok(insp) => insp,
+                            Err(
+                                err @ (GitPublishError::EmptyDiff { .. }
+                                | GitPublishError::BundleNotFound(_)
+                                | GitPublishError::NonAppendOnlyRework { .. }
+                                | GitPublishError::GitCommandFailed { .. }),
+                            ) => {
+                                let detail = err.to_string();
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .add_labels(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &["needs-human".into(), "tsf:fault".into()],
+                                    )
+                                    .await;
+                                let pinned_id = self
+                                    .cfg
+                                    .github
+                                    .upsert_pinned_status_comment(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &input.workitem_id,
+                                        &format!(
+                                            "`{task_display}` refused on host bundle inspection (`SchemaProposalInvalid`): {detail}\n\nNo branch was pushed."
+                                        ),
+                                    )
+                                    .await
+                                    .ok();
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .create_comment(
+                                        &input.owner,
+                                        &input.repo,
+                                        input.issue_number,
+                                        &format!(
+                                            "@mikeacjones `{task_display}` failed closed (`SchemaProposalInvalid`): {detail}"
+                                        ),
+                                    )
+                                    .await;
+                                self.record_ledger_run(
+                                    &input,
+                                    ImplementLedgerEntry {
+                                        task_name,
+                                        base_sha: Some(base_sha.clone()),
+                                        head_sha: None,
+                                        fault_code: Some(FaultCode::SchemaProposalInvalid),
+                                        summary: &detail,
+                                        emit_ops_fault_event: false,
+                                    },
+                                )?;
+                                return Ok(PublishImplementEffectsOutput {
+                                    run_id: input.run_id,
+                                    published_pr: false,
+                                    pr_number: *pr_number_hint,
+                                    pr_url: None,
+                                    head_sha: None,
+                                    base_sha: Some(base_sha.clone()),
+                                    branch_name: Some(branch_name.clone()),
+                                    pinned_comment_id: pinned_id,
+                                    fault_code: Some(FaultCode::SchemaProposalInvalid),
+                                    fault_detail: Some(detail),
+                                    observed_remote_head_sha: None,
+                                    published_repos: Vec::new(),
+                                    force_human_merge: false,
+                                });
+                            }
+                            Err(err) => {
+                                return Err(ActivityError::Application(Box::new(
+                                    ApplicationFailure::builder(format!(
+                                        "inspect_bundle_against_base failed (deterministic local error): {err}"
+                                    ))
+                                    .type_name(FaultCode::SchemaProposalInvalid.as_str().to_string())
+                                    .non_retryable(true)
+                                    .build(),
+                                )));
+                            }
+                        };
 
                         if target.is_primary {
                             all_cumulative_paths
@@ -1173,12 +1279,16 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             Err(
                                 err @ (GitPublishError::ForbiddenPath(_)
                                 | GitPublishError::InvalidTsfToml(_)
+                                | GitPublishError::EmptyDiff { .. }
+                                | GitPublishError::BundleNotFound(_)
                                 | GitPublishError::NonAppendOnlyRework { .. }),
                             ) => {
                                 let fault_code = match &err {
                                     GitPublishError::ForbiddenPath(_) => FaultCode::ForbiddenPath,
                                     GitPublishError::InvalidTsfToml(_) => FaultCode::CiRefused,
-                                    GitPublishError::NonAppendOnlyRework { .. } => {
+                                    GitPublishError::EmptyDiff { .. }
+                                    | GitPublishError::BundleNotFound(_)
+                                    | GitPublishError::NonAppendOnlyRework { .. } => {
                                         FaultCode::SchemaProposalInvalid
                                     }
                                     _ => FaultCode::ForbiddenPath,

@@ -132,6 +132,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 sha: "head11112222".to_string(),
                 commit_title: Some("feat: add timer (#52)".to_string()),
                 commit_message: None,
+                merge_method: None,
             },
         )
         .await
@@ -169,6 +170,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 sha: "head11112222".to_string(),
                 commit_title: None,
                 commit_message: None,
+                merge_method: None,
             },
         )
         .await
@@ -195,6 +197,7 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
                 sha: "stale0000".to_string(),
                 commit_title: None,
                 commit_message: None,
+                merge_method: None,
             },
         )
         .await
@@ -203,6 +206,96 @@ async fn github_automerge_client_executes_squash_merge_with_sha_guard_and_maps_c
         res3,
         SquashMergePullRequestOutcome::HeadShaMismatch { status: 409, .. }
     ));
+
+    // 4. Explicit merge_method = Rebase omits commit_title/commit_message and sends "rebase" (#76).
+    {
+        let mut g = state.lock().unwrap();
+        g.next_status = 200;
+        g.next_body = json!({ "sha": "rebased1111", "merged": true, "message": "Rebased" });
+    }
+    let res_rebase = client
+        .merge_pull_request_squash(
+            "mikeacjones",
+            "demo",
+            52,
+            &SquashMergePullRequestRequest {
+                sha: "head_rebase".to_string(),
+                commit_title: Some("should be omitted for rebase".to_string()),
+                commit_message: Some("body omitted".to_string()),
+                merge_method: Some(tsf_policy::config::MergeMethod::Rebase),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res_rebase,
+        SquashMergePullRequestOutcome::Merged { ref sha, .. } if sha == "rebased1111"
+    ));
+
+    // 5. Explicit merge_method = Merge sends "merge" and preserves commit_title (#76).
+    {
+        let mut g = state.lock().unwrap();
+        g.next_status = 200;
+        g.next_body = json!({ "sha": "mergecommit2222", "merged": true, "message": "Merged" });
+    }
+    let res_merge = client
+        .merge_pull_request_squash(
+            "mikeacjones",
+            "demo",
+            52,
+            &SquashMergePullRequestRequest {
+                sha: "head_merge".to_string(),
+                commit_title: Some("Merge PR #52".to_string()),
+                commit_message: None,
+                merge_method: Some(tsf_policy::config::MergeMethod::Merge),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        res_merge,
+        SquashMergePullRequestOutcome::Merged { ref sha, .. } if sha == "mergecommit2222"
+    ));
+
+    // 6. Explicit merge_method = Squash sends "squash" (#76).
+    {
+        let mut g = state.lock().unwrap();
+        g.next_status = 200;
+        g.next_body = json!({ "sha": "squash3333", "merged": true, "message": "Squashed" });
+    }
+    let _ = client
+        .merge_pull_request_squash(
+            "mikeacjones",
+            "demo",
+            52,
+            &SquashMergePullRequestRequest {
+                sha: "head_squash".to_string(),
+                commit_title: Some("feat: opt-in squash".to_string()),
+                commit_message: None,
+                merge_method: Some(tsf_policy::config::MergeMethod::Squash),
+            },
+        )
+        .await
+        .unwrap();
+
+    {
+        let g = state.lock().unwrap();
+        let rebase_body = &g.recorded_merge_bodies[3];
+        assert_eq!(rebase_body["merge_method"], "rebase");
+        assert_eq!(rebase_body["sha"], "head_rebase");
+        assert!(rebase_body.get("commit_title").is_none());
+        assert!(rebase_body.get("commit_message").is_none());
+
+        let merge_body = &g.recorded_merge_bodies[4];
+        assert_eq!(merge_body["merge_method"], "merge");
+        assert_eq!(merge_body["sha"], "head_merge");
+        assert_eq!(merge_body["commit_title"], "Merge PR #52");
+
+        let squash_body = &g.recorded_merge_bodies[5];
+        assert_eq!(squash_body["merge_method"], "squash");
+        assert_eq!(squash_body["sha"], "head_squash");
+        assert_eq!(squash_body["commit_title"], "feat: opt-in squash");
+    }
 }
 
 #[test]

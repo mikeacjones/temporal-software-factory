@@ -14,6 +14,7 @@ use temporalio_sdk::activities::ActivityError;
 use tsf_adapters::gh_rulesets::{
     GhCliRulesetClient, ReconcileRepoProtectionsRequest, RepoProtectionReport,
 };
+use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{HumanSurface, OpsFaultReport};
 use tsf_adapters::github_automerge::{
     SquashMergePullRequestOutcome, SquashMergePullRequestRequest,
@@ -21,7 +22,7 @@ use tsf_adapters::github_automerge::{
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
-use tsf_policy::config::{AutonomyMode, ProjectsConfig};
+use tsf_policy::config::{AutonomyMode, MergeMethod, ProjectsConfig, RepoConfig};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::readiness::{
     AUTONOMY_CIRCUIT_BREAKER_WINDOW, AutonomyCircuitBreakerInput, AutonomyCircuitBreakerReason,
@@ -334,6 +335,26 @@ impl LiveAutonomousMergeExecutor {
     pub fn new(cfg: LiveAutonomousMergeExecutorConfig) -> Self {
         Self { cfg }
     }
+
+    /// Resolve `[git].merge_method` from the repository's base-anchored `.tsf.toml` in the host
+    /// bare mirror (defaulting to [`MergeMethod::Rebase`] when absent so App-opened PRs preserve
+    /// the SSH-signed human `Author`, `#76`).
+    fn resolve_repo_merge_method(&self, owner: &str, repo: &str, base_sha: &str) -> MergeMethod {
+        let mirrors = BareMirrorStore::in_state_dir(&self.cfg.state_dir);
+        let blob = if !base_sha.trim().is_empty() {
+            mirrors
+                .read_blob(owner, repo, base_sha, ".tsf.toml")
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+        .or_else(|| mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml").ok().flatten());
+        blob.and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|raw| RepoConfig::from_toml_str(&raw).ok())
+            .map(|cfg| cfg.git.merge_method)
+            .unwrap_or_default()
+    }
 }
 
 impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
@@ -458,7 +479,10 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                 undrafted = true;
             }
 
-            // 5. Synchronous `PUT /repos/{owner}/{repo}/pulls/{n}/merge` (`merge_method: "squash"`, `sha: head_sha`).
+            // 5. Synchronous `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with base-anchored
+            //    `[git].merge_method` (`"rebase"` default, `"merge"`, or opt-in `"squash"`) and `sha: head_sha` (`#76`).
+            let merge_method =
+                self.resolve_repo_merge_method(&input.owner, &input.repo, &input.base_sha);
             let merge_outcome = self
                 .cfg
                 .github
@@ -470,6 +494,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                         sha: input.head_sha.clone(),
                         commit_title: None,
                         commit_message: None,
+                        merge_method: Some(merge_method),
                     },
                 )
                 .await
@@ -509,6 +534,11 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                         )
                                         .await;
                                 }
+                                let comp_merge_method = self.resolve_repo_merge_method(
+                                    &comp.owner,
+                                    &comp.name,
+                                    "",
+                                );
                                 if !comp_pr.head_sha.is_empty()
                                     && let Ok(SquashMergePullRequestOutcome::Merged { .. }) = self
                                         .cfg
@@ -521,6 +551,7 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                                                 sha: comp_pr.head_sha,
                                                 commit_title: None,
                                                 commit_message: None,
+                                                merge_method: Some(comp_merge_method),
                                             },
                                         )
                                         .await
@@ -532,6 +563,11 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                     }
 
                     let short_merge = &sha[..sha.len().min(12)];
+                    let merge_verb = match merge_method {
+                        MergeMethod::Rebase => "rebase-merged",
+                        MergeMethod::Merge => "merge-committed",
+                        MergeMethod::Squash => "squash-merged",
+                    };
                     let pinned_id = self
                         .cfg
                         .github
@@ -541,8 +577,9 @@ impl AutonomousMergeExecutor for LiveAutonomousMergeExecutor {
                             comment_target,
                             &input.workitem_id,
                             &format!(
-                                "All 3 automated Brakes passed (`tsf/check`, `tsf/adversarial-verify`, `tsf/automated-review`); PR #{} squash-merged autonomously at `{short_merge}` (`autonomous_squash`).",
-                                input.pr_number
+                                "All 3 automated Brakes passed (`tsf/check`, `tsf/adversarial-verify`, `tsf/automated-review`); PR #{} {merge_verb} autonomously at `{short_merge}` (`autonomous_squash`, `merge_method={}`).",
+                                input.pr_number,
+                                merge_method.as_str(),
                             ),
                         )
                         .await

@@ -655,6 +655,13 @@ async fn handle_github_webhook(
                 "workflow_id": workflow_id,
             })),
         ),
+        Ok(WebhookProcessOutcome::IgnoredNoRunningWorkflow { workflow_id }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "ignored_no_running_workflow",
+                "workflow_id": workflow_id,
+            })),
+        ),
         Ok(WebhookProcessOutcome::BaseBranchSwept {
             project_id,
             repo,

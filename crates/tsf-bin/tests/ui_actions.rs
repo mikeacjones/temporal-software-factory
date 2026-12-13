@@ -81,7 +81,7 @@ fn req_with_peer(
 
 #[derive(Default)]
 struct RecordingOrchestrator {
-    workitem_signals: Mutex<Vec<(WorkItemWorkflowInput, WorkItemSignal)>>,
+    workitem_signals: Mutex<Vec<(String, WorkItemSignal)>>,
     started_inceptions: Mutex<Vec<WorkItemWorkflowInput>>,
     picked_slugs: Mutex<Vec<(String, String)>>,
 }
@@ -93,8 +93,25 @@ impl WebhookTriggerClient for RecordingOrchestrator {
         signal: WorkItemSignal,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            self.workitem_signals.lock().unwrap().push((input, signal));
+            self.workitem_signals
+                .lock()
+                .unwrap()
+                .push((input.workitem_id, signal));
             Ok(())
+        })
+    }
+
+    fn signal_existing_workitem<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.workitem_signals
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Ok(true)
         })
     }
 }

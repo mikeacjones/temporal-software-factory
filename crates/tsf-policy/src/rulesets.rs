@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{AutonomyMode, RepoRole};
+use crate::config::{AutonomyMode, MergeMethod, RepoRole};
 
 /// Default-branch protection Ruleset name enforced on every onboarded repository.
 pub const DEFAULT_BRANCH_RULESET_NAME: &str = "tsf-default-branch";
@@ -120,11 +120,33 @@ pub fn desired_default_branch_ruleset(
     autonomy_mode: AutonomyMode,
     app_integration_id: Option<u64>,
 ) -> GitHubRulesetSpec {
+    desired_default_branch_ruleset_with_merge_method(
+        role,
+        autonomy_mode,
+        app_integration_id,
+        MergeMethod::Squash,
+    )
+}
+
+/// Build the desired `tsf-default-branch` Ruleset payload for a repository with an explicit
+/// autonomous merge strategy (`"rebase"`, `"merge"`, or `"squash"`, `#76`).
+///
+/// - Under `autonomous_squash` on working repositories, `allowed_merge_methods` permits the
+///   configured `merge_method` (allowing `"rebase"` or `"merge"` to preserve SSH-signed human
+///   commits without `tsf-factory[bot]` author attribution, or `"squash"` when explicitly opted in).
+/// - Under `human_merge` and `public_release`, `allowed_merge_methods` always permits
+///   `["squash", "rebase", "merge"]` so human operators can choose `--merge` or `--rebase`.
+pub fn desired_default_branch_ruleset_with_merge_method(
+    role: RepoRole,
+    autonomy_mode: AutonomyMode,
+    app_integration_id: Option<u64>,
+    merge_method: MergeMethod,
+) -> GitHubRulesetSpec {
     let is_working = matches!(role, RepoRole::Primary | RepoRole::CompanionWorking);
     let autonomous_working = is_working && autonomy_mode == AutonomyMode::AutonomousSquash;
 
     let (required_approvals, allowed_merge_methods) = if autonomous_working {
-        (0u64, json!(["squash"]))
+        (0u64, json!([merge_method.as_str()]))
     } else {
         (1u64, json!(["squash", "rebase", "merge"]))
     };

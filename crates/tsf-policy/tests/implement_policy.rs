@@ -338,3 +338,48 @@ fn standalone_pr_screenshot_update_preserves_human_pr_body_without_injecting_clo
     assert!(updated2.contains("shot2.png"));
     assert!(!updated2.contains("Closes #"));
 }
+
+#[test]
+fn implement_prompt_includes_repo_checks_and_time_budget_guidance() {
+    use tsf_policy::implement::{PromptCheckInput, build_implement_prompt_packet_with_checks};
+
+    let packet = build_implement_prompt_packet_with_checks(
+        &PromptPacketInput {
+            owner: "mikeacjones".into(),
+            repo: "temporal-sdk-zig".into(),
+            issue_number: 717,
+            title: "Optimize worker polling".into(),
+            body: "Refactor worker polling loop.".into(),
+            comments: vec![],
+            discoveries: vec![],
+        },
+        &[
+            PromptCheckInput {
+                name: "format".into(),
+                cmd: "zig fmt --check src/".into(),
+            },
+            PromptCheckInput {
+                name: "unit-debug".into(),
+                cmd: "zig build test".into(),
+            },
+            PromptCheckInput {
+                name: "unit-release-safe".into(),
+                cmd: "zig build test -Doptimize=ReleaseSafe".into(),
+            },
+        ],
+    );
+
+    assert!(packet.markdown.len() <= MAX_PROMPT_PACKET_BYTES);
+    assert!(packet.markdown.contains("Verification & Time-Budget Guidance"));
+    assert!(packet.markdown.contains("tsf/check"));
+    assert!(packet.markdown.contains("`format`: `zig fmt --check src/`"));
+    assert!(packet.markdown.contains("`unit-debug`: `zig build test`"));
+    assert!(
+        packet
+            .markdown
+            .contains("`unit-release-safe`: `zig build test -Doptimize=ReleaseSafe`")
+    );
+    assert!(packet.markdown.contains("-Dtest-filter"));
+    assert!(packet.markdown.contains("ReleaseSafe"));
+    assert!(packet.markdown.contains("mcp__tsf__submit_proposal"));
+}

@@ -230,3 +230,47 @@ fn repo_config_json_schema_is_valid_and_disallows_additional_properties() {
         assert!(props.contains_key(key), "schema missing property '{key}'");
     }
 }
+
+#[test]
+fn git_merge_method_defaults_to_rebase_and_accepts_rebase_merge_squash() {
+    use tsf_policy::config::MergeMethod;
+
+    let base_toml = |merge_line: &str| {
+        format!(
+            r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 25
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+{merge_line}
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "cargo test"
+"#
+        )
+    };
+
+    let cfg_default = RepoConfig::from_toml_str(&base_toml("")).expect("default merge_method");
+    assert_eq!(cfg_default.git.merge_method, MergeMethod::Rebase);
+
+    let cfg_rebase =
+        RepoConfig::from_toml_str(&base_toml(r#"merge_method = "rebase""#)).expect("rebase");
+    assert_eq!(cfg_rebase.git.merge_method, MergeMethod::Rebase);
+    assert_eq!(cfg_rebase.git.merge_method.as_str(), "rebase");
+
+    let cfg_merge =
+        RepoConfig::from_toml_str(&base_toml(r#"merge_method = "merge""#)).expect("merge");
+    assert_eq!(cfg_merge.git.merge_method, MergeMethod::Merge);
+    assert_eq!(cfg_merge.git.merge_method.as_str(), "merge");
+
+    let cfg_squash =
+        RepoConfig::from_toml_str(&base_toml(r#"merge_method = "squash""#)).expect("squash");
+    assert_eq!(cfg_squash.git.merge_method, MergeMethod::Squash);
+    assert_eq!(cfg_squash.git.merge_method.as_str(), "squash");
+
+    assert!(RepoConfig::from_toml_str(&base_toml(r#"merge_method = "fast_forward""#)).is_err());
+}

@@ -355,14 +355,20 @@ async fn inspect_single_checkout_git_state(
     let working_tree_clean = dirty_files.is_empty();
 
     // 2. Check committed diff against starting checkout SHA (for Rework) and base_sha.
+    //    Inspect both the incremental delta relative to `count_base` (`---TSF-DELTA---`,
+    //    matching host `inspect_bundle_changed_paths` so empty/net-zero Rework commits are
+    //    rejected in-turn rather than failing host publication, `#79`) AND the cumulative
+    //    `base_sha..HEAD` file list (`---TSF-FILES---`, used for VerificationContract & policy checks).
     let count_base = match head_sha {
         Some(h) if !h.is_empty() && h != base_sha => h,
         _ => base_sha,
     };
     let diff_script = format!(
-        "if git merge-base --is-ancestor {cb} HEAD 2>/dev/null; then git rev-list --count {cb}..HEAD; \
-         elif [ \"$(git rev-parse HEAD)\" != {cb} ]; then git rev-list --count {base}..HEAD; \
-         else echo 0; fi && echo '---TSF-FILES---' && git diff --name-only {base}..HEAD",
+        "if git merge-base --is-ancestor {cb} HEAD 2>/dev/null; then \
+            git rev-list --count {cb}..HEAD && echo '---TSF-DELTA---' && git diff --name-only {cb}..HEAD; \
+         elif [ \"$(git rev-parse HEAD)\" != {cb} ]; then \
+            git rev-list --count {base}..HEAD && echo '---TSF-DELTA---' && git diff --name-only {base}..HEAD; \
+         else echo 0 && echo '---TSF-DELTA---'; fi && echo '---TSF-FILES---' && git diff --name-only {base}..HEAD",
         cb = shell_single_quote(count_base),
         base = shell_single_quote(base_sha),
     );
@@ -378,10 +384,14 @@ async fn inspect_single_checkout_git_state(
             diff_out.combined_output.trim()
         ));
     }
-    let (count_part, files_part) = diff_out
+    let (head_part, files_part) = diff_out
         .combined_output
         .split_once("---TSF-FILES---")
         .unwrap_or((diff_out.combined_output.as_str(), ""));
+    let (count_part, delta_part) = match head_part.split_once("---TSF-DELTA---") {
+        Some((c, d)) => (c, Some(d)),
+        None => (head_part, None),
+    };
     let commit_count = count_part.trim().parse::<u64>().unwrap_or(0);
     let changed_paths: Vec<String> = files_part
         .lines()
@@ -389,6 +399,10 @@ async fn inspect_single_checkout_git_state(
         .filter(|l| !l.is_empty())
         .map(ToString::to_string)
         .collect();
+    let delta_non_empty = match delta_part {
+        Some(d) => d.lines().any(|l| !l.trim().is_empty()),
+        None => !changed_paths.is_empty(),
+    };
 
     // 3. If `.tsf.toml` was modified, read HEAD:.tsf.toml for schema/non-empty checks validation.
     let modified_tsf_toml = if changed_paths.iter().any(|p| p == ".tsf.toml") {
@@ -408,7 +422,7 @@ async fn inspect_single_checkout_git_state(
     Ok(GuestGitValidation {
         working_tree_clean,
         dirty_files,
-        has_commits_ahead_of_base: commit_count > 0 && !changed_paths.is_empty(),
+        has_commits_ahead_of_base: commit_count > 0 && delta_non_empty,
         changed_paths,
         modified_tsf_toml,
     })
@@ -1231,7 +1245,7 @@ impl HostMcpBroker {
                     .any(|c| c.git.has_commits_ahead_of_base);
             if !any_commits {
                 git_errors.push(
-                    "no committed changes found ahead of base_sha; commit your changes before submit_proposal"
+                    "no committed changes found ahead of base_sha/tip commit (zero commits or empty diff); stage and commit your changes before calling submit_proposal"
                         .into(),
                 );
             }

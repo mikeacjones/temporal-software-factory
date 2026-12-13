@@ -1459,3 +1459,311 @@ async fn macos_stage_artifact_paths_caps_and_live_require_pr_screenshots_on_glob
     drop(cli_r);
     let _ = srv_task.await;
 }
+
+#[tokio::test]
+async fn submit_proposal_rejects_zero_commit_and_empty_rework_diff_in_turn() {
+    use rmcp::ServiceExt;
+    use tsf_adapters::process::{DeadlineYieldOutcome, OnSpawnCallback};
+    use tsf_adapters::mcp_broker::{RelayError, RunnerGuestFileReader, RunnerGuestProposalValidator};
+    use tsf_adapters::runner::{
+        ContainerExecOutput, DockerOomInspect, EgressGuardStatus, Runner, RunnerCliExecRequest,
+        RunnerContainerSpec, RunnerError,
+    };
+
+    struct LocalGitShellRunner {
+        workdir: std::path::PathBuf,
+    }
+
+    impl Runner for LocalGitShellRunner {
+        fn image(&self) -> &str {
+            "local-git-shell"
+        }
+        fn verify_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<EgressGuardStatus, RunnerError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(EgressGuardStatus::Verified) })
+        }
+        fn reconcile_egress_guard<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start_container<'a>(
+            &'a self,
+            _: &'a RunnerContainerSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn stream_tar_to_workspace<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn stream_tar_to_path<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a [u8],
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn stream_file_to_guest<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a [u8],
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn read_file_from_guest<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn exec_shell<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            script: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
+            let cwd = self.workdir.clone();
+            let s = script.to_string();
+            Box::pin(async move {
+                let out = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&s)
+                    .current_dir(&cwd)
+                    .output()
+                    .map_err(RunnerError::Io)?;
+                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                Ok(ContainerExecOutput {
+                    exit_code: out.status.code(),
+                    combined_output: combined,
+                })
+            })
+        }
+        fn exec_shell_isolated<'a>(
+            &'a self,
+            c: &'a str,
+            wd: Option<&'a str>,
+            s: &'a str,
+            _: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>>
+        {
+            self.exec_shell(c, wd, s)
+        }
+        fn exec_cli_with_deadline<'a>(
+            &'a self,
+            _: RunnerCliExecRequest<'a>,
+            _: Option<OnSpawnCallback>,
+        ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>>
+        {
+            unreachable!()
+        }
+        fn spawn_mcp_relay<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: &'a str,
+            _: &'a str,
+            _: HostMcpBroker,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<tsf_adapters::mcp_broker::McpRelaySession, RelayError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!()
+        }
+        fn inspect_oom<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<DockerOomInspect, RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn remove_container<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunnerError>> + Send + 'a>> {
+            unreachable!()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "--initial-branch=main"]);
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    let runner: Arc<dyn Runner> = Arc::new(LocalGitShellRunner {
+        workdir: repo_dir.clone(),
+    });
+    let proposal = RunProposal::CodeChange(CodeChangeProposal {
+        pr_title: "feat: rework".into(),
+        summary_md: "Summary".into(),
+        evidence_md: "Tests passed".into(),
+        merge_danger_md: "Low".into(),
+        change_kind: ChangeKind::Bugfix,
+        review_replies: vec![],
+    });
+
+    // 1. Fresh Implement with ZERO commits ahead of base_sha -> rejected in-turn!
+    let ledger1 = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let broker_impl = HostMcpBroker::new(HostMcpBrokerConfig {
+        run_id: RunId::from_parts(1_765_400_000_000, 1),
+        project_id: "demo".into(),
+        role: AgentTaskRole::Implement,
+        state_dir: tmp.path().to_path_buf(),
+        max_screenshots: 5,
+        immutable_globs: vec![],
+        ledger: ledger1,
+        context_data: BrokerContextData::default(),
+        guest_files: Arc::new(RunnerGuestFileReader::new(Arc::clone(&runner), "c")),
+        proposal_validator: Arc::new(RunnerGuestProposalValidator::new(
+            Arc::clone(&runner),
+            "c",
+            repo_dir.to_str().unwrap(),
+            &base_sha,
+        )),
+        on_heartbeat: None,
+    });
+    let (s1, c1) = tokio::io::duplex(64 * 1024);
+    let srv1 = tokio::spawn({
+        let b = broker_impl.clone();
+        async move {
+            let svc = b.serve(s1).await.unwrap();
+            let _ = svc.waiting().await;
+        }
+    });
+    let (cr1, mut cw1) = tokio::io::split(c1);
+    let mut cr1 = tokio::io::BufReader::new(cr1);
+    let _ = initialize_mcp(&mut cw1, &mut cr1, "2026-07-28").await;
+    let resp_zero = send_jsonrpc(
+        &mut cw1,
+        &mut cr1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "submit_proposal", "arguments": { "proposal": proposal } }
+        }),
+    )
+    .await;
+    assert_eq!(resp_zero["result"]["isError"], json!(true), "{resp_zero}");
+    let zero_text = resp_zero["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        zero_text.contains("commit your changes before calling submit_proposal"),
+        "expected actionable zero-commit message, got: {zero_text}"
+    );
+    assert!(broker_impl.accepted_proposal().is_none());
+    drop(cw1);
+    drop(cr1);
+    let _ = srv1.await;
+
+    // 2. Rework with prior PR commit (`pr_tip`) + an `--allow-empty` commit on top -> rejected in-turn!
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    git(&["commit", "-am", "feat: initial PR commit"]);
+    let pr_tip = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "--allow-empty", "-m", "noop rework commit"]);
+
+    let ledger2 = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let broker_rework = HostMcpBroker::new(HostMcpBrokerConfig {
+        run_id: RunId::from_parts(1_765_400_001_000, 2),
+        project_id: "demo".into(),
+        role: AgentTaskRole::Rework,
+        state_dir: tmp.path().to_path_buf(),
+        max_screenshots: 5,
+        immutable_globs: vec![],
+        ledger: ledger2,
+        context_data: BrokerContextData::default(),
+        guest_files: Arc::new(RunnerGuestFileReader::new(Arc::clone(&runner), "c")),
+        proposal_validator: Arc::new(
+            RunnerGuestProposalValidator::new(
+                Arc::clone(&runner),
+                "c",
+                repo_dir.to_str().unwrap(),
+                &base_sha,
+            )
+            .with_head_sha(&pr_tip),
+        ),
+        on_heartbeat: None,
+    });
+    let (s2, c2) = tokio::io::duplex(64 * 1024);
+    let srv2 = tokio::spawn({
+        let b = broker_rework.clone();
+        async move {
+            let svc = b.serve(s2).await.unwrap();
+            let _ = svc.waiting().await;
+        }
+    });
+    let (cr2, mut cw2) = tokio::io::split(c2);
+    let mut cr2 = tokio::io::BufReader::new(cr2);
+    let _ = initialize_mcp(&mut cw2, &mut cr2, "2026-07-28").await;
+
+    let resp_empty_rework = send_jsonrpc(
+        &mut cw2,
+        &mut cr2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "submit_proposal", "arguments": { "proposal": proposal } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp_empty_rework["result"]["isError"],
+        json!(true),
+        "empty-diff Rework commit must be rejected in-turn: {resp_empty_rework}"
+    );
+    assert!(broker_rework.accepted_proposal().is_none());
+
+    // 3. Committing a real file change ahead of `pr_tip` -> ACCEPTED!
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> u32 { 3 }\n").unwrap();
+    git(&["commit", "-am", "fix: real rework change"]);
+    let resp_ok = send_jsonrpc(
+        &mut cw2,
+        &mut cr2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "submit_proposal", "arguments": { "proposal": proposal } }
+        }),
+    )
+    .await;
+    assert_ne!(resp_ok["result"]["isError"], json!(true), "{resp_ok}");
+    assert_eq!(broker_rework.accepted_proposal(), Some(proposal));
+
+    drop(cw2);
+    drop(cr2);
+    let _ = srv2.await;
+}

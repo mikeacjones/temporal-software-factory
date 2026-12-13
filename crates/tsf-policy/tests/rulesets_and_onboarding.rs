@@ -362,3 +362,33 @@ fn projects_config_slug_parsing_upsert_and_pause_resume_work() {
         Err(ConfigError::Validation(_))
     ));
 }
+
+#[test]
+fn autonomous_ruleset_supports_configurable_merge_method_rebase_merge_and_squash() {
+    use tsf_policy::config::MergeMethod;
+    use tsf_policy::rulesets::desired_default_branch_ruleset_with_merge_method;
+
+    for (method, expected) in [
+        (MergeMethod::Rebase, "rebase"),
+        (MergeMethod::Merge, "merge"),
+        (MergeMethod::Squash, "squash"),
+    ] {
+        let spec = desired_default_branch_ruleset_with_merge_method(
+            RepoRole::Primary,
+            AutonomyMode::AutonomousSquash,
+            None,
+            method,
+        );
+        let val = serde_json::to_value(&spec).unwrap();
+        let pr_rule = val["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["type"] == "pull_request")
+            .unwrap();
+        assert_eq!(
+            pr_rule["parameters"]["allowed_merge_methods"],
+            json!([expected])
+        );
+    }
+}
