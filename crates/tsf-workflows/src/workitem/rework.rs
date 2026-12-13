@@ -29,7 +29,9 @@ use super::agent_lifecycle::{
     ActiveChildRun, ChildAgentResult, CodingRetryTarget, apply_published_companion_repos,
     execute_child_agent_run, handle_coding_agent_failure, handle_disallowed_coding_proposal,
 };
-use super::implement::publish_implement_effects;
+use super::implement::{
+    handle_publish_implement_failure, publish_implement_effects, try_publish_implement_effects,
+};
 use super::{PendingCheck, PendingRework, WorkItemWorkflow, WorkItemWorkflowInput};
 
 async fn fetch_rework_context(
@@ -198,7 +200,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         match proposal {
             RunProposal::CodeChange(cc) => {
                 let proposed_change_kind = cc.change_kind;
-                let pub_out = publish_implement_effects(
+                let pub_out = match try_publish_implement_effects(
                     ctx,
                     PublishImplementEffectsInput {
                         run_id: agent_out.run_id,
@@ -235,7 +237,25 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                         },
                     },
                 )
-                .await?;
+                .await
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        handle_publish_implement_failure(
+                            ctx,
+                            input,
+                            &agent_out,
+                            effective_issue_number,
+                            AgentTaskRole::Rework,
+                            &err,
+                        )
+                        .await;
+                        ctx.state_mut(|s| {
+                            s.last_halted_rework = Some(pending);
+                        });
+                        return Ok(());
+                    }
+                };
 
                 // Direct human commit landed on the factory branch while `Rework` was running:
                 // NEVER clobber or halt — reset epoch (`epoch_id += 1`, `0` strikes), clear
@@ -263,6 +283,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                             issue_number: context.issue_number.or(pending.issue_number),
                             target_owner: None,
                             target_repo: None,
+                            refresh_verification_contract: false,
                         });
                     });
                     return Ok(());
@@ -285,6 +306,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                         apply_published_companion_repos(s, &pub_out, issue_opt);
                         s.consecutive_runner_faults = 0;
                         s.halted = false;
+                        s.awaiting_clarification = false;
                         s.last_fault_code = None;
                         s.last_halted_rework = None;
                         s.last_coding_family = Some(coding_family);
@@ -312,6 +334,7 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                                     issue_number: issue_opt,
                                     target_owner: None,
                                     target_repo: None,
+                                    refresh_verification_contract: false,
                                 });
                             }
                         }

@@ -3,7 +3,11 @@
 
 use std::time::Duration;
 
-use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
+use temporalio_workflow::common::ActivityCloseTimeouts;
+use temporalio_workflow::common::error::IncomingError;
+use temporalio_workflow::{
+    ActivityExecutionError, ActivityOptions, RetryPolicy, WorkflowContext, WorkflowResult,
+};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::explore::attach_synthesized_contract_to_prompt_packet;
 use tsf_policy::fault::FaultCode;
@@ -27,7 +31,13 @@ use super::{
     PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
 };
 
-async fn fetch_workitem_context(
+/// Bounded retry policy on `publish_implement_effects` (`#79`): transient GitHub 503/429
+/// errors retry up to 5 attempts within 10 minutes without re-running `ExecuteAgentRun`,
+/// while deterministic failures can never wedge a Work item in an infinite retry loop.
+pub(crate) const PUBLISH_IMPLEMENT_EFFECTS_MAX_ATTEMPTS: u32 = 5;
+pub(crate) const PUBLISH_IMPLEMENT_EFFECTS_SCHEDULE_TO_CLOSE_SECS: u64 = 600;
+
+pub(crate) async fn fetch_workitem_context(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     req: FetchWorkItemContextInput,
 ) -> WorkflowResult<FetchWorkItemContextOutput> {
@@ -40,19 +50,127 @@ async fn fetch_workitem_context(
     Ok(res)
 }
 
+fn publish_implement_effects_options() -> ActivityOptions {
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        start_to_close: Duration::from_secs(120),
+        schedule_to_close: Duration::from_secs(PUBLISH_IMPLEMENT_EFFECTS_SCHEDULE_TO_CLOSE_SECS),
+    })
+    .retry_policy(
+        RetryPolicy::builder()
+            .maximum_attempts(PUBLISH_IMPLEMENT_EFFECTS_MAX_ATTEMPTS)
+            .build(),
+    )
+    .task_queue(ORCHESTRATOR_TASK_QUEUE)
+    .build()
+}
+
+pub(crate) async fn try_publish_implement_effects(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: PublishImplementEffectsInput,
+) -> Result<PublishImplementEffectsOutput, Box<ActivityExecutionError>> {
+    ctx.execute_activity(
+        OrchestratorActivities::publish_implement_effects,
+        req,
+        publish_implement_effects_options(),
+    )
+    .await
+    .map_err(Box::new)
+}
+
 pub(crate) async fn publish_implement_effects(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     req: PublishImplementEffectsInput,
 ) -> WorkflowResult<PublishImplementEffectsOutput> {
-    // Retryable on `orchestrator` (default Temporal retry policy) so transient GitHub 503/429
-    // errors retry PublishImplementEffects cleanly without re-running ExecuteAgentRun!
-    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
-        .task_queue(ORCHESTRATOR_TASK_QUEUE)
-        .build();
-    let res = ctx
-        .execute_activity(OrchestratorActivities::publish_implement_effects, req, opts)
-        .await?;
+    let res = try_publish_implement_effects(ctx, req)
+        .await
+        .map_err(|err| *err)?;
     Ok(res)
+}
+
+pub(crate) fn classify_publish_implement_error(err: &ActivityExecutionError) -> FaultCode {
+    let mut current = err.cause();
+    let mut non_retryable = false;
+    while let Some(incoming) = current {
+        if let IncomingError::Application(app_err) = incoming {
+            if let Some(type_name) = app_err.type_name()
+                && let Ok(code) = type_name.parse::<FaultCode>()
+            {
+                return code;
+            }
+            if app_err.is_non_retryable() {
+                non_retryable = true;
+            }
+        }
+        current = incoming.cause();
+    }
+    if non_retryable {
+        FaultCode::SchemaProposalInvalid
+    } else {
+        FaultCode::NetworkBlip
+    }
+}
+
+fn format_publish_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        parts.push(src.to_string());
+        current = src.source();
+    }
+    parts.join(": ")
+}
+
+/// Handle a terminal (non-retryable or retry-exhausted) `publish_implement_effects` activity
+/// failure cleanly via loud `needs-human` + `tsf:fault` halt instead of failing/wedging the
+/// `WorkItemWorkflow` (`#79`).
+pub(crate) async fn handle_publish_implement_failure(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    agent_out: &crate::activities::ExecuteAgentRunOutput,
+    issue_number: u64,
+    task_role: AgentTaskRole,
+    err: &ActivityExecutionError,
+) {
+    let (epoch_id, operator_login) = ctx.state(|s| (s.epoch_id, s.operator_login.clone()));
+    let fault_code = classify_publish_implement_error(err);
+    let detail = format!(
+        "publish_implement_effects failed ({fault_code}): {}",
+        format_publish_error_chain(err)
+    );
+    let _ = try_publish_implement_effects(
+        ctx,
+        PublishImplementEffectsInput {
+            run_id: agent_out.run_id,
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            issue_number,
+            epoch_id,
+            pool: input.default_pool,
+            task_role: Some(task_role),
+            harness: agent_out.harness,
+            model: agent_out.model.clone(),
+            duration_ms: agent_out.duration_ms,
+            started_at_ms: agent_out.started_at_ms,
+            finished_at_ms: agent_out.finished_at_ms,
+            usage: agent_out.usage.clone(),
+            effect: ImplementEffectKind::Fault {
+                fault_code,
+                message: detail,
+                loud_escalation: true,
+                operator_login,
+                add_labels: vec!["needs-human".into(), "tsf:fault".into()],
+                trigger_global_ops: false,
+            },
+        },
+    )
+    .await;
+    ctx.state_mut(|s| {
+        s.halted = true;
+        s.phase_label = "halted".into();
+        s.last_fault_code = Some(fault_code);
+    });
 }
 
 pub(crate) async fn run_implement_task(
@@ -246,7 +364,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
         match proposal {
             RunProposal::CodeChange(cc) => {
                 let proposed_change_kind = cc.change_kind;
-                let pub_out = publish_implement_effects(
+                let pub_out = match try_publish_implement_effects(
                     ctx,
                     PublishImplementEffectsInput {
                         run_id: agent_out.run_id,
@@ -283,7 +401,22 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                         },
                     },
                 )
-                .await?;
+                .await
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        handle_publish_implement_failure(
+                            ctx,
+                            input,
+                            &agent_out,
+                            issue_number,
+                            AgentTaskRole::Implement,
+                            &err,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
 
                 if let Some(remote_sha) = pub_out.observed_remote_head_sha.clone()
                     && context.existing_head_sha.as_deref() != Some(remote_sha.as_str())
@@ -308,6 +441,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                             issue_number: Some(issue_number),
                             target_owner: None,
                             target_repo: None,
+                            refresh_verification_contract: false,
                         });
                     });
                     return Ok(());
@@ -329,6 +463,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                         apply_published_companion_repos(s, &pub_out, Some(issue_number));
                         s.consecutive_runner_faults = 0;
                         s.halted = false;
+                        s.awaiting_clarification = false;
                         s.last_fault_code = None;
                         s.last_coding_family = Some(coding_family);
                         s.last_proposed_change_kind = Some(proposed_change_kind);
@@ -356,6 +491,7 @@ and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarif
                                     issue_number: Some(issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    refresh_verification_contract: false,
                                 });
                             }
                         }

@@ -452,6 +452,7 @@ mod main_v1_workitem_fixture {
                 prompt_rev: 0,
                 issue_body_sha256: None,
                 completed_implement_runs: 1,
+                awaiting_clarification: false,
                 quota_resume_at_ms: None,
                 stall_deadline_ms: None,
                 stall_reminders_sent: 1,

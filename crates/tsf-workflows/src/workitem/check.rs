@@ -19,14 +19,15 @@ use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    CiHealthKind, ClimbBaseScoreSnapshot, ExecuteCheckRunOutput, FinalizeClimbCheckOutcomeInput,
-    LookupBaseCheckCacheInput, LookupClimbBaseScoreInput, OrchestratorActivities,
-    PublishCheckEffectsInput, RecordClimbBaseScoreInput,
+    CiHealthKind, ClimbBaseScoreSnapshot, ExecuteCheckRunOutput, FetchWorkItemContextInput,
+    FinalizeClimbCheckOutcomeInput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
+    OrchestratorActivities, PublishCheckEffectsInput, RecordClimbBaseScoreInput,
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
 
 use super::agent_lifecycle::ActiveChildRun;
+use super::implement::fetch_workitem_context;
 use super::{
     FailedCheckContext, PendingCheck, WorkItemWorkflow, WorkItemWorkflowInput,
     allocate_deterministic_run_id, deterministic_workflow_time_ms, short_sha,
@@ -218,6 +219,45 @@ pub(crate) async fn run_check_with_six_gate_triage(
         .unwrap_or_else(|| input.repo.clone());
     let repo_slug = format!("{eff_owner}/{eff_repo}");
     let active_climb_name = ctx.state(|s| s.active_climb_name.clone());
+
+    // Re-hydrate the latest operator `<!-- tsf-verification-contract ... -->` override from GitHub
+    // issue comments when retrying `Check` in a new epoch (e.g. `/tsf retry`, `#78`), guarded
+    // behind `p2-check-refresh-contract-on-retry` for ADR-0008 replay determinism.
+    let needs_contract_refresh = pending.refresh_verification_contract
+        || ctx.state(|s| s.verification_contract.is_none() && s.contract_sha256.is_some());
+    if needs_contract_refresh
+        && !pending.is_companion(&input.owner, &input.repo)
+        && input.enable_implement_execution
+        && input.kind.is_ticket_workitem()
+        && let Some(issue_number) = pending
+            .issue_number
+            .or_else(|| ctx.state(|s| s.resolve_issue_number(None)))
+        && ctx.patched("p2-check-refresh-contract-on-retry")
+    {
+        let refreshed = fetch_workitem_context(
+            ctx,
+            FetchWorkItemContextInput {
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                issue_number,
+                base_branch: input.base_branch.clone(),
+                branch_prefix: input.branch_prefix.clone(),
+            },
+        )
+        .await?;
+        ctx.state_mut(|s| {
+            if refreshed.verification_contract.is_some() {
+                s.verification_contract = refreshed.verification_contract;
+                s.contract_sha256 = refreshed.contract_sha256;
+            }
+            if !refreshed.issue_body_sha256.is_empty() {
+                s.issue_body_sha256 = Some(refreshed.issue_body_sha256);
+            }
+        });
+    }
+
     let mut flaky_rerun_outcome: Option<FlakyRerunOutcome> = None;
     let mut base_check_cache: Option<BaseCheckResult> = None;
     let mut current_output: Option<ExecuteCheckRunOutput> = None;

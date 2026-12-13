@@ -199,6 +199,7 @@ pub(crate) fn apply_published_companion_repos(
                     issue_number,
                     target_owner: Some(repo_eff.owner.clone()),
                     target_repo: Some(repo_eff.repo.clone()),
+                    refresh_verification_contract: false,
                 });
             }
         } else {

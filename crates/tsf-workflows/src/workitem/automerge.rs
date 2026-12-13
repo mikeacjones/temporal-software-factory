@@ -139,6 +139,7 @@ pub(crate) async fn run_autonomous_merge_task(
                             .or_else(|| s.resolve_issue_number(None)),
                         target_owner: None,
                         target_repo: None,
+                        refresh_verification_contract: false,
                     });
                 }
             }

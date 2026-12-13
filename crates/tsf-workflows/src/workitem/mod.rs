@@ -509,6 +509,8 @@ pub struct WorkItemWorkflowSnapshot {
     #[serde(default)]
     pub completed_implement_runs: u64,
     #[serde(default)]
+    pub awaiting_clarification: bool,
+    #[serde(default)]
     pub quota_resume_at_ms: Option<u64>,
     #[serde(default)]
     pub stall_deadline_ms: Option<u64>,
@@ -579,6 +581,11 @@ pub struct PendingCheck {
     pub target_owner: Option<String>,
     #[serde(default)]
     pub target_repo: Option<String>,
+    /// When `true` (e.g. queued by `/tsf retry`), re-hydrate the latest operator
+    /// `<!-- tsf-verification-contract ... -->` override from GitHub issue comments before
+    /// launching the child `Check` Run (`#78`).
+    #[serde(default)]
+    pub refresh_verification_contract: bool,
 }
 
 impl PendingCheck {
@@ -807,6 +814,7 @@ pub struct WorkItemWorkflow {
     pub(crate) primary_owner: String,
     pub(crate) primary_repo: String,
     pub(crate) kind: Option<WorkItemKind>,
+    pub(crate) autonomy_mode: Option<AutonomyMode>,
     pub(crate) operator_login: String,
     pub(crate) mailbox: Vec<WorkItemSignal>,
     pub(crate) received_signals: u64,
@@ -1195,6 +1203,7 @@ impl WorkItemWorkflow {
             prompt_rev: self.prompt_rev,
             issue_body_sha256: self.issue_body_sha256.clone(),
             completed_implement_runs: self.completed_implement_runs,
+            awaiting_clarification: self.awaiting_clarification,
             quota_resume_at_ms: self.quota_resume_at_ms,
             stall_deadline_ms: self.stall_deadline_ms,
             stall_reminders_sent: self.stall_reminders_sent,
@@ -1256,6 +1265,7 @@ impl WorkItemWorkflow {
             s.primary_owner = input.owner.clone();
             s.primary_repo = input.repo.clone();
             s.kind = Some(initial_kind);
+            s.autonomy_mode = Some(input.autonomy_mode);
             s.explore_enabled = input.enable_explore_execution;
             s.pr_is_draft = initial_kind.is_ticket_workitem();
             s.operator_login = if input.operator_login.is_empty() {

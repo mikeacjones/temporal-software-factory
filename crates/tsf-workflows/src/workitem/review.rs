@@ -245,7 +245,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
             repo: &eff_repo,
             head_sha: &context.head_sha,
         },
-        "AutomatedReview superseded by newer head_sha, /tsf pause, or workitem closed",
+        "AutomatedReview superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
     )
     .await?
     {

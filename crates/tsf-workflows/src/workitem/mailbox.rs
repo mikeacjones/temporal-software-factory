@@ -4,6 +4,7 @@
 
 use tsf_policy::adversarial::ADVERSARIAL_VERIFY_CHECK_NAME;
 use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_label};
+use tsf_policy::config::AutonomyMode;
 use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{is_bot_status_comment, parse_clarification_marker};
@@ -65,6 +66,11 @@ fn cancel_if_superseded(
 }
 
 impl WorkItemWorkflow {
+    fn skip_review_allowed(&self) -> bool {
+        self.autonomy_mode.unwrap_or(AutonomyMode::HumanMerge) == AutonomyMode::HumanMerge
+            || self.force_human_merge
+    }
+
     pub(crate) fn resolve_issue_number(&self, sig_issue: Option<u64>) -> Option<u64> {
         sig_issue
             .or(self.last_issue_number)
@@ -162,6 +168,7 @@ impl WorkItemWorkflow {
         self.seen_signatures_in_epoch.clear();
         self.halted = false;
         self.paused = false;
+        self.awaiting_clarification = false;
         self.last_halted_rework = None;
         self.stall_deadline_ms = None;
     }
@@ -367,10 +374,45 @@ impl WorkItemWorkflow {
                 cancel_active = true;
                 continue;
             }
+            // Defensive guard (#70): if `pull_request.closed` reaches an idle WorkItemWorkflow
+            // with zero activity (e.g. respawn race after `issues.closed`), exit cleanly instead
+            // of staying alive forever as an `idle` zombie.
+            let is_idle_without_activity = (self.phase_label.is_empty()
+                || self.phase_label == "idle")
+                && active_run == ActiveChildRun::None
+                && self.completed_implement_runs == 0
+                && self.completed_rework_runs == 0
+                && self.completed_check_runs == 0
+                && self.completed_review_runs == 0
+                && self.completed_explore_runs == 0
+                && self.completed_decompose_runs == 0
+                && self.completed_wayfinder_runs == 0
+                && self.completed_adversarial_runs == 0
+                && !self.awaiting_clarification
+                && !self.awaiting_wayfinder_reply
+                && !self.paused
+                && !self.halted
+                && self.pending_implement.is_none()
+                && self.pending_check.is_none()
+                && self.pending_companion_checks.is_empty()
+                && self.pending_review.is_none()
+                && self.pending_rework.is_none()
+                && self.pending_pr_rework.is_none()
+                && self.pending_explore.is_none()
+                && self.pending_decompose.is_none()
+                && self.pending_wayfinder.is_none()
+                && self.pending_climb.is_none()
+                && self.pending_adversarial.is_none()
+                && self.pending_adversarial_stage2.is_none()
+                && self.pending_automerge.is_none()
+                && self.quota_resume_at_ms.is_none();
+
             if companion.is_none()
                 && sig.event_type == "pull_request"
                 && action == "closed"
-                && (self.kind == Some(WorkItemKind::PrReview) || self.last_issue_number.is_none())
+                && (self.kind == Some(WorkItemKind::PrReview)
+                    || self.last_issue_number.is_none()
+                    || is_idle_without_activity)
             {
                 self.closed = true;
                 self.phase_label = "completed".into();
@@ -477,6 +519,7 @@ impl WorkItemWorkflow {
                                 issue_number: self.resolve_issue_number(sig.issue_number),
                                 target_owner: None,
                                 target_repo: None,
+                                refresh_verification_contract: false,
                             });
                         }
                         continue;
@@ -646,6 +689,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    refresh_verification_contract: true,
                                 });
                             } else {
                                 if is_human_ready {
@@ -880,6 +924,7 @@ impl WorkItemWorkflow {
                                                 .resolve_issue_number(sig.issue_number),
                                             target_owner: None,
                                             target_repo: None,
+                                            refresh_verification_contract: true,
                                         });
                                     }
                                 }
@@ -954,6 +999,9 @@ impl WorkItemWorkflow {
                                 Ok(SlashCommand::SkipReview { reason }) if is_operator => {
                                     // Spec P4: `/tsf skip-review` posts `conclusion: neutral` without
                                     // unpausing or stripping `tsf:paused` / `needs-human` / `tsf:fault`.
+                                    // When a queued/running `Automated review` child Run is active on
+                                    // a `human_merge` Work item, cancel it immediately (`#72`).
+                                    let skip_allowed = self.skip_review_allowed();
                                     if let Some((comp_owner, comp_repo)) = &companion {
                                         let comp_key = format!("{comp_owner}/{comp_repo}");
                                         if let Some(comp) = self.companion_repos.get(&comp_key)
@@ -962,6 +1010,20 @@ impl WorkItemWorkflow {
                                                 comp.active_head_sha.clone(),
                                             )
                                         {
+                                            if skip_allowed {
+                                                self.pending_review = None;
+                                                if self.quota_resume_review.take().is_some() {
+                                                    self.quota_resume_at_ms = None;
+                                                }
+                                                if matches!(
+                                                    active_run,
+                                                    ActiveChildRun::Review { owner, repo, .. }
+                                                        if owner.eq_ignore_ascii_case(comp_owner)
+                                                            && repo.eq_ignore_ascii_case(comp_repo)
+                                                ) {
+                                                    cancel_active = true;
+                                                }
+                                            }
                                             self.pending_skip_review = Some(PendingSkipReview {
                                                 pr_number: pr_num,
                                                 head_sha: sha,
@@ -977,6 +1039,24 @@ impl WorkItemWorkflow {
                                         self.resolve_pr_number(sig.pr_number),
                                         self.active_head_sha.clone(),
                                     ) {
+                                        if skip_allowed {
+                                            self.pending_review = None;
+                                            if self.quota_resume_review.take().is_some() {
+                                                self.quota_resume_at_ms = None;
+                                            }
+                                            if matches!(
+                                                active_run,
+                                                ActiveChildRun::Review { owner, repo, .. }
+                                                    if self.primary_repo.is_empty()
+                                                        || (owner.eq_ignore_ascii_case(
+                                                            &self.primary_owner,
+                                                        ) && repo.eq_ignore_ascii_case(
+                                                            &self.primary_repo,
+                                                        ))
+                                            ) {
+                                                cancel_active = true;
+                                            }
+                                        }
                                         self.pending_skip_review = Some(PendingSkipReview {
                                             pr_number: pr_num,
                                             head_sha: sha,
@@ -1265,13 +1345,13 @@ impl WorkItemWorkflow {
                             && let Some(new_c_sha) = &sig.contract_sha256
                             && self.contract_sha256.as_deref() != Some(new_c_sha.as_str())
                         {
+                            let was_awaiting = self.awaiting_clarification;
                             self.reset_epoch_with_effects(rework_enabled || explore_enabled);
                             self.contract_sha256 = Some(new_c_sha.clone());
                             self.verification_contract = None;
                             if let Some(b_sha) = &sig.issue_body_sha256 {
                                 self.issue_body_sha256 = Some(b_sha.clone());
                             }
-                            let was_awaiting = self.awaiting_clarification;
                             self.awaiting_clarification = false;
                             if running_explore {
                                 cancel_active = true;
@@ -1360,6 +1440,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    refresh_verification_contract: true,
                                 });
                             }
                         }
@@ -1389,6 +1470,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    refresh_verification_contract: false,
                                 });
                             }
                         }
@@ -1415,6 +1497,15 @@ impl WorkItemWorkflow {
                                 self.resolve_pr_number(sig.pr_number),
                                 self.active_head_sha.clone(),
                             ) {
+                                if self.skip_review_allowed() {
+                                    self.pending_review = None;
+                                    if self.quota_resume_review.take().is_some() {
+                                        self.quota_resume_at_ms = None;
+                                    }
+                                    if matches!(active_run, ActiveChildRun::Review { .. }) {
+                                        cancel_active = true;
+                                    }
+                                }
                                 self.pending_skip_review = Some(PendingSkipReview {
                                     pr_number: pr_num,
                                     head_sha: sha,
@@ -1518,6 +1609,7 @@ impl WorkItemWorkflow {
                                 issue_number: self.resolve_issue_number(sig.issue_number),
                                 target_owner: Some(comp_owner),
                                 target_repo: Some(comp_repo),
+                                refresh_verification_contract: false,
                             });
                         }
                     }
@@ -1575,6 +1667,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: Some(comp_owner),
                                     target_repo: Some(comp_repo),
+                                    refresh_verification_contract: false,
                                 });
                             }
                         }
@@ -1652,6 +1745,7 @@ impl WorkItemWorkflow {
                             issue_number: sig.issue_number.or(self.last_issue_number),
                             target_owner: None,
                             target_repo: None,
+                            refresh_verification_contract: false,
                         });
                     }
                 }
@@ -1678,6 +1772,7 @@ impl WorkItemWorkflow {
                                     issue_number: None,
                                     target_owner: None,
                                     target_repo: None,
+                                    refresh_verification_contract: false,
                                 });
                             } else if !self.reviewed_keys.contains(&scoped_review_idempotency_key(
                                 None,
@@ -1729,6 +1824,7 @@ impl WorkItemWorkflow {
                                     issue_number: self.resolve_issue_number(sig.issue_number),
                                     target_owner: None,
                                     target_repo: None,
+                                    refresh_verification_contract: false,
                                 });
                             } else if !self.reviewed_keys.contains(&scoped_review_idempotency_key(
                                 None,
@@ -1798,6 +1894,7 @@ impl WorkItemWorkflow {
                                 issue_number: sig.issue_number.or(self.last_issue_number),
                                 target_owner: None,
                                 target_repo: None,
+                                refresh_verification_contract: false,
                             });
                         }
                     }

@@ -139,6 +139,36 @@ pub fn compute_waking_deadline_for_budget_ms(
     cur_ms
 }
 
+/// Format an optional Unix millisecond quota reset timestamp as human-readable UTC RFC3339
+/// (e.g., `"2026-12-12T04:46:41Z"`), or `"unknown"` when `None` (`#64`).
+///
+/// Pure integer civil-date conversion (Howard Hinnant's algorithm); zero I/O or system clock.
+pub fn format_quota_reset_utc(resets_at_ms: Option<u64>) -> String {
+    let Some(ms) = resets_at_ms else {
+        return "unknown".to_string();
+    };
+    let total_secs = ms / 1_000;
+    let days = (total_secs / 86_400) as i64;
+    let rem_secs = total_secs % 86_400;
+    let hour = rem_secs / 3_600;
+    let minute = (rem_secs % 3_600) / 60;
+    let second = rem_secs % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Authorized `/tsf` slash commands recognized in Ticket tracker / Git host comments (Spec §2.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1098,7 +1128,10 @@ impl WorkItemState {
                 labels: decision.surfacing.add_labels,
             });
             effects.push(WorkItemEffect::UpdatePinnedComment {
-                message: format!("paused on quota reset until {resets_at_ms}ms"),
+                message: format!(
+                    "paused on quota reset until {}",
+                    format_quota_reset_utc(Some(resets_at_ms))
+                ),
             });
             effects.push(WorkItemEffect::ScheduleTimer {
                 timer: WorkItemTimer::QuotaReset,
@@ -1439,6 +1472,19 @@ impl WorkItemState {
                             .into(),
                     });
                     return;
+                }
+                if matches!(
+                    self.phase,
+                    WorkItemPhase::Running {
+                        task: WorkItemTask::AutomatedReview,
+                        ..
+                    }
+                ) && let Some(run_seq) = self.active_run_seq.take()
+                {
+                    effects.push(WorkItemEffect::CancelActiveRun {
+                        run_seq,
+                        reason: format!("operator issued /tsf skip-review: {reason}"),
+                    });
                 }
                 effects.push(WorkItemEffect::PublishCheckRun {
                     check_name: "tsf/automated-review",

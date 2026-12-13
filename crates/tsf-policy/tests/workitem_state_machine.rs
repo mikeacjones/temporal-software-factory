@@ -8,7 +8,7 @@ use tsf_policy::workitem::{
     DEFAULT_OPERATOR_LOGIN, ImplementOutcome, QuietHoursConfig, ReworkOutcome, SlashCommand,
     SlashCommandParseError, WorkItemEffect, WorkItemEvent, WorkItemKind, WorkItemPhase,
     WorkItemPolicyConfig, WorkItemState, WorkItemTask, WorkItemTimer, compute_waking_deadline_ms,
-    parse_slash_command, should_demote_autonomous_squash,
+    format_quota_reset_utc, parse_slash_command, should_demote_autonomous_squash,
 };
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -982,4 +982,100 @@ fn tsf_pause_halts_all_automated_triggers_until_tsf_retry_or_tsf_ready() {
         WorkItemEffect::StartRun { .. }
     )));
     assert!(matches!(pr_sm.phase(), WorkItemPhase::Running { .. }));
+}
+
+#[test]
+fn quota_reset_utc_formatting_renders_rfc3339_and_unknown() {
+    // Issue #64 exact dogfooding timestamp: 1797050801000 -> 2026-12-12T04:46:41Z
+    assert_eq!(
+        format_quota_reset_utc(Some(1_797_050_801_000)),
+        "2026-12-12T04:46:41Z"
+    );
+    assert_eq!(format_quota_reset_utc(None), "unknown");
+    assert_eq!(format_quota_reset_utc(Some(0)), "1970-01-01T00:00:00Z");
+    // Leap-day boundary (2024 is a leap year).
+    assert_eq!(
+        format_quota_reset_utc(Some(1_709_251_199_000)),
+        "2024-02-29T23:59:59Z"
+    );
+    assert_eq!(
+        format_quota_reset_utc(Some(1_709_251_200_000)),
+        "2024-03-01T00:00:00Z"
+    );
+
+    // State machine QuotaExhausted pinned comment uses human-readable RFC3339, never raw ms.
+    let mut sm = WorkItemState::new(delivery_config(), "body-64".into());
+    let reset_ms = 1_797_050_801_000u64;
+    let now_ms = reset_ms - 60 * 60 * 1_000;
+    sm.apply(
+        now_ms,
+        WorkItemEvent::TicketReady {
+            issue_body_sha256: "body-64".into(),
+            open_blockers: 0,
+        },
+    );
+    let effects = sm.apply(
+        now_ms + 1_000,
+        WorkItemEvent::ImplementFinished(ImplementOutcome::QuotaExhausted {
+            resets_at_ms: reset_ms,
+        }),
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::UpdatePinnedComment { message }
+            if message.contains("2026-12-12T04:46:41Z") && !message.contains("1797050801000")
+    )));
+}
+
+#[test]
+fn skip_review_cancels_active_automated_review_run_in_human_merge_mode() {
+    let mut sm = WorkItemState::new(delivery_config(), "body-72".into());
+    let t = 10 * HOUR_MS;
+    sm.apply(
+        t,
+        WorkItemEvent::TicketReady {
+            issue_body_sha256: "body-72".into(),
+            open_blockers: 0,
+        },
+    );
+    sm.apply(
+        t + 1_000,
+        WorkItemEvent::ImplementFinished(ImplementOutcome::CodeChange {
+            head_sha: "sha-72".into(),
+            base_sha: "base-72".into(),
+        }),
+    );
+    sm.apply(
+        t + 2_000,
+        WorkItemEvent::CheckFinished(CheckOutcome::Passed),
+    );
+    assert!(matches!(
+        sm.phase(),
+        WorkItemPhase::Running {
+            task: WorkItemTask::AutomatedReview,
+            ..
+        }
+    ));
+
+    let effects = sm.apply(
+        t + 3_000,
+        WorkItemEvent::SlashCommandComment {
+            author: DEFAULT_OPERATOR_LOGIN.into(),
+            body: "/tsf skip-review hotfix verified manually".into(),
+        },
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, WorkItemEffect::CancelActiveRun { .. })),
+        "expected /tsf skip-review to cancel active AutomatedReview run; effects={effects:?}"
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        WorkItemEffect::PublishCheckRun {
+            check_name: "tsf/automated-review",
+            conclusion: CheckRunConclusion::Neutral,
+            ..
+        }
+    )));
 }
