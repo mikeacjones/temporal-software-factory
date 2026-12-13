@@ -1654,6 +1654,7 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                             .map_err(|err| {
                                 github_error_to_activity_error("add_labels(wayfinder_quota)", err)
                             })?;
+                        let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                         self.cfg
                             .github
                             .create_issue_comment(
@@ -1661,7 +1662,7 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                 &input.repo,
                                 input.issue_number,
                                 &format!(
-                                    "@{operator_login} Wayfinder paused on quota exhaustion: {reason} (resets_at_ms={resets_at_ms:?})"
+                                    "@{operator_login} Wayfinder paused on quota exhaustion: {reason} (resets at `{reset_utc}`)"
                                 ),
                             )
                             .await
@@ -1673,6 +1674,7 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                             })?;
                         None
                     } else {
+                        let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                         Some(
                             self.cfg
                                 .github
@@ -1682,7 +1684,7 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                     input.issue_number,
                                     &input.workitem_id,
                                     &format!(
-                                        "Wayfinder sleeping until quota reset (`resets_at_ms={resets_at_ms:?}`): {reason}"
+                                        "Wayfinder sleeping until quota reset (`{reset_utc}`): {reason}"
                                     ),
                                 )
                                 .await

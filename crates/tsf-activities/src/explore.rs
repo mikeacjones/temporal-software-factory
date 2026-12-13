@@ -801,8 +801,9 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                     operator_login,
                     reason,
                 } => {
+                    let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                     let status_msg = format!(
-                        "`Explore` (`{run_id_str}`) paused on `QuotaExhausted` (`resets_at_ms={resets_at_ms:?}`): {reason}"
+                        "`Explore` (`{run_id_str}`) paused on `QuotaExhausted` (resets at `{reset_utc}`): {reason}"
                     );
                     let pinned_comment_id = self
                         .cfg

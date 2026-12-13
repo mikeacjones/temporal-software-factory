@@ -2202,9 +2202,11 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                             .await
                             .map_err(|err| github_error_to_activity_error("add_labels", err))?;
 
-                        let reset_note = match resets_at_ms {
-                            Some(ms) => format!("reset timestamp `{ms}` (Unix ms)"),
-                            None => "unknown reset timestamp".into(),
+                        let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
+                        let reset_note = if resets_at_ms.is_some() {
+                            format!("`{reset_utc}`")
+                        } else {
+                            "unknown reset time".into()
                         };
                         let pinned_msg = format!(
                             "Stage-2 `{ADVERSARIAL_VERIFY_CHECK_NAME}` paused on `QuotaExhausted` (`tsf:paused-quota`, 0 strikes) until {reset_note}: {reason}"

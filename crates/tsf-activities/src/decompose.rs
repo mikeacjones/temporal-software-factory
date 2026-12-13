@@ -883,6 +883,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             .map_err(|err| {
                                 github_error_to_activity_error("add_labels(quota)", err)
                             })?;
+                        let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                         self.cfg
                             .github
                             .create_issue_comment(
@@ -890,7 +891,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                 &input.repo,
                                 input.parent_issue_number,
                                 &format!(
-                                    "@{operator_login} Decompose paused on quota exhaustion: {reason} (resets_at_ms={resets_at_ms:?})"
+                                    "@{operator_login} Decompose paused on quota exhaustion: {reason} (resets at `{reset_utc}`)"
                                 ),
                             )
                             .await
@@ -899,6 +900,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             })?;
                         None
                     } else {
+                        let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                         Some(
                             self.cfg
                                 .github
@@ -908,7 +910,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                     input.parent_issue_number,
                                     &input.workitem_id,
                                     &format!(
-                                        "Decompose sleeping until quota reset (`resets_at_ms={resets_at_ms:?}`): {reason}"
+                                        "Decompose sleeping until quota reset (`{reset_utc}`): {reason}"
                                     ),
                                 )
                                 .await

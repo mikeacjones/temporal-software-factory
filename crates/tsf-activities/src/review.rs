@@ -981,6 +981,7 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             .map_err(|err| github_error_to_activity_error("create_comment", err))?;
                     }
 
+                    let reset_utc = tsf_policy::workitem::format_quota_reset_utc(*resets_at_ms);
                     let pinned_id = self
                         .cfg
                         .github
@@ -990,8 +991,8 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                             comment_target,
                             &input.workitem_id,
                             &format!(
-                                "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Status**: Paused on quota (`resets_at_ms={:?}`): {reason}",
-                                input.workitem_id, input.pr_number, resets_at_ms
+                                "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Status**: Paused on quota (resets at `{reset_utc}`): {reason}",
+                                input.workitem_id, input.pr_number
                             ),
                         )
                         .await
