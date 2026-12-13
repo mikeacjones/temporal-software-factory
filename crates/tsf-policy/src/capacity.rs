@@ -27,6 +27,24 @@ pub const DEFAULT_MAX_CONCURRENT_AGY: u32 = 2;
 pub const DEFAULT_MAX_CONCURRENT_CLAUDE: u32 = 2;
 /// Default per-Project concurrent active Work items (`2`).
 pub const DEFAULT_MAX_PROJECT_WORKITEMS: u32 = 2;
+/// Default TTL (5 minutes) for an inferred CLI provider fallback override (`agy -> claude`, `#74`).
+pub const DEFAULT_CLI_FALLBACK_TTL_MS: u64 = 5 * 60 * 1_000;
+
+/// Return `true` when `workitem_id` represents a scheduled `post-merge-base-check`
+/// maintenance Check (`sched/<project>/post-merge-base-check/<sha>` or `...-post-merge-base-check...`).
+///
+/// Maintenance `post-merge-base-check` runs are exempt from the per-Project
+/// `max_concurrent_workitems` delivery cap and instead serialized to at most 1 concurrent
+/// base-check per `project_id` (`#65`).
+pub fn is_post_merge_base_check_workitem(workitem_id: Option<&str>) -> bool {
+    let Some(wi) = workitem_id else {
+        return false;
+    };
+    wi.starts_with("sched/")
+        && (wi.contains("/post-merge-base-check/")
+            || wi.contains("/post-merge-base-check-")
+            || wi.ends_with("/post-merge-base-check"))
+}
 
 /// Return the hard memory allocation (GiB) for a disposable Runner pool tier (ADR-0005).
 pub const fn pool_ram_gib(pool: RunnerPool) -> u32 {
@@ -155,6 +173,11 @@ pub struct LeaseRequest {
     pub pool: RunnerPool,
     #[serde(default)]
     pub cli_slot: Option<CliSlotKind>,
+    /// Alternate CLI slot this Run will fall back to when `cli_slot` is currently in
+    /// quota fallback (`#74`). `None` for single-provider tiers (e.g. `CrossFamilyBrake`
+    /// coded by Claude) and legacy replayed histories.
+    #[serde(default)]
+    pub fallback_cli_slot: Option<CliSlotKind>,
     #[serde(default)]
     pub workitem_id: Option<String>,
     pub project_id: String,
@@ -179,6 +202,9 @@ pub struct GrantedLease {
     pub ram_gib: u32,
     #[serde(default)]
     pub cli_slot: Option<CliSlotKind>,
+    /// Originally requested `cli_slot` prior to any coordinator-side fallback redirection (`#74`).
+    #[serde(default)]
+    pub requested_cli_slot: Option<CliSlotKind>,
     #[serde(default)]
     pub workitem_id: Option<String>,
     pub project_id: String,
@@ -186,6 +212,16 @@ pub struct GrantedLease {
     pub priority: LeasePriority,
     #[serde(default)]
     pub maintenance_barrier: bool,
+}
+
+/// Deterministic provider-fallback routing override recorded on [`CapacityAdmissionState`] (`#74`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliFallbackOverride {
+    pub target_slot: CliSlotKind,
+    /// Optional workflow-time expiry (epoch ms). `None` stays active until explicitly cleared
+    /// or until a Run executes on the preferred CLI slot.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +237,8 @@ pub struct CapacityAdmissionState {
     next_seq: u64,
     active: BTreeMap<RunId, GrantedLease>,
     wait_queue: Vec<QueuedEntry>,
+    #[serde(default)]
+    cli_fallback_overrides: BTreeMap<CliSlotKind, CliFallbackOverride>,
 }
 
 impl CapacityAdmissionState {
@@ -210,6 +248,7 @@ impl CapacityAdmissionState {
             next_seq: 1,
             active: BTreeMap::new(),
             wait_queue: Vec::new(),
+            cli_fallback_overrides: BTreeMap::new(),
         }
     }
 
@@ -271,6 +310,92 @@ impl CapacityAdmissionState {
         self.active.remove(&run_id).is_some()
     }
 
+    /// Record a CLI provider fallback override (`preferred -> target`, e.g., `Agy -> Claude`, `#74`).
+    /// Passing `preferred == target` clears any existing override for `preferred`.
+    pub fn set_cli_fallback(
+        &mut self,
+        preferred: CliSlotKind,
+        target: CliSlotKind,
+        expires_at_ms: Option<u64>,
+    ) {
+        if preferred == target {
+            self.cli_fallback_overrides.remove(&preferred);
+            return;
+        }
+        self.cli_fallback_overrides.insert(
+            preferred,
+            CliFallbackOverride {
+                target_slot: target,
+                expires_at_ms,
+            },
+        );
+    }
+
+    /// Clear any active CLI provider fallback override for `preferred`.
+    pub fn clear_cli_fallback(&mut self, preferred: CliSlotKind) -> bool {
+        self.cli_fallback_overrides.remove(&preferred).is_some()
+    }
+
+    /// Remove any CLI fallback overrides whose `expires_at_ms` has elapsed at `now_ms`.
+    pub fn prune_expired_fallbacks(&mut self, now_ms: u64) {
+        self.cli_fallback_overrides
+            .retain(|_, ov| ov.expires_at_ms.is_none_or(|exp| now_ms < exp));
+    }
+
+    /// Return the currently active (non-expired at `now_ms`) `preferred -> target` CLI fallback map.
+    pub fn active_cli_fallbacks(&self, now_ms: u64) -> BTreeMap<CliSlotKind, CliSlotKind> {
+        self.cli_fallback_overrides
+            .iter()
+            .filter(|(_, ov)| ov.expires_at_ms.is_none_or(|exp| now_ms < exp))
+            .map(|(k, ov)| (*k, ov.target_slot))
+            .collect()
+    }
+
+    /// Resolve the effective CLI slot for `req` at workflow time `now_ms`, applying any active
+    /// fallback override when `req.fallback_cli_slot` permits that target slot (`#74`).
+    pub fn effective_cli_slot_for(&self, req: &LeaseRequest, now_ms: u64) -> Option<CliSlotKind> {
+        let preferred = req.cli_slot?;
+        if let Some(fallback) = req.fallback_cli_slot
+            && let Some(ov) = self.cli_fallback_overrides.get(&preferred)
+            && ov.target_slot == fallback
+            && ov.expires_at_ms.is_none_or(|exp| now_ms < exp)
+        {
+            return Some(fallback);
+        }
+        Some(preferred)
+    }
+
+    /// Return the originally requested CLI slot for an active lease (`None` if not active).
+    pub fn requested_cli_slot(&self, run_id: RunId) -> Option<CliSlotKind> {
+        self.active.get(&run_id).and_then(|l| l.requested_cli_slot)
+    }
+
+    /// Swap the accounted CLI slot of an active lease (or queued request) for `run_id` (`#74`).
+    ///
+    /// Returns `Some(previous_cli_slot)` if `run_id` was found in active leases or the wait queue,
+    /// or `None` if `run_id` is unknown.
+    pub fn swap_cli_slot(
+        &mut self,
+        run_id: RunId,
+        new_slot: CliSlotKind,
+    ) -> Option<Option<CliSlotKind>> {
+        if let Some(lease) = self.active.get_mut(&run_id) {
+            let prev = lease.cli_slot;
+            lease.cli_slot = Some(new_slot);
+            return Some(prev);
+        }
+        if let Some(entry) = self
+            .wait_queue
+            .iter_mut()
+            .find(|e| e.request.run_id == run_id)
+        {
+            let prev = entry.request.cli_slot;
+            entry.request.cli_slot = Some(new_slot);
+            return Some(prev);
+        }
+        None
+    }
+
     /// Total Linux pool RAM currently held (GiB).
     pub fn used_linux_gib(&self) -> u32 {
         self.active
@@ -324,18 +449,39 @@ impl CapacityAdmissionState {
             .count() as u32
     }
 
-    /// Distinct active Work item IDs currently running for `project_id`.
+    /// Distinct active delivery Work item IDs currently running for `project_id`.
+    ///
+    /// Scheduled `post-merge-base-check` maintenance checks are excluded so they never
+    /// consume per-Project `max_concurrent_workitems` delivery slots (`#65`).
     pub fn active_project_workitems(&self, project_id: &str) -> BTreeSet<&str> {
         self.active
             .values()
             .filter(|l| l.project_id == project_id)
+            .filter(|l| !is_post_merge_base_check_workitem(l.workitem_id.as_deref()))
             .filter_map(|l| l.workitem_id.as_deref())
             .collect()
+    }
+
+    /// Number of active scheduled `post-merge-base-check` leases currently running for `project_id` (`#65`).
+    pub fn active_project_base_check_count(&self, project_id: &str) -> usize {
+        self.active
+            .values()
+            .filter(|l| {
+                l.project_id == project_id
+                    && is_post_merge_base_check_workitem(l.workitem_id.as_deref())
+            })
+            .count()
     }
 
     /// Admit as many queued requests as fit within all capacity constraints, respecting strict
     /// `P1 > P2 > P3 > P4` priority anti-starvation and `draining` lease pause.
     pub fn admit_ready(&mut self, draining: bool) -> Vec<GrantedLease> {
+        self.admit_ready_at(draining, 0)
+    }
+
+    /// Time-aware admission pass evaluating active CLI fallback overrides against `now_ms`.
+    pub fn admit_ready_at(&mut self, draining: bool, now_ms: u64) -> Vec<GrantedLease> {
+        self.prune_expired_fallbacks(now_ms);
         if draining || self.wait_queue.is_empty() {
             return Vec::new();
         }
@@ -354,37 +500,49 @@ impl CapacityAdmissionState {
         let mut agy_blocked_at: Option<LeasePriority> = None;
         let mut claude_blocked_at: Option<LeasePriority> = None;
         let mut project_blocked_at: BTreeMap<String, LeasePriority> = BTreeMap::new();
+        let mut project_base_check_blocked_at: BTreeMap<String, LeasePriority> = BTreeMap::new();
 
         let entries = std::mem::take(&mut self.wait_queue);
         for entry in entries {
             let req = &entry.request;
             let is_linux = matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
             let is_macos = req.pool == RunnerPool::MacosXcode;
+            let is_base_check = is_post_merge_base_check_workitem(req.workitem_id.as_deref());
+            let effective_slot = self.effective_cli_slot_for(req, now_ms);
+
+            let project_starved = if is_base_check {
+                project_base_check_blocked_at
+                    .get(&req.project_id)
+                    .is_some_and(|&p| p < req.priority)
+            } else {
+                project_blocked_at
+                    .get(&req.project_id)
+                    .is_some_and(|&p| p < req.priority)
+            };
 
             // Check if a strictly higher-priority request already blocked this resource domain.
             let starved_by_higher_priority =
                 (is_linux && linux_blocked_at.is_some_and(|p| p < req.priority))
                     || (is_macos && macos_blocked_at.is_some_and(|p| p < req.priority))
-                    || (req.cli_slot == Some(CliSlotKind::Agy)
+                    || (effective_slot == Some(CliSlotKind::Agy)
                         && agy_blocked_at.is_some_and(|p| p < req.priority))
-                    || (req.cli_slot == Some(CliSlotKind::Claude)
+                    || (effective_slot == Some(CliSlotKind::Claude)
                         && claude_blocked_at.is_some_and(|p| p < req.priority))
-                    || project_blocked_at
-                        .get(&req.project_id)
-                        .is_some_and(|&p| p < req.priority);
+                    || project_starved;
 
             if starved_by_higher_priority {
                 remaining.push(entry);
                 continue;
             }
 
-            match self.check_admission(req) {
+            match self.check_admission(req, effective_slot) {
                 AdmissionCheck::Admit { ram_gib } => {
                     let lease = GrantedLease {
                         run_id: req.run_id,
                         pool: req.pool,
                         ram_gib,
-                        cli_slot: req.cli_slot,
+                        cli_slot: effective_slot,
+                        requested_cli_slot: req.cli_slot,
                         workitem_id: req.workitem_id.clone(),
                         project_id: req.project_id.clone(),
                         priority: req.priority,
@@ -412,6 +570,11 @@ impl CapacityAdmissionState {
                                 .entry(req.project_id.clone())
                                 .or_insert(req.priority);
                         }
+                        BlockReason::ProjectBaseCheckCap => {
+                            project_base_check_blocked_at
+                                .entry(req.project_id.clone())
+                                .or_insert(req.priority);
+                        }
                         BlockReason::MaintenanceBarrier => {
                             // Barrier waits for active Linux leases to drain; does not block higher priorities.
                         }
@@ -425,7 +588,11 @@ impl CapacityAdmissionState {
         granted
     }
 
-    fn check_admission(&self, req: &LeaseRequest) -> AdmissionCheck {
+    fn check_admission(
+        &self,
+        req: &LeaseRequest,
+        effective_cli_slot: Option<CliSlotKind>,
+    ) -> AdmissionCheck {
         // Active maintenance barrier holds exclusive access over Linux pool until released.
         let is_linux = matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
         if is_linux && self.active.values().any(|l| l.maintenance_barrier) {
@@ -437,6 +604,14 @@ impl CapacityAdmissionState {
                 return AdmissionCheck::Blocked(BlockReason::MaintenanceBarrier);
             }
             return AdmissionCheck::Admit { ram_gib: 0 };
+        }
+
+        // Scheduled `post-merge-base-check` maintenance checks are serialized to at most 1
+        // concurrent run per project (`#65`). Check this BEFORE RAM so a 2nd queued base-check
+        // for the same project never trips `linux_blocked_at` and starves delivery Work items.
+        let is_base_check = is_post_merge_base_check_workitem(req.workitem_id.as_deref());
+        if is_base_check && self.active_project_base_check_count(&req.project_id) >= 1 {
+            return AdmissionCheck::Blocked(BlockReason::ProjectBaseCheckCap);
         }
 
         let ram_gib = match req.pool {
@@ -468,7 +643,7 @@ impl CapacityAdmissionState {
         }
 
         // 3. Per-CLI concurrency cap (`0` slots for deterministic `Check`)
-        match req.cli_slot {
+        match effective_cli_slot {
             Some(CliSlotKind::Agy) if self.used_agy_slots() >= self.budget.max_concurrent_agy => {
                 return AdmissionCheck::Blocked(BlockReason::AgyCap);
             }
@@ -480,8 +655,11 @@ impl CapacityAdmissionState {
             _ => {}
         }
 
-        // 4. Per-Project `max_concurrent_workitems` cap
-        if let Some(wi) = req.workitem_id.as_deref() {
+        // 4. Per-Project `max_concurrent_workitems` delivery cap (maintenance `post-merge-base-check`
+        //    is exempt and already gated to <= 1 per project above, `#65`).
+        if !is_base_check
+            && let Some(wi) = req.workitem_id.as_deref()
+        {
             let cap = req.max_project_workitems.max(1) as usize;
             let active_wis = self.active_project_workitems(&req.project_id);
             if !active_wis.contains(wi) && active_wis.len() >= cap {
@@ -505,5 +683,6 @@ enum BlockReason {
     AgyCap,
     ClaudeCap,
     ProjectCap,
+    ProjectBaseCheckCap,
     MaintenanceBarrier,
 }

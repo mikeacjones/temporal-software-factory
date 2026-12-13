@@ -19,7 +19,9 @@ use tsf_policy::capacity::{
 use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{FailureBucket, FaultCode};
-use tsf_policy::harness::{RoutingTier, UsageStats, preferred_cli_slot};
+use tsf_policy::harness::{
+    HarnessKind, RoutingTier, UsageStats, preferred_cli_slot, tier_candidates,
+};
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{AgentTaskRole, ChangeKind};
 use tsf_policy::triage::RunnerFailureKind;
@@ -31,7 +33,7 @@ use crate::activities::{
     PublishRunEffectsInput, ReapOrphanRunInput, ReconcileOrphanResourcesInput,
     ReplayMissedWebhooksInput, RunHotBackupsInput, RunnerActivities,
 };
-use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
+use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow, ReleaseAgentLeaseRequest};
 use crate::{
     ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE, WorkflowTimingConfig,
 };
@@ -207,11 +209,28 @@ pub struct RunWorkflowOutput {
     pub cancelled: bool,
 }
 
+/// Payload delivered by `CapacityCoordinatorWorkflow` when a Run's capacity lease is
+/// admitted under a redirected fallback CLI slot (e.g. `agy -> claude`, `#74`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseGrantNotice {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub cli_slot: Option<CliSlotKind>,
+}
+
 /// Ephemeral single-Run workflow (`run/<ulid>`). Never waits for humans.
 #[workflow]
 #[derive(Default)]
 pub struct RunWorkflow {
     lease_granted: bool,
+    granted_cli_slot: Option<CliSlotKind>,
+}
+
+fn fallback_cli_slot_for(tier: RoutingTier, preferred: CliSlotKind) -> Option<CliSlotKind> {
+    tier_candidates(tier)
+        .into_iter()
+        .map(|c| c.harness.cli_slot())
+        .find(|slot| *slot != preferred)
 }
 
 fn task_queue_for_pool(pool: RunnerPool) -> &'static str {
@@ -289,6 +308,27 @@ async fn release_coordinator_lease(
         .signal(
             CapacityCoordinatorWorkflow::release_lease,
             run_id,
+            SignalWorkflowOptions::builder()
+                .cancellation_token(detached)
+                .build(),
+        )
+        .await;
+    true
+}
+
+/// Release a held Agent Run capacity lease while reporting the actually-executed CLI slot so
+/// `CapacityCoordinatorWorkflow` routes subsequent runs onto the active fallback CLI (`#74`).
+async fn release_agent_coordinator_lease(
+    ctx: &mut WorkflowContext<RunWorkflow>,
+    coord_id: &str,
+    req: ReleaseAgentLeaseRequest,
+) -> bool {
+    let detached = WorkflowCancellationToken::new();
+    let _ = ctx
+        .external_workflow(coord_id.to_string(), None)
+        .signal(
+            CapacityCoordinatorWorkflow::release_agent_lease,
+            req,
             SignalWorkflowOptions::builder()
                 .cancellation_token(detached)
                 .build(),
@@ -556,6 +596,7 @@ impl RunWorkflow {
                         run_id: input.run_id,
                         pool: req.pool,
                         cli_slot: None,
+                        fallback_cli_slot: None,
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
                         max_project_workitems: req.max_project_workitems,
@@ -691,6 +732,7 @@ impl RunWorkflow {
                         run_id: input.run_id,
                         pool: req.pool,
                         cli_slot: None,
+                        fallback_cli_slot: None,
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
                         max_project_workitems: req.max_project_workitems,
@@ -822,15 +864,16 @@ impl RunWorkflow {
 
             RunTaskKind::Agent(req) => {
                 let runner_queue = task_queue_for_pool(req.pool);
-                let effective_cli_slot =
-                    req.cli_slot.unwrap_or_else(|| preferred_cli_slot(req.tier));
+                let preferred_slot = req.cli_slot.unwrap_or_else(|| preferred_cli_slot(req.tier));
+                let fallback_slot = fallback_cli_slot_for(req.tier, preferred_slot);
 
                 // 1. Acquire budgeted capacity + per-CLI slot lease from CapacityCoordinatorWorkflow.
                 if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
                     let lease_req = LeaseRequest {
                         run_id: input.run_id,
                         pool: req.pool,
-                        cli_slot: Some(effective_cli_slot),
+                        cli_slot: Some(preferred_slot),
+                        fallback_cli_slot: fallback_slot,
                         workitem_id: input.workitem_id.clone(),
                         project_id: input.project_id.clone(),
                         max_project_workitems: req.max_project_workitems,
@@ -864,6 +907,10 @@ impl RunWorkflow {
                     }
                 }
 
+                // Use the actual CLI slot granted by CapacityCoordinatorWorkflow (which may have
+                // redirected onto `fallback_slot` when `preferred_slot` is in fallback, `#74`).
+                let granted_cli_slot = ctx.state(|s| s.granted_cli_slot).unwrap_or(preferred_slot);
+
                 // 2. Execute paid Agent Run (`maximum_attempts = 1`, `15s` heartbeat / `60s` timeout).
                 let agent_input = ExecuteAgentRunInput {
                     run_id: input.run_id,
@@ -885,7 +932,7 @@ impl RunWorkflow {
                     max_screenshots: req.max_screenshots,
                     agy_in_flight: req.agy_in_flight,
                     claude_in_flight: req.claude_in_flight,
-                    granted_cli_slot: Some(effective_cli_slot),
+                    granted_cli_slot: Some(granted_cli_slot),
                     broker_context: *req.broker_context,
                     verification_contract: req.verification_contract.clone(),
                     contract_sha256: req.contract_sha256.clone(),
@@ -945,12 +992,33 @@ impl RunWorkflow {
                     };
 
                 // 3. ALWAYS release capacity lease in `finally` path using a detached token.
-                let lease_released = release_coordinator_lease(
-                    ctx,
-                    input.coordinator_workflow_id.as_deref(),
-                    input.run_id,
-                )
-                .await;
+                //    Under `p2-cli-fallback-slot-accounting`, report the observed CLI harness
+                //    so `CapacityCoordinatorWorkflow` routes subsequent runs onto the active
+                //    fallback CLI slot (or clears fallback on recovery, `#74`).
+                let observed_cli_slot = agent_outcome
+                    .as_ref()
+                    .and_then(|out| out.harness)
+                    .map(HarnessKind::cli_slot);
+                let lease_released = if let Some(coord_id) = input.coordinator_workflow_id.as_deref()
+                {
+                    if ctx.patched("p2-cli-fallback-slot-accounting") {
+                        release_agent_coordinator_lease(
+                            ctx,
+                            coord_id,
+                            ReleaseAgentLeaseRequest {
+                                run_id: input.run_id,
+                                preferred_cli_slot: preferred_slot,
+                                fallback_cli_slot: fallback_slot,
+                                observed_cli_slot,
+                            },
+                        )
+                        .await
+                    } else {
+                        release_coordinator_lease(ctx, Some(coord_id), input.run_id).await
+                    }
+                } else {
+                    false
+                };
 
                 Ok(RunWorkflowOutput {
                     run_id: input.run_id,
@@ -1059,6 +1127,7 @@ impl RunWorkflow {
                         run_id: input.run_id,
                         pool: RunnerPool::LinuxStandard,
                         cli_slot: None,
+                        fallback_cli_slot: None,
                         workitem_id: None,
                         project_id: input.project_id.clone(),
                         max_project_workitems: DEFAULT_MAX_PROJECT_WORKITEMS,
@@ -1135,6 +1204,18 @@ impl RunWorkflow {
     /// Delivered by `CapacityCoordinatorWorkflow` when this Run's capacity lease is admitted.
     #[signal(name = "lease_granted")]
     pub fn lease_granted(&mut self, _ctx: &mut SyncWorkflowContext<Self>, _run_id: RunId) {
+        self.lease_granted = true;
+    }
+
+    /// Delivered by `CapacityCoordinatorWorkflow` when this Run's capacity lease is admitted
+    /// under a redirected fallback CLI slot (e.g. `agy -> claude`, `#74`).
+    #[signal(name = "lease_granted_with_slot")]
+    pub fn lease_granted_with_slot(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        grant: LeaseGrantNotice,
+    ) {
+        self.granted_cli_slot = grant.cli_slot;
         self.lease_granted = true;
     }
 }

@@ -1,5 +1,6 @@
 use tsf_policy::capacity::{
-    CapacityAdmissionState, CapacityBudget, CliSlotKind, LeasePriority, LeaseRequest, pool_ram_gib,
+    CapacityAdmissionState, CapacityBudget, CliSlotKind, LeasePriority, LeaseRequest,
+    is_post_merge_base_check_workitem, pool_ram_gib,
 };
 use tsf_policy::config::RunnerPool;
 use tsf_policy::id::RunId;
@@ -20,6 +21,7 @@ fn req(
         run_id: run_id(id),
         pool,
         cli_slot,
+        fallback_cli_slot: None,
         workitem_id: workitem.map(str::to_string),
         project_id: project_id.to_string(),
         max_project_workitems: 2,
@@ -246,4 +248,207 @@ fn p4_maintenance_barrier_waits_for_zero_active_linux_leases() {
     let granted = state.admit_ready(false);
     assert_eq!(granted.len(), 1);
     assert_eq!(granted[0].run_id, run_id(2));
+}
+
+#[test]
+fn post_merge_base_check_serializes_per_project_and_exempts_from_delivery_workitem_cap() {
+    assert!(is_post_merge_base_check_workitem(Some(
+        "sched/temporal-sdk-zig/post-merge-base-check/ddf81da0dbbb"
+    )));
+    assert!(is_post_merge_base_check_workitem(Some(
+        "sched/temporal-sdk-zig/post-merge-base-check-ddf81da0dbbb"
+    )));
+    assert!(is_post_merge_base_check_workitem(Some(
+        "sched/demo/post-merge-base-check"
+    )));
+    assert!(!is_post_merge_base_check_workitem(Some(
+        "workitem/mikeacjones/temporal-sdk-zig/pr/723"
+    )));
+    assert!(!is_post_merge_base_check_workitem(Some(
+        "sched/demo/scout/nightly"
+    )));
+    assert!(!is_post_merge_base_check_workitem(None));
+
+    let mut state = CapacityAdmissionState::new(CapacityBudget::default());
+
+    // Two back-to-back P1 post-merge-base-check runs (16 GiB each) for the same project.
+    state.enqueue(req(
+        1,
+        RunnerPool::LinuxHeavy,
+        None,
+        "temporal-sdk-zig",
+        Some("sched/temporal-sdk-zig/post-merge-base-check/ddf81da0dbbb"),
+        LeasePriority::P1,
+    ));
+    state.enqueue(req(
+        2,
+        RunnerPool::LinuxHeavy,
+        None,
+        "temporal-sdk-zig",
+        Some("sched/temporal-sdk-zig/post-merge-base-check/58934e17d0cc"),
+        LeasePriority::P1,
+    ));
+
+    // Two delivery Work items for the same project (max_project_workitems = 2, 8 GiB each),
+    // plus a 3rd delivery Work item that should hit the delivery cap of 2.
+    state.enqueue(req(
+        3,
+        RunnerPool::LinuxStandard,
+        None,
+        "temporal-sdk-zig",
+        Some("workitem/mikeacjones/temporal-sdk-zig/pr/723"),
+        LeasePriority::P1,
+    ));
+    state.enqueue(req(
+        4,
+        RunnerPool::LinuxStandard,
+        Some(CliSlotKind::Agy),
+        "temporal-sdk-zig",
+        Some("workitem/mikeacjones/temporal-sdk-zig/issue/718"),
+        LeasePriority::P3,
+    ));
+    state.enqueue(req(
+        5,
+        RunnerPool::LinuxStandard,
+        Some(CliSlotKind::Agy),
+        "temporal-sdk-zig",
+        Some("workitem/mikeacjones/temporal-sdk-zig/issue/719"),
+        LeasePriority::P3,
+    ));
+
+    // A post-merge-base-check for a DIFFERENT project can still run concurrently (8 GiB; total 40 <= 48 GiB).
+    state.enqueue(req(
+        6,
+        RunnerPool::LinuxStandard,
+        None,
+        "other-project",
+        Some("sched/other-project/post-merge-base-check/abcdef123456"),
+        LeasePriority::P1,
+    ));
+
+    let granted = state.admit_ready(false);
+    let granted_ids: Vec<RunId> = granted.iter().map(|g| g.run_id).collect();
+    // Base-check #1 admits; base-check #2 MUST wait behind base-check #1 for the same project!
+    // BOTH delivery Work items (#3 and #4) MUST admit (base-check #1 does not consume delivery slots,
+    // and queued P1 base-check #2 does not starve P3 delivery Work item #4)!
+    // Delivery Work item #5 stays queued (delivery cap = 2).
+    // Other project's base-check #6 admits concurrently.
+    assert_eq!(
+        granted_ids,
+        vec![run_id(1), run_id(3), run_id(6), run_id(4)]
+    );
+    assert_eq!(state.active_project_base_check_count("temporal-sdk-zig"), 1);
+    assert_eq!(state.active_project_workitems("temporal-sdk-zig").len(), 2);
+    assert_eq!(state.queued_run_ids(), vec![run_id(2), run_id(5)]);
+
+    // Releasing base-check #1 admits queued base-check #2 even while 2 delivery Work items remain active.
+    assert!(state.release(run_id(1)));
+    let next = state.admit_ready(false);
+    let next_ids: Vec<RunId> = next.iter().map(|g| g.run_id).collect();
+    assert_eq!(next_ids, vec![run_id(2)]);
+    assert_eq!(state.active_project_base_check_count("temporal-sdk-zig"), 1);
+    assert_eq!(state.active_project_workitems("temporal-sdk-zig").len(), 2);
+    assert_eq!(state.queued_run_ids(), vec![run_id(5)]);
+}
+
+#[test]
+fn cli_fallback_override_and_swap_enforce_claude_cap_without_occupying_agy_slots() {
+    let budget = CapacityBudget {
+        max_concurrent_agy: 1,
+        max_concurrent_claude: 1,
+        ..CapacityBudget::default()
+    };
+    let mut state = CapacityAdmissionState::new(budget);
+
+    // 1. Live swap_cli_slot on an active Agy lease shifts accounting to Claude and frees Agy.
+    let mut r1 = req(
+        1,
+        RunnerPool::LinuxStandard,
+        Some(CliSlotKind::Agy),
+        "p1",
+        Some("wi-1"),
+        LeasePriority::P3,
+    );
+    r1.fallback_cli_slot = Some(CliSlotKind::Claude);
+    state.enqueue(r1);
+    let g1 = state.admit_ready_at(false, 1_000);
+    assert_eq!(g1.len(), 1);
+    assert_eq!(g1[0].cli_slot, Some(CliSlotKind::Agy));
+    assert_eq!(state.used_agy_slots(), 1);
+    assert_eq!(state.used_claude_slots(), 0);
+
+    // Enqueue an Agy-only CrossFamilyBrake (fallback_cli_slot = None) -> blocked on max_concurrent_agy=1.
+    state.enqueue(req(
+        2,
+        RunnerPool::LinuxStandard,
+        Some(CliSlotKind::Agy),
+        "p2",
+        Some("wi-2"),
+        LeasePriority::P2,
+    ));
+    assert!(state.admit_ready_at(false, 1_000).is_empty());
+
+    // Run 1 falls back mid-flight from Agy to Claude -> swap_cli_slot frees Agy and claims Claude.
+    let prev = state.swap_cli_slot(run_id(1), CliSlotKind::Claude);
+    assert_eq!(prev, Some(Some(CliSlotKind::Agy)));
+    state.set_cli_fallback(CliSlotKind::Agy, CliSlotKind::Claude, Some(10_000));
+    assert_eq!(state.used_agy_slots(), 0);
+    assert_eq!(state.used_claude_slots(), 1);
+
+    // Now the queued Agy-only CrossFamilyBrake (run 2) admits immediately!
+    let g2 = state.admit_ready_at(false, 1_500);
+    assert_eq!(g2.len(), 1);
+    assert_eq!(g2[0].run_id, run_id(2));
+    assert_eq!(g2[0].cli_slot, Some(CliSlotKind::Agy));
+    assert_eq!(state.used_agy_slots(), 1);
+    assert_eq!(state.used_claude_slots(), 1);
+
+    // 2. While Agy -> Claude fallback is active, a new Standard run (cli_slot=Agy, fallback=Claude)
+    //    must resolve to Claude and wait behind max_concurrent_claude=1 (even after run 2 releases Agy!).
+    assert!(state.release(run_id(2)));
+    assert_eq!(state.used_agy_slots(), 0);
+    assert_eq!(state.used_claude_slots(), 1);
+
+    let mut r3 = req(
+        3,
+        RunnerPool::LinuxStandard,
+        Some(CliSlotKind::Agy),
+        "p3",
+        Some("wi-3"),
+        LeasePriority::P3,
+    );
+    r3.fallback_cli_slot = Some(CliSlotKind::Claude);
+    state.enqueue(r3);
+    assert!(
+        state.admit_ready_at(false, 2_000).is_empty(),
+        "fallback run must queue behind max_concurrent_claude=1 instead of consuming an agy slot"
+    );
+
+    // Releasing run 1 frees Claude -> run 3 admits onto Claude (used_claude=1, used_agy=0).
+    assert!(state.release(run_id(1)));
+    let g3 = state.admit_ready_at(false, 2_500);
+    assert_eq!(g3.len(), 1);
+    assert_eq!(g3[0].run_id, run_id(3));
+    assert_eq!(g3[0].cli_slot, Some(CliSlotKind::Claude));
+    assert_eq!(g3[0].requested_cli_slot, Some(CliSlotKind::Agy));
+    assert_eq!(state.used_agy_slots(), 0);
+    assert_eq!(state.used_claude_slots(), 1);
+
+    // 3. After TTL expiry (now_ms >= 10_000), a new Standard run returns to Agy.
+    let mut r4 = req(
+        4,
+        RunnerPool::LinuxStandard,
+        Some(CliSlotKind::Agy),
+        "p4",
+        Some("wi-4"),
+        LeasePriority::P3,
+    );
+    r4.fallback_cli_slot = Some(CliSlotKind::Claude);
+    state.enqueue(r4);
+    let g4 = state.admit_ready_at(false, 10_000);
+    assert_eq!(g4.len(), 1);
+    assert_eq!(g4[0].run_id, run_id(4));
+    assert_eq!(g4[0].cli_slot, Some(CliSlotKind::Agy));
+    assert_eq!(state.used_agy_slots(), 1);
+    assert_eq!(state.used_claude_slots(), 1);
 }

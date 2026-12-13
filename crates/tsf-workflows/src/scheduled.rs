@@ -243,6 +243,9 @@ async fn execute_post_merge_base_check(
     base_chk: ScheduledPostMergeBaseCheckInput,
 ) -> WorkflowResult<ScheduledTriggerOutput> {
     let child_workflow_id = run_id.workflow_id();
+    // Canonical maintenance workitem ID recognized by `CapacityAdmissionState`:
+    // exempt from the per-Project `max_concurrent_workitems` delivery cap and serialized to
+    // at most 1 concurrent `post-merge-base-check` per `project_id` (`#65`).
     let workitem_id = format!(
         "sched/{}/post-merge-base-check/{}",
         trigger_input.project_id,

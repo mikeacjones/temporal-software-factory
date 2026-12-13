@@ -40,8 +40,16 @@ use tsf_workflows::activities::{
     ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
     ReplayMissedWebhooksOutput, RunHotBackupsInput, RunHotBackupsOutput,
 };
-use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
-use tsf_workflows::run::{RunAgentTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
+use tsf_workflows::coordinator::{
+    CapacityCoordinatorWorkflow, CoordinatorInput, SwapCliSlotRequest,
+};
+use tsf_workflows::run::{
+    RunAgentTaskInput, RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput,
+};
+use tsf_workflows::scheduled::{
+    ScheduledPostMergeBaseCheckInput, ScheduledTaskKind, ScheduledTriggerInput,
+    ScheduledTriggerWorkflow,
+};
 use tsf_workflows::workitem::{
     WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, workitem_issue_workflow_id,
 };
@@ -1257,6 +1265,824 @@ async fn workitem_epoch_resets_stall_timer_and_proactive_continue_as_new() {
                 .await
                 .unwrap();
             let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_shutdown();
+            runner_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct BaseCheckGateState {
+    active_base_checks: usize,
+    max_active_base_checks: usize,
+    started_base_check_shas: Vec<String>,
+    completed_delivery_runs: usize,
+}
+
+#[derive(Clone)]
+struct BaseCheckGateActivities {
+    state: Arc<Mutex<BaseCheckGateState>>,
+    first_base_check_started: Arc<Notify>,
+    release_first_base_check: Arc<Notify>,
+}
+
+#[activities]
+#[allow(dead_code)]
+impl BaseCheckGateActivities {
+    #[activity(definition = tsf_workflows::activities::ExecuteCheckRun)]
+    async fn execute_check_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteCheckRunInput,
+    ) -> Result<ExecuteCheckRunOutput, ActivityError> {
+        let is_first_base_check = if input.is_base_check {
+            let mut st = self.state.lock().unwrap();
+            st.active_base_checks += 1;
+            st.max_active_base_checks = st.max_active_base_checks.max(st.active_base_checks);
+            st.started_base_check_shas.push(input.head_sha.clone());
+            st.started_base_check_shas.len() == 1
+        } else {
+            false
+        };
+
+        if is_first_base_check {
+            self.first_base_check_started.notify_one();
+            self.release_first_base_check.notified().await;
+        }
+
+        if input.is_base_check {
+            self.state.lock().unwrap().active_base_checks -= 1;
+        } else {
+            self.state.lock().unwrap().completed_delivery_runs += 1;
+        }
+
+        Ok(ExecuteCheckRunOutput {
+            run_id: input.run_id,
+            passed: true,
+            check_config_sha: "cfg-base".into(),
+            flaky_reruns_allowed: 0,
+            failing_step: None,
+            exit_code: Some(0),
+            raw_excerpt: "ok".into(),
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            duration_ms: 5,
+            step_results: vec![],
+            archive_path: None,
+            started_at_ms: 1,
+            finished_at_ms: 6,
+            adversarial_enabled: false,
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            climb_measurement: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
+    async fn execute_agent_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteAgentRunInput,
+    ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        self.state.lock().unwrap().completed_delivery_runs += 1;
+        Ok(ExecuteAgentRunOutput {
+            run_id: input.run_id,
+            succeeded: true,
+            harness: Some(HarnessKind::Agy),
+            model: Some("gemini-4-neon-high".into()),
+            proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
+                pr_title: "feat: delivery".into(),
+                summary_md: "ok".into(),
+                evidence_md: "ok".into(),
+                merge_danger_md: "low".into(),
+                change_kind: ChangeKind::NewFeature,
+                review_replies: vec![],
+            })),
+            failure_bucket: None,
+            fault_code: None,
+            error_detail: None,
+            quota_exhausted_reset_ms: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            bundle_path: None,
+            proposal_path: None,
+            transcript_path: None,
+            hooks_path: None,
+            manifest_path: None,
+            staged_artifact_ids: vec![],
+            discoveries_recorded: 0,
+            num_turns: 1,
+            usage: UsageStats::default(),
+            duration_ms: 10,
+            started_at_ms: 1,
+            finished_at_ms: 11,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishCheckEffects)]
+    async fn publish_check_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishCheckEffectsInput,
+    ) -> Result<PublishCheckEffectsOutput, ActivityError> {
+        Ok(PublishCheckEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(1),
+            ledger_recorded: true,
+            base_cache_written: true,
+            pinned_comment_id: None,
+        })
+    }
+}
+
+/// Regression test for `#65`:
+/// (a) Back-to-back `post-merge-base-check` runs for the same project serialize to at most 1
+///     concurrent base-check per project; and
+/// (b) An active (plus queued) `post-merge-base-check` does NOT consume `max_concurrent_workitems`
+///     delivery slots or starve delivery Work items when Linux RAM is available.
+#[tokio::test]
+async fn post_merge_base_check_serializes_to_one_per_project_without_blocking_delivery_workitems() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(BaseCheckGateState::default()));
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let acts = BaseCheckGateActivities {
+        state: state.clone(),
+        first_base_check_started: first_started.clone(),
+        release_first_base_check: release_first.clone(),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<ScheduledTriggerWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Trigger post-merge-base-check #1 (16 GiB LinuxHeavy, blocks on gate).
+            let h_base_1 = client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    ScheduledTriggerInput {
+                        schedule_name: "post-merge-base-check-ddf81da0dbbb".into(),
+                        project_id: "temporal-sdk-zig".into(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: "mikeacjones".into(),
+                                repo: "temporal-sdk-zig".into(),
+                                base_sha: "ddf81da0dbbb1111111111111111111111111111".into(),
+                                pool: RunnerPool::LinuxHeavy,
+                                autonomy_mode: AutonomyMode::HumanMerge,
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        "sched/temporal-sdk-zig/post-merge-base-check-ddf81da0dbbb",
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            first_started.notified().await;
+
+            // 2. Trigger post-merge-base-check #2 for the SAME project -> MUST queue behind #1!
+            let h_base_2 = client
+                .start_workflow(
+                    ScheduledTriggerWorkflow::run,
+                    ScheduledTriggerInput {
+                        schedule_name: "post-merge-base-check-58934e17d0cc".into(),
+                        project_id: "temporal-sdk-zig".into(),
+                        task_kind: ScheduledTaskKind::PostMergeBaseCheck(
+                            ScheduledPostMergeBaseCheckInput {
+                                owner: "mikeacjones".into(),
+                                repo: "temporal-sdk-zig".into(),
+                                base_sha: "58934e17d0cc2222222222222222222222222222".into(),
+                                pool: RunnerPool::LinuxHeavy,
+                                autonomy_mode: AutonomyMode::HumanMerge,
+                            },
+                        ),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        "sched/temporal-sdk-zig/post-merge-base-check-58934e17d0cc",
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+
+            let mut second_base_queued = false;
+            for _ in 0..40 {
+                let status = coord_handle
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if status.active_leases.len() == 1 && status.queued_run_ids.len() == 1 {
+                    second_base_queued = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                second_base_queued,
+                "expected 2nd post-merge-base-check to be serialized behind active 1st base-check"
+            );
+
+            // 3. Start TWO delivery Work items for `temporal-sdk-zig` (max_project_workitems = 2)
+            //    while base-check #1 is active and base-check #2 is queued: BOTH must admit and
+            //    complete without waiting for base-check #1!
+            let run_pr_check = RunId::from_parts(1_765_600_000_001, 11);
+            let h_pr_check = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id: run_pr_check,
+                        workitem_id: Some("workitem/mikeacjones/temporal-sdk-zig/pr/723".into()),
+                        project_id: "temporal-sdk-zig".into(),
+                        task_kind: RunTaskKind::Check(RunCheckTaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "temporal-sdk-zig".into(),
+                            head_sha: "pr723head".into(),
+                            base_sha: Some("ddf81da0dbbb".into()),
+                            pr_number: Some(723),
+                            is_base_check: false,
+                            pool: RunnerPool::LinuxStandard,
+                            timeout_minutes: None,
+                            extra_refspecs: vec![],
+                            priority: LeasePriority::P1,
+                            max_project_workitems: 2,
+                            verification_contract: None,
+                            autonomy_mode: AutonomyMode::HumanMerge,
+                            climb_name: None,
+                        }),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_pr_check.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let run_impl = RunId::from_parts(1_765_600_000_002, 12);
+            let mut impl_input = make_agent_run_input(
+                run_impl,
+                "workitem/mikeacjones/temporal-sdk-zig/issue/718",
+                RoutingTier::Standard,
+                COORDINATOR_WORKFLOW_ID,
+            );
+            impl_input.project_id = "temporal-sdk-zig".into();
+            if let RunTaskKind::Agent(ref mut agent_req) = impl_input.task_kind {
+                agent_req.max_project_workitems = 2;
+            }
+            let h_impl = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    impl_input,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_impl.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let pr_check_out =
+                tokio::time::timeout(Duration::from_secs(10), h_pr_check.get_result(Default::default()))
+                    .await
+                    .expect("delivery PR Check must not starve behind active post-merge-base-check")
+                    .unwrap();
+            let impl_out =
+                tokio::time::timeout(Duration::from_secs(10), h_impl.get_result(Default::default()))
+                    .await
+                    .expect("delivery Implement must not starve behind active post-merge-base-check")
+                    .unwrap();
+            assert!(pr_check_out.succeeded && pr_check_out.lease_released);
+            assert!(impl_out.succeeded && impl_out.lease_released);
+
+            // 4. Release base-check #1 -> base-check #2 now admits and completes; max_active_base_checks == 1!
+            release_first.notify_one();
+            let base1_out = h_base_1.get_result(Default::default()).await.unwrap();
+            let base2_out = h_base_2.get_result(Default::default()).await.unwrap();
+            assert!(base1_out.succeeded && base2_out.succeeded);
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(
+                    st.max_active_base_checks, 1,
+                    "at most 1 post-merge-base-check may run concurrently per project"
+                );
+                assert_eq!(st.started_base_check_shas.len(), 2);
+                assert_eq!(st.completed_delivery_runs, 2);
+            }
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord_handle.get_result(Default::default()).await;
+
+            orch_shutdown();
+            runner_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct FallbackTracker {
+    agy_exhausted: bool,
+    active_claude: usize,
+    max_active_claude: usize,
+    seen_granted_slots: Vec<(RunId, Option<CliSlotKind>)>,
+    gated_run_ids: Vec<RunId>,
+}
+
+#[derive(Clone)]
+struct FallbackAgentActivities {
+    tracker: Arc<Mutex<FallbackTracker>>,
+    gated_started: Arc<Notify>,
+    release_gated: Arc<Notify>,
+}
+
+#[activities]
+#[allow(dead_code)]
+impl FallbackAgentActivities {
+    #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
+    async fn execute_agent_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteAgentRunInput,
+    ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        let (executed_harness, should_gate) = {
+            let mut t = self.tracker.lock().unwrap();
+            t.seen_granted_slots
+                .push((input.run_id, input.granted_cli_slot));
+            let harness = match input.tier {
+                RoutingTier::CrossFamilyBrake {
+                    coded_by: ModelFamily::Claude,
+                    ..
+                } => HarnessKind::Agy,
+                _ if t.agy_exhausted => HarnessKind::Claude,
+                _ => HarnessKind::Agy,
+            };
+            if harness == HarnessKind::Claude {
+                t.active_claude += 1;
+                t.max_active_claude = t.max_active_claude.max(t.active_claude);
+            }
+            let gate = t.gated_run_ids.contains(&input.run_id);
+            (harness, gate)
+        };
+
+        if should_gate {
+            self.gated_started.notify_one();
+            self.release_gated.notified().await;
+        }
+
+        if executed_harness == HarnessKind::Claude {
+            self.tracker.lock().unwrap().active_claude -= 1;
+        }
+
+        Ok(ExecuteAgentRunOutput {
+            run_id: input.run_id,
+            succeeded: true,
+            harness: Some(executed_harness),
+            model: Some(match executed_harness {
+                HarnessKind::Claude => "opus".into(),
+                HarnessKind::Agy => "gemini-4-neon-high".into(),
+            }),
+            proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
+                pr_title: "feat: fallback run".into(),
+                summary_md: "ok".into(),
+                evidence_md: "ok".into(),
+                merge_danger_md: "low".into(),
+                change_kind: ChangeKind::NewFeature,
+                review_replies: vec![],
+            })),
+            failure_bucket: None,
+            fault_code: None,
+            error_detail: None,
+            quota_exhausted_reset_ms: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            bundle_path: None,
+            proposal_path: None,
+            transcript_path: None,
+            hooks_path: None,
+            manifest_path: None,
+            staged_artifact_ids: vec![],
+            discoveries_recorded: 0,
+            num_turns: 1,
+            usage: UsageStats::default(),
+            duration_ms: 10,
+            started_at_ms: 1,
+            finished_at_ms: 11,
+        })
+    }
+}
+
+/// Regression test for `#74`:
+/// Verifies that an `agy -> claude` fallback Run holds a `claude` CLI slot (incrementing
+/// `used_claude_slots`, not `used_agy_slots`) on `CapacityCoordinatorWorkflow`, strictly enforces
+/// `max_concurrent_claude`, supports live `swap_cli_slot`, and clears fallback when `agy` recovers.
+#[tokio::test]
+async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_claude() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let run_1 = RunId::from_parts(1_765_700_000_001, 21);
+    let run_2 = RunId::from_parts(1_765_700_000_002, 22);
+    let run_3 = RunId::from_parts(1_765_700_000_003, 23);
+    let run_4_agy_only = RunId::from_parts(1_765_700_000_004, 24);
+    let run_5_recovery = RunId::from_parts(1_765_700_000_005, 25);
+    let run_6_live_swap = RunId::from_parts(1_765_700_000_006, 26);
+
+    let tracker = Arc::new(Mutex::new(FallbackTracker {
+        agy_exhausted: true,
+        gated_run_ids: vec![run_2, run_6_live_swap],
+        ..Default::default()
+    }));
+    let gated_started = Arc::new(Notify::new());
+    let release_gated = Arc::new(Notify::new());
+    let acts = FallbackAgentActivities {
+        tracker: tracker.clone(),
+        gated_started: gated_started.clone(),
+        release_gated: release_gated.clone(),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let budget = CapacityBudget {
+                max_concurrent_agy: 1,
+                max_concurrent_claude: 1,
+                ..CapacityBudget::default()
+            };
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // 1. Run 1 (Standard, prefers Agy) executes Claude due to agy exhaustion ->
+            //    reports observed Claude on release, arming Agy -> Claude fallback routing.
+            let h_r1 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    make_agent_run_input(
+                        run_1,
+                        "workitem/mikeacjones/demo/issue/101",
+                        RoutingTier::Standard,
+                        COORDINATOR_WORKFLOW_ID,
+                    ),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_1.workflow_id()).build(),
+                )
+                .await
+                .unwrap();
+            let out_1 = h_r1.get_result(Default::default()).await.unwrap();
+            assert!(out_1.succeeded && out_1.lease_released);
+
+            // 2. Run 2 (Standard, prefers Agy) MUST now hold a CLAUDE slot (`used_claude_slots=1`,
+            //    `used_agy_slots=0`) and receive `granted_cli_slot = Some(Claude)`!
+            let h_r2 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    make_agent_run_input(
+                        run_2,
+                        "workitem/mikeacjones/demo/issue/102",
+                        RoutingTier::Standard,
+                        COORDINATOR_WORKFLOW_ID,
+                    ),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_2.workflow_id()).build(),
+                )
+                .await
+                .unwrap();
+            gated_started.notified().await;
+
+            let status_r2 = coord_handle
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status_r2.used_claude_slots, 1);
+            assert_eq!(status_r2.used_agy_slots, 0);
+            assert_eq!(
+                status_r2.active_leases.get(&run_2).and_then(|l| l.cli_slot),
+                Some(CliSlotKind::Claude),
+                "fallback Run must hold a claude CLI slot on CapacityCoordinatorWorkflow"
+            );
+            assert_eq!(
+                status_r2.active_cli_fallbacks.get(&CliSlotKind::Agy),
+                Some(&CliSlotKind::Claude)
+            );
+
+            // 3. Run 3 (Standard, prefers Agy) MUST queue behind `max_concurrent_claude = 1`!
+            let h_r3 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    make_agent_run_input(
+                        run_3,
+                        "workitem/mikeacjones/demo/issue/103",
+                        RoutingTier::Standard,
+                        COORDINATOR_WORKFLOW_ID,
+                    ),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_3.workflow_id()).build(),
+                )
+                .await
+                .unwrap();
+
+            let mut r3_queued = false;
+            for _ in 0..30 {
+                let st = coord_handle
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.used_claude_slots == 1
+                    && st.used_agy_slots == 0
+                    && st.queued_run_ids.contains(&run_3)
+                {
+                    r3_queued = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                r3_queued,
+                "concurrent agy->claude fallback run must queue behind max_concurrent_claude=1"
+            );
+
+            // 4. Genuine Agy-only Run 4 (CrossFamilyBrake coded_by Claude) MUST NOT be blocked!
+            let h_r4 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    make_agent_run_input(
+                        run_4_agy_only,
+                        "workitem/mikeacjones/demo/issue/104",
+                        RoutingTier::CrossFamilyBrake {
+                            coded_by: ModelFamily::Claude,
+                            heavy_origin: false,
+                        },
+                        COORDINATOR_WORKFLOW_ID,
+                    ),
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        run_4_agy_only.workflow_id(),
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            let out_4 =
+                tokio::time::timeout(Duration::from_secs(10), h_r4.get_result(Default::default()))
+                    .await
+                    .expect("genuine agy-only run must not be blocked by claude fallback run")
+                    .unwrap();
+            assert!(out_4.succeeded && out_4.lease_released);
+
+            // Release Run 2 -> Run 3 admits onto Claude and completes; max_active_claude == 1!
+            release_gated.notify_one();
+            let out_2 = h_r2.get_result(Default::default()).await.unwrap();
+            let out_3 = h_r3.get_result(Default::default()).await.unwrap();
+            assert!(out_2.succeeded && out_2.lease_released);
+            assert!(out_3.succeeded && out_3.lease_released);
+
+            {
+                let t = tracker.lock().unwrap();
+                assert_eq!(
+                    t.max_active_claude, 1,
+                    "max_concurrent_claude=1 must never be exceeded during agy->claude fallback"
+                );
+                assert!(
+                    t.seen_granted_slots
+                        .contains(&(run_2, Some(CliSlotKind::Claude))),
+                    "Run 2 must receive granted_cli_slot=Some(Claude), got {:?}",
+                    t.seen_granted_slots
+                );
+                assert!(
+                    t.seen_granted_slots
+                        .contains(&(run_3, Some(CliSlotKind::Claude))),
+                    "Run 3 must receive granted_cli_slot=Some(Claude), got {:?}",
+                    t.seen_granted_slots
+                );
+            }
+
+            // 5. Simulate agy quota recovery: Run 5 executes Agy -> clears Agy->Claude fallback.
+            tracker.lock().unwrap().agy_exhausted = false;
+            let h_r5 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    make_agent_run_input(
+                        run_5_recovery,
+                        "workitem/mikeacjones/demo/issue/105",
+                        RoutingTier::Standard,
+                        COORDINATOR_WORKFLOW_ID,
+                    ),
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        run_5_recovery.workflow_id(),
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            let out_5 = h_r5.get_result(Default::default()).await.unwrap();
+            assert!(out_5.succeeded);
+
+            // 6. Run 6 acquires Agy, then mid-flight `swap_cli_slot(Claude)` shifts active accounting
+            //    immediately from `used_agy_slots=1, used_claude_slots=0` to `0 / 1`.
+            let h_r6 = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    make_agent_run_input(
+                        run_6_live_swap,
+                        "workitem/mikeacjones/demo/issue/106",
+                        RoutingTier::Standard,
+                        COORDINATOR_WORKFLOW_ID,
+                    ),
+                    WorkflowStartOptions::new(
+                        ORCHESTRATOR_TASK_QUEUE,
+                        run_6_live_swap.workflow_id(),
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            gated_started.notified().await;
+
+            let before_swap = coord_handle
+                .query(
+                    CapacityCoordinatorWorkflow::status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(before_swap.used_agy_slots, 1);
+            assert_eq!(before_swap.used_claude_slots, 0);
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::swap_cli_slot,
+                    SwapCliSlotRequest {
+                        run_id: run_6_live_swap,
+                        new_cli_slot: CliSlotKind::Claude,
+                        fallback_ttl_ms: None,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut swapped = false;
+            for _ in 0..30 {
+                let st = coord_handle
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                if st.used_agy_slots == 0
+                    && st.used_claude_slots == 1
+                    && st
+                        .active_leases
+                        .get(&run_6_live_swap)
+                        .and_then(|l| l.cli_slot)
+                        == Some(CliSlotKind::Claude)
+                {
+                    swapped = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                swapped,
+                "swap_cli_slot must shift active lease accounting from agy to claude immediately"
+            );
+
+            release_gated.notify_one();
+            let out_6 = h_r6.get_result(Default::default()).await.unwrap();
+            assert!(out_6.succeeded && out_6.lease_released);
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let final_status = coord_handle.get_result(Default::default()).await.unwrap();
+            assert!(final_status.active_leases.is_empty());
+            assert_eq!(final_status.used_agy_slots, 0);
+            assert_eq!(final_status.used_claude_slots, 0);
 
             orch_shutdown();
             runner_shutdown();

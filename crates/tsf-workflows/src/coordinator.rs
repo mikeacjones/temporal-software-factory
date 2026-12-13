@@ -13,13 +13,13 @@ use temporalio_workflow::{
     WorkflowResult,
 };
 use tsf_policy::capacity::{
-    CapacityAdmissionState, CapacityBudget, CliSlotKind, GrantedLease, LeasePriority, LeaseRequest,
-    parse_runner_pool_name, pool_ram_gib, runner_pool_as_str,
+    CapacityAdmissionState, CapacityBudget, CliSlotKind, DEFAULT_CLI_FALLBACK_TTL_MS, GrantedLease,
+    LeasePriority, LeaseRequest, parse_runner_pool_name, pool_ram_gib, runner_pool_as_str,
 };
 use tsf_policy::id::RunId;
 
 use crate::WorkflowTimingConfig;
-use crate::run::RunWorkflow;
+use crate::run::{LeaseGrantNotice, RunWorkflow};
 use crate::select::{RaceOutcome, race_biased};
 
 /// Input for starting `CapacityCoordinatorWorkflow` (`coordinator/mac-studio`).
@@ -77,12 +77,52 @@ impl ActiveLease {
             pool,
             ram_gib,
             cli_slot: self.cli_slot,
+            requested_cli_slot: self.cli_slot,
             workitem_id: self.workitem_id.clone(),
             project_id: self.project_id.clone(),
             priority: self.priority,
             maintenance_barrier: self.maintenance_barrier,
         }
     }
+}
+
+/// Signal payload to swap an active (or queued) Run's accounted CLI slot on
+/// `CapacityCoordinatorWorkflow` when provider fallback switches execution (e.g. `agy -> claude`, `#74`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwapCliSlotRequest {
+    pub run_id: RunId,
+    pub new_cli_slot: CliSlotKind,
+    /// Optional TTL (ms) for routing subsequent compatible Runs onto `new_cli_slot`.
+    /// `None` uses [`DEFAULT_CLI_FALLBACK_TTL_MS`]; `Some(0)` swaps this Run only without
+    /// modifying coordinator fallback routing hints.
+    #[serde(default)]
+    pub fallback_ttl_ms: Option<u64>,
+}
+
+/// Signal payload to explicitly set or clear a provider CLI fallback override (`#74`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCliFallbackRequest {
+    pub preferred_slot: CliSlotKind,
+    /// Target fallback CLI slot (`None` clears any active override for `preferred_slot`).
+    #[serde(default)]
+    pub fallback_slot: Option<CliSlotKind>,
+    /// Optional workflow-time expiry (epoch ms). `None` stays active until cleared or recovered.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Signal payload sent by `RunWorkflow` (`RunTaskKind::Agent`) when releasing its lease so
+/// `CapacityCoordinatorWorkflow` observes provider fallback (`agy -> claude`) or recovery (`#74`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAgentLeaseRequest {
+    pub run_id: RunId,
+    pub preferred_cli_slot: CliSlotKind,
+    /// Alternate CLI slot eligible for fallback on this Run's tier (`None` for single-provider tiers).
+    #[serde(default)]
+    pub fallback_cli_slot: Option<CliSlotKind>,
+    /// Actual CLI slot executed by `ExecuteAgentRun` (`None` if cancelled/errored before harness selection).
+    #[serde(default)]
+    pub observed_cli_slot: Option<CliSlotKind>,
 }
 
 /// Point-in-time query snapshot of `CapacityCoordinatorWorkflow`.
@@ -103,6 +143,15 @@ pub struct CoordinatorStatus {
     pub used_agy_slots: u32,
     #[serde(default)]
     pub used_claude_slots: u32,
+    #[serde(default)]
+    pub active_cli_fallbacks: BTreeMap<CliSlotKind, CliSlotKind>,
+}
+
+#[allow(clippy::disallowed_types)]
+fn system_time_to_ms(time: Option<std::time::SystemTime>) -> u64 {
+    time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Singleton Mac Studio capacity coordinator (`coordinator/mac-studio`).
@@ -117,11 +166,15 @@ pub struct CapacityCoordinatorWorkflow {
     shutdown_requested: bool,
     admission: CapacityAdmissionState,
     pending_grants: Vec<RunId>,
+    last_workflow_time_ms: u64,
 }
 
 impl CapacityCoordinatorWorkflow {
-    fn admit_pending(&mut self) {
-        let granted = self.admission.admit_ready(self.draining);
+    fn admit_pending(&mut self, now_ms: u64) {
+        self.last_workflow_time_ms = self.last_workflow_time_ms.max(now_ms);
+        let granted = self
+            .admission
+            .admit_ready_at(self.draining, self.last_workflow_time_ms);
         for lease in granted {
             let active = ActiveLease::from_granted(&lease);
             self.active_leases.insert(lease.run_id, active);
@@ -130,7 +183,7 @@ impl CapacityCoordinatorWorkflow {
         }
     }
 
-    fn build_status(&self) -> CoordinatorStatus {
+    fn build_status(&self, now_ms: u64) -> CoordinatorStatus {
         CoordinatorStatus {
             draining: self.draining,
             drain_generation: self.drain_generation,
@@ -142,6 +195,7 @@ impl CapacityCoordinatorWorkflow {
             used_macos_gib: self.admission.used_macos_gib(),
             used_agy_slots: self.admission.used_agy_slots(),
             used_claude_slots: self.admission.used_claude_slots(),
+            active_cli_fallbacks: self.admission.active_cli_fallbacks(now_ms),
         }
     }
 }
@@ -153,9 +207,10 @@ impl CapacityCoordinatorWorkflow {
         ctx: &mut WorkflowContext<Self>,
         input: CoordinatorInput,
     ) -> WorkflowResult<CoordinatorStatus> {
+        let init_now_ms = system_time_to_ms(ctx.workflow_time());
         ctx.state_mut(|s| {
             s.admission.set_budget(input.budget);
-            s.admit_pending();
+            s.admit_pending(init_now_ms);
         });
         let ttl = Duration::from_secs(input.timing.drain_lease_ttl_secs.max(1));
 
@@ -166,27 +221,44 @@ impl CapacityCoordinatorWorkflow {
             let pending = ctx.state_mut(|s| std::mem::take(&mut s.pending_grants));
             for run_id in pending {
                 // Skip if the lease was already released/cancelled before dispatch.
-                let still_active = ctx.state(|s| s.active_leases.contains_key(&run_id));
-                if !still_active {
+                let active_grant = ctx.state(|s| {
+                    s.active_leases
+                        .get(&run_id)
+                        .map(|lease| (lease.cli_slot, s.admission.requested_cli_slot(run_id)))
+                });
+                let Some((granted_slot, requested_slot)) = active_grant else {
                     continue;
-                }
-                let signal_res = ctx
-                    .external_workflow(run_id.workflow_id(), None)
-                    .signal(
-                        RunWorkflow::lease_granted,
-                        run_id,
-                        SignalWorkflowOptions::default(),
-                    )
-                    .await;
+                };
+                let signal_res = if granted_slot != requested_slot {
+                    ctx.external_workflow(run_id.workflow_id(), None)
+                        .signal(
+                            RunWorkflow::lease_granted_with_slot,
+                            LeaseGrantNotice {
+                                run_id,
+                                cli_slot: granted_slot,
+                            },
+                            SignalWorkflowOptions::default(),
+                        )
+                        .await
+                } else {
+                    ctx.external_workflow(run_id.workflow_id(), None)
+                        .signal(
+                            RunWorkflow::lease_granted,
+                            run_id,
+                            SignalWorkflowOptions::default(),
+                        )
+                        .await
+                };
                 if signal_res.is_err() {
                     // Target `run/<ulid>` already completed/cancelled before receiving the grant:
                     // immediately reclaim its lease and admit the next queued waiter.
+                    let now_ms = system_time_to_ms(ctx.workflow_time());
                     ctx.state_mut(|s| {
                         s.admission.release(run_id);
                         if s.active_leases.remove(&run_id).is_some() {
                             s.total_released = s.total_released.saturating_add(1);
                         }
-                        s.admit_pending();
+                        s.admit_pending(now_ms);
                     });
                 }
             }
@@ -216,10 +288,11 @@ impl CapacityCoordinatorWorkflow {
                 .await;
 
                 if matches!(outcome, RaceOutcome::Second(_)) {
+                    let now_ms = system_time_to_ms(ctx.workflow_time());
                     ctx.state_mut(|s| {
                         if s.draining && s.drain_generation == gen_id {
                             s.draining = false;
-                            s.admit_pending();
+                            s.admit_pending(now_ms);
                         }
                     });
                 }
@@ -231,45 +304,105 @@ impl CapacityCoordinatorWorkflow {
             }
         }
 
-        Ok(ctx.state(Self::build_status))
+        let end_now_ms = system_time_to_ms(ctx.workflow_time());
+        Ok(ctx.state(|s| s.build_status(end_now_ms)))
     }
 
     /// Enter or exit phased drain mode. Entering drain increments `drain_generation`
     /// and starts/resets the `45m` (configurable) auto-expiry TTL timer.
     #[signal(name = "set_draining")]
-    pub fn set_draining(&mut self, _ctx: &mut SyncWorkflowContext<Self>, draining: bool) {
+    pub fn set_draining(&mut self, ctx: &mut SyncWorkflowContext<Self>, draining: bool) {
         self.draining = draining;
         if draining {
             self.drain_generation = self.drain_generation.saturating_add(1);
         } else {
-            self.admit_pending();
+            self.admit_pending(system_time_to_ms(ctx.workflow_time()));
         }
     }
 
     /// Enqueue a budgeted priority lease request (`P1 > P2 > P3 > P4`). Once admitted,
-    /// the coordinator signals `RunWorkflow::lease_granted` to `run/<ulid>`.
+    /// the coordinator signals `RunWorkflow::lease_granted` (or `lease_granted_with_slot`
+    /// when redirected onto a fallback CLI slot) to `run/<ulid>`.
     #[signal(name = "request_lease")]
-    pub fn request_lease(&mut self, _ctx: &mut SyncWorkflowContext<Self>, req: LeaseRequest) {
+    pub fn request_lease(&mut self, ctx: &mut SyncWorkflowContext<Self>, req: LeaseRequest) {
         self.admission.enqueue(req);
-        self.admit_pending();
+        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
     }
 
     /// Cancel a queued lease request or release an already-granted lease for `run_id`.
     #[signal(name = "cancel_lease_request")]
-    pub fn cancel_lease_request(&mut self, _ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
+    pub fn cancel_lease_request(&mut self, ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
         self.admission.cancel_waiter(run_id);
         if self.active_leases.remove(&run_id).is_some() {
             self.total_released = self.total_released.saturating_add(1);
         }
         self.pending_grants.retain(|id| *id != run_id);
-        self.admit_pending();
+        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
     }
 
     /// Update the live capacity budget (e.g., after `host.toml` `macos_slots` change).
     #[signal(name = "update_budget")]
-    pub fn update_budget(&mut self, _ctx: &mut SyncWorkflowContext<Self>, budget: CapacityBudget) {
+    pub fn update_budget(&mut self, ctx: &mut SyncWorkflowContext<Self>, budget: CapacityBudget) {
         self.admission.set_budget(budget);
-        self.admit_pending();
+        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+    }
+
+    /// Swap the accounted CLI slot for an active (or queued) Run when provider fallback
+    /// switches execution from `agy` to `claude` (or vice versa), immediately updating
+    /// `used_agy_slots` / `used_claude_slots` and admitting newly-unblocked waiters (`#74`).
+    #[signal(name = "swap_cli_slot")]
+    pub fn swap_cli_slot(
+        &mut self,
+        ctx: &mut SyncWorkflowContext<Self>,
+        req: SwapCliSlotRequest,
+    ) {
+        let now_ms = system_time_to_ms(ctx.workflow_time());
+        let prev = self.admission.swap_cli_slot(req.run_id, req.new_cli_slot);
+        if let Some(active) = self.active_leases.get_mut(&req.run_id) {
+            active.cli_slot = Some(req.new_cli_slot);
+        }
+        if let Some(Some(old_slot)) = prev
+            && old_slot != req.new_cli_slot
+        {
+            match req.fallback_ttl_ms {
+                Some(0) => {}
+                Some(ttl_ms) => {
+                    self.admission.set_cli_fallback(
+                        old_slot,
+                        req.new_cli_slot,
+                        Some(now_ms.saturating_add(ttl_ms)),
+                    );
+                }
+                None => {
+                    self.admission.set_cli_fallback(
+                        old_slot,
+                        req.new_cli_slot,
+                        Some(now_ms.saturating_add(DEFAULT_CLI_FALLBACK_TTL_MS)),
+                    );
+                }
+            }
+        }
+        self.admit_pending(now_ms);
+    }
+
+    /// Explicitly set or clear a provider CLI fallback routing override (`#74`).
+    #[signal(name = "set_cli_fallback")]
+    pub fn set_cli_fallback(
+        &mut self,
+        ctx: &mut SyncWorkflowContext<Self>,
+        req: SetCliFallbackRequest,
+    ) {
+        let now_ms = system_time_to_ms(ctx.workflow_time());
+        match req.fallback_slot {
+            Some(target) => {
+                self.admission
+                    .set_cli_fallback(req.preferred_slot, target, req.expires_at_ms);
+            }
+            None => {
+                self.admission.clear_cli_fallback(req.preferred_slot);
+            }
+        }
+        self.admit_pending(now_ms);
     }
 
     /// Record an active Runner capacity lease directly for `lease.run_id`
@@ -285,13 +418,41 @@ impl CapacityCoordinatorWorkflow {
 
     /// Release an active Runner capacity lease for `run_id` and admit queued waiters.
     #[signal(name = "release_lease")]
-    pub fn release_lease(&mut self, _ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
+    pub fn release_lease(&mut self, ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
         self.admission.release(run_id);
         self.pending_grants.retain(|id| *id != run_id);
         if self.active_leases.remove(&run_id).is_some() {
             self.total_released = self.total_released.saturating_add(1);
         }
-        self.admit_pending();
+        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+    }
+
+    /// Release an active Agent Run lease and update provider fallback routing based on the
+    /// CLI harness that actually executed (`#74`).
+    #[signal(name = "release_agent_lease")]
+    pub fn release_agent_lease(
+        &mut self,
+        ctx: &mut SyncWorkflowContext<Self>,
+        req: ReleaseAgentLeaseRequest,
+    ) {
+        let now_ms = system_time_to_ms(ctx.workflow_time());
+        self.admission.release(req.run_id);
+        self.pending_grants.retain(|id| *id != req.run_id);
+        if self.active_leases.remove(&req.run_id).is_some() {
+            self.total_released = self.total_released.saturating_add(1);
+        }
+        if let Some(actual_slot) = req.observed_cli_slot {
+            if actual_slot != req.preferred_cli_slot {
+                self.admission.set_cli_fallback(
+                    req.preferred_cli_slot,
+                    actual_slot,
+                    Some(now_ms.saturating_add(DEFAULT_CLI_FALLBACK_TTL_MS)),
+                );
+            } else if req.fallback_cli_slot.is_some() {
+                self.admission.clear_cli_fallback(req.preferred_cli_slot);
+            }
+        }
+        self.admit_pending(now_ms);
     }
 
     /// Cleanly terminate the coordinator workflow (used in deterministic tests).
@@ -303,6 +464,6 @@ impl CapacityCoordinatorWorkflow {
     /// Inspect current draining flag, drain generation, active Runner leases, and queue state.
     #[query(name = "status")]
     pub fn status(&self, _ctx: &WorkflowContextView) -> CoordinatorStatus {
-        self.build_status()
+        self.build_status(self.last_workflow_time_ms)
     }
 }
