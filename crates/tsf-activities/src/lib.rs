@@ -45,8 +45,10 @@ use tsf_workflows::activities::{
     ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
     FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
     FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchExploreContextInput,
-    FetchExploreContextOutput, FetchRetroContextInput, FetchRetroContextOutput,
+    FetchExploreContextOutput, FetchOpenReviewThreadsInput, FetchOpenReviewThreadsOutput,
+    FetchRetroContextInput, FetchRetroContextOutput,
     FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
+    ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
     FetchReworkContextOutput, FetchScheduledExploreTargetInput, FetchScheduledExploreTargetOutput,
     FetchScoutContextInput, FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
     FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput,
@@ -731,6 +733,30 @@ impl OrchestratorActivitiesImpl {
                 "PublishReviewEffects publisher not configured on this worker",
             ),
         )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchOpenReviewThreads)]
+    pub async fn fetch_open_review_threads(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchOpenReviewThreadsInput,
+    ) -> Result<FetchOpenReviewThreadsOutput, ActivityError> {
+        if let Some(fetcher) = &self.review_context_fetcher {
+            return fetcher.fetch_open_review_threads(input).await;
+        }
+        Ok(FetchOpenReviewThreadsOutput::default())
+    }
+
+    #[activity(definition = tsf_workflows::activities::ApplyJudgementCallDispositions)]
+    pub async fn apply_judgement_call_dispositions(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ApplyJudgementCallDispositionsInput,
+    ) -> Result<ApplyJudgementCallDispositionsOutput, ActivityError> {
+        if let Some(pub_impl) = &self.review_publisher {
+            return pub_impl.apply_judgement_call_dispositions(input).await;
+        }
+        Ok(ApplyJudgementCallDispositionsOutput::default())
     }
 
     #[activity(definition = tsf_workflows::activities::FetchReworkContext)]

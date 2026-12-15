@@ -993,7 +993,7 @@ impl RunnerAgentRunExecutor {
                 }));
             }
             let should_boot_simulators = match input.role {
-                AgentTaskRole::AutomatedReview => false,
+                AgentTaskRole::AutomatedReview | AgentTaskRole::JudgementCallArbiter => false,
                 AgentTaskRole::AdversarialVerify => {
                     input.broker_context.stage2_ui_grant
                         == Stage2UiRuntimeToolGrant::SimulatorReadOnly
@@ -1658,6 +1658,16 @@ impl RunnerAgentRunExecutor {
                                 }
                             }
                         }
+                        if let RunProposal::JudgementCallDispositions(ref disp_prop) = prop
+                            && !input.broker_context.expected_judgement_thread_ids.is_empty()
+                            && let Err(errs) =
+                                tsf_policy::review::validate_expected_judgement_thread_ids(
+                                    &input.broker_context.expected_judgement_thread_ids,
+                                    disp_prop,
+                                )
+                        {
+                            collision_errs.extend(errs);
+                        }
                         if let RunProposal::CodeChange(ref cc) = prop {
                             if !public_allowed_globs.is_empty()
                                 && let Some(ref gs) = fallback_git_state
@@ -2048,6 +2058,7 @@ pub fn build_broker_context_data(
             pr_prose: Vec::new(),
             prior_attempts: Vec::new(),
             check_logs: BTreeMap::new(),
+            expected_judgement_thread_ids: input.broker_context.expected_judgement_thread_ids.clone(),
         };
     }
 
@@ -2058,6 +2069,7 @@ pub fn build_broker_context_data(
         pr_prose: map_items(&input.broker_context.pr_prose),
         prior_attempts: Vec::new(),
         check_logs: input.broker_context.check_logs.clone(),
+        expected_judgement_thread_ids: input.broker_context.expected_judgement_thread_ids.clone(),
     };
 
     let recent_runs = {

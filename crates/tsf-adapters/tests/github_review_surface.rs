@@ -293,3 +293,205 @@ async fn github_review_surface_posts_comment_reviews_undrafts_via_graphql_before
         .expect_err("GraphQL errors array must fail");
     assert!(err.to_string().contains("Pull request could not be resolved"));
 }
+
+#[derive(Default)]
+struct MockThreadGraphQlState {
+    replied: Vec<(String, String)>,
+    resolved: Vec<String>,
+    return_error: bool,
+}
+
+#[tokio::test]
+async fn github_review_threads_graphql_fetch_reply_resolve_and_error_handling() {
+    let state = Arc::new(Mutex::new(MockThreadGraphQlState::default()));
+
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_threads_token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/graphql",
+            post(
+                |State(st): State<Arc<Mutex<MockThreadGraphQlState>>>,
+                 Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    if g.return_error {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "errors": [{ "message": "Thread mutation forbidden" }]
+                            })),
+                        );
+                    }
+                    let query = body["query"].as_str().unwrap_or("");
+                    if query.contains("reviewThreads") {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "repository": {
+                                        "pullRequest": {
+                                            "reviewThreads": {
+                                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                                "nodes": [
+                                                    {
+                                                        "id": "PRRT_jc_1",
+                                                        "isResolved": false,
+                                                        "path": "src/lib.rs",
+                                                        "line": 42,
+                                                        "comments": {
+                                                            "nodes": [
+                                                                {
+                                                                    "author": { "login": "tsf-factory" },
+                                                                    "body": "**[Judgement call]** Consider extracting helper."
+                                                                }
+                                                            ]
+                                                        }
+                                                    },
+                                                    {
+                                                        "id": "PRRT_blk_old",
+                                                        "isResolved": false,
+                                                        "path": "src/auth.rs",
+                                                        "line": 15,
+                                                        "comments": {
+                                                            "nodes": [
+                                                                {
+                                                                    "author": { "login": "tsf-factory[bot]" },
+                                                                    "body": "**[Blocking]** Superseded finding."
+                                                                }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            })),
+                        );
+                    }
+                    if query.contains("addPullRequestReviewThreadReply") {
+                        let tid = body["variables"]["threadId"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        let reply = body["variables"]["body"].as_str().unwrap().to_string();
+                        g.replied.push((tid, reply));
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "addPullRequestReviewThreadReply": {
+                                        "comment": { "id": "PRRC_reply_1" }
+                                    }
+                                }
+                            })),
+                        );
+                    }
+                    if query.contains("resolveReviewThread") {
+                        let tid = body["variables"]["threadId"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        g.resolved.push(tid);
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "resolveReviewThread": {
+                                        "thread": { "id": "PRRT_jc_1", "isResolved": true }
+                                    }
+                                }
+                            })),
+                        );
+                    }
+                    panic!("unexpected GraphQL query: {query}");
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret("gh-pem", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 12345,
+            installation_id: 67890,
+            private_key_keychain_account: "gh-pem".into(),
+            webhook_secret_keychain_account: "gh-hook".into(),
+        },
+    );
+    let client: Arc<dyn HumanSurface> = Arc::new(
+        GitHubAppClient::new(apps, secrets)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
+
+    let threads = client
+        .fetch_pull_request_review_threads("mikeacjones", "demo", 17)
+        .await
+        .expect("fetch_pull_request_review_threads");
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[0].thread_id, "PRRT_jc_1");
+    assert_eq!(threads[0].path, "src/lib.rs");
+    assert_eq!(threads[0].line, Some(42));
+    assert_eq!(threads[0].author_login, "tsf-factory");
+    assert!(!threads[0].is_resolved);
+    assert_eq!(threads[1].thread_id, "PRRT_blk_old");
+
+    client
+        .reply_pull_request_review_thread("mikeacjones", "demo", "PRRT_jc_1", "Accepted rationale")
+        .await
+        .expect("reply_pull_request_review_thread");
+    client
+        .resolve_pull_request_review_thread("mikeacjones", "demo", "PRRT_jc_1")
+        .await
+        .expect("resolve_pull_request_review_thread");
+
+    {
+        let g = state.lock().unwrap();
+        assert_eq!(
+            g.replied,
+            vec![("PRRT_jc_1".to_string(), "Accepted rationale".to_string())]
+        );
+        assert_eq!(g.resolved, vec!["PRRT_jc_1".to_string()]);
+    }
+
+    // GraphQL errors array fails cleanly across all 3 operations
+    state.lock().unwrap().return_error = true;
+    let err_fetch = client
+        .fetch_pull_request_review_threads("mikeacjones", "demo", 17)
+        .await
+        .expect_err("GraphQL error must fail fetch");
+    assert!(err_fetch.to_string().contains("Thread mutation forbidden"));
+    let err_reply = client
+        .reply_pull_request_review_thread("mikeacjones", "demo", "PRRT_jc_1", "hi")
+        .await
+        .expect_err("GraphQL error must fail reply");
+    assert!(err_reply.to_string().contains("Thread mutation forbidden"));
+    let err_resolve = client
+        .resolve_pull_request_review_thread("mikeacjones", "demo", "PRRT_jc_1")
+        .await
+        .expect_err("GraphQL error must fail resolve");
+    assert!(err_resolve.to_string().contains("Thread mutation forbidden"));
+}

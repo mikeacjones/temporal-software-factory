@@ -120,6 +120,9 @@ pub struct BrokerContextData {
     pub prior_attempts: Vec<ContextItem>,
     /// Bounded failing `tsf/check` logs keyed by step name.
     pub check_logs: BTreeMap<String, String>,
+    /// Expected open bot `**[Judgement call]**` GraphQL thread IDs for
+    /// `AgentTaskRole::JudgementCallArbiter` in-turn validation (`#83`).
+    pub expected_judgement_thread_ids: Vec<String>,
 }
 
 /// Pluggable reader fetching raw artifact file bytes from inside the disposable Runner.
@@ -1420,6 +1423,19 @@ impl HostMcpBroker {
                     anchor_errors.join("; ")
                 ))]));
             }
+        }
+
+        if let RunProposal::JudgementCallDispositions(prop) = &proposal
+            && !self.inner.context_data.expected_judgement_thread_ids.is_empty()
+            && let Err(thread_errs) = tsf_policy::review::validate_expected_judgement_thread_ids(
+                &self.inner.context_data.expected_judgement_thread_ids,
+                prop,
+            )
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "judgement call disposition thread coverage failed — fix and call submit_proposal again: {}",
+                thread_errs.join("; ")
+            ))]));
         }
 
         if let RunProposal::InceptionSlugs(slugs) = &proposal {

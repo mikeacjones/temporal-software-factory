@@ -781,15 +781,12 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                 included_discoveries: packet.included_discoveries,
                 broker_context: BrokerContextSnapshot {
                     issue_comments: broker_issue_comments,
-                    pr_threads: Vec::new(),
                     commits: vec![BrokerContextItemDto {
                         id: base_sha,
                         summary: "base branch head".into(),
                         unresolved: false,
                     }],
-                    pr_prose: Vec::new(),
-                    check_logs: BTreeMap::new(),
-                    stage2_ui_grant: Default::default(),
+                    ..Default::default()
                 },
             })
         })

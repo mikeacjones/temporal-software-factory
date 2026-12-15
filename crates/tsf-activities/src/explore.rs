@@ -5,7 +5,6 @@
 //! zero remote git URL, and zero SSH commit signing keys, so `Explore` physically cannot
 //! push branches or close human/public tickets.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -253,11 +252,7 @@ impl ExploreContextFetcher for LiveExploreContextFetcher {
                 stripped_bot_comments: packet.stripped_bot_comments,
                 broker_context: BrokerContextSnapshot {
                     issue_comments: broker_issue_comments,
-                    pr_threads: Vec::new(),
-                    commits: Vec::new(),
-                    pr_prose: Vec::new(),
-                    check_logs: BTreeMap::new(),
-                    stage2_ui_grant: Default::default(),
+                    ..Default::default()
                 },
                 existing_contract_sha256: packet.contract_sha256,
                 existing_verification_contract: packet.verification_contract,

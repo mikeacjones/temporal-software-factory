@@ -21,16 +21,18 @@ use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::implement::{
     CLARIFICATION_MARKER_PREFIX, PromptCommentInput, is_bot_status_comment,
 };
-use tsf_policy::mcp::ReviewVerdictProposal;
+use tsf_policy::mcp::{JudgementCallAction, ReviewVerdictProposal};
 use tsf_policy::review::{
-    AUTOMATED_REVIEW_CHECK_NAME, ColdReviewOrigin, ColdReviewPromptInput,
+    AUTOMATED_REVIEW_CHECK_NAME, ColdReviewOrigin, ColdReviewPromptInput, OpenReviewThread,
     build_cold_review_prompt_packet, contains_review_run_marker,
-    evaluate_review_verdict_conclusion, render_inline_review_comments,
-    render_pull_request_review_body,
+    evaluate_review_verdict_conclusion, is_bot_blocking_thread, is_bot_judgement_call_thread,
+    render_inline_review_comments, render_pull_request_review_body,
 };
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    BrokerContextItemDto, BrokerContextSnapshot, FetchReviewContextInput, FetchReviewContextOutput,
+    ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
+    BrokerContextItemDto, BrokerContextSnapshot, FetchOpenReviewThreadsInput,
+    FetchOpenReviewThreadsOutput, FetchReviewContextInput, FetchReviewContextOutput,
     PublishReviewEffectsInput, PublishReviewEffectsOutput, ReviewEffectKind,
 };
 
@@ -40,20 +42,43 @@ use crate::runner_common::{
 };
 use crate::{OpsAlertSink, github_error_to_activity_error};
 
-/// Injectable execution seam for `OrchestratorActivities::fetch_review_context`.
+/// Injectable execution seam for `OrchestratorActivities::fetch_review_context` and
+/// `OrchestratorActivities::fetch_open_review_threads`.
 pub trait ReviewContextFetcher: Send + Sync {
     fn fetch_review_context<'a>(
         &'a self,
         input: FetchReviewContextInput,
     ) -> Pin<Box<dyn Future<Output = Result<FetchReviewContextOutput, ActivityError>> + Send + 'a>>;
+
+    fn fetch_open_review_threads<'a>(
+        &'a self,
+        _input: FetchOpenReviewThreadsInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchOpenReviewThreadsOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(FetchOpenReviewThreadsOutput::default()) })
+    }
 }
 
-/// Injectable execution seam for `OrchestratorActivities::publish_review_effects`.
+/// Injectable execution seam for `OrchestratorActivities::publish_review_effects` and
+/// `OrchestratorActivities::apply_judgement_call_dispositions`.
 pub trait ReviewEffectsPublisher: Send + Sync {
     fn publish_review_effects<'a>(
         &'a self,
         input: PublishReviewEffectsInput,
     ) -> Pin<Box<dyn Future<Output = Result<PublishReviewEffectsOutput, ActivityError>> + Send + 'a>>;
+
+    fn apply_judgement_call_dispositions<'a>(
+        &'a self,
+        _input: ApplyJudgementCallDispositionsInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<ApplyJudgementCallDispositionsOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(ApplyJudgementCallDispositionsOutput::default()) })
+    }
 }
 
 /// Production `FetchReviewContext` executor enforcing the Rust cold read barrier and highlighting
@@ -294,6 +319,46 @@ impl ReviewContextFetcher for LiveReviewContextFetcher {
                 },
                 contract_sha256: packet.contract_sha256,
                 verification_contract: packet.verification_contract,
+            })
+        })
+    }
+
+    fn fetch_open_review_threads<'a>(
+        &'a self,
+        input: FetchOpenReviewThreadsInput,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchOpenReviewThreadsOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let raw_threads = self
+                .github
+                .fetch_pull_request_review_threads(&input.owner, &input.repo, input.pr_number)
+                .await
+                .map_err(|err| {
+                    github_error_to_activity_error("fetch_pull_request_review_threads", err)
+                })?;
+
+            let mut judgement_call_threads = Vec::new();
+            let mut superseded_blocking_threads = Vec::new();
+
+            for raw in raw_threads {
+                let thread = OpenReviewThread {
+                    thread_id: raw.thread_id,
+                    path: raw.path,
+                    line: raw.line,
+                    author_login: raw.author_login,
+                    body: raw.body,
+                    is_resolved: raw.is_resolved,
+                };
+                if is_bot_judgement_call_thread(&thread) {
+                    judgement_call_threads.push(thread);
+                } else if is_bot_blocking_thread(&thread) {
+                    superseded_blocking_threads.push(thread);
+                }
+            }
+
+            Ok(FetchOpenReviewThreadsOutput {
+                judgement_call_threads,
+                superseded_blocking_threads,
             })
         })
     }
@@ -844,6 +909,91 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     })
                 }
 
+                ReviewEffectKind::HandoffToHumanReview {
+                    operator_login,
+                    summary_note,
+                } => {
+                    let (undrafted, review_requested) = self
+                        .handoff_draft_pr_to_human_reviewer(
+                            &input.owner,
+                            &input.repo,
+                            input.pr_number,
+                            operator_login,
+                        )
+                        .await?;
+
+                    let companion_entries = load_companion_working_repos(
+                        &self.cfg.state_dir,
+                        &input.project_id,
+                        &input.owner,
+                        &input.repo,
+                    );
+                    if !companion_entries.is_empty()
+                        && let Ok(primary_pr) = self
+                            .cfg
+                            .github
+                            .get_pull_request(&input.owner, &input.repo, input.pr_number)
+                            .await
+                    {
+                        for comp in companion_entries {
+                            if let Ok(Some(comp_pr)) = self
+                                .cfg
+                                .github
+                                .find_open_pr_for_branch(
+                                    &comp.owner,
+                                    &comp.name,
+                                    &primary_pr.head_ref,
+                                )
+                                .await
+                            {
+                                let _ = self
+                                    .handoff_draft_pr_to_human_reviewer(
+                                        &comp.owner,
+                                        &comp.name,
+                                        comp_pr.number,
+                                        operator_login,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+
+                    let note_line = summary_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!("\n- **Arbiter**: {n}"))
+                        .unwrap_or_default();
+                    let pinned_body = format!(
+                        "### TSF Factory Status\n\n- **Work item**: `{}`\n- **PR**: #{}\n- **Brake**: `{AUTOMATED_REVIEW_CHECK_NAME}` passed on `{short_sha}`{note_line}\n- **Status**: Marked ready for review (`@{operator_login}`)",
+                        input.workitem_id, input.pr_number
+                    );
+                    let pinned_id = self
+                        .cfg
+                        .github
+                        .upsert_pinned_status_comment(
+                            &input.owner,
+                            &input.repo,
+                            comment_target,
+                            &input.workitem_id,
+                            &pinned_body,
+                        )
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error("upsert_pinned_status_comment", err)
+                        })?;
+
+                    Ok(PublishReviewEffectsOutput {
+                        run_id: input.run_id,
+                        check_run_id: None,
+                        conclusion: None,
+                        review_id: None,
+                        undrafted,
+                        review_requested,
+                        pinned_comment_id: Some(pinned_id),
+                    })
+                }
+
                 ReviewEffectKind::SkipReviewNeutral {
                     reason,
                     handoff_to_human_review,
@@ -1124,6 +1274,126 @@ impl ReviewEffectsPublisher for LiveReviewEffectsPublisher {
                     })
                 }
             }
+        })
+    }
+
+    fn apply_judgement_call_dispositions<'a>(
+        &'a self,
+        input: ApplyJudgementCallDispositionsInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<ApplyJudgementCallDispositionsOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let short_sha = &input.head_sha[..input.head_sha.len().min(12)];
+            let mut out = ApplyJudgementCallDispositionsOutput::default();
+
+            for disp in &input.dispositions {
+                let tid = disp.thread_id.trim();
+                if tid.is_empty() {
+                    continue;
+                }
+                match disp.action {
+                    JudgementCallAction::Accept => {
+                        let body = format!(
+                            "**[Cross-model arbiter — accepted]** {}",
+                            disp.reply.trim()
+                        );
+                        self.cfg
+                            .github
+                            .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error(
+                                    "reply_pull_request_review_thread",
+                                    err,
+                                )
+                            })?;
+                        self.cfg
+                            .github
+                            .resolve_pull_request_review_thread(&input.owner, &input.repo, tid)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error(
+                                    "resolve_pull_request_review_thread",
+                                    err,
+                                )
+                            })?;
+                        out.accepted_resolved = out.accepted_resolved.saturating_add(1);
+                    }
+                    JudgementCallAction::Rework => {
+                        let body = format!(
+                            "**[Cross-model arbiter — triggering rework]** {}",
+                            disp.reply.trim()
+                        );
+                        self.cfg
+                            .github
+                            .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error(
+                                    "reply_pull_request_review_thread",
+                                    err,
+                                )
+                            })?;
+                        out.rework_replied = out.rework_replied.saturating_add(1);
+                    }
+                    JudgementCallAction::EscalateHuman => {
+                        let op = input.operator_login.trim();
+                        let prefix = if op.is_empty() {
+                            String::new()
+                        } else {
+                            format!("@{op} ")
+                        };
+                        let body = format!(
+                            "{prefix}**[Cross-model arbiter — needs human decision]** {}",
+                            disp.reply.trim()
+                        );
+                        self.cfg
+                            .github
+                            .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error(
+                                    "reply_pull_request_review_thread",
+                                    err,
+                                )
+                            })?;
+                        out.escalated_replied = out.escalated_replied.saturating_add(1);
+                    }
+                }
+            }
+
+            for thread_id in &input.superseded_blocking_thread_ids {
+                let tid = thread_id.trim();
+                if tid.is_empty() {
+                    continue;
+                }
+                let body = format!(
+                    "Superseded by clean automated review on `{short_sha}` (`0` blocking defects)."
+                );
+                self.cfg
+                    .github
+                    .reply_pull_request_review_thread(&input.owner, &input.repo, tid, &body)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("reply_pull_request_review_thread", err)
+                    })?;
+                self.cfg
+                    .github
+                    .resolve_pull_request_review_thread(&input.owner, &input.repo, tid)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("resolve_pull_request_review_thread", err)
+                    })?;
+                out.superseded_blocking_resolved =
+                    out.superseded_blocking_resolved.saturating_add(1);
+            }
+
+            Ok(out)
         })
     }
 }

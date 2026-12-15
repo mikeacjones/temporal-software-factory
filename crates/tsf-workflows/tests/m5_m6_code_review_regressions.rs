@@ -616,6 +616,24 @@ impl RegressionActivities {
             pinned_comment_id: Some(77),
         })
     }
+
+    #[activity(definition = tsf_workflows::activities::FetchOpenReviewThreads)]
+    async fn fetch_open_review_threads(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: tsf_workflows::activities::FetchOpenReviewThreadsInput,
+    ) -> Result<tsf_workflows::activities::FetchOpenReviewThreadsOutput, ActivityError> {
+        Ok(Default::default())
+    }
+
+    #[activity(definition = tsf_workflows::activities::ApplyJudgementCallDispositions)]
+    async fn apply_judgement_call_dispositions(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: tsf_workflows::activities::ApplyJudgementCallDispositionsInput,
+    ) -> Result<tsf_workflows::activities::ApplyJudgementCallDispositionsOutput, ActivityError> {
+        Ok(Default::default())
+    }
 }
 
 #[tokio::test]

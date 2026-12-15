@@ -24,10 +24,13 @@ use tsf_policy::config::{GitHubAppConfig, RunnerPool};
 use tsf_policy::fault::CheckRunConclusion;
 use tsf_policy::harness::{HarnessKind, UsageStats};
 use tsf_policy::id::RunId;
-use tsf_policy::mcp::{ReviewFinding, ReviewVerdictProposal};
+use tsf_policy::mcp::{
+    JudgementCallAction, JudgementCallDisposition, ReviewFinding, ReviewVerdictProposal,
+};
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
-    FetchReviewContextInput, PublishReviewEffectsInput, ReviewEffectKind,
+    ApplyJudgementCallDispositionsInput, FetchOpenReviewThreadsInput, FetchReviewContextInput,
+    PublishReviewEffectsInput, ReviewEffectKind,
 };
 
 fn generate_test_rsa_pem() -> Vec<u8> {
@@ -663,4 +666,244 @@ async fn fetch_review_context_and_publish_review_effects_enforce_cold_barrier_le
             "retried PublishReviewEffects MUST NOT duplicate review-finding@1 events"
         );
     }
+}
+
+#[derive(Default)]
+struct MockArbiterThreadsGitHub {
+    replies: Vec<(String, String)>,
+    resolved: Vec<String>,
+}
+
+#[tokio::test]
+async fn fetch_open_review_threads_and_apply_judgement_call_dispositions_exact_replies_and_resolutions()
+{
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+
+    let gh_state = Arc::new(Mutex::new(MockArbiterThreadsGitHub::default()));
+    let app = Router::new()
+        .route(
+            "/app/installations/{inst_id}/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "token": "ghs_arbiter_tok",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/graphql",
+            post(
+                |State(st): State<Arc<Mutex<MockArbiterThreadsGitHub>>>,
+                 Json(body): Json<Value>| async move {
+                    let mut g = st.lock().unwrap();
+                    let query = body["query"].as_str().unwrap_or("");
+                    if query.contains("reviewThreads") {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "repository": {
+                                        "pullRequest": {
+                                            "reviewThreads": {
+                                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                                "nodes": [
+                                                    {
+                                                        "id": "PRRT_accept",
+                                                        "isResolved": false,
+                                                        "path": "src/lib.rs",
+                                                        "line": 10,
+                                                        "comments": { "nodes": [{ "author": { "login": "tsf-factory" }, "body": "**[Judgement call]** Helper extraction?" }] }
+                                                    },
+                                                    {
+                                                        "id": "PRRT_rework",
+                                                        "isResolved": false,
+                                                        "path": "src/parser.rs",
+                                                        "line": 25,
+                                                        "comments": { "nodes": [{ "author": { "login": "tsf-factory[bot]" }, "body": "**[Judgement call]** Empty input edge case." }] }
+                                                    },
+                                                    {
+                                                        "id": "PRRT_escalate",
+                                                        "isResolved": false,
+                                                        "path": "src/api.rs",
+                                                        "line": 40,
+                                                        "comments": { "nodes": [{ "author": { "login": "tsf-factory" }, "body": "**[Judgement call]** Public enum naming?" }] }
+                                                    },
+                                                    {
+                                                        "id": "PRRT_old_blocking",
+                                                        "isResolved": false,
+                                                        "path": "src/auth.rs",
+                                                        "line": 5,
+                                                        "comments": { "nodes": [{ "author": { "login": "tsf-factory[bot]" }, "body": "**[Blocking]** Earlier commit defect." }] }
+                                                    },
+                                                    {
+                                                        "id": "PRRT_already_resolved",
+                                                        "isResolved": true,
+                                                        "path": "src/old.rs",
+                                                        "line": 3,
+                                                        "comments": { "nodes": [{ "author": { "login": "tsf-factory" }, "body": "**[Judgement call]** Already resolved." }] }
+                                                    },
+                                                    {
+                                                        "id": "PRRT_human",
+                                                        "isResolved": false,
+                                                        "path": "src/lib.rs",
+                                                        "line": 99,
+                                                        "comments": { "nodes": [{ "author": { "login": "mikeacjones" }, "body": "**[Judgement call]** Human comment." }] }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            })),
+                        );
+                    }
+                    if query.contains("addPullRequestReviewThreadReply") {
+                        let tid = body["variables"]["threadId"].as_str().unwrap().to_string();
+                        let reply = body["variables"]["body"].as_str().unwrap().to_string();
+                        g.replies.push((tid, reply));
+                        return (
+                            StatusCode::OK,
+                            Json(json!({ "data": { "addPullRequestReviewThreadReply": { "comment": { "id": "C1" } } } })),
+                        );
+                    }
+                    if query.contains("resolveReviewThread") {
+                        let tid = body["variables"]["threadId"].as_str().unwrap().to_string();
+                        g.resolved.push(tid);
+                        return (
+                            StatusCode::OK,
+                            Json(json!({ "data": { "resolveReviewThread": { "thread": { "id": "T1", "isResolved": true } } } })),
+                        );
+                    }
+                    panic!("unexpected GraphQL query: {query}");
+                },
+            ),
+        )
+        .with_state(gh_state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets
+        .set_secret("gh-pem", &generate_test_rsa_pem())
+        .unwrap();
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        "mikeacjones".into(),
+        GitHubAppConfig {
+            app_slug: "tsf-factory".into(),
+            app_id: 12345,
+            installation_id: 67890,
+            private_key_keychain_account: "gh-pem".into(),
+            webhook_secret_keychain_account: "gh-hook".into(),
+        },
+    );
+    let github: Arc<dyn HumanSurface> = Arc::new(
+        GitHubAppClient::new(apps, secrets)
+            .unwrap()
+            .with_api_base_url(format!("http://{addr}")),
+    );
+
+    let fetcher = LiveReviewContextFetcher::new(state_dir.clone(), Arc::clone(&github));
+    let fetched = fetcher
+        .fetch_open_review_threads(FetchOpenReviewThreadsInput {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            pr_number: 17,
+        })
+        .await
+        .expect("fetch_open_review_threads");
+
+    let jc_ids: Vec<&str> = fetched
+        .judgement_call_threads
+        .iter()
+        .map(|t| t.thread_id.as_str())
+        .collect();
+    assert_eq!(jc_ids, vec!["PRRT_accept", "PRRT_rework", "PRRT_escalate"]);
+
+    let blk_ids: Vec<&str> = fetched
+        .superseded_blocking_threads
+        .iter()
+        .map(|t| t.thread_id.as_str())
+        .collect();
+    assert_eq!(blk_ids, vec!["PRRT_old_blocking"]);
+
+    let publisher = LiveReviewEffectsPublisher::new(ReviewPublisherConfig {
+        state_dir,
+        ledger,
+        github,
+        ops_sink: None,
+    });
+    let applied = publisher
+        .apply_judgement_call_dispositions(ApplyJudgementCallDispositionsInput {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            pr_number: 17,
+            head_sha: "abcdef1234567890fedcba".into(),
+            operator_login: "mikeacjones".into(),
+            dispositions: vec![
+                JudgementCallDisposition {
+                    thread_id: "PRRT_accept".into(),
+                    action: JudgementCallAction::Accept,
+                    reply: "Inline logic is clearer here.".into(),
+                    rework_instruction: None,
+                },
+                JudgementCallDisposition {
+                    thread_id: "PRRT_rework".into(),
+                    action: JudgementCallAction::Rework,
+                    reply: "Missing empty-input error violates AC2.".into(),
+                    rework_instruction: Some("Return Err(Empty) on empty input.".into()),
+                },
+                JudgementCallDisposition {
+                    thread_id: "PRRT_escalate".into(),
+                    action: JudgementCallAction::EscalateHuman,
+                    reply: "Should the public enum use Foo or Bar?".into(),
+                    rework_instruction: None,
+                },
+            ],
+            superseded_blocking_thread_ids: vec!["PRRT_old_blocking".into()],
+        })
+        .await
+        .expect("apply_judgement_call_dispositions");
+
+    assert_eq!(applied.accepted_resolved, 1);
+    assert_eq!(applied.rework_replied, 1);
+    assert_eq!(applied.escalated_replied, 1);
+    assert_eq!(applied.superseded_blocking_resolved, 1);
+
+    let g = gh_state.lock().unwrap();
+    assert_eq!(g.replies.len(), 4);
+    assert_eq!(g.replies[0].0, "PRRT_accept");
+    assert!(g.replies[0].1.starts_with("**[Cross-model arbiter — accepted]**"));
+    assert_eq!(g.replies[1].0, "PRRT_rework");
+    assert!(
+        g.replies[1]
+            .1
+            .starts_with("**[Cross-model arbiter — triggering rework]**")
+    );
+    assert_eq!(g.replies[2].0, "PRRT_escalate");
+    assert!(
+        g.replies[2]
+            .1
+            .starts_with("@mikeacjones **[Cross-model arbiter — needs human decision]**")
+    );
+    assert_eq!(g.replies[3].0, "PRRT_old_blocking");
+    assert!(g.replies[3].1.contains("abcdef123456"));
+
+    // Strictly `Accept` + superseded blocking threads are resolved; `Rework` and `EscalateHuman` stay open!
+    assert_eq!(
+        g.resolved,
+        vec!["PRRT_accept".to_string(), "PRRT_old_blocking".to_string()]
+    );
 }

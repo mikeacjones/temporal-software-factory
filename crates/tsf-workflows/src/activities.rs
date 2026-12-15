@@ -209,6 +209,8 @@ pub struct BrokerContextSnapshot {
     pub check_logs: BTreeMap<String, String>,
     #[serde(default)]
     pub stage2_ui_grant: Stage2UiRuntimeToolGrant,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_judgement_thread_ids: Vec<String>,
 }
 
 /// Input to `RunnerActivities::execute_agent_run` (`maximum_attempts = 1` on `runner-linux` / `runner-macos`,
@@ -905,6 +907,13 @@ pub enum ReviewEffectKind {
         handoff_to_human_review: bool,
         operator_login: String,
     },
+    /// Deferred Draft-to-Ready human review handoff executed after the cross-model
+    /// judgement-call arbiter completes with `AllAccepted` or `NeedsHumanEscalation` (`#83`).
+    HandoffToHumanReview {
+        operator_login: String,
+        #[serde(default)]
+        summary_note: Option<String>,
+    },
     SkipReviewNeutral {
         reason: String,
         #[serde(default)]
@@ -985,6 +994,50 @@ pub struct PublishReviewEffectsOutput {
     pub pinned_comment_id: Option<u64>,
 }
 
+/// Input to `OrchestratorActivities::fetch_open_review_threads` (`#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchOpenReviewThreadsInput {
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+}
+
+/// Output from `OrchestratorActivities::fetch_open_review_threads` (`#83`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchOpenReviewThreadsOutput {
+    #[serde(default)]
+    pub judgement_call_threads: Vec<tsf_policy::review::OpenReviewThread>,
+    #[serde(default)]
+    pub superseded_blocking_threads: Vec<tsf_policy::review::OpenReviewThread>,
+}
+
+/// Input to `OrchestratorActivities::apply_judgement_call_dispositions` (`#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyJudgementCallDispositionsInput {
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub operator_login: String,
+    #[serde(default)]
+    pub dispositions: Vec<tsf_policy::mcp::JudgementCallDisposition>,
+    #[serde(default)]
+    pub superseded_blocking_thread_ids: Vec<String>,
+}
+
+/// Output from `OrchestratorActivities::apply_judgement_call_dispositions` (`#83`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyJudgementCallDispositionsOutput {
+    #[serde(default)]
+    pub accepted_resolved: u32,
+    #[serde(default)]
+    pub rework_replied: u32,
+    #[serde(default)]
+    pub escalated_replied: u32,
+    #[serde(default)]
+    pub superseded_blocking_resolved: u32,
+}
+
 /// Retryable Orchestrator-side effect publication activities (`orchestrator` Task Queue).
 pub struct OrchestratorActivities;
 
@@ -1038,6 +1091,24 @@ impl OrchestratorActivities {
     /// events, and GraphQL `markPullRequestReadyForReview` -> REST `requested_reviewers` handoff).
     #[activity(name = "publish_review_effects")]
     pub fn publish_review_effects(input: PublishReviewEffectsInput) -> PublishReviewEffectsOutput {
+        unimplemented!()
+    }
+
+    /// Fetch open unresolved review threads on a PR and partition bot `**[Judgement call]**`
+    /// threads from superseded bot `**[Blocking]**` threads (`#83`).
+    #[activity(name = "fetch_open_review_threads")]
+    pub fn fetch_open_review_threads(
+        input: FetchOpenReviewThreadsInput,
+    ) -> FetchOpenReviewThreadsOutput {
+        unimplemented!()
+    }
+
+    /// Apply cross-model arbiter dispositions (replies + `resolveReviewThread`) and resolve
+    /// superseded bot `**[Blocking]**` threads on a clean review (`#83`).
+    #[activity(name = "apply_judgement_call_dispositions")]
+    pub fn apply_judgement_call_dispositions(
+        input: ApplyJudgementCallDispositionsInput,
+    ) -> ApplyJudgementCallDispositionsOutput {
         unimplemented!()
     }
 

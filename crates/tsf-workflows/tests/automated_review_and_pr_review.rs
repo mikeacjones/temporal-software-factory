@@ -16,28 +16,31 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{AutonomyMode, RunnerPool};
-use tsf_policy::fault::CheckRunConclusion;
+use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
 use tsf_policy::harness::{HarnessKind, ModelFamily, RoutingTier, UsageStats};
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewFinding, ReviewVerdictProposal,
-    RunProposal,
+    AgentTaskRole, ChangeKind, CodeChangeProposal, JudgementCallAction, JudgementCallDisposition,
+    JudgementCallDispositionsProposal, ReviewFinding, ReviewVerdictProposal, RunProposal,
 };
-use tsf_policy::review::evaluate_review_verdict_conclusion;
+use tsf_policy::review::{OpenReviewThread, evaluate_review_verdict_conclusion};
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_policy::workitem::{
     QuietHoursConfig, WorkItemKind, compute_waking_deadline_ms,
 };
 use tsf_workflows::activities::{
-    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
-    FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    ImplementEffectKind, LookupBaseCheckCacheInput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
-    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, ReviewEffectKind, RunHotBackupsInput, RunHotBackupsOutput,
+    ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
+    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteAutonomousMergeInput,
+    ExecuteAutonomousMergeOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
+    FetchOpenReviewThreadsInput, FetchOpenReviewThreadsOutput, FetchReviewContextInput,
+    FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
+    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileOrphanResourcesInput,
+    ReconcileOrphanResourcesOutput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
+    ReviewEffectKind, RunHotBackupsInput, RunHotBackupsOutput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -61,9 +64,13 @@ struct ScriptedCodingReply {
 struct ReviewWorkflowTestState {
     coding_queue: VecDeque<ScriptedCodingReply>,
     review_queue: VecDeque<ReviewVerdictProposal>,
+    open_threads_queue: VecDeque<FetchOpenReviewThreadsOutput>,
+    arbiter_queue: VecDeque<Result<JudgementCallDispositionsProposal, FaultCode>>,
     observed_agent_inputs: Vec<ExecuteAgentRunInput>,
     published_reviews: Vec<PublishReviewEffectsInput>,
     published_implements: Vec<PublishImplementEffectsInput>,
+    applied_dispositions: Vec<ApplyJudgementCallDispositionsInput>,
+    automerge_calls: Vec<ExecuteAutonomousMergeInput>,
     next_landed_sha: Option<String>,
     pr_is_draft: bool,
     pr_has_review_label: bool,
@@ -209,6 +216,70 @@ impl ScriptedReviewWorkflowActivities {
                     started_at_ms: 2000,
                     finished_at_ms: 2025,
                 })
+            }
+            AgentTaskRole::JudgementCallArbiter => {
+                let (harness, model) = match input.tier {
+                    RoutingTier::CrossFamilyBrake {
+                        coded_by: ModelFamily::Claude,
+                        ..
+                    } => (HarnessKind::Agy, "gemini-4-carbon-high".to_string()),
+                    _ => (HarnessKind::Claude, "opus".to_string()),
+                };
+                match st.arbiter_queue.pop_front() {
+                    Some(Ok(prop)) => Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: true,
+                        harness: Some(harness),
+                        model: Some(model),
+                        proposal: Some(RunProposal::JudgementCallDispositions(prop)),
+                        failure_bucket: None,
+                        fault_code: None,
+                        error_detail: None,
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: Some(format!("/tmp/runs/{}/proposal.json", input.run_id)),
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 1,
+                        usage: UsageStats::default(),
+                        duration_ms: 20,
+                        started_at_ms: 2100,
+                        finished_at_ms: 2120,
+                    }),
+                    Some(Err(fault)) => Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: false,
+                        harness: Some(harness),
+                        model: Some(model),
+                        proposal: None,
+                        failure_bucket: Some(FailureBucket::TaskFailure),
+                        fault_code: Some(fault),
+                        error_detail: Some(format!("scripted arbiter failure: {}", fault.as_str())),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 1,
+                        usage: UsageStats::default(),
+                        duration_ms: 20,
+                        started_at_ms: 2100,
+                        finished_at_ms: 2120,
+                    }),
+                    None => {
+                        panic!("unexpected JudgementCallArbiter invocation with empty arbiter_queue")
+                    }
+                }
             }
             other => panic!("unexpected agent role in test: {other:?}"),
         }
@@ -439,6 +510,19 @@ impl ScriptedReviewWorkflowActivities {
                     pinned_comment_id: Some(77),
                 })
             }
+            ReviewEffectKind::HandoffToHumanReview { .. } => {
+                let undrafted = st.pr_is_draft;
+                st.pr_is_draft = false;
+                Ok(PublishReviewEffectsOutput {
+                    run_id: input.run_id,
+                    check_run_id: None,
+                    conclusion: None,
+                    review_id: None,
+                    undrafted,
+                    review_requested: true,
+                    pinned_comment_id: Some(77),
+                })
+            }
             _ => Ok(PublishReviewEffectsOutput {
                 run_id: input.run_id,
                 check_run_id: None,
@@ -449,6 +533,122 @@ impl ScriptedReviewWorkflowActivities {
                 pinned_comment_id: Some(77),
             }),
         }
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchOpenReviewThreads)]
+    async fn fetch_open_review_threads(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: FetchOpenReviewThreadsInput,
+    ) -> Result<FetchOpenReviewThreadsOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        Ok(st.open_threads_queue.pop_front().unwrap_or_default())
+    }
+
+    #[activity(definition = tsf_workflows::activities::ApplyJudgementCallDispositions)]
+    async fn apply_judgement_call_dispositions(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ApplyJudgementCallDispositionsInput,
+    ) -> Result<ApplyJudgementCallDispositionsOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        let accepted = input
+            .dispositions
+            .iter()
+            .filter(|d| d.action == JudgementCallAction::Accept)
+            .count() as u32;
+        let rework = input
+            .dispositions
+            .iter()
+            .filter(|d| d.action == JudgementCallAction::Rework)
+            .count() as u32;
+        let escalated = input
+            .dispositions
+            .iter()
+            .filter(|d| d.action == JudgementCallAction::EscalateHuman)
+            .count() as u32;
+        let superseded = input.superseded_blocking_thread_ids.len() as u32;
+        st.applied_dispositions.push(input);
+        Ok(ApplyJudgementCallDispositionsOutput {
+            accepted_resolved: accepted,
+            rework_replied: rework,
+            escalated_replied: escalated,
+            superseded_blocking_resolved: superseded,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAutonomousMerge)]
+    async fn execute_autonomous_merge(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteAutonomousMergeInput,
+    ) -> Result<ExecuteAutonomousMergeOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        st.automerge_calls.push(input.clone());
+        Ok(ExecuteAutonomousMergeOutput {
+            run_id: input.run_id,
+            disposition: tsf_workflows::activities::AutonomousMergeDisposition::Merged {
+                merge_commit_sha: format!("merge-{}", input.head_sha),
+                undrafted: true,
+                companion_merged_prs: vec![],
+                retro_watermark_dispatched: None,
+            },
+            pinned_comment_id: Some(99),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteAdversarialStage1Run)]
+    async fn execute_adversarial_stage1_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::ExecuteAdversarialStage1Input,
+    ) -> Result<tsf_workflows::activities::ExecuteAdversarialStage1Output, ActivityError> {
+        Ok(tsf_workflows::activities::ExecuteAdversarialStage1Output {
+            run_id: input.run_id,
+            passed: true,
+            evaluated_change_kind: ChangeKind::Bugfix,
+            untested_exempt: false,
+            base_executed_tests: Some(4),
+            head_executed_tests: Some(5),
+            red_on_base_exit_code: Some(1),
+            red_on_base_classification: Some(
+                tsf_policy::adversarial::RedOnBaseFailureKind::RuntimeTestFailure,
+            ),
+            deleted_assertions: Vec::new(),
+            newly_added_skips: Vec::new(),
+            transplanted_test_paths: Vec::new(),
+            expect_fail_on_base_results: Vec::new(),
+            summary: "Stage-1 passed".into(),
+            failure_reasons: Vec::new(),
+            raw_excerpt: "ok".into(),
+            force_human_merge: false,
+            policy_floor_relaxations: Vec::new(),
+            forbidden_path_failure: None,
+            preflight_failure: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            archive_path: None,
+            duration_ms: 10,
+            started_at_ms: 1500,
+            finished_at_ms: 1510,
+            stage2_required: false,
+            stage2_ui_grant: Default::default(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishAdversarialEffects)]
+    async fn publish_adversarial_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: tsf_workflows::activities::PublishAdversarialEffectsInput,
+    ) -> Result<tsf_workflows::activities::PublishAdversarialEffectsOutput, ActivityError> {
+        Ok(tsf_workflows::activities::PublishAdversarialEffectsOutput {
+            run_id: input.run_id,
+            check_run_id: Some(8001),
+            ledger_recorded: true,
+            event_recorded: true,
+            pinned_comment_id: Some(88),
+        })
     }
 
     #[activity(definition = tsf_workflows::activities::PublishRunEffects)]
@@ -1258,6 +1458,727 @@ async fn standalone_pr_review_runs_check_on_push_defers_draft_review_stops_repor
                 .await
                 .unwrap();
             let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn judgement_call_arbiter_routes_opposite_family_resolves_threads_and_enables_automerge() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([ScriptedCodingReply {
+            harness: HarnessKind::Agy,
+            model: "gemini-4-neon-high".into(),
+            landed_sha: "sha-gemini-jc-1".into(),
+        }]),
+        review_queue: VecDeque::from([ReviewVerdictProposal {
+            blocking: vec![],
+            judgement_calls: vec![ReviewFinding {
+                repo: "demo".into(),
+                path: "src/lib.rs".into(),
+                start_line: 12,
+                end_line: 12,
+                message: "Consider extracting helper.".into(),
+                suggestion: None,
+            }],
+        }]),
+        open_threads_queue: VecDeque::from([FetchOpenReviewThreadsOutput {
+            judgement_call_threads: vec![OpenReviewThread {
+                thread_id: "PRRT_jc_1".into(),
+                path: "src/lib.rs".into(),
+                line: Some(12),
+                author_login: "tsf-factory".into(),
+                body: "**[Judgement call]** Consider extracting helper.".into(),
+                is_resolved: false,
+            }],
+            superseded_blocking_threads: vec![OpenReviewThread {
+                thread_id: "PRRT_old_blk_1".into(),
+                path: "src/lib.rs".into(),
+                line: Some(4),
+                author_login: "tsf-factory[bot]".into(),
+                body: "**[Blocking]** Earlier commit bug.".into(),
+                is_resolved: false,
+            }],
+        }]),
+        arbiter_queue: VecDeque::from([Ok(JudgementCallDispositionsProposal {
+            summary: "Trade-off is reasonable; accepting.".into(),
+            dispositions: vec![JudgementCallDisposition {
+                thread_id: "PRRT_jc_1".into(),
+                action: JudgementCallAction::Accept,
+                reply: "Keeping inline avoids unnecessary indirection.".into(),
+                rework_instruction: None,
+            }],
+        })]),
+        pr_is_draft: true,
+        pr_base_sha: "base-000".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 831);
+            let mut wf_input = make_workitem_input(
+                wf_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_input.autonomy_mode = AutonomyMode::AutonomousSquash;
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-831".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(831),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                if !state.lock().unwrap().automerge_calls.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(
+                    st.automerge_calls.len(),
+                    1,
+                    "AllAccepted must proceed to autonomous merge"
+                );
+                let review_in = st
+                    .observed_agent_inputs
+                    .iter()
+                    .find(|i| i.role == AgentTaskRole::AutomatedReview)
+                    .expect("AutomatedReview ran");
+                assert_eq!(
+                    review_in.tier,
+                    RoutingTier::CrossFamilyBrake {
+                        coded_by: ModelFamily::Gemini,
+                        heavy_origin: false,
+                    }
+                );
+                let arbiter_in = st
+                    .observed_agent_inputs
+                    .iter()
+                    .find(|i| i.role == AgentTaskRole::JudgementCallArbiter)
+                    .expect("JudgementCallArbiter ran");
+                // Opposite family from AutomatedReview: Gemini coded -> Claude reviewed -> Gemini arbitrates!
+                assert_eq!(
+                    arbiter_in.tier,
+                    RoutingTier::CrossFamilyBrake {
+                        coded_by: ModelFamily::Claude,
+                        heavy_origin: false,
+                    }
+                );
+                assert_eq!(
+                    arbiter_in.broker_context.expected_judgement_thread_ids,
+                    vec!["PRRT_jc_1".to_string()]
+                );
+                assert_eq!(st.applied_dispositions.len(), 1);
+                assert_eq!(st.applied_dispositions[0].dispositions.len(), 1);
+                assert_eq!(
+                    st.applied_dispositions[0].superseded_blocking_thread_ids,
+                    vec!["PRRT_old_blk_1".to_string()]
+                );
+            }
+
+            let _ = handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await;
+            let _ = handle.get_result(Default::default()).await;
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn judgement_call_arbiter_rework_wakes_automated_rework_without_undrafting_then_hands_off() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([
+            // Claude coded initial PR -> Gemini reviews -> Claude arbitrates -> triggers Rework!
+            ScriptedCodingReply {
+                harness: HarnessKind::Claude,
+                model: "opus".into(),
+                landed_sha: "sha-claude-1".into(),
+            },
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-reworked-2".into(),
+            },
+        ]),
+        review_queue: VecDeque::from([
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/parser.rs".into(),
+                    start_line: 30,
+                    end_line: 30,
+                    message: "Empty input returns Ok(None) instead of Err.".into(),
+                    suggestion: None,
+                }],
+            },
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+        ]),
+        open_threads_queue: VecDeque::from([
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![OpenReviewThread {
+                    thread_id: "PRRT_jc_rework".into(),
+                    path: "src/parser.rs".into(),
+                    line: Some(30),
+                    author_login: "tsf-factory".into(),
+                    body: "**[Judgement call]** Empty input returns Ok(None) instead of Err.".into(),
+                    is_resolved: false,
+                }],
+                superseded_blocking_threads: vec![],
+            },
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![],
+                superseded_blocking_threads: vec![OpenReviewThread {
+                    thread_id: "PRRT_stale_blk".into(),
+                    path: "src/parser.rs".into(),
+                    line: Some(10),
+                    author_login: "tsf-factory".into(),
+                    body: "**[Blocking]** Old defect.".into(),
+                    is_resolved: false,
+                }],
+            },
+        ]),
+        arbiter_queue: VecDeque::from([Ok(JudgementCallDispositionsProposal {
+            summary: "AC2 requires Err on empty input; triggering rework.".into(),
+            dispositions: vec![JudgementCallDisposition {
+                thread_id: "PRRT_jc_rework".into(),
+                action: JudgementCallAction::Rework,
+                reply: "AC2 specifies returning Err on empty input.".into(),
+                rework_instruction: Some("Return Err(Empty) in src/parser.rs:30.".into()),
+            }],
+        })]),
+        pr_is_draft: true,
+        pr_base_sha: "base-000".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 832);
+            let mut wf_input = make_workitem_input(
+                wf_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_input.enable_rework_execution = true;
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-832".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(832),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 2 && snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap.phase_label, "awaiting_human_review");
+            assert_eq!(snap.completed_rework_runs, 1);
+            assert_eq!(snap.completed_review_runs, 2);
+
+            {
+                let st = state.lock().unwrap();
+                // First review Verdict MUST NOT have requested handoff_to_human_review (kept Draft during rework!)
+                match &st.published_reviews[0].effect {
+                    ReviewEffectKind::Verdict {
+                        handoff_to_human_review,
+                        ..
+                    } => assert!(
+                        !handoff_to_human_review,
+                        "Review #1 with judgement_calls must defer undraft until arbiter completes"
+                    ),
+                    other => panic!("expected Verdict on review #1, got {other:?}"),
+                }
+                // Claude coded -> Gemini reviewed -> Claude arbitrated!
+                let arbiter_in = st
+                    .observed_agent_inputs
+                    .iter()
+                    .find(|i| i.role == AgentTaskRole::JudgementCallArbiter)
+                    .expect("JudgementCallArbiter ran");
+                assert_eq!(
+                    arbiter_in.tier,
+                    RoutingTier::CrossFamilyBrake {
+                        coded_by: ModelFamily::Gemini,
+                        heavy_origin: false,
+                    }
+                );
+                assert!(
+                    st.observed_agent_inputs
+                        .iter()
+                        .any(|i| i.role == AgentTaskRole::Rework),
+                    "arbiter Rework disposition must wake automated Rework"
+                );
+                assert_eq!(st.applied_dispositions.len(), 2);
+                assert_eq!(
+                    st.applied_dispositions[1].superseded_blocking_thread_ids,
+                    vec!["PRRT_stale_blk".to_string()]
+                );
+                assert!(
+                    !st.pr_is_draft,
+                    "PR must be undrafted after clean post-rework review"
+                );
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn judgement_call_arbiter_escalate_human_and_failure_degrade_to_human_review_never_automerge()
+{
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // Sub-case A: EscalateHuman in AutonomousSquash -> forces human merge, never auto-merges!
+    // Sub-case B: Arbiter fails (TimeoutExceeded) in AutonomousSquash -> degrades gracefully to awaiting_human_review (never halts or auto-merges)!
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-esc-1".into(),
+            },
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-fail-2".into(),
+            },
+        ]),
+        review_queue: VecDeque::from([
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/api.rs".into(),
+                    start_line: 10,
+                    end_line: 10,
+                    message: "Public API naming choice.".into(),
+                    suggestion: None,
+                }],
+            },
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/api.rs".into(),
+                    start_line: 20,
+                    end_line: 20,
+                    message: "Another trade-off.".into(),
+                    suggestion: None,
+                }],
+            },
+        ]),
+        open_threads_queue: VecDeque::from([
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![OpenReviewThread {
+                    thread_id: "PRRT_esc_1".into(),
+                    path: "src/api.rs".into(),
+                    line: Some(10),
+                    author_login: "tsf-factory".into(),
+                    body: "**[Judgement call]** Public API naming choice.".into(),
+                    is_resolved: false,
+                }],
+                superseded_blocking_threads: vec![],
+            },
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![OpenReviewThread {
+                    thread_id: "PRRT_fail_2".into(),
+                    path: "src/api.rs".into(),
+                    line: Some(20),
+                    author_login: "tsf-factory".into(),
+                    body: "**[Judgement call]** Another trade-off.".into(),
+                    is_resolved: false,
+                }],
+                superseded_blocking_threads: vec![OpenReviewThread {
+                    thread_id: "PRRT_old_blk_on_fail".into(),
+                    path: "src/api.rs".into(),
+                    line: Some(5),
+                    author_login: "tsf-factory".into(),
+                    body: "**[Blocking]** Superseded.".into(),
+                    is_resolved: false,
+                }],
+            },
+        ]),
+        arbiter_queue: VecDeque::from([
+            Ok(JudgementCallDispositionsProposal {
+                summary: "Genuine public API naming ambiguity.".into(),
+                dispositions: vec![JudgementCallDisposition {
+                    thread_id: "PRRT_esc_1".into(),
+                    action: JudgementCallAction::EscalateHuman,
+                    reply: "Please confirm preferred public enum variant name.".into(),
+                    rework_instruction: None,
+                }],
+            }),
+            Err(FaultCode::TimeoutExceeded),
+        ]),
+        pr_is_draft: true,
+        pr_base_sha: "base-000".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // Sub-case A: EscalateHuman
+            let wf_a_id = workitem_issue_workflow_id("mikeacjones", "demo", 833);
+            let mut wf_a_input = make_workitem_input(
+                wf_a_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_a_input.autonomy_mode = AutonomyMode::AutonomousSquash;
+
+            let handle_a = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_a_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-833".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(833),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_a_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle_a
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_a: WorkItemWorkflowSnapshot = handle_a
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap_a.phase_label, "awaiting_human_review");
+            assert!(!snap_a.halted);
+            assert!(
+                state.lock().unwrap().automerge_calls.is_empty(),
+                "EscalateHuman MUST force human merge and never auto-merge"
+            );
+
+            handle_a
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_a.get_result(Default::default()).await.unwrap();
+
+            // Sub-case B: Arbiter timeout/failure degrades gracefully to awaiting_human_review
+            state.lock().unwrap().pr_is_draft = true;
+            let wf_b_id = workitem_issue_workflow_id("mikeacjones", "demo", 834);
+            let mut wf_b_input = make_workitem_input(
+                wf_b_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_b_input.autonomy_mode = AutonomyMode::AutonomousSquash;
+
+            let handle_b = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_b_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-834".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(834),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_b_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle_b
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_b: WorkItemWorkflowSnapshot = handle_b
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                snap_b.phase_label, "awaiting_human_review",
+                "arbiter failure must degrade gracefully to awaiting_human_review"
+            );
+            assert!(!snap_b.halted, "arbiter failure must NEVER halt a clean PR");
+            {
+                let st = state.lock().unwrap();
+                assert!(st.automerge_calls.is_empty());
+                assert!(!st.pr_is_draft);
+                assert_eq!(
+                    st.applied_dispositions
+                        .last()
+                        .unwrap()
+                        .superseded_blocking_thread_ids,
+                    vec!["PRRT_old_blk_on_fail".to_string()],
+                    "superseded blocking threads should still be cleaned up on arbiter degradation"
+                );
+            }
+
+            handle_b
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_b.get_result(Default::default()).await.unwrap();
 
             runner_shutdown();
             orch_shutdown();

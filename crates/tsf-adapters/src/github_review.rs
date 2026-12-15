@@ -43,6 +43,18 @@ pub struct ExistingPullRequestReview {
     pub commit_id: Option<String>,
 }
 
+/// One inline pull request review thread fetched via GitHub GraphQL (`reviewThreads`, `#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestReviewThread {
+    pub thread_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<i64>,
+    pub author_login: String,
+    pub body: String,
+    pub is_resolved: bool,
+}
+
 /// One inline diff-anchored comment inside [`SubmitPullRequestReviewRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlinePullRequestReviewComment {
@@ -134,6 +146,108 @@ const MARK_PR_READY_MUTATION: &str = "mutation($pullRequestId: ID!) { \
         pullRequest { isDraft } \
     } \
 }";
+
+const FETCH_PR_REVIEW_THREADS_QUERY: &str = "query($owner: String!, $repo: String!, $prNumber: Int!, $cursor: String) { \
+    repository(owner: $owner, name: $repo) { \
+        pullRequest(number: $prNumber) { \
+            reviewThreads(first: 100, after: $cursor) { \
+                pageInfo { hasNextPage endCursor } \
+                nodes { \
+                    id \
+                    isResolved \
+                    path \
+                    line \
+                    comments(first: 10) { \
+                        nodes { \
+                            author { login } \
+                            body \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } \
+}";
+
+const REPLY_PR_REVIEW_THREAD_MUTATION: &str = "mutation($threadId: ID!, $body: String!) { \
+    addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { \
+        comment { id } \
+    } \
+}";
+
+const RESOLVE_PR_REVIEW_THREAD_MUTATION: &str = "mutation($threadId: ID!) { \
+    resolveReviewThread(input: { threadId: $threadId }) { \
+        thread { id isResolved } \
+    } \
+}";
+
+#[derive(Debug, Deserialize)]
+struct GraphQlReviewThreadAuthorApi {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphQlReviewThreadCommentApi {
+    #[serde(default)]
+    author: Option<GraphQlReviewThreadAuthorApi>,
+    #[serde(default)]
+    body: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlReviewThreadCommentsConnectionApi {
+    #[serde(default)]
+    nodes: Vec<GraphQlReviewThreadCommentApi>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphQlReviewThreadNodeApi {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "isResolved", default)]
+    is_resolved: bool,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    line: Option<i64>,
+    #[serde(default)]
+    comments: GraphQlReviewThreadCommentsConnectionApi,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlPageInfoApi {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlReviewThreadsConnectionApi {
+    #[serde(rename = "pageInfo", default)]
+    page_info: GraphQlPageInfoApi,
+    #[serde(default)]
+    nodes: Vec<GraphQlReviewThreadNodeApi>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlPullRequestThreadsApi {
+    #[serde(rename = "reviewThreads", default)]
+    review_threads: GraphQlReviewThreadsConnectionApi,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlRepoThreadsApi {
+    #[serde(rename = "pullRequest", default)]
+    pull_request: Option<GraphQlPullRequestThreadsApi>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlReviewThreadsDataApi {
+    #[serde(default)]
+    repository: Option<GraphQlRepoThreadsApi>,
+}
 
 impl GitHubAppClient {
     pub(crate) async fn fetch_pull_request_detail(
@@ -282,21 +396,21 @@ impl GitHubAppClient {
         Ok(created.id)
     }
 
-    pub(crate) async fn graphql_mark_pull_request_ready(
+    async fn graphql_post(
         &self,
         owner: &str,
         repo: &str,
-        pr_node_id: &str,
-    ) -> Result<(), GitHubError> {
+        permission_level: &str,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<serde_json::Value, GitHubError> {
         let now_secs = current_unix_secs();
-        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", permission_level);
         let token = self.installation_token(owner, &scope, now_secs).await?;
 
         let payload = serde_json::json!({
-            "query": MARK_PR_READY_MUTATION,
-            "variables": {
-                "pullRequestId": pr_node_id,
-            }
+            "query": query,
+            "variables": variables,
         });
 
         let resp = self
@@ -327,6 +441,140 @@ impl GitHubAppClient {
                 },
             });
         }
+        Ok(json_body)
+    }
+
+    pub(crate) async fn graphql_mark_pull_request_ready(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_node_id: &str,
+    ) -> Result<(), GitHubError> {
+        let _ = self
+            .graphql_post(
+                owner,
+                repo,
+                "write",
+                MARK_PR_READY_MUTATION,
+                serde_json::json!({
+                    "pullRequestId": pr_node_id,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Fetch pull request inline review threads via GitHub GraphQL (`reviewThreads`, `#83`).
+    pub async fn fetch_pull_request_review_threads(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PullRequestReviewThread>, GitHubError> {
+        let mut threads = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _page in 0..10 {
+            let body = self
+                .graphql_post(
+                    owner,
+                    repo,
+                    "read",
+                    FETCH_PR_REVIEW_THREADS_QUERY,
+                    serde_json::json!({
+                        "owner": owner,
+                        "repo": repo,
+                        "prNumber": pr_number as i64,
+                        "cursor": cursor,
+                    }),
+                )
+                .await?;
+            let Some(data_val) = body.get("data").cloned() else {
+                break;
+            };
+            let parsed: GraphQlReviewThreadsDataApi = serde_json::from_value(data_val)
+                .map_err(|e| GitHubError::Api {
+                    status: 500,
+                    message: format!("failed to parse GraphQL reviewThreads response: {e}"),
+                })?;
+            let Some(conn) = parsed
+                .repository
+                .and_then(|r| r.pull_request)
+                .map(|pr| pr.review_threads)
+            else {
+                break;
+            };
+
+            for node in conn.nodes {
+                let first_comment = node.comments.nodes.into_iter().next();
+                let (author_login, comment_body) = match first_comment {
+                    Some(c) => (c.author.map(|a| a.login).unwrap_or_default(), c.body),
+                    None => (String::new(), String::new()),
+                };
+                if !node.id.is_empty() {
+                    threads.push(PullRequestReviewThread {
+                        thread_id: node.id,
+                        path: node.path,
+                        line: node.line,
+                        author_login,
+                        body: comment_body,
+                        is_resolved: node.is_resolved,
+                    });
+                }
+            }
+
+            if conn.page_info.has_next_page && conn.page_info.end_cursor.is_some() {
+                cursor = conn.page_info.end_cursor;
+            } else {
+                break;
+            }
+        }
+
+        Ok(threads)
+    }
+
+    /// Post a reply comment on a pull request review thread via GraphQL
+    /// `addPullRequestReviewThreadReply` (`#83`).
+    pub async fn reply_pull_request_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<(), GitHubError> {
+        let _ = self
+            .graphql_post(
+                owner,
+                repo,
+                "write",
+                REPLY_PR_REVIEW_THREAD_MUTATION,
+                serde_json::json!({
+                    "threadId": thread_id,
+                    "body": body,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Resolve a pull request review thread via GraphQL `resolveReviewThread` (`#83`).
+    pub async fn resolve_pull_request_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        thread_id: &str,
+    ) -> Result<(), GitHubError> {
+        let _ = self
+            .graphql_post(
+                owner,
+                repo,
+                "write",
+                RESOLVE_PR_REVIEW_THREAD_MUTATION,
+                serde_json::json!({
+                    "threadId": thread_id,
+                }),
+            )
+            .await?;
         Ok(())
     }
 

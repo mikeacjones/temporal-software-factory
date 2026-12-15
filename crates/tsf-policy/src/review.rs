@@ -8,6 +8,7 @@
 //! - `blocking` vs non-blocking `judgement_call` Check Run conclusion & inline `COMMENT`
 //!   review thread formatting.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,10 @@ use crate::implement::{
     CLARIFICATION_MARKER_PREFIX, MAX_PROMPT_PACKET_BYTES, PromptCommentInput,
     is_bot_status_comment,
 };
-use crate::mcp::{ReviewFinding, ReviewVerdictProposal};
+use crate::mcp::{
+    JudgementCallAction, JudgementCallDisposition, JudgementCallDispositionsProposal,
+    ReviewFinding, ReviewVerdictProposal,
+};
 use crate::truncate_utf8_bytes;
 use crate::workitem::DEFAULT_OPERATOR_LOGIN;
 
@@ -404,4 +408,267 @@ pub fn render_pull_request_review_body(
         verdict.blocking.len(),
         verdict.judgement_calls.len(),
     )
+}
+
+// --- #83: Cross-Model Judgement-Call Responder (Arbiter) & Superseded Bot Thread Resolution ---
+
+/// One pull request inline review thread inspected after a clean `tsf/automated-review` (`#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenReviewThread {
+    pub thread_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<i64>,
+    pub author_login: String,
+    pub body: String,
+    pub is_resolved: bool,
+}
+
+fn is_bot_review_author(author_login: &str) -> bool {
+    let lower = author_login.trim().to_ascii_lowercase();
+    lower.ends_with("[bot]")
+        || lower == "tsf-factory"
+        || lower.starts_with("tsf-factory-")
+        || lower.ends_with("-bot")
+}
+
+/// Return `true` when `thread` is an unresolved bot `**[Judgement call]**` inline review thread.
+pub fn is_bot_judgement_call_thread(thread: &OpenReviewThread) -> bool {
+    !thread.is_resolved
+        && is_bot_review_author(&thread.author_login)
+        && thread.body.contains("**[Judgement call]**")
+}
+
+/// Return `true` when `thread` is an unresolved bot `**[Blocking]**` inline review thread from
+/// an earlier superseded review round.
+pub fn is_bot_blocking_thread(thread: &OpenReviewThread) -> bool {
+    !thread.is_resolved
+        && is_bot_review_author(&thread.author_login)
+        && thread.body.contains("**[Blocking]**")
+}
+
+/// Assemble the cold `(system_prompt, user_prompt)` for the cross-model
+/// `AgentTaskRole::JudgementCallArbiter` turn (`#83`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_judgement_call_arbiter_prompt(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    base_sha: &str,
+    head_sha: &str,
+    pr_title: &str,
+    prompt_packet_md: &str,
+    threads: &[OpenReviewThread],
+) -> (String, String) {
+    let system_prompt = format!(
+        "You are executing the stateless cold cross-model Judgement-Call Arbiter for \
+{owner}/{repo} PR #{pr_number} (`{base_sha}`...`{head_sha}`). \
+`{AUTOMATED_REVIEW_CHECK_NAME}` already passed with `0` blocking defects, leaving {} unresolved \
+non-blocking `**[Judgement call]**` inline review thread(s) that block merge under \
+`required_review_thread_resolution: true`. \
+Inspect the clean-room checkout, `git diff --merge-base {base_sha} {head_sha}`, the ticket \
+specification/acceptance criteria, and repository standards (`AGENTS.md`, `GLOSSARY.md`, \
+`docs/adr/`, `.tsf.toml`). Do not commit or rely on dirty working-tree edits (this is a read-only turn). \
+For EVERY open `thread_id` listed in the prompt, decide one action:\n\
+- `accept`: The implementation satisfies the spec and standards and the trade-off is sound. \
+Provide a concise, specific `reply` explaining the rationale; the orchestrator will reply and resolve the thread.\n\
+- `rework`: The judgement call actually exposes a real spec violation, correctness bug, missing edge case, \
+or weakened test guarantee that warrants automated rework. Provide a clear `reply` and a concrete \
+`rework_instruction` describing the exact fix required.\n\
+- `escalate_human`: The thread raises a genuine product/API/policy ambiguity requiring human operator judgement. \
+Provide a clear `reply` framing the decision; the orchestrator will tag the operator and leave the thread open.\n\
+Finish by calling `submit_proposal(JudgementCallDispositions)` covering EVERY listed `thread_id` \
+with zero missing or unknown thread IDs.",
+        threads.len(),
+    );
+
+    let mut user_prompt = String::new();
+    let _ = writeln!(
+        &mut user_prompt,
+        "# Judgement-Call Arbitration — `{owner}/{repo}` PR #{pr_number}: {}\n",
+        pr_title.trim()
+    );
+    let _ = writeln!(
+        &mut user_prompt,
+        "- **Base**: `{base_sha}`\n- **Head**: `{head_sha}`\n- **Diff Command**: `git diff --merge-base {base_sha} {head_sha}`\n"
+    );
+    let _ = writeln!(
+        &mut user_prompt,
+        "## Open `[Judgement call]` Threads ({})\n",
+        threads.len()
+    );
+
+    for (idx, t) in threads.iter().enumerate() {
+        let loc = match t.line {
+            Some(line) => format!("{}:{line}", t.path),
+            None => t.path.clone(),
+        };
+        let _ = writeln!(
+            &mut user_prompt,
+            "### {}. Thread `{}` (`{}` — @{})\n\n{}\n",
+            idx + 1,
+            t.thread_id,
+            loc,
+            t.author_login,
+            t.body.trim(),
+        );
+    }
+
+    user_prompt.push_str("## Cold Review Context Packet\n\n");
+    let remaining = MAX_PROMPT_PACKET_BYTES.saturating_sub(user_prompt.len());
+    if prompt_packet_md.len() <= remaining {
+        user_prompt.push_str(prompt_packet_md);
+    } else if remaining > 32 {
+        user_prompt.push_str(truncate_utf8_bytes(prompt_packet_md, remaining - 24));
+        user_prompt.push_str("\n...[truncated]\n");
+    }
+
+    (system_prompt, user_prompt)
+}
+
+/// Overall routing disposition computed from validated per-thread arbiter dispositions (`#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JudgementCallOverallDisposition {
+    /// Every open judgement-call thread was accepted and can be resolved cleanly.
+    AllAccepted,
+    /// At least one thread warrants automated rework before handoff/automerge.
+    NeedsRework(Vec<ReviewFinding>),
+    /// No thread requires rework, but at least one requires human operator decision (never auto-merge).
+    NeedsHumanEscalation,
+}
+
+/// Validated, partitioned summary of an arbiter's [`JudgementCallDispositionsProposal`] (`#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgementCallArbiterSummary {
+    pub summary: String,
+    pub accepted: Vec<JudgementCallDisposition>,
+    pub rework: Vec<JudgementCallDisposition>,
+    pub escalated_human: Vec<JudgementCallDisposition>,
+    pub overall: JudgementCallOverallDisposition,
+}
+
+/// Validate that `proposal` covers every expected open judgement-call `thread_id` exactly once
+/// with zero unknown IDs (shared by `HostMcpBroker` in-turn validation and workflow evaluation).
+pub fn validate_expected_judgement_thread_ids(
+    expected_ids: &[String],
+    proposal: &JudgementCallDispositionsProposal,
+) -> Result<(), Vec<String>> {
+    let expected: BTreeSet<&str> = expected_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut errors = Vec::new();
+
+    for disp in &proposal.dispositions {
+        let tid = disp.thread_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        if !expected.contains(tid) {
+            errors.push(format!(
+                "unknown thread_id '{tid}' (expected one of: {})",
+                expected.iter().copied().collect::<Vec<_>>().join(", ")
+            ));
+        } else if !seen.insert(tid) {
+            errors.push(format!("duplicate disposition for thread_id '{tid}'"));
+        }
+    }
+
+    let missing: Vec<&str> = expected
+        .iter()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
+    if !missing.is_empty() {
+        errors.push(format!(
+            "missing disposition(s) for open judgement-call thread_id(s): {}",
+            missing.join(", ")
+        ));
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validate and partition a [`JudgementCallDispositionsProposal`] against the exact open
+/// judgement-call threads fetched from GitHub, computing the overall workflow disposition (`#83`).
+pub fn evaluate_judgement_call_dispositions(
+    threads: &[OpenReviewThread],
+    proposal: &JudgementCallDispositionsProposal,
+) -> Result<JudgementCallArbiterSummary, String> {
+    if proposal.summary.trim().is_empty() {
+        return Err("JudgementCallDispositions.summary must not be empty".into());
+    }
+
+    let mut thread_by_id: BTreeMap<&str, &OpenReviewThread> = BTreeMap::new();
+    for t in threads {
+        let tid = t.thread_id.trim();
+        if !tid.is_empty() {
+            thread_by_id.insert(tid, t);
+        }
+    }
+
+    let expected_ids: Vec<String> = thread_by_id.keys().map(|k| (*k).to_string()).collect();
+    if let Err(errs) = validate_expected_judgement_thread_ids(&expected_ids, proposal) {
+        return Err(errs.join("; "));
+    }
+
+    let mut accepted = Vec::new();
+    let mut rework = Vec::new();
+    let mut escalated_human = Vec::new();
+    let mut rework_findings = Vec::new();
+
+    for disp in &proposal.dispositions {
+        let tid = disp.thread_id.trim();
+        if disp.reply.trim().is_empty() {
+            return Err(format!("disposition for thread_id '{tid}' has empty reply"));
+        }
+        match disp.action {
+            JudgementCallAction::Accept => accepted.push(disp.clone()),
+            JudgementCallAction::Rework => {
+                if let Some(thread) = thread_by_id.get(tid) {
+                    let line = thread.line.unwrap_or(1).max(1);
+                    let instruction = disp
+                        .rework_instruction
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| disp.reply.trim());
+                    rework_findings.push(ReviewFinding {
+                        repo: String::new(),
+                        path: thread.path.clone(),
+                        start_line: line,
+                        end_line: line,
+                        message: format!(
+                            "[Judgement-call arbiter rework on thread `{tid}`] {instruction}"
+                        ),
+                        suggestion: None,
+                    });
+                }
+                rework.push(disp.clone());
+            }
+            JudgementCallAction::EscalateHuman => escalated_human.push(disp.clone()),
+        }
+    }
+
+    let overall = if !rework.is_empty() {
+        JudgementCallOverallDisposition::NeedsRework(rework_findings)
+    } else if !escalated_human.is_empty() {
+        JudgementCallOverallDisposition::NeedsHumanEscalation
+    } else {
+        JudgementCallOverallDisposition::AllAccepted
+    };
+
+    Ok(JudgementCallArbiterSummary {
+        summary: proposal.summary.trim().to_string(),
+        accepted,
+        rework,
+        escalated_human,
+        overall,
+    })
 }

@@ -1,14 +1,24 @@
+use std::collections::BTreeSet;
+
 use serde_json::json;
 use tsf_policy::config::ProjectsConfig;
 use tsf_policy::fault::CheckRunConclusion;
 use tsf_policy::harness::{HarnessKind, ModelFamily};
 use tsf_policy::implement::PromptCommentInput;
-use tsf_policy::mcp::{ReviewFinding, ReviewVerdictProposal};
+use tsf_policy::mcp::{
+    AgentTaskRole, ContextStreamKind, JudgementCallAction, JudgementCallDisposition,
+    JudgementCallDispositionsProposal, McpToolKind, ReviewFinding, ReviewVerdictProposal,
+    RunProposal, can_call_tool, can_read_agent_pr_prose, can_read_context_stream,
+    can_read_prior_attempts, has_uint64_format, submit_proposal_json_schema,
+    validate_proposal_structure,
+};
 use tsf_policy::review::{
     AUTOMATED_REVIEW_CHECK_NAME, ColdReviewOrigin, ColdReviewPromptInput,
-    build_cold_review_prompt_packet, contains_review_run_marker,
-    evaluate_review_verdict_conclusion, infer_coding_model_family, render_inline_review_comments,
-    render_pull_request_review_body, review_idempotency_key,
+    JudgementCallOverallDisposition, OpenReviewThread, build_cold_review_prompt_packet,
+    build_judgement_call_arbiter_prompt, contains_review_run_marker,
+    evaluate_judgement_call_dispositions, evaluate_review_verdict_conclusion,
+    infer_coding_model_family, is_bot_blocking_thread, is_bot_judgement_call_thread,
+    render_inline_review_comments, render_pull_request_review_body, review_idempotency_key,
 };
 use tsf_policy::webhook::{RoutedWebhookDetail, WebhookRouteDecision, route_github_webhook};
 use tsf_policy::workitem::{
@@ -279,4 +289,250 @@ role = "primary"
         }
         other => panic!("expected Dispatch, got {other:?}"),
     }
+}
+
+#[test]
+fn bot_thread_classification_distinguishes_judgement_calls_blocking_resolved_and_human() {
+    let judgement_bot = OpenReviewThread {
+        thread_id: "PRRT_jc_1".into(),
+        path: "src/lib.rs".into(),
+        line: Some(42),
+        author_login: "tsf-factory[bot]".into(),
+        body: "**[Judgement call]** Consider extracting helper.".into(),
+        is_resolved: false,
+    };
+    let judgement_graphql_bot_login = OpenReviewThread {
+        thread_id: "PRRT_jc_2".into(),
+        path: "src/lib.rs".into(),
+        line: Some(50),
+        author_login: "tsf-factory".into(),
+        body: "**[Judgement call]** Naming style trade-off.".into(),
+        is_resolved: false,
+    };
+    let resolved_judgement = OpenReviewThread {
+        is_resolved: true,
+        ..judgement_bot.clone()
+    };
+    let blocking_bot = OpenReviewThread {
+        thread_id: "PRRT_blk_1".into(),
+        path: "src/auth.rs".into(),
+        line: Some(12),
+        author_login: "tsf-factory".into(),
+        body: "**[Blocking]** Missing signature check.".into(),
+        is_resolved: false,
+    };
+    let human_thread = OpenReviewThread {
+        thread_id: "PRRT_human_1".into(),
+        path: "src/lib.rs".into(),
+        line: Some(10),
+        author_login: "mikeacjones".into(),
+        body: "**[Judgement call]** Human note must never be auto-resolved.".into(),
+        is_resolved: false,
+    };
+
+    assert!(is_bot_judgement_call_thread(&judgement_bot));
+    assert!(!is_bot_blocking_thread(&judgement_bot));
+
+    assert!(is_bot_judgement_call_thread(&judgement_graphql_bot_login));
+    assert!(!is_bot_judgement_call_thread(&resolved_judgement));
+
+    assert!(is_bot_blocking_thread(&blocking_bot));
+    assert!(!is_bot_judgement_call_thread(&blocking_bot));
+
+    assert!(!is_bot_judgement_call_thread(&human_thread));
+    assert!(!is_bot_blocking_thread(&human_thread));
+}
+
+#[test]
+fn judgement_call_arbiter_prompt_and_disposition_evaluation_cover_all_outcomes() {
+    // Role grants & schema checks
+    assert_eq!(
+        AgentTaskRole::JudgementCallArbiter.as_str(),
+        "judgement_call_arbiter"
+    );
+    assert!(AgentTaskRole::JudgementCallArbiter.is_cold_brake());
+    assert!(!AgentTaskRole::JudgementCallArbiter.requires_git_commits());
+    assert!(!AgentTaskRole::JudgementCallArbiter.extracts_git_bundle());
+    assert!(!can_read_agent_pr_prose(AgentTaskRole::JudgementCallArbiter));
+    assert!(!can_read_prior_attempts(AgentTaskRole::JudgementCallArbiter));
+    assert!(!can_read_context_stream(
+        AgentTaskRole::JudgementCallArbiter,
+        ContextStreamKind::Discoveries
+    ));
+    assert!(can_call_tool(
+        AgentTaskRole::JudgementCallArbiter,
+        McpToolKind::SubmitProposal
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::JudgementCallArbiter,
+        McpToolKind::RecordDiscovery
+    ));
+    let schema_val: serde_json::Value =
+        serde_json::from_str(&submit_proposal_json_schema()).unwrap();
+    assert!(!has_uint64_format(&schema_val));
+
+    let threads = vec![
+        OpenReviewThread {
+            thread_id: "PRRT_1".into(),
+            path: "src/router.rs".into(),
+            line: Some(88),
+            author_login: "tsf-factory".into(),
+            body: "**[Judgement call]** Could simplify match arm.".into(),
+            is_resolved: false,
+        },
+        OpenReviewThread {
+            thread_id: "PRRT_2".into(),
+            path: "src/parser.rs".into(),
+            line: Some(120),
+            author_login: "tsf-factory[bot]".into(),
+            body: "**[Judgement call]** Should empty input return Err or Ok(None)?".into(),
+            is_resolved: false,
+        },
+    ];
+
+    let (sys_prompt, user_prompt) = build_judgement_call_arbiter_prompt(
+        "mikeacjones",
+        "demo",
+        17,
+        "aaaa1111",
+        "bbbb2222",
+        "feat: parser",
+        "# Cold Packet\nSpec AC1",
+        &threads,
+    );
+    assert!(sys_prompt.contains("JudgementCallDispositions"));
+    assert!(sys_prompt.contains("git diff --merge-base aaaa1111 bbbb2222"));
+    assert!(user_prompt.contains("PRRT_1"));
+    assert!(user_prompt.contains("src/router.rs:88"));
+    assert!(user_prompt.contains("PRRT_2"));
+    assert!(user_prompt.contains("src/parser.rs:120"));
+    assert!(user_prompt.contains("Spec AC1"));
+
+    // 1. AllAccepted
+    let all_accept = JudgementCallDispositionsProposal {
+        summary: "Both trade-offs align with spec.".into(),
+        dispositions: vec![
+            JudgementCallDisposition {
+                thread_id: "PRRT_1".into(),
+                action: JudgementCallAction::Accept,
+                reply: "Explicit match arm improves readability and exhaustiveness.".into(),
+                rework_instruction: None,
+            },
+            JudgementCallDisposition {
+                thread_id: "PRRT_2".into(),
+                action: JudgementCallAction::Accept,
+                reply: "Ok(None) matches existing parser conventions.".into(),
+                rework_instruction: None,
+            },
+        ],
+    };
+    let prop_enum = RunProposal::JudgementCallDispositions(all_accept.clone());
+    assert_eq!(prop_enum.variant_name(), "judgement_call_dispositions");
+    assert!(!prop_enum.requires_git_commits());
+    validate_proposal_structure(
+        AgentTaskRole::JudgementCallArbiter,
+        &prop_enum,
+        &BTreeSet::new(),
+    )
+    .expect("valid JudgementCallDispositions");
+    let eval_accept = evaluate_judgement_call_dispositions(&threads, &all_accept).unwrap();
+    assert_eq!(eval_accept.accepted.len(), 2);
+    assert_eq!(
+        eval_accept.overall,
+        JudgementCallOverallDisposition::AllAccepted
+    );
+
+    // 2. NeedsHumanEscalation (1 Accept + 1 EscalateHuman)
+    let escalated = JudgementCallDispositionsProposal {
+        summary: "One API contract question needs operator input.".into(),
+        dispositions: vec![
+            JudgementCallDisposition {
+                thread_id: "PRRT_1".into(),
+                action: JudgementCallAction::Accept,
+                reply: "Match arm is fine.".into(),
+                rework_instruction: None,
+            },
+            JudgementCallDisposition {
+                thread_id: "PRRT_2".into(),
+                action: JudgementCallAction::EscalateHuman,
+                reply: "Spec is silent on empty input behavior; please confirm Err vs Ok(None)."
+                    .into(),
+                rework_instruction: None,
+            },
+        ],
+    };
+    let eval_esc = evaluate_judgement_call_dispositions(&threads, &escalated).unwrap();
+    assert_eq!(eval_esc.accepted.len(), 1);
+    assert_eq!(eval_esc.escalated_human.len(), 1);
+    assert_eq!(
+        eval_esc.overall,
+        JudgementCallOverallDisposition::NeedsHumanEscalation
+    );
+
+    // 3. NeedsRework takes precedence over EscalateHuman/Accept
+    let rework = JudgementCallDispositionsProposal {
+        summary: "Empty input actually violates AC2.".into(),
+        dispositions: vec![
+            JudgementCallDisposition {
+                thread_id: "PRRT_1".into(),
+                action: JudgementCallAction::Accept,
+                reply: "Match arm is fine.".into(),
+                rework_instruction: None,
+            },
+            JudgementCallDisposition {
+                thread_id: "PRRT_2".into(),
+                action: JudgementCallAction::Rework,
+                reply: "Empty input must return ParseError::Empty per AC2.".into(),
+                rework_instruction: Some(
+                    "Return Err(ParseError::Empty) in src/parser.rs:120 and add a unit test."
+                        .into(),
+                ),
+            },
+        ],
+    };
+    let eval_rework = evaluate_judgement_call_dispositions(&threads, &rework).unwrap();
+    assert_eq!(eval_rework.rework.len(), 1);
+    match eval_rework.overall {
+        JudgementCallOverallDisposition::NeedsRework(findings) => {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].path, "src/parser.rs");
+            assert_eq!(findings[0].start_line, 120);
+            assert!(findings[0].message.contains("Return Err(ParseError::Empty)"));
+        }
+        other => panic!("expected NeedsRework, got {other:?}"),
+    }
+
+    // 4. Missing thread ID rejected
+    let missing = JudgementCallDispositionsProposal {
+        summary: "Partial".into(),
+        dispositions: vec![JudgementCallDisposition {
+            thread_id: "PRRT_1".into(),
+            action: JudgementCallAction::Accept,
+            reply: "Only answered one.".into(),
+            rework_instruction: None,
+        }],
+    };
+    let err_missing = evaluate_judgement_call_dispositions(&threads, &missing).unwrap_err();
+    assert!(err_missing.contains("PRRT_2"), "got: {err_missing}");
+
+    // 5. Unknown thread ID rejected
+    let unknown = JudgementCallDispositionsProposal {
+        summary: "Bogus ID".into(),
+        dispositions: vec![
+            JudgementCallDisposition {
+                thread_id: "PRRT_1".into(),
+                action: JudgementCallAction::Accept,
+                reply: "ok".into(),
+                rework_instruction: None,
+            },
+            JudgementCallDisposition {
+                thread_id: "PRRT_UNKNOWN".into(),
+                action: JudgementCallAction::Accept,
+                reply: "ok".into(),
+                rework_instruction: None,
+            },
+        ],
+    };
+    let err_unknown = evaluate_judgement_call_dispositions(&threads, &unknown).unwrap_err();
+    assert!(err_unknown.contains("PRRT_UNKNOWN"), "got: {err_unknown}");
 }

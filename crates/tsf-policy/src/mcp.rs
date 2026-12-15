@@ -41,6 +41,7 @@ pub enum AgentTaskRole {
     Implement,
     Rework,
     AutomatedReview,
+    JudgementCallArbiter,
     AdversarialVerify,
     Explore,
     Decompose,
@@ -58,6 +59,7 @@ impl AgentTaskRole {
             Self::Implement => "implement",
             Self::Rework => "rework",
             Self::AutomatedReview => "automated_review",
+            Self::JudgementCallArbiter => "judgement_call_arbiter",
             Self::AdversarialVerify => "adversarial_verify",
             Self::Explore => "explore",
             Self::Decompose => "decompose",
@@ -73,7 +75,10 @@ impl AgentTaskRole {
     /// Return `true` for cold Brakes whose prompt & MCP surface must stay isolated from
     /// agent PR prose, `prior_attempts`, `<project>/discoveries`, and `<project>/ci-health`.
     pub const fn is_cold_brake(self) -> bool {
-        matches!(self, Self::AutomatedReview | Self::AdversarialVerify)
+        matches!(
+            self,
+            Self::AutomatedReview | Self::JudgementCallArbiter | Self::AdversarialVerify
+        )
     }
 
     /// Return `true` for coding Tasks whose committed git output is mandatory on `CodeChange`
@@ -375,6 +380,35 @@ pub struct ReviewVerdictProposal {
     pub judgement_calls: Vec<ReviewFinding>,
 }
 
+/// Per-thread disposition action chosen by the cross-model `JudgementCallArbiter` (`#83`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgementCallAction {
+    Accept,
+    Rework,
+    EscalateHuman,
+}
+
+/// One per-thread disposition emitted by the cross-model `JudgementCallArbiter` (`#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JudgementCallDisposition {
+    pub thread_id: String,
+    pub action: JudgementCallAction,
+    pub reply: String,
+    #[serde(default)]
+    pub rework_instruction: Option<String>,
+}
+
+/// Structured proposal submitted by `AgentTaskRole::JudgementCallArbiter` covering every open
+/// bot `**[Judgement call]**` inline review thread on the PR (`#83`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JudgementCallDispositionsProposal {
+    pub summary: String,
+    pub dispositions: Vec<JudgementCallDisposition>,
+}
+
 /// Outcome of a Stage-2 `AdversarialVerify` probe Run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -542,6 +576,7 @@ pub enum RunProposal {
     CodeChange(CodeChangeProposal),
     NeedsClarification(NeedsClarificationProposal),
     ReviewVerdict(ReviewVerdictProposal),
+    JudgementCallDispositions(JudgementCallDispositionsProposal),
     AdversarialProbeResult(AdversarialProbeProposal),
     ExploreProposal(ExploreProposal),
     DecomposePlan(DecomposePlanProposal),
@@ -557,6 +592,7 @@ impl RunProposal {
             Self::CodeChange(_) => "code_change",
             Self::NeedsClarification(_) => "needs_clarification",
             Self::ReviewVerdict(_) => "review_verdict",
+            Self::JudgementCallDispositions(_) => "judgement_call_dispositions",
             Self::AdversarialProbeResult(_) => "adversarial_probe_result",
             Self::ExploreProposal(_) => "explore_proposal",
             Self::DecomposePlan(_) => "decompose_plan",
@@ -587,6 +623,9 @@ pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunPro
             )
         }
         AgentTaskRole::AutomatedReview => matches!(proposal, RunProposal::ReviewVerdict(_)),
+        AgentTaskRole::JudgementCallArbiter => {
+            matches!(proposal, RunProposal::JudgementCallDispositions(_))
+        }
         AgentTaskRole::AdversarialVerify => {
             matches!(proposal, RunProposal::AdversarialProbeResult(_))
         }
@@ -905,6 +944,35 @@ pub fn validate_proposal_structure(
         RunProposal::WayfinderTurn(turn) => {
             if let Err(wf_errs) = crate::wayfinder::order_wayfinder_children(turn) {
                 errors.extend(wf_errs);
+            }
+        }
+        RunProposal::JudgementCallDispositions(prop) => {
+            if prop.summary.trim().is_empty() {
+                errors.push("JudgementCallDispositions.summary must not be empty".into());
+            }
+            if prop.dispositions.is_empty() {
+                errors.push(
+                    "JudgementCallDispositions.dispositions must contain at least 1 disposition"
+                        .into(),
+                );
+            }
+            let mut seen_ids = BTreeSet::new();
+            for (idx, disp) in prop.dispositions.iter().enumerate() {
+                let tid = disp.thread_id.trim();
+                if tid.is_empty() {
+                    errors.push(format!(
+                        "JudgementCallDispositions.dispositions[{idx}].thread_id must not be empty"
+                    ));
+                } else if !seen_ids.insert(tid.to_string()) {
+                    errors.push(format!(
+                        "JudgementCallDispositions.dispositions[{idx}] has duplicate thread_id '{tid}'"
+                    ));
+                }
+                if disp.reply.trim().is_empty() {
+                    errors.push(format!(
+                        "JudgementCallDispositions.dispositions[{idx}].reply must not be empty"
+                    ));
+                }
             }
         }
     }

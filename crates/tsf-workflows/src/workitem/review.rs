@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
+use temporalio_workflow::{
+    ActivityExecutionError, ActivityOptions, RetryPolicy, WorkflowContext, WorkflowResult,
+};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::AutonomyMode;
 use tsf_policy::fault::{
@@ -13,16 +15,22 @@ use tsf_policy::fault::{
 };
 use tsf_policy::harness::{ModelFamily, RoutingTier, UsageStats, preferred_cli_slot};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
-use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::mcp::{AgentTaskRole, ReviewFinding, RunProposal};
 use tsf_policy::readiness::{
     AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge, is_retro_branch_or_pr,
+};
+use tsf_policy::review::{
+    JudgementCallOverallDisposition, build_judgement_call_arbiter_prompt,
+    evaluate_judgement_call_dispositions,
 };
 use tsf_policy::workitem::{QuietHoursConfig, WorkItemKind, compute_waking_deadline_for_budget_ms};
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    FetchReviewContextInput, FetchReviewContextOutput, OrchestratorActivities,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, ReviewEffectKind, ReworkTriggerSpec,
+    ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
+    FetchOpenReviewThreadsInput, FetchOpenReviewThreadsOutput, FetchReviewContextInput,
+    FetchReviewContextOutput, OrchestratorActivities, PublishReviewEffectsInput,
+    PublishReviewEffectsOutput, ReviewEffectKind, ReworkTriggerSpec,
 };
 use crate::run::RunAgentTaskInput;
 
@@ -78,6 +86,36 @@ pub(crate) async fn publish_review_effects(
         .execute_activity(OrchestratorActivities::publish_review_effects, req, opts)
         .await?;
     Ok(res)
+}
+
+async fn try_fetch_open_review_threads(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: FetchOpenReviewThreadsInput,
+) -> Result<FetchOpenReviewThreadsOutput, Box<ActivityExecutionError>> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .retry_policy(RetryPolicy::builder().maximum_attempts(2).build())
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    ctx.execute_activity(OrchestratorActivities::fetch_open_review_threads, req, opts)
+        .await
+        .map_err(Box::new)
+}
+
+async fn try_apply_judgement_call_dispositions(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: ApplyJudgementCallDispositionsInput,
+) -> Result<ApplyJudgementCallDispositionsOutput, Box<ActivityExecutionError>> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(120))
+        .retry_policy(RetryPolicy::builder().maximum_attempts(2).build())
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    ctx.execute_activity(
+        OrchestratorActivities::apply_judgement_call_dispositions,
+        req,
+        opts,
+    )
+    .await
+    .map_err(Box::new)
 }
 
 pub(crate) async fn run_automated_review_task(
@@ -259,14 +297,22 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         match proposal {
             RunProposal::ReviewVerdict(verdict) => {
                 let is_clean = verdict.blocking.is_empty();
-                let (is_paused, force_human_merge) = ctx.state(|s| (s.paused, s.force_human_merge));
+                let (is_paused, mut force_human_merge) =
+                    ctx.state(|s| (s.paused, s.force_human_merge));
                 let is_retro = is_retro_branch_or_pr(Some(&context.head_branch), None);
-                let handoff_to_human_review = input.kind.is_ticket_workitem()
+                let p2_arbiter = ctx.patched("p2-judgement-call-arbiter");
+                let defer_handoff_for_arbiter = p2_arbiter
+                    && is_clean
+                    && input.kind.is_ticket_workitem()
+                    && !is_paused
+                    && !verdict.judgement_calls.is_empty();
+                let initial_handoff_to_human_review = input.kind.is_ticket_workitem()
                     && (input.autonomy_mode == AutonomyMode::HumanMerge
                         || force_human_merge
                         || is_retro)
                     && is_clean
-                    && !is_paused;
+                    && !is_paused
+                    && !defer_handoff_for_arbiter;
 
                 let pub_out = publish_review_effects(
                     ctx,
@@ -291,8 +337,8 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         usage: agent_out.usage.clone(),
                         effect: ReviewEffectKind::Verdict {
                             verdict: verdict.clone(),
-                            handoff_to_human_review,
-                            operator_login,
+                            handoff_to_human_review: initial_handoff_to_human_review,
+                            operator_login: operator_login.clone(),
                         },
                     },
                 )
@@ -303,6 +349,305 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                 } else {
                     CheckRunConclusion::Failure
                 });
+
+                let mut already_handed_off = initial_handoff_to_human_review;
+                let mut arbiter_rework_findings: Option<Vec<ReviewFinding>> = None;
+                let mut arbiter_note: Option<String> = None;
+
+                if p2_arbiter && is_clean && input.kind.is_ticket_workitem() && !is_paused {
+                    match try_fetch_open_review_threads(
+                        ctx,
+                        FetchOpenReviewThreadsInput {
+                            owner: eff_owner.clone(),
+                            repo: eff_repo.clone(),
+                            pr_number: context.pr_number,
+                        },
+                    )
+                    .await
+                    {
+                        Err(_) => {
+                            // Graceful degradation: never fail or halt a clean PR when GraphQL lookup fails.
+                            force_human_merge = true;
+                            arbiter_note = Some(
+                                "open review thread lookup degraded; awaiting human review".into(),
+                            );
+                        }
+                        Ok(threads_out) => {
+                            let superseded_blocking_ids: Vec<String> = threads_out
+                                .superseded_blocking_threads
+                                .iter()
+                                .map(|t| t.thread_id.clone())
+                                .collect();
+
+                            if !threads_out.judgement_call_threads.is_empty() {
+                                ctx.state_mut(|s| {
+                                    s.phase_label = "arbitrating_judgement_calls".into();
+                                    s.stall_deadline_ms = None;
+                                });
+
+                                let reviewed_by = match coded_by {
+                                    ModelFamily::Gemini => ModelFamily::Claude,
+                                    ModelFamily::Claude => ModelFamily::Gemini,
+                                };
+                                let arbiter_tier = RoutingTier::CrossFamilyBrake {
+                                    coded_by: reviewed_by,
+                                    heavy_origin: false,
+                                };
+                                let (arbiter_system_prompt, arbiter_user_prompt) =
+                                    build_judgement_call_arbiter_prompt(
+                                        &eff_owner,
+                                        &eff_repo,
+                                        context.pr_number,
+                                        &context.base_sha,
+                                        &context.head_sha,
+                                        &context.pr_title,
+                                        &context.prompt_packet_md,
+                                        &threads_out.judgement_call_threads,
+                                    );
+                                let mut arbiter_broker_context = context.broker_context.clone();
+                                arbiter_broker_context.expected_judgement_thread_ids = threads_out
+                                    .judgement_call_threads
+                                    .iter()
+                                    .map(|t| t.thread_id.clone())
+                                    .collect();
+                                let arbiter_extra_refspecs = vec![format!(
+                                    "+refs/pull/{}/head:refs/pull/{}/head",
+                                    context.pr_number, context.pr_number
+                                )];
+                                let arbiter_task = RunAgentTaskInput {
+                                    owner: eff_owner.clone(),
+                                    repo: eff_repo.clone(),
+                                    role: AgentTaskRole::JudgementCallArbiter,
+                                    tier: arbiter_tier,
+                                    base_sha: context.base_sha.clone(),
+                                    head_sha: Some(context.head_sha.clone()),
+                                    system_prompt: arbiter_system_prompt,
+                                    prompt: arbiter_user_prompt.clone(),
+                                    context_markdown: Some(arbiter_user_prompt),
+                                    pool: input.default_pool,
+                                    timeout_minutes: None,
+                                    extra_refspecs: arbiter_extra_refspecs,
+                                    immutable_globs: Vec::new(),
+                                    max_screenshots: None,
+                                    agy_in_flight: 0,
+                                    claude_in_flight: 0,
+                                    cli_slot: Some(preferred_cli_slot(arbiter_tier)),
+                                    broker_context: Box::new(arbiter_broker_context),
+                                    priority: LeasePriority::P2,
+                                    max_project_workitems: input.max_project_workitems,
+                                    verification_contract: context.verification_contract.clone(),
+                                    contract_sha256: context.contract_sha256.clone(),
+                                    autonomy_mode: input.autonomy_mode,
+                                };
+
+                                match execute_child_agent_run(
+                                    ctx,
+                                    input,
+                                    arbiter_task,
+                                    ActiveChildRun::Review {
+                                        owner: &eff_owner,
+                                        repo: &eff_repo,
+                                        head_sha: &context.head_sha,
+                                    },
+                                    "JudgementCallArbiter superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
+                                )
+                                .await
+                                {
+                                    Ok(ChildAgentResult::Cancelled) => return Ok(()),
+                                    Ok(ChildAgentResult::Completed(arbiter_out))
+                                        if arbiter_out.succeeded =>
+                                    {
+                                        let validated = match arbiter_out.proposal.clone() {
+                                            Some(RunProposal::JudgementCallDispositions(prop)) => {
+                                                evaluate_judgement_call_dispositions(
+                                                    &threads_out.judgement_call_threads,
+                                                    &prop,
+                                                )
+                                                .map(|summary| (prop, summary))
+                                            }
+                                            _ => Err(
+                                                "arbiter exited without JudgementCallDispositions proposal"
+                                                    .into(),
+                                            ),
+                                        };
+                                        match validated {
+                                            Ok((prop, summary)) => {
+                                                match try_apply_judgement_call_dispositions(
+                                                    ctx,
+                                                    ApplyJudgementCallDispositionsInput {
+                                                        owner: eff_owner.clone(),
+                                                        repo: eff_repo.clone(),
+                                                        pr_number: context.pr_number,
+                                                        head_sha: context.head_sha.clone(),
+                                                        operator_login: operator_login.clone(),
+                                                        dispositions: prop.dispositions,
+                                                        superseded_blocking_thread_ids:
+                                                            superseded_blocking_ids,
+                                                    },
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => match summary.overall {
+                                                        JudgementCallOverallDisposition::AllAccepted => {
+                                                            arbiter_note = Some(format!(
+                                                                "accepted and resolved {} judgement-call thread(s)",
+                                                                summary.accepted.len()
+                                                            ));
+                                                        }
+                                                        JudgementCallOverallDisposition::NeedsRework(
+                                                            mut findings,
+                                                        ) => {
+                                                            for f in &mut findings {
+                                                                if f.repo.trim().is_empty() {
+                                                                    f.repo = eff_repo.clone();
+                                                                }
+                                                            }
+                                                            if input.enable_rework_execution {
+                                                                arbiter_rework_findings =
+                                                                    Some(findings);
+                                                            } else {
+                                                                force_human_merge = true;
+                                                                arbiter_note = Some(
+                                                                    "arbiter requested rework while automated rework is disabled; awaiting human review"
+                                                                        .into(),
+                                                                );
+                                                            }
+                                                        }
+                                                        JudgementCallOverallDisposition::NeedsHumanEscalation => {
+                                                            force_human_merge = true;
+                                                            arbiter_note = Some(format!(
+                                                                "escalated {} judgement-call thread(s) for human review",
+                                                                summary.escalated_human.len()
+                                                            ));
+                                                        }
+                                                    },
+                                                    Err(_) => {
+                                                        force_human_merge = true;
+                                                        arbiter_note = Some(
+                                                            "failed to apply judgement-call thread dispositions; awaiting human review"
+                                                                .into(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => {
+                                                if !superseded_blocking_ids.is_empty() {
+                                                    let _ = try_apply_judgement_call_dispositions(
+                                                        ctx,
+                                                        ApplyJudgementCallDispositionsInput {
+                                                            owner: eff_owner.clone(),
+                                                            repo: eff_repo.clone(),
+                                                            pr_number: context.pr_number,
+                                                            head_sha: context.head_sha.clone(),
+                                                            operator_login: operator_login.clone(),
+                                                            dispositions: Vec::new(),
+                                                            superseded_blocking_thread_ids:
+                                                                superseded_blocking_ids,
+                                                        },
+                                                    )
+                                                    .await;
+                                                }
+                                                force_human_merge = true;
+                                                arbiter_note = Some(
+                                                    "judgement-call arbiter returned invalid dispositions; degraded gracefully to human review"
+                                                        .into(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(ChildAgentResult::Completed(_)) | Err(_) => {
+                                        if !superseded_blocking_ids.is_empty() {
+                                            let _ = try_apply_judgement_call_dispositions(
+                                                ctx,
+                                                ApplyJudgementCallDispositionsInput {
+                                                    owner: eff_owner.clone(),
+                                                    repo: eff_repo.clone(),
+                                                    pr_number: context.pr_number,
+                                                    head_sha: context.head_sha.clone(),
+                                                    operator_login: operator_login.clone(),
+                                                    dispositions: Vec::new(),
+                                                    superseded_blocking_thread_ids:
+                                                        superseded_blocking_ids,
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                        force_human_merge = true;
+                                        arbiter_note = Some(
+                                            "judgement-call arbiter run failed; degraded gracefully to human review"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            } else if !superseded_blocking_ids.is_empty()
+                                && try_apply_judgement_call_dispositions(
+                                    ctx,
+                                    ApplyJudgementCallDispositionsInput {
+                                        owner: eff_owner.clone(),
+                                        repo: eff_repo.clone(),
+                                        pr_number: context.pr_number,
+                                        head_sha: context.head_sha.clone(),
+                                        operator_login: operator_login.clone(),
+                                        dispositions: Vec::new(),
+                                        superseded_blocking_thread_ids: superseded_blocking_ids,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                force_human_merge = true;
+                                arbiter_note = Some(
+                                    "failed to resolve superseded blocking threads; awaiting human review"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let is_paused_now = ctx.state(|s| s.paused);
+                let handoff_to_human_review = input.kind.is_ticket_workitem()
+                    && (input.autonomy_mode == AutonomyMode::HumanMerge
+                        || force_human_merge
+                        || is_retro)
+                    && is_clean
+                    && !is_paused_now
+                    && arbiter_rework_findings.is_none();
+
+                if p2_arbiter && handoff_to_human_review && !already_handed_off {
+                    let handoff_run_id = allocate_deterministic_run_id(ctx);
+                    let _ = publish_review_effects(
+                        ctx,
+                        PublishReviewEffectsInput {
+                            run_id: handoff_run_id,
+                            workitem_id: input.workitem_id.clone(),
+                            project_id: input.project_id.clone(),
+                            owner: eff_owner.clone(),
+                            repo: eff_repo.clone(),
+                            kind: input.kind,
+                            pr_number: context.pr_number,
+                            issue_number: pending.issue_number,
+                            head_sha: context.head_sha.clone(),
+                            base_sha: context.base_sha.clone(),
+                            epoch_id,
+                            pool: input.default_pool,
+                            harness: None,
+                            model: None,
+                            duration_ms: 0,
+                            started_at_ms: 0,
+                            finished_at_ms: 0,
+                            usage: UsageStats::default(),
+                            effect: ReviewEffectKind::HandoffToHumanReview {
+                                operator_login: operator_login.clone(),
+                                summary_note: arbiter_note,
+                            },
+                        },
+                    )
+                    .await?;
+                    already_handed_off = true;
+                }
+                let _ = already_handed_off;
+
                 let p2d_automerge = ctx.patched("p2d-post-review-automerge-and-retro");
                 let now_ms = deterministic_workflow_time_ms(ctx);
 
@@ -312,12 +657,30 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     s.completed_review_runs = s.completed_review_runs.saturating_add(1);
                     s.last_review_conclusion = Some(conclusion);
                     s.last_review_blocking_count = verdict.blocking.len() as u32;
+                    if force_human_merge {
+                        s.force_human_merge = true;
+                    }
                     let blocking_findings = verdict.blocking.clone();
                     s.last_review_findings = verdict.blocking;
 
                     if s.paused {
                         s.phase_label = "paused_by_operator".into();
                         s.stall_deadline_ms = None;
+                        return;
+                    }
+
+                    if let Some(rework_findings) = arbiter_rework_findings {
+                        s.last_review_findings = rework_findings.clone();
+                        s.phase_label = "review_changes_requested".into();
+                        s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
+                        s.stall_deadline_ms = None;
+                        s.try_wake_automated_rework(
+                            FaultCode::ReviewChangesRequested,
+                            ReworkTriggerSpec::AutomatedReviewBlocking {
+                                findings: rework_findings,
+                            },
+                            false,
+                        );
                         return;
                     }
 

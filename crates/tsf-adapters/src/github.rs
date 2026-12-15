@@ -23,7 +23,8 @@ use zeroize::Zeroizing;
 use crate::github_automerge::{SquashMergePullRequestOutcome, SquashMergePullRequestRequest};
 use crate::github_inception::InceptionIssueSummary;
 use crate::github_review::{
-    ExistingPullRequestReview, ReviewPullRequestDetail, SubmitPullRequestReviewRequest,
+    ExistingPullRequestReview, PullRequestReviewThread, ReviewPullRequestDetail,
+    SubmitPullRequestReviewRequest,
 };
 use crate::github_rework::{
     BlockedDependentIssue, PullRequestReviewDetail, PullRequestReviewInlineComment,
@@ -1063,6 +1064,38 @@ pub trait HumanSurface: Send + Sync {
         unimplemented_surface_future("mark_pull_request_ready_for_review")
     }
 
+    fn fetch_pull_request_review_threads<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _pr_number: u64,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<PullRequestReviewThread>, GitHubError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn reply_pull_request_review_thread<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _thread_id: &'a str,
+        _body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resolve_pull_request_review_thread<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _thread_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn request_pull_request_reviewers<'a>(
         &'a self,
         _owner: &'a str,
@@ -1756,6 +1789,44 @@ impl HumanSurface for GitHubAppClient {
         pr_node_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
         Box::pin(self.graphql_mark_pull_request_ready(owner, repo, pr_node_id))
+    }
+
+    fn fetch_pull_request_review_threads<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<PullRequestReviewThread>, GitHubError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(GitHubAppClient::fetch_pull_request_review_threads(
+            self, owner, repo, pr_number,
+        ))
+    }
+
+    fn reply_pull_request_review_thread<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        thread_id: &'a str,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(GitHubAppClient::reply_pull_request_review_thread(
+            self, owner, repo, thread_id, body,
+        ))
+    }
+
+    fn resolve_pull_request_review_thread<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        thread_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        Box::pin(GitHubAppClient::resolve_pull_request_review_thread(
+            self, owner, repo, thread_id,
+        ))
     }
 
     fn request_pull_request_reviewers<'a>(
