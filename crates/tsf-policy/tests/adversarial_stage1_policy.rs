@@ -48,6 +48,11 @@ fn diff_scanner_rejects_deleted_assertions_and_newly_added_skips_across_rust_swi
     let clean_report = scan_diff_for_test_tampering(reformatted_diff);
     assert!(clean_report.is_clean(), "unexpected tampering: {clean_report:?}");
 
+    // Multi-byte UTF-8 (en-dash `–`, em-dash `—`, `µs`) inside code lines must not panic.
+    let utf8_diff = "--- a/src/utf8_test.zig\n+++ b/src/utf8_test.zig\n@@ -1,1 +1,1 @@\n-    const label = \"range 1–10 µs — ok\"; try testing.expectEqual(@as(u8, 1), 1);\n+    const label = \"range 1–10 µs — ok\"; try testing.expectEqual(@as(u8, 1), 1);\n";
+    let utf8_report = scan_diff_for_test_tampering(utf8_diff);
+    assert!(utf8_report.is_clean(), "unexpected UTF-8 tampering: {utf8_report:?}");
+
     // 2. Newly added skips across Rust (`#[ignore]`), JS/Playwright (`.skip`), Swift (`XCTSkip`), and Zig (`error.SkipZigTest`).
     for (label, diff) in [
         (

@@ -196,10 +196,10 @@ fn count_assertions_in_line(code: &str) -> u32 {
 
     while i < bytes.len() {
         let at_word_start = i == 0 || !is_ident_byte(bytes[i - 1]);
-        let rem = &code[i..];
+        let rem = &bytes[i..];
 
         // 1. Swift Testing `#expect`
-        if rem.starts_with("#expect") {
+        if rem.starts_with(b"#expect") {
             let after = i + "#expect".len();
             if after == bytes.len() || bytes[after] == b'(' || bytes[after].is_ascii_whitespace() {
                 count += 1;
@@ -209,7 +209,7 @@ fn count_assertions_in_line(code: &str) -> u32 {
         }
 
         // 2. XCTest `XCTAssert*`
-        if at_word_start && rem.starts_with("XCTAssert") {
+        if at_word_start && rem.starts_with(b"XCTAssert") {
             count += 1;
             i += "XCTAssert".len();
             while i < bytes.len() && is_ident_byte(bytes[i]) {
@@ -219,7 +219,7 @@ fn count_assertions_in_line(code: &str) -> u32 {
         }
 
         // 3. Zig `testing.expect*`
-        if at_word_start && rem.starts_with("testing.expect") {
+        if at_word_start && rem.starts_with(b"testing.expect") {
             count += 1;
             i += "testing.expect".len();
             while i < bytes.len() && is_ident_byte(bytes[i]) {
@@ -229,7 +229,7 @@ fn count_assertions_in_line(code: &str) -> u32 {
         }
 
         // 4. `assert*` (`assert!(`, `assert_eq!(`, `assert(`, `assert.`, `assertEqual(`, Python `assert x`)
-        if at_word_start && rem.starts_with("assert") {
+        if at_word_start && rem.starts_with(b"assert") {
             let mut end = i + "assert".len();
             let next = bytes.get(end).copied();
             let matched = match next {
