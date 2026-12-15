@@ -505,7 +505,8 @@ pub fn parse_executed_test_count(raw_output: &str) -> Option<u64> {
         return Some(swift_testing_sum);
     }
 
-    // 4. Zig: `All N tests passed` or `P/T tests passed`
+    // 4. Zig: `All N tests passed`, `P/T tests passed`, or
+    //    `Build Summary: 178/178 steps succeeded; 1947/1959 tests passed (12 skipped)`.
     let mut zig_sum = 0u64;
     let mut saw_zig = false;
     for line in &lines {
@@ -517,8 +518,8 @@ pub fn parse_executed_test_count(raw_output: &str) -> Option<u64> {
         {
             zig_sum = zig_sum.saturating_add(n);
             saw_zig = true;
-        } else if t.contains(" tests passed")
-            && let Some(tok) = t.split_whitespace().next()
+        } else if let Some(idx) = t.find(" tests passed")
+            && let Some(tok) = t[..idx].split_whitespace().last()
             && let Some((passed_s, _total_s)) = tok.split_once('/')
             && let Ok(p) = passed_s.parse::<u64>()
         {

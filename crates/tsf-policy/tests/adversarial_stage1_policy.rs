@@ -88,6 +88,16 @@ fn executed_test_count_parser_and_stage1_evaluator_enforce_change_kind_red_on_ba
     assert_eq!(parse_executed_test_count("All 24 tests passed.\n"), Some(24));
     assert_eq!(
         parse_executed_test_count(
+            "Build Summary: 178/178 steps succeeded; 1947/1959 tests passed (12 skipped)\n"
+        ),
+        Some(1947)
+    );
+    assert_eq!(
+        parse_executed_test_count("12/12 tests passed\n"),
+        Some(12)
+    );
+    assert_eq!(
+        parse_executed_test_count(
             "Test Suite 'All tests' passed at 2026-12-10.\n\t Executed 31 tests, with 0 failures (0 unexpected) in 1.2s"
         ),
         Some(31)
