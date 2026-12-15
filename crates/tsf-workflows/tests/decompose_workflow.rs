@@ -597,6 +597,13 @@ async fn workitem_workflow_runs_heavy_decompose_and_operator_approve_plan() {
                 assert_eq!(guard.agent_inputs.len(), 1);
                 assert_eq!(guard.agent_inputs[0].role, AgentTaskRole::Decompose);
                 assert_eq!(guard.agent_inputs[0].tier, RoutingTier::Heavy);
+                for skill in ["codebase-design", "domain-modeling"] {
+                    assert!(
+                        guard.agent_inputs[0].system_prompt.contains(skill),
+                        "Decompose system_prompt missing skill '{skill}': {}",
+                        guard.agent_inputs[0].system_prompt
+                    );
+                }
             }
 
             // 2. Unauthorized `/tsf approve-plan` from non-operator is ignored; operator `/tsf approve-plan` executes!

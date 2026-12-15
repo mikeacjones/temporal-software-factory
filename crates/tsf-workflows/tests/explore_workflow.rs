@@ -827,6 +827,13 @@ async fn prose_ready_ticket_synthesizes_contract_at_base_sha_locks_pair_and_tran
                 assert_eq!(st.explore_agent_inputs.len(), 1);
                 assert_eq!(st.explore_agent_inputs[0].base_sha, "base-sha-001");
                 assert_eq!(st.explore_agent_inputs[0].head_sha, None);
+                for skill in ["codebase-design", "domain-modeling", "diagnosing-bugs"] {
+                    assert!(
+                        st.explore_agent_inputs[0].system_prompt.contains(skill),
+                        "Explore system_prompt missing skill '{skill}': {}",
+                        st.explore_agent_inputs[0].system_prompt
+                    );
+                }
                 assert_eq!(st.implement_agent_inputs.len(), 1);
                 assert_eq!(
                     st.implement_agent_inputs[0].verification_contract.as_ref(),

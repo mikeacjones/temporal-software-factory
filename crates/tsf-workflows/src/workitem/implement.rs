@@ -305,7 +305,8 @@ pub(crate) async fn run_implement_task(
     let system_prompt = format!(
         "You are executing the Implement Task for {}/{} issue #{}. \
 Read /run/context/workitem.md, repo standards (AGENTS.md, GLOSSARY.md, .tsf.toml), \
-implement clean, tested commits on top of base {}, never modify .github/workflows/** or empty .tsf.toml [[checks]], \
+and read and apply the staged host engineering skills (`tdd`, `codebase-design`, `domain-modeling`, `diagnosing-bugs`, `pr`) as relevant to the ticket. \
+Implement clean, tested commits on top of base {}, never modify .github/workflows/** or empty .tsf.toml [[checks]], \
 and finish by calling submit_proposal(CodeChange) or submit_proposal(NeedsClarification).",
         input.owner, input.repo, context.issue_number, context.base_sha
     );

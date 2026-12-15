@@ -33,6 +33,17 @@ use super::{
     PendingExplore, WorkItemWorkflow, WorkItemWorkflowInput, deterministic_workflow_time_ms,
 };
 
+fn with_explore_engineering_skills_directive(base: &str) -> String {
+    const DIRECTIVE: &str = "Read and apply the staged host engineering skills (`codebase-design`, `domain-modeling`, `diagnosing-bugs`) as relevant while investigating the codebase and authoring findings/contracts.";
+    if base.contains("staged host engineering skills") {
+        base.to_string()
+    } else if base.trim_end().is_empty() {
+        DIRECTIVE.to_string()
+    } else {
+        format!("{}\n{}", base.trim_end(), DIRECTIVE)
+    }
+}
+
 pub(crate) enum ExploreRunOutcome {
     ReadyWithContract {
         contract: VerificationContract,
@@ -156,7 +167,7 @@ async fn execute_explore_core(
             tier,
             base_sha: explore_ctx.base_sha.clone(),
             head_sha: None,
-            system_prompt: explore_ctx.system_prompt.clone(),
+            system_prompt: with_explore_engineering_skills_directive(&explore_ctx.system_prompt),
             prompt: user_prompt.clone(),
             context_markdown: Some(explore_ctx.prompt_packet_md.clone()),
             pool: input.default_pool,
@@ -619,7 +630,7 @@ pub async fn execute_scheduled_explore(
         tier,
         base_sha: explore_ctx.base_sha.clone(),
         head_sha: None,
-        system_prompt: explore_ctx.system_prompt,
+        system_prompt: with_explore_engineering_skills_directive(&explore_ctx.system_prompt),
         prompt: user_prompt,
         context_markdown: Some(explore_ctx.prompt_packet_md),
         pool: target.pool,

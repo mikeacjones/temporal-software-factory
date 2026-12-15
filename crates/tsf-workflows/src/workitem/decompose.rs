@@ -142,11 +142,14 @@ pub(crate) async fn run_decompose_task(
         s.last_halted_decompose = false;
     });
 
-    let system_prompt = build_decompose_system_prompt(
-        &input.owner,
-        &input.repo,
-        context.parent_issue_number,
-        &context.base_sha,
+    let system_prompt = format!(
+        "{} Read and apply the staged host engineering skills (`codebase-design`, `domain-modeling`) as relevant when slicing modules, defining interfaces, and writing child contracts.",
+        build_decompose_system_prompt(
+            &input.owner,
+            &input.repo,
+            context.parent_issue_number,
+            &context.base_sha,
+        )
     );
     let user_prompt = format!(
         "Decompose parent spec issue #{}: {}\n\nFull context packet is staged at /run/context/workitem.md and inline below:\n\n{}",

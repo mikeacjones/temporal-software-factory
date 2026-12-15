@@ -1971,6 +1971,8 @@ pub fn build_stage2_adversarial_system_prompt(
     format!(
         "You are executing Stage-2 cross-family cold Adversarial verification (`tsf/adversarial-verify`) \
          for {owner}/{repo} PR #{pr_number} (`{base_sha}`...`{head_sha}`). \
+         Read and apply the staged host engineering skills (`diagnosing-bugs` and `tdd` boundary and \
+         failure-mode probing) while designing counterexample probes. \
          Test every positive and negative clause of the Work item's `VerificationContract.behavioral_criteria` \
          against the clean-room checkout: author temporary uncommitted counterexample tests and execute them \
          locally to falsify edge cases or spec omissions, but never commit probe edits to the PR branch \

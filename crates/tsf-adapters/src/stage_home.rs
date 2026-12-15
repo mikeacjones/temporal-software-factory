@@ -427,6 +427,22 @@ pub fn stage_runner_home(
                 deref_copy_dir(&host_skills, &staged_gemini_cfg.join("skills"))?;
             }
 
+            // Mirror host `~/.claude/rules` (such as `commit-pr-style.md`) and any host
+            // `~/.gemini/config/rules` into `agy`'s staged `~/.gemini/config/rules` (#87).
+            let staged_rules = staged_gemini_cfg.join("rules");
+            let host_claude_rules = req.host_home_dir.join(".claude").join("rules");
+            if host_claude_rules.exists() {
+                deref_copy_dir(&host_claude_rules, &staged_rules)?;
+            }
+            let host_gemini_rules = req
+                .host_home_dir
+                .join(".gemini")
+                .join("config")
+                .join("rules");
+            if host_gemini_rules.exists() {
+                deref_copy_dir(&host_gemini_rules, &staged_rules)?;
+            }
+
             // Write empty global mcp_config.json so host MCP servers never leak into Runners.
             write_file_mode(
                 &staged_gemini_cfg.join("mcp_config.json"),

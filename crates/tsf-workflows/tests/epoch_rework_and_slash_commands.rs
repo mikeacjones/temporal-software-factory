@@ -52,6 +52,8 @@ struct EpochReworkTestState {
     simulate_human_push_race_on_next_publish: Option<String>,
     observed_rework_triggers: Vec<ReworkTriggerSpec>,
     observed_rework_rebase_flags: Vec<bool>,
+    observed_implement_agent_inputs: Vec<ExecuteAgentRunInput>,
+    observed_rework_agent_inputs: Vec<ExecuteAgentRunInput>,
     published_implements: Vec<PublishImplementEffectsInput>,
     published_reviews: Vec<PublishReviewEffectsInput>,
     pr_is_draft: bool,
@@ -146,38 +148,48 @@ impl ScriptedEpochReworkActivities {
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
         match input.role {
-            AgentTaskRole::Implement | AgentTaskRole::Rework => Ok(ExecuteAgentRunOutput {
-                run_id: input.run_id,
-                succeeded: true,
-                harness: Some(HarnessKind::Agy),
-                model: Some("gemini-4-neon-high".into()),
-                proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
-                    pr_title: "feat: zig poll".into(),
-                    summary_md: "Implemented zig poll.".into(),
-                    evidence_md: "zig build test green.".into(),
-                    merge_danger_md: "Low.".into(),
-                    change_kind: ChangeKind::Bugfix,
-                    review_replies: vec![],
-                })),
-                failure_bucket: None,
-                fault_code: None,
-                error_detail: None,
-                quota_exhausted_reset_ms: None,
-                runner_failure: None,
-                disk_floor_refused: None,
-                bundle_path: Some(format!("/tmp/runs/{}/workspace.bundle", input.run_id)),
-                proposal_path: Some(format!("/tmp/runs/{}/proposal.json", input.run_id)),
-                transcript_path: None,
-                hooks_path: None,
-                manifest_path: None,
-                staged_artifact_ids: vec![],
-                discoveries_recorded: 0,
-                num_turns: 2,
-                usage: UsageStats::default(),
-                duration_ms: 20,
-                started_at_ms: 1000,
-                finished_at_ms: 1020,
-            }),
+            AgentTaskRole::Implement | AgentTaskRole::Rework => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if input.role == AgentTaskRole::Implement {
+                        st.observed_implement_agent_inputs.push(input.clone());
+                    } else {
+                        st.observed_rework_agent_inputs.push(input.clone());
+                    }
+                }
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(HarnessKind::Agy),
+                    model: Some("gemini-4-neon-high".into()),
+                    proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
+                        pr_title: "feat: zig poll".into(),
+                        summary_md: "Implemented zig poll.".into(),
+                        evidence_md: "zig build test green.".into(),
+                        merge_danger_md: "Low.".into(),
+                        change_kind: ChangeKind::Bugfix,
+                        review_replies: vec![],
+                    })),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: Some(format!("/tmp/runs/{}/workspace.bundle", input.run_id)),
+                    proposal_path: Some(format!("/tmp/runs/{}/proposal.json", input.run_id)),
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: vec![],
+                    discoveries_recorded: 0,
+                    num_turns: 2,
+                    usage: UsageStats::default(),
+                    duration_ms: 20,
+                    started_at_ms: 1000,
+                    finished_at_ms: 1020,
+                })
+            }
             AgentTaskRole::AutomatedReview => {
                 let verdict = self
                     .state
@@ -882,6 +894,43 @@ async fn epoch_rework_enforces_3_strike_cap_active_failure_packets_slash_command
             assert_eq!(ep2_snap.epoch_id, 2);
             assert_eq!(ep2_snap.rework_attempts_in_epoch, 0);
             assert_eq!(ep2_snap.phase_label, "awaiting_human_review");
+
+            {
+                let st = state.lock().unwrap();
+                assert!(!st.observed_implement_agent_inputs.is_empty());
+                for impl_in in &st.observed_implement_agent_inputs {
+                    for skill in ["tdd", "codebase-design", "domain-modeling", "diagnosing-bugs", "pr"] {
+                        assert!(
+                            impl_in.system_prompt.contains(skill),
+                            "Implement system_prompt missing skill '{skill}': {}",
+                            impl_in.system_prompt
+                        );
+                    }
+                }
+                assert!(!st.observed_rework_agent_inputs.is_empty());
+                for rw_in in &st.observed_rework_agent_inputs {
+                    assert!(
+                        rw_in
+                            .extra_refspecs
+                            .iter()
+                            .any(|r| r == "+refs/heads/main:refs/remotes/origin/main"),
+                        "Rework extra_refspecs must fetch origin/main (#85): {:?}",
+                        rw_in.extra_refspecs
+                    );
+                    assert!(
+                        rw_in.system_prompt.contains("origin/main"),
+                        "Rework system_prompt must mention origin/main staged locally (#85): {}",
+                        rw_in.system_prompt
+                    );
+                    for skill in ["tdd", "codebase-design", "domain-modeling", "diagnosing-bugs", "pr"] {
+                        assert!(
+                            rw_in.system_prompt.contains(skill),
+                            "Rework system_prompt missing skill '{skill}': {}",
+                            rw_in.system_prompt
+                        );
+                    }
+                }
+            }
 
             // 6. Human `pull_request_review.submitted` (`changes_requested`) + ParentTipMismatch direct human commit race!
             //    When Rework tries to publish on `sha-4`, it sees a direct human commit `sha-human-6` landed first:

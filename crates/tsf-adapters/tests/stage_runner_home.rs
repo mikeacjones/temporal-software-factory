@@ -562,3 +562,119 @@ fn claude_structured_output_pre_tool_use_hook_guides_submit_proposal_first() {
         "StructuredOutput must be allowed after mcp__tsf__submit_proposal is logged in hooks.ndjson"
     );
 }
+
+#[test]
+fn stage_runner_home_agy_mirrors_host_claude_rules_dereferenced() {
+    let tmp = TempDir::new().unwrap();
+    let host_home = tmp.path().join("host-home");
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+
+    // Seed factory-owned agy credentials
+    let agy_auth_dir = state_dir.join("auth").join("agy-runner");
+    fs::create_dir_all(&agy_auth_dir).unwrap();
+    fs::write(agy_auth_dir.join("antigravity-oauth-token"), "oauth-secret").unwrap();
+    fs::write(agy_auth_dir.join("credential-user-scope"), "scope-secret").unwrap();
+
+    // Symlinked rule file inside ~/.claude/rules (matching real host setup such as commit-pr-style.md)
+    let external_rules_dir = tmp.path().join("machine-config").join("rules");
+    fs::create_dir_all(&external_rules_dir).unwrap();
+    let commit_rule_src = external_rules_dir.join("commit-pr-style.md");
+    fs::write(&commit_rule_src, "# Commit and PR Style\nUse imperative subject.\n").unwrap();
+
+    fs::create_dir_all(host_home.join(".claude").join("rules")).unwrap();
+    symlink(
+        &commit_rule_src,
+        host_home
+            .join(".claude")
+            .join("rules")
+            .join("commit-pr-style.md"),
+    )
+    .unwrap();
+    fs::write(
+        host_home.join(".claude").join("rules").join("shared-rule.md"),
+        "from-claude\n",
+    )
+    .unwrap();
+
+    // Optional native ~/.gemini/config/rules takes precedence on filename collision while keeping mirrored rules
+    fs::create_dir_all(host_home.join(".gemini").join("config").join("rules")).unwrap();
+    fs::write(
+        host_home
+            .join(".gemini")
+            .join("config")
+            .join("rules")
+            .join("shared-rule.md"),
+        "from-gemini\n",
+    )
+    .unwrap();
+
+    let run_id = RunId::from_parts(1_765_300_000_000, 22);
+    let staged = stage_runner_home(&StageRunnerHomeRequest {
+        run_id,
+        harness: HarnessKind::Agy,
+        host_home_dir: host_home,
+        state_dir: state_dir.clone(),
+        cache_dir: cache_dir.clone(),
+        secret_store: None,
+        system_prompt: "Implement feature Y.".into(),
+    })
+    .expect("stage agy runner home with mirrored rules");
+
+    let staged_commit_rule = staged
+        .home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("rules")
+        .join("commit-pr-style.md");
+    assert!(
+        staged_commit_rule.is_file(),
+        "host ~/.claude/rules/commit-pr-style.md must be mirrored into agy staged home"
+    );
+    assert!(
+        !staged_commit_rule
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "mirrored rule file must be dereferenced as a regular file"
+    );
+    assert_eq!(
+        fs::read_to_string(&staged_commit_rule).unwrap(),
+        "# Commit and PR Style\nUse imperative subject.\n"
+    );
+
+    let staged_shared_rule = staged
+        .home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("rules")
+        .join("shared-rule.md");
+    assert_eq!(
+        fs::read_to_string(&staged_shared_rule).unwrap(),
+        "from-gemini\n"
+    );
+
+    // When neither ~/.claude/rules nor ~/.gemini/config/rules exists, staging succeeds cleanly.
+    let empty_host_home = tmp.path().join("empty-host-home");
+    fs::create_dir_all(&empty_host_home).unwrap();
+    let run_id_empty = RunId::from_parts(1_765_300_000_000, 23);
+    let staged_empty = stage_runner_home(&StageRunnerHomeRequest {
+        run_id: run_id_empty,
+        harness: HarnessKind::Agy,
+        host_home_dir: empty_host_home,
+        state_dir,
+        cache_dir,
+        secret_store: None,
+        system_prompt: "Implement feature Z.".into(),
+    })
+    .expect("stage agy runner home without rules");
+    assert!(
+        !staged_empty
+            .home_dir()
+            .join(".gemini")
+            .join("config")
+            .join("rules")
+            .exists()
+    );
+}

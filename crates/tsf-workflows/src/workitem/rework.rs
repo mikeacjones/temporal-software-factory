@@ -117,11 +117,20 @@ pub(crate) async fn run_rework_task(
     } else {
         "Author strictly append-only commit(s) on top of the current PR HEAD (never amend, reset, or rewrite existing commits), leaving a clean working tree."
     };
+    let base_ref_note = if !context.base_branch.is_empty() {
+        format!(
+            " `origin/{}` is staged locally in the container if rebasing or merging the latest base branch is needed to resolve merge conflicts.",
+            context.base_branch
+        )
+    } else {
+        String::new()
+    };
 
     let system_prompt = format!(
         "You are executing the Rework Task for {}/{} PR #{} (`{}` at `{}`, base `{}` at `{}`). \
-Read /run/context/workitem.md (strictly the active failure packet, <= 3 prior-attempt rollups, and project discoveries) \
-and inspect failing check output via `get_check_log` when needed. {} \
+Read /run/context/workitem.md (strictly the active failure packet, <= 3 prior-attempt rollups, and project discoveries), \
+read and apply the staged host engineering skills (`tdd`, `codebase-design`, `domain-modeling`, `diagnosing-bugs`, `pr`) as relevant to the rework, \
+and inspect failing check output via `get_check_log` when needed. {}{} \
 Never modify `.github/workflows/**` or empty `.tsf.toml` `[[checks]]`. \
 Finish by calling `submit_proposal(CodeChange)` (including `review_replies` for addressed review threads) \
 or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are genuinely ambiguous.",
@@ -132,7 +141,8 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         context.head_sha,
         context.base_branch,
         context.base_sha,
-        commit_rule
+        commit_rule,
+        base_ref_note
     );
     let user_prompt = format!(
         "Rework PR #{}: {}\n\nActive failure packet staged at /run/context/workitem.md and inline below:\n\n{}",
@@ -147,6 +157,12 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
         extra_refspecs.push(format!(
             "+refs/heads/{}:refs/heads/{}",
             context.head_branch, context.head_branch
+        ));
+    }
+    if !context.base_branch.is_empty() {
+        extra_refspecs.push(format!(
+            "+refs/heads/{}:refs/remotes/origin/{}",
+            context.base_branch, context.base_branch
         ));
     }
 
