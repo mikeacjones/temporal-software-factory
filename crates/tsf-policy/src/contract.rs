@@ -581,6 +581,62 @@ pub fn evaluate_base_anchored_repo_config(
                     merged_test_globs.push(g.clone());
                 }
             }
+
+            // `stage1_checks`: empty means ALL `effective_checks`.
+            // - Base empty + Head non-empty narrows Stage-1 checks -> relaxation! Keep base (empty).
+            // - Base non-empty + Head empty widens Stage-1 to all checks -> strictly stricter, keep empty!
+            // - Both non-empty -> any removed base check is a relaxation; union additive head checks.
+            let merged_stage1_checks = if base_adv.stage1_checks.is_empty() {
+                if !head_adv.stage1_checks.is_empty() {
+                    relaxations.push(format!(
+                        "[adversarial].stage1_checks narrowed base_sha full-checks policy to subset [{}]",
+                        head_adv.stage1_checks.join(", ")
+                    ));
+                }
+                Vec::new()
+            } else if head_adv.stage1_checks.is_empty() {
+                // Widening from a subset to all effective checks is strictly stricter.
+                Vec::new()
+            } else {
+                let head_s1_set: BTreeSet<&str> =
+                    head_adv.stage1_checks.iter().map(String::as_str).collect();
+                for name in &base_adv.stage1_checks {
+                    if !head_s1_set.contains(name.as_str()) {
+                        relaxations.push(format!(
+                            "[adversarial].stage1_checks removed base_sha check '{name}'"
+                        ));
+                    }
+                }
+                let mut merged = base_adv.stage1_checks.clone();
+                let base_s1_set: BTreeSet<&str> =
+                    base_adv.stage1_checks.iter().map(String::as_str).collect();
+                for name in &head_adv.stage1_checks {
+                    if !base_s1_set.contains(name.as_str()) {
+                        merged.push(name.clone());
+                    }
+                }
+                merged
+            };
+
+            // `test_root_globs`: base-anchored union (never allow PR to remove base root globs).
+            let head_root_set: BTreeSet<&str> =
+                head_adv.test_root_globs.iter().map(String::as_str).collect();
+            for g in &base_adv.test_root_globs {
+                if !head_root_set.contains(g.as_str()) {
+                    relaxations.push(format!(
+                        "[adversarial].test_root_globs removed base_sha glob '{g}'"
+                    ));
+                }
+            }
+            let mut merged_test_root_globs = base_adv.test_root_globs.clone();
+            let base_root_set: BTreeSet<&str> =
+                base_adv.test_root_globs.iter().map(String::as_str).collect();
+            for g in &head_adv.test_root_globs {
+                if !base_root_set.contains(g.as_str()) {
+                    merged_test_root_globs.push(g.clone());
+                }
+            }
+
             let stricter_probe =
                 if probe_strictness_rank(head_adv.probe) > probe_strictness_rank(base_adv.probe) {
                     head_adv.probe
@@ -592,6 +648,8 @@ pub fn evaluate_base_anchored_repo_config(
                 test_globs: merged_test_globs,
                 allow_untested_globs: base_adv.allow_untested_globs.clone(),
                 probe: stricter_probe,
+                stage1_checks: merged_stage1_checks,
+                test_root_globs: merged_test_root_globs,
             })
         }
     };

@@ -250,6 +250,15 @@ pub struct AdversarialConfig {
     #[serde(default)]
     pub allow_untested_globs: Vec<String>,
     pub probe: AdversarialProbeMode,
+    /// Optional subset of `[[checks]]` step names to execute during Stage-1 `AdversarialVerify`
+    /// (empty = all `effective_checks`, `#84`).
+    #[serde(default)]
+    pub stage1_checks: Vec<String>,
+    /// Optional globs for root-module files that register standalone test files (e.g.,
+    /// `["src/temporal.zig"]`; defaults to empty, with automatic fallback heuristics for common
+    /// root files like `src/temporal.zig`, `src/root.zig`, `src/lib.rs`, `src/main.rs`, `#82`).
+    #[serde(default)]
+    pub test_root_globs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

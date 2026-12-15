@@ -2,6 +2,7 @@
 //! retryable `PublishAdversarialEffects` (`orchestrator`) activity executors
 //! (`#46` AC 2 & AC 4, Spec §2.1 #6, §2.3, ADR-0013).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -17,7 +18,9 @@ use tsf_adapters::github::{
     CheckPublishSurface, CreateCheckRunRequest, GitHubAppClient, HumanSurface, OpsFaultReport,
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
-use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
+use tsf_adapters::ledger::{
+    EventInsert, ExecutedTestCountCacheRow, RunFtsEntry, RunRecord, RunsLedger,
+};
 use tsf_adapters::reaper::wipe_active_run_dir;
 use tsf_adapters::runner::{
     RunArchiveManifest, Runner, RunnerContainerSpec, RunnerError, write_check_archive_zst,
@@ -29,11 +32,13 @@ use tsf_policy::adversarial::{
     ExpectFailOnBaseResult, RedOnBaseFailureKind, Stage1AdversarialEvaluationInput,
     Stage1AdversarialVerdict, Stage2AdversarialOrigin, Stage2AdversarialPromptInput,
     Stage2UiRuntimeToolGrant, TransplantExecutionResult, all_paths_allow_untested,
-    build_adversarial_proof_payload, build_stage2_adversarial_prompt_packet,
-    build_stage2_adversarial_proof_payload, build_stage2_adversarial_system_prompt,
-    classify_red_on_base_failure, detect_stage2_ui_runtime_tools, evaluate_stage1_adversarial,
-    parse_executed_test_count, partition_test_glob_paths, scan_diff_for_test_tampering,
-    should_run_stage2_adversarial_probe,
+    apply_inline_test_addition, apply_root_module_test_import, build_adversarial_proof_payload,
+    build_stage2_adversarial_prompt_packet, build_stage2_adversarial_proof_payload,
+    build_stage2_adversarial_system_prompt, classify_red_on_base_failure,
+    detect_stage2_ui_runtime_tools, evaluate_stage1_adversarial, extract_added_inline_test_blocks,
+    extract_root_module_test_imports, parse_executed_test_count, partition_test_glob_paths,
+    scan_diff_for_test_tampering, select_stage1_checks, should_run_stage2_adversarial_probe,
+    stage1_checks_hash,
 };
 use tsf_policy::capacity::runner_pool_as_str;
 use tsf_policy::config::{AutonomyMode, CheckStepConfig, RepoConfig, RunnerPool};
@@ -115,6 +120,9 @@ pub struct RunnerAdversarialStage1Config {
     pub verify_egress_guard: bool,
     pub sync_mirror_before_checkout: bool,
     pub simctl_boot_timeout: Duration,
+    /// Optional shared `RunsLedger` handle for reading/writing `executed_test_count_cache` (`#84`).
+    /// When `None`, falls back to opening `<state_dir>/runs-ledger.db`.
+    pub ledger: Option<Arc<Mutex<RunsLedger>>>,
 }
 
 impl RunnerAdversarialStage1Config {
@@ -130,6 +138,7 @@ impl RunnerAdversarialStage1Config {
             verify_egress_guard: true,
             sync_mirror_before_checkout: true,
             simctl_boot_timeout: Duration::from_secs(SIMCTL_BOOTSTATUS_TIMEOUT_SECS),
+            ledger: None,
         }
     }
 }
@@ -143,6 +152,32 @@ pub struct RunnerAdversarialStage1Executor {
 impl RunnerAdversarialStage1Executor {
     pub fn new(cfg: RunnerAdversarialStage1Config) -> Self {
         Self { cfg }
+    }
+
+    fn lookup_executed_test_count(&self, repo: &str, sha: &str, checks_hash: &str) -> Option<u64> {
+        if let Some(ref ledger) = self.cfg.ledger {
+            return ledger
+                .lock()
+                .ok()
+                .and_then(|g| g.get_executed_test_count(repo, sha, checks_hash).ok().flatten())
+                .and_then(|r| u64::try_from(r.executed_tests).ok());
+        }
+        RunsLedger::open(self.cfg.state_dir.join("runs-ledger.db"))
+            .ok()
+            .and_then(|l| l.get_executed_test_count(repo, sha, checks_hash).ok().flatten())
+            .and_then(|r| u64::try_from(r.executed_tests).ok())
+    }
+
+    fn store_executed_test_count(&self, row: &ExecutedTestCountCacheRow) {
+        if let Some(ref ledger) = self.cfg.ledger {
+            if let Ok(guard) = ledger.lock() {
+                let _ = guard.put_executed_test_count(row);
+            }
+            return;
+        }
+        if let Ok(ledger) = RunsLedger::open(self.cfg.state_dir.join("runs-ledger.db")) {
+            let _ = ledger.put_executed_test_count(row);
+        }
     }
 
     /// Execute Stage-1 `0`-token `Adversarial verification` directly (used by both Temporal
@@ -446,420 +481,596 @@ impl RunnerAdversarialStage1Executor {
             }));
         }
 
-        // 6. Stream bare-mirror checkout tar containing BOTH `head_sha` and `base_sha` into a
-        //    clean-room disposable Runner (`DockerRunner` or `TartRunner`).
-        let checkout_req = CheckoutStreamRequest {
-            owner: input.owner.clone(),
-            repo: input.repo.clone(),
-            commit_sha: input.head_sha.clone(),
-            extra_shas: vec![input.base_sha.clone()],
-            workspace_dir_name: Some(input.repo.clone()),
-            remote_url: None,
+        // 5b. Select Stage-1 checks, consult `executed_test_count_cache` (`#84`), and prepare
+        //     Phase C root-module import & inline test overlays (`#82`) BEFORE starting any Runner
+        //     so warm caches + Refactor/Chore take the zero-container fast path!
+        let repo_slug = format!("{}/{}", input.owner, input.repo);
+        let head_stage1_names: Vec<String> = floor
+            .effective_adversarial
+            .as_ref()
+            .map(|a| a.stage1_checks.clone())
+            .unwrap_or_default();
+        let head_stage1_checks = select_stage1_checks(&floor.effective_checks, &head_stage1_names);
+        let head_stage1_hash = stage1_checks_hash(&head_stage1_checks);
+
+        let base_checks: &[CheckStepConfig] = base_repo_cfg
+            .as_ref()
+            .map(|c| c.checks.as_slice())
+            .unwrap_or(&floor.effective_checks);
+        let base_stage1_names: Vec<String> = base_repo_cfg
+            .as_ref()
+            .and_then(|c| c.adversarial.as_ref())
+            .map(|a| a.stage1_checks.clone())
+            .unwrap_or_else(|| head_stage1_names.clone());
+        let base_stage1_checks = select_stage1_checks(base_checks, &base_stage1_names);
+        let base_stage1_hash = stage1_checks_hash(&base_stage1_checks);
+
+        let test_root_globs: Vec<String> = floor
+            .effective_adversarial
+            .as_ref()
+            .map(|a| a.test_root_globs.clone())
+            .unwrap_or_default();
+
+        let cached_head_tests =
+            self.lookup_executed_test_count(&repo_slug, &input.head_sha, &head_stage1_hash);
+        let cached_base_tests =
+            self.lookup_executed_test_count(&repo_slug, &input.base_sha, &base_stage1_hash);
+
+        let partition = partition_test_glob_paths(&changed_paths, &test_globs);
+        let skip_phase_c = matches!(evaluated_change_kind, ChangeKind::Refactor | ChangeKind::Chore);
+        let checkout_from_head_paths: Vec<String> = if skip_phase_c {
+            Vec::new()
+        } else {
+            partition.test_paths.clone()
         };
-        let mirrors_clone = mirrors.clone();
-        let tar_bytes = tokio::task::spawn_blocking(move || {
-            let mut buf = Vec::new();
-            mirrors_clone
-                .stream_checkout_tar(&checkout_req, &mut buf)
-                .map(|_| buf)
-        })
-        .await
-        .map_err(|e| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                "checkout tar task panicked: {e}"
-            ))))
-        })?;
-        let tar_bytes = match tar_bytes {
-            Ok(b) => b,
-            Err(err) => {
-                return Ok(adv_runner_failed(
-                    input.run_id,
-                    evaluated_change_kind,
-                    RunnerFailureKind::StartFailed,
-                    format!("checkout tar streaming failed: {err}"),
-                    started_at_ms,
-                ));
-            }
-        };
+        let mut transplanted_test_paths = checkout_from_head_paths.clone();
+        let mut phase_c_file_overlays: BTreeMap<String, String> = BTreeMap::new();
 
-        let container_name = input.run_id.runner_name();
-        let active_lease = write_initial_active_run_lease(
-            &self.cfg.cache_dir,
-            input.run_id,
-            self.cfg.runner.runner_kind(),
-            &container_name,
-            started_at_ms,
-        );
-
-        let mut container_env = vec![
-            ("CI".into(), "true".into()),
-            ("TSF_CHECK".into(), "1".into()),
-            ("TSF_ADVERSARIAL_STAGE1".into(), "1".into()),
-        ];
-        if head_cfg.runner.pool == RunnerPool::MacosXcode {
-            for (k, v) in simulator_adhoc_signing_env() {
-                container_env.push((k.to_string(), v.to_string()));
-            }
-        }
-
-        let container_spec = RunnerContainerSpec {
-            run_id: input.run_id,
-            workitem_id: Some(input.workitem_id.clone()),
-            pool: head_cfg.runner.pool,
-            image: self.cfg.runner.image().to_string(),
-            caches: head_cfg.runner.caches.clone(),
-            env: container_env,
-        };
-
-        if let Err(err) = self.cfg.runner.start_container(&container_spec).await {
-            let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
-            let kind = match err {
-                RunnerError::ExecReadinessTimeout { .. } => RunnerFailureKind::ExecReadinessTimeout,
-                _ => RunnerFailureKind::StartFailed,
-            };
-            return Ok(adv_runner_failed(
-                input.run_id,
+        if !skip_phase_c {
+            if !checkout_from_head_paths.is_empty() {
+                let root_overlays = extract_root_module_test_imports(
+                    &unified_diff,
+                    &checkout_from_head_paths,
+                    &test_root_globs,
+                );
+                for ov in &root_overlays {
+                    let current_text = if let Some(existing) =
+                        phase_c_file_overlays.get(&ov.root_path)
+                    {
+                        existing.clone()
+                    } else if let Ok(Some(bytes)) = mirrors.read_blob(
+                        &input.owner,
+                        &input.repo,
+                        &input.base_sha,
+                        &ov.root_path,
+                    ) && let Ok(text) = String::from_utf8(bytes)
+                    {
+                        text
+                    } else {
+                        continue;
+                    };
+                    let updated = apply_root_module_test_import(&current_text, ov);
+                    phase_c_file_overlays.insert(ov.root_path.clone(), updated);
+                }
+            } else if matches!(
                 evaluated_change_kind,
-                kind,
-                format!("failed to start Runner: {err}"),
-                started_at_ms,
-            ));
-        }
-
-        let workspace_root = self.cfg.runner.guest_workspace_root().to_string();
-        let workdir = format!("{workspace_root}/{}", input.repo);
-        let mut full_log = String::new();
-        let mut preflight_failure: Option<PreflightFailure> = None;
-        let mut runner_failure: Option<RunnerFailureKind> = None;
-        let mut cancelled_err: Option<ActivityError> = None;
-
-        if let Err(err) = self
-            .cfg
-            .runner
-            .stream_tar_to_workspace(&container_name, &tar_bytes)
-            .await
-        {
-            runner_failure = Some(RunnerFailureKind::StartFailed);
-            full_log.push_str(&format!("stream_tar_to_workspace failed: {err}\n"));
-        }
-
-        // Gate-0 macOS Xcode codesign + simulator boot when running on `macos-xcode` / `tart`.
-        if runner_failure.is_none()
-            && (head_cfg.runner.pool == RunnerPool::MacosXcode
-                || self.cfg.runner.runner_kind() == "tart")
-        {
-            if let Err(pf_err) =
-                verify_macos_zero_apple_certs(self.cfg.runner.as_ref(), &container_name).await
-            {
-                preflight_failure = Some(pf_err);
-            } else if let Some(sim) = &head_cfg.simulator
-                && !sim.devices.is_empty()
-                && let Err(pf_err) = provision_and_boot_simulators(
-                    self.cfg.runner.as_ref(),
-                    &container_name,
-                    &sim.devices,
-                    self.cfg.simctl_boot_timeout,
-                )
-                .await
-            {
-                preflight_failure = Some(pf_err);
+                ChangeKind::Bugfix | ChangeKind::NewFeature
+            ) {
+                let inline_additions = extract_added_inline_test_blocks(&unified_diff, &test_globs);
+                for addition in &inline_additions {
+                    let current_text = if let Some(existing) =
+                        phase_c_file_overlays.get(&addition.path)
+                    {
+                        existing.clone()
+                    } else if let Ok(Some(bytes)) = mirrors.read_blob(
+                        &input.owner,
+                        &input.repo,
+                        &input.base_sha,
+                        &addition.path,
+                    ) && let Ok(text) = String::from_utf8(bytes)
+                    {
+                        text
+                    } else {
+                        continue;
+                    };
+                    let updated = apply_inline_test_addition(&current_text, addition);
+                    phase_c_file_overlays.insert(addition.path.clone(), updated);
+                    if !transplanted_test_paths.contains(&addition.path) {
+                        transplanted_test_paths.push(addition.path.clone());
+                    }
+                }
             }
         }
 
-        let mut head_executed_tests: Option<u64> = None;
-        let mut base_executed_tests: Option<u64> = None;
+        let need_phase_a_checks = cached_head_tests.is_none();
+        let need_phase_a = need_phase_a_checks || has_expect_fail_checks;
+        let need_phase_b_checks = cached_base_tests.is_none();
+        let need_phase_b = need_phase_b_checks || has_expect_fail_checks;
+        let need_phase_c = !skip_phase_c && !transplanted_test_paths.is_empty();
+        let need_container = need_phase_a || need_phase_b || need_phase_c;
+
+        let mut head_executed_tests: Option<u64> = cached_head_tests;
+        let mut base_executed_tests: Option<u64> = cached_base_tests;
         let mut head_checks_passed = true;
         let mut expect_fail_results: Vec<ExpectFailOnBaseResult> = Vec::new();
         let mut red_on_base_exit_code: Option<i32> = None;
         let mut red_on_base_classification: Option<RedOnBaseFailureKind> = None;
         let mut transplant_result: Option<TransplantExecutionResult> = None;
+        let mut full_log = String::new();
+        let mut preflight_failure: Option<PreflightFailure> = None;
+        let mut runner_failure: Option<RunnerFailureKind> = None;
+        let mut cancelled_err: Option<ActivityError> = None;
 
-        let partition = partition_test_glob_paths(&changed_paths, &test_globs);
-        let transplanted_test_paths = partition.test_paths.clone();
-
-        // 7a. Phase A — Measure `head_executed_tests` on clean `head_sha` and verify any
-        //     `expect_fail_on_base = true` contract checks pass on `head_sha`.
-        let mut head_expect_pass_by_idx: Vec<bool> = Vec::new();
-        if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
-            let checkout_head = format!(
-                "git checkout --force {} >/dev/null 2>&1 && git clean -fdx >/dev/null 2>&1",
-                shell_single_quote(&input.head_sha)
-            );
-            let _ = exec_cancellable_params(CancellableExecParams {
-                runner: &self.cfg.runner,
-                container_name: &container_name,
-                workdir: Some(&workdir),
-                script: &checkout_head,
-                cache_dir: &self.cfg.cache_dir,
-                active_lease: &active_lease,
-                ctx_and_drain: ctx_and_drain.as_ref(),
-            })
-            .await;
-
-            match run_checks_and_count_tests(
-                &floor.effective_checks,
-                "head",
-                CancellableExecParams {
-                    runner: &self.cfg.runner,
-                    container_name: &container_name,
-                    workdir: Some(&workdir),
-                    script: "",
-                    cache_dir: &self.cfg.cache_dir,
-                    active_lease: &active_lease,
-                    ctx_and_drain: ctx_and_drain.as_ref(),
-                },
-                &mut full_log,
-            )
-            .await
-            {
-                Ok((passed, count, oom)) => {
-                    head_checks_passed = passed;
-                    head_executed_tests = count;
-                    if oom {
-                        runner_failure = Some(RunnerFailureKind::RunnerOom);
-                    }
-                }
-                Err(act_err) => cancelled_err = Some(act_err),
-            }
-
-            if runner_failure.is_none()
-                && cancelled_err.is_none()
-                && let Some(ref contract) = input.verification_contract
-            {
-                for c in &contract.verifications {
-                    if !c.expect_fail_on_base {
-                        head_expect_pass_by_idx.push(true);
-                        continue;
-                    }
-                    match exec_cancellable_params(CancellableExecParams {
-                        runner: &self.cfg.runner,
-                        container_name: &container_name,
-                        workdir: Some(&workdir),
-                        script: &c.cmd,
-                        cache_dir: &self.cfg.cache_dir,
-                        active_lease: &active_lease,
-                        ctx_and_drain: ctx_and_drain.as_ref(),
-                    })
-                    .await
-                    {
-                        Ok(out) => {
-                            full_log.push_str(&format!(
-                                "=== head expect_fail_on_base check: {} (exit {:?}) ===\n{}\n",
-                                c.name, out.exit_code, out.combined_output
-                            ));
-                            head_expect_pass_by_idx.push(out.exit_code == Some(0));
-                        }
-                        Err(act_err) => {
-                            cancelled_err = Some(act_err);
-                            break;
-                        }
-                    }
-                }
-            }
+        if let Some(n) = cached_head_tests {
+            full_log.push_str(&format!(
+                "=== head executed_test_count_cache HIT: {n} tests (skipped Stage-1 head checks) ===\n"
+            ));
+        }
+        if let Some(n) = cached_base_tests {
+            full_log.push_str(&format!(
+                "=== base executed_test_count_cache HIT: {n} tests (skipped Stage-1 base checks) ===\n"
+            ));
         }
 
-        // 7b. Phase B — Measure `base_executed_tests` on clean `base_sha` and run every
-        //     `expect_fail_on_base = true` contract check on clean `base_sha`.
-        if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
-            let checkout_base = format!(
-                "git checkout --force {} >/dev/null 2>&1 && git clean -fdx >/dev/null 2>&1",
-                shell_single_quote(&input.base_sha)
+        if !need_container {
+            full_log.push_str(
+                "=== Stage-1 zero-container fast path (caches warm, no in-container phases needed) ===\n",
             );
-            let _ = exec_cancellable_params(CancellableExecParams {
-                runner: &self.cfg.runner,
-                container_name: &container_name,
-                workdir: Some(&workdir),
-                script: &checkout_base,
-                cache_dir: &self.cfg.cache_dir,
-                active_lease: &active_lease,
-                ctx_and_drain: ctx_and_drain.as_ref(),
+            transplant_result = Some(TransplantExecutionResult {
+                transplanted_paths: Vec::new(),
+                failure_kind_on_base: RedOnBaseFailureKind::PassedUnexpectedly,
+                passed_on_head: head_checks_passed,
+                base_output_excerpt: String::new(),
+            });
+            hb_guard.stop();
+        } else {
+            // 6. Stream bare-mirror checkout tar containing BOTH `head_sha` and `base_sha` into a
+            //    clean-room disposable Runner (`DockerRunner` or `TartRunner`).
+            let checkout_req = CheckoutStreamRequest {
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                commit_sha: input.head_sha.clone(),
+                extra_shas: vec![input.base_sha.clone()],
+                workspace_dir_name: Some(input.repo.clone()),
+                remote_url: None,
+            };
+            let mirrors_clone = mirrors.clone();
+            let tar_bytes = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                mirrors_clone
+                    .stream_checkout_tar(&checkout_req, &mut buf)
+                    .map(|_| buf)
             })
-            .await;
-
-            let base_checks: &[CheckStepConfig] = base_repo_cfg
-                .as_ref()
-                .map(|c| c.checks.as_slice())
-                .unwrap_or(&floor.effective_checks);
-            match run_checks_and_count_tests(
-                base_checks,
-                "base",
-                CancellableExecParams {
-                    runner: &self.cfg.runner,
-                    container_name: &container_name,
-                    workdir: Some(&workdir),
-                    script: "",
-                    cache_dir: &self.cfg.cache_dir,
-                    active_lease: &active_lease,
-                    ctx_and_drain: ctx_and_drain.as_ref(),
-                },
-                &mut full_log,
-            )
             .await
-            {
-                Ok((_passed, count, oom)) => {
-                    base_executed_tests = count;
-                    if oom {
-                        runner_failure = Some(RunnerFailureKind::RunnerOom);
-                    }
-                }
-                Err(act_err) => cancelled_err = Some(act_err),
-            }
-
-            if runner_failure.is_none()
-                && cancelled_err.is_none()
-                && let Some(ref contract) = input.verification_contract
-            {
-                for (idx, c) in contract.verifications.iter().enumerate() {
-                    if !c.expect_fail_on_base {
-                        continue;
-                    }
-                    let passed_on_head = head_expect_pass_by_idx.get(idx).copied().unwrap_or(false);
-                    match exec_cancellable_params(CancellableExecParams {
-                        runner: &self.cfg.runner,
-                        container_name: &container_name,
-                        workdir: Some(&workdir),
-                        script: &c.cmd,
-                        cache_dir: &self.cfg.cache_dir,
-                        active_lease: &active_lease,
-                        ctx_and_drain: ctx_and_drain.as_ref(),
-                    })
-                    .await
-                    {
-                        Ok(out) => {
-                            let eff_name = c.effective_name(idx);
-                            full_log.push_str(&format!(
-                                "=== base expect_fail_on_base check: {eff_name} (exit {:?}) ===\n{}\n",
-                                out.exit_code, out.combined_output
-                            ));
-                            expect_fail_results.push(ExpectFailOnBaseResult {
-                                name: eff_name,
-                                cmd: c.cmd.clone(),
-                                failed_on_base: out.exit_code != Some(0),
-                                passed_on_head,
-                                base_output_excerpt: truncate_tail(&out.combined_output, 2048),
-                            });
-                        }
-                        Err(act_err) => {
-                            cancelled_err = Some(act_err);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 7c. Phase C — Transplant `test_globs` paths from `head_sha` onto clean `base_sha` and
-        //     verify `Red-on-Base` failure classification governed by `evaluated_change_kind`.
-        if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
-            if !transplanted_test_paths.is_empty() {
-                let mut overlay_script = format!(
-                    "set -e\ngit checkout --force {} >/dev/null 2>&1\ngit clean -fdx >/dev/null 2>&1\n",
-                    shell_single_quote(&input.base_sha)
-                );
-                for tp in &transplanted_test_paths {
-                    let rev_path = format!("{}:{}", input.head_sha, tp);
-                    overlay_script.push_str(&format!(
-                        "if git cat-file -e {} 2>/dev/null; then git checkout {} -- {}; else rm -f {}; fi\n",
-                        shell_single_quote(&rev_path),
-                        shell_single_quote(&input.head_sha),
-                        shell_single_quote(tp),
-                        shell_single_quote(tp),
+            .map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "checkout tar task panicked: {e}"
+                ))))
+            })?;
+            let tar_bytes = match tar_bytes {
+                Ok(b) => b,
+                Err(err) => {
+                    hb_guard.stop();
+                    return Ok(adv_runner_failed(
+                        input.run_id,
+                        evaluated_change_kind,
+                        RunnerFailureKind::StartFailed,
+                        format!("checkout tar streaming failed: {err}"),
+                        started_at_ms,
                     ));
                 }
+            };
+
+            let container_name = input.run_id.runner_name();
+            let active_lease = write_initial_active_run_lease(
+                &self.cfg.cache_dir,
+                input.run_id,
+                self.cfg.runner.runner_kind(),
+                &container_name,
+                started_at_ms,
+            );
+
+            let mut container_env = vec![
+                ("CI".into(), "true".into()),
+                ("TSF_CHECK".into(), "1".into()),
+                ("TSF_ADVERSARIAL_STAGE1".into(), "1".into()),
+            ];
+            if head_cfg.runner.pool == RunnerPool::MacosXcode {
+                for (k, v) in simulator_adhoc_signing_env() {
+                    container_env.push((k.to_string(), v.to_string()));
+                }
+            }
+
+            let container_spec = RunnerContainerSpec {
+                run_id: input.run_id,
+                workitem_id: Some(input.workitem_id.clone()),
+                pool: head_cfg.runner.pool,
+                image: self.cfg.runner.image().to_string(),
+                caches: head_cfg.runner.caches.clone(),
+                env: container_env,
+            };
+
+            if let Err(err) = self.cfg.runner.start_container(&container_spec).await {
+                hb_guard.stop();
+                let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
+                let kind = match err {
+                    RunnerError::ExecReadinessTimeout { .. } => {
+                        RunnerFailureKind::ExecReadinessTimeout
+                    }
+                    _ => RunnerFailureKind::StartFailed,
+                };
+                return Ok(adv_runner_failed(
+                    input.run_id,
+                    evaluated_change_kind,
+                    kind,
+                    format!("failed to start Runner: {err}"),
+                    started_at_ms,
+                ));
+            }
+
+            let workspace_root = self.cfg.runner.guest_workspace_root().to_string();
+            let workdir = format!("{workspace_root}/{}", input.repo);
+
+            if let Err(err) = self
+                .cfg
+                .runner
+                .stream_tar_to_workspace(&container_name, &tar_bytes)
+                .await
+            {
+                runner_failure = Some(RunnerFailureKind::StartFailed);
+                full_log.push_str(&format!("stream_tar_to_workspace failed: {err}\n"));
+            }
+
+            // Gate-0 macOS Xcode codesign + simulator boot when running on `macos-xcode` / `tart`.
+            if runner_failure.is_none()
+                && (head_cfg.runner.pool == RunnerPool::MacosXcode
+                    || self.cfg.runner.runner_kind() == "tart")
+            {
+                if let Err(pf_err) =
+                    verify_macos_zero_apple_certs(self.cfg.runner.as_ref(), &container_name).await
+                {
+                    preflight_failure = Some(pf_err);
+                } else if let Some(sim) = &head_cfg.simulator
+                    && !sim.devices.is_empty()
+                    && let Err(pf_err) = provision_and_boot_simulators(
+                        self.cfg.runner.as_ref(),
+                        &container_name,
+                        &sim.devices,
+                        self.cfg.simctl_boot_timeout,
+                    )
+                    .await
+                {
+                    preflight_failure = Some(pf_err);
+                }
+            }
+
+            // 7a. Phase A — Measure `head_executed_tests` on clean `head_sha` (unless cache hit)
+            //     and verify any `expect_fail_on_base = true` contract checks pass on `head_sha`.
+            let mut head_expect_pass_by_idx: Vec<bool> = Vec::new();
+            if need_phase_a
+                && runner_failure.is_none()
+                && preflight_failure.is_none()
+                && cancelled_err.is_none()
+            {
+                let checkout_head = format!(
+                    "git checkout --force {} >/dev/null 2>&1 && git clean -fd >/dev/null 2>&1",
+                    shell_single_quote(&input.head_sha)
+                );
                 let _ = exec_cancellable_params(CancellableExecParams {
                     runner: &self.cfg.runner,
                     container_name: &container_name,
                     workdir: Some(&workdir),
-                    script: &overlay_script,
+                    script: &checkout_head,
                     cache_dir: &self.cfg.cache_dir,
                     active_lease: &active_lease,
                     ctx_and_drain: ctx_and_drain.as_ref(),
                 })
                 .await;
 
-                let mut combined_red_out = String::new();
-                let mut first_fail_exit: Option<i32> = None;
-
-                let mut verification_cmds: Vec<(String, String)> = floor
-                    .effective_checks
-                    .iter()
-                    .map(|s| (s.name.clone(), s.cmd.clone()))
-                    .collect();
-                if let Some(ref contract) = input.verification_contract {
-                    for (idx, c) in contract.verifications.iter().enumerate() {
-                        verification_cmds
-                            .push((format!("contract:{}", c.effective_name(idx)), c.cmd.clone()));
+                if need_phase_a_checks {
+                    match run_checks_and_count_tests(
+                        &head_stage1_checks,
+                        "head",
+                        CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: "",
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx_and_drain: ctx_and_drain.as_ref(),
+                        },
+                        &mut full_log,
+                    )
+                    .await
+                    {
+                        Ok((passed, count, oom)) => {
+                            head_checks_passed = passed;
+                            head_executed_tests = count;
+                            if oom {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            } else if passed && let Some(n) = count {
+                                self.store_executed_test_count(&ExecutedTestCountCacheRow {
+                                    repo: repo_slug.clone(),
+                                    sha: input.head_sha.clone(),
+                                    checks_hash: head_stage1_hash.clone(),
+                                    executed_tests: n as i64,
+                                    run_ulid: input.run_id.to_string(),
+                                    recorded_at_ms: current_unix_ms(),
+                                });
+                            }
+                        }
+                        Err(act_err) => cancelled_err = Some(act_err),
                     }
                 }
 
-                for (step_name, cmd) in &verification_cmds {
-                    match exec_cancellable_params(CancellableExecParams {
+                if need_phase_a
+                    && has_expect_fail_checks
+                    && runner_failure.is_none()
+                    && cancelled_err.is_none()
+                    && let Some(ref contract) = input.verification_contract
+                {
+                    for c in &contract.verifications {
+                        if !c.expect_fail_on_base {
+                            head_expect_pass_by_idx.push(true);
+                            continue;
+                        }
+                        match exec_cancellable_params(CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: &c.cmd,
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx_and_drain: ctx_and_drain.as_ref(),
+                        })
+                        .await
+                        {
+                            Ok(out) => {
+                                full_log.push_str(&format!(
+                                    "=== head expect_fail_on_base check: {} (exit {:?}) ===\n{}\n",
+                                    c.name, out.exit_code, out.combined_output
+                                ));
+                                head_expect_pass_by_idx.push(out.exit_code == Some(0));
+                            }
+                            Err(act_err) => {
+                                cancelled_err = Some(act_err);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7b. Phase B — Measure `base_executed_tests` on clean `base_sha` (unless cache hit)
+            //     and run every `expect_fail_on_base = true` contract check on clean `base_sha`.
+            if need_phase_b
+                && runner_failure.is_none()
+                && preflight_failure.is_none()
+                && cancelled_err.is_none()
+            {
+                let checkout_base = format!(
+                    "git checkout --force {} >/dev/null 2>&1 && git clean -fd >/dev/null 2>&1",
+                    shell_single_quote(&input.base_sha)
+                );
+                let _ = exec_cancellable_params(CancellableExecParams {
+                    runner: &self.cfg.runner,
+                    container_name: &container_name,
+                    workdir: Some(&workdir),
+                    script: &checkout_base,
+                    cache_dir: &self.cfg.cache_dir,
+                    active_lease: &active_lease,
+                    ctx_and_drain: ctx_and_drain.as_ref(),
+                })
+                .await;
+
+                if need_phase_b_checks {
+                    match run_checks_and_count_tests(
+                        &base_stage1_checks,
+                        "base",
+                        CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: "",
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx_and_drain: ctx_and_drain.as_ref(),
+                        },
+                        &mut full_log,
+                    )
+                    .await
+                    {
+                        Ok((passed, count, oom)) => {
+                            base_executed_tests = count;
+                            if oom {
+                                runner_failure = Some(RunnerFailureKind::RunnerOom);
+                            } else if passed && let Some(n) = count {
+                                self.store_executed_test_count(&ExecutedTestCountCacheRow {
+                                    repo: repo_slug.clone(),
+                                    sha: input.base_sha.clone(),
+                                    checks_hash: base_stage1_hash.clone(),
+                                    executed_tests: n as i64,
+                                    run_ulid: input.run_id.to_string(),
+                                    recorded_at_ms: current_unix_ms(),
+                                });
+                            }
+                        }
+                        Err(act_err) => cancelled_err = Some(act_err),
+                    }
+                }
+
+                if has_expect_fail_checks
+                    && runner_failure.is_none()
+                    && cancelled_err.is_none()
+                    && let Some(ref contract) = input.verification_contract
+                {
+                    for (idx, c) in contract.verifications.iter().enumerate() {
+                        if !c.expect_fail_on_base {
+                            continue;
+                        }
+                        let passed_on_head =
+                            head_expect_pass_by_idx.get(idx).copied().unwrap_or(false);
+                        match exec_cancellable_params(CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: &c.cmd,
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx_and_drain: ctx_and_drain.as_ref(),
+                        })
+                        .await
+                        {
+                            Ok(out) => {
+                                let eff_name = c.effective_name(idx);
+                                full_log.push_str(&format!(
+                                    "=== base expect_fail_on_base check: {eff_name} (exit {:?}) ===\n{}\n",
+                                    out.exit_code, out.combined_output
+                                ));
+                                expect_fail_results.push(ExpectFailOnBaseResult {
+                                    name: eff_name,
+                                    cmd: c.cmd.clone(),
+                                    failed_on_base: out.exit_code != Some(0),
+                                    passed_on_head,
+                                    base_output_excerpt: truncate_tail(&out.combined_output, 2048),
+                                });
+                            }
+                            Err(act_err) => {
+                                cancelled_err = Some(act_err);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7c. Phase C — Transplant `test_globs` paths (+ root-module import overlays) or
+            //     grafted inline test blocks onto clean `base_sha` and run `base_stage1_checks`
+            //     with immediate short-circuit on the first non-zero exit (`#84`, `#82`).
+            //     Skipped completely for `Refactor` and `Chore`.
+            if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
+                if need_phase_c {
+                    let mut overlay_script = format!(
+                        "set -e\ngit checkout --force {} >/dev/null 2>&1\ngit clean -fd >/dev/null 2>&1\n",
+                        shell_single_quote(&input.base_sha)
+                    );
+                    for tp in &checkout_from_head_paths {
+                        let rev_path = format!("{}:{}", input.head_sha, tp);
+                        overlay_script.push_str(&format!(
+                            "if git cat-file -e {} 2>/dev/null; then git checkout {} -- {}; else rm -f {}; fi\n",
+                            shell_single_quote(&rev_path),
+                            shell_single_quote(&input.head_sha),
+                            shell_single_quote(tp),
+                            shell_single_quote(tp),
+                        ));
+                    }
+                    for (rel_path, overlaid_content) in &phase_c_file_overlays {
+                        append_heredoc_write_cmd(&mut overlay_script, rel_path, overlaid_content);
+                    }
+                    let _ = exec_cancellable_params(CancellableExecParams {
                         runner: &self.cfg.runner,
                         container_name: &container_name,
                         workdir: Some(&workdir),
-                        script: cmd,
+                        script: &overlay_script,
                         cache_dir: &self.cfg.cache_dir,
                         active_lease: &active_lease,
                         ctx_and_drain: ctx_and_drain.as_ref(),
                     })
-                    .await
-                    {
-                        Ok(out) => {
-                            full_log.push_str(&format!(
-                                "=== red-on-base step: {step_name} (exit {:?}) ===\n{}\n",
-                                out.exit_code, out.combined_output
+                    .await;
+
+                    let mut combined_red_out = String::new();
+                    let mut first_fail_exit: Option<i32> = None;
+
+                    let mut verification_cmds: Vec<(String, String)> = base_stage1_checks
+                        .iter()
+                        .map(|s| (s.name.clone(), s.cmd.clone()))
+                        .collect();
+                    if let Some(ref contract) = input.verification_contract {
+                        for (idx, c) in contract.verifications.iter().enumerate() {
+                            verification_cmds.push((
+                                format!("contract:{}", c.effective_name(idx)),
+                                c.cmd.clone(),
                             ));
-                            combined_red_out.push_str(&out.combined_output);
-                            if !combined_red_out.ends_with('\n') {
-                                combined_red_out.push('\n');
-                            }
-                            if out.exit_code != Some(0) {
-                                first_fail_exit = out.exit_code.or(Some(1));
-                                let oom_hit = out.exit_code == Some(137)
-                                    || self
-                                        .cfg
-                                        .runner
-                                        .inspect_oom(&container_name)
-                                        .await
-                                        .is_ok_and(|insp| insp.is_oom());
-                                if oom_hit {
-                                    runner_failure = Some(RunnerFailureKind::RunnerOom);
+                        }
+                    }
+
+                    for (step_name, cmd) in &verification_cmds {
+                        match exec_cancellable_params(CancellableExecParams {
+                            runner: &self.cfg.runner,
+                            container_name: &container_name,
+                            workdir: Some(&workdir),
+                            script: cmd,
+                            cache_dir: &self.cfg.cache_dir,
+                            active_lease: &active_lease,
+                            ctx_and_drain: ctx_and_drain.as_ref(),
+                        })
+                        .await
+                        {
+                            Ok(out) => {
+                                full_log.push_str(&format!(
+                                    "=== red-on-base step: {step_name} (exit {:?}) ===\n{}\n",
+                                    out.exit_code, out.combined_output
+                                ));
+                                combined_red_out.push_str(&out.combined_output);
+                                if !combined_red_out.ends_with('\n') {
+                                    combined_red_out.push('\n');
                                 }
+                                if out.exit_code != Some(0) {
+                                    first_fail_exit = out.exit_code.or(Some(1));
+                                    let oom_hit = out.exit_code == Some(137)
+                                        || self
+                                            .cfg
+                                            .runner
+                                            .inspect_oom(&container_name)
+                                            .await
+                                            .is_ok_and(|insp| insp.is_oom());
+                                    if oom_hit {
+                                        runner_failure = Some(RunnerFailureKind::RunnerOom);
+                                    }
+                                    break;
+                                }
+                            }
+                            Err(act_err) => {
+                                cancelled_err = Some(act_err);
                                 break;
                             }
                         }
-                        Err(act_err) => {
-                            cancelled_err = Some(act_err);
-                            break;
-                        }
                     }
+
+                    let final_red_exit = first_fail_exit.unwrap_or(0);
+                    red_on_base_exit_code = Some(final_red_exit);
+                    let kind =
+                        classify_red_on_base_failure(&combined_red_out, Some(final_red_exit));
+                    red_on_base_classification = Some(kind);
+                    transplant_result = Some(TransplantExecutionResult {
+                        transplanted_paths: transplanted_test_paths.clone(),
+                        failure_kind_on_base: kind,
+                        passed_on_head: head_checks_passed,
+                        base_output_excerpt: truncate_tail(&combined_red_out, 4096),
+                    });
+                } else {
+                    if skip_phase_c {
+                        full_log.push_str(&format!(
+                            "=== Phase C skipped for {:?} (Red-on-Base transplant not required) ===\n",
+                            evaluated_change_kind
+                        ));
+                    }
+                    transplant_result = Some(TransplantExecutionResult {
+                        transplanted_paths: Vec::new(),
+                        failure_kind_on_base: RedOnBaseFailureKind::PassedUnexpectedly,
+                        passed_on_head: head_checks_passed,
+                        base_output_excerpt: String::new(),
+                    });
                 }
-
-                let final_red_exit = first_fail_exit.unwrap_or(0);
-                red_on_base_exit_code = Some(final_red_exit);
-                let kind = classify_red_on_base_failure(&combined_red_out, Some(final_red_exit));
-                red_on_base_classification = Some(kind);
-                transplant_result = Some(TransplantExecutionResult {
-                    transplanted_paths: transplanted_test_paths.clone(),
-                    failure_kind_on_base: kind,
-                    passed_on_head: head_checks_passed,
-                    base_output_excerpt: truncate_tail(&combined_red_out, 4096),
-                });
-            } else {
-                transplant_result = Some(TransplantExecutionResult {
-                    transplanted_paths: Vec::new(),
-                    failure_kind_on_base: RedOnBaseFailureKind::PassedUnexpectedly,
-                    passed_on_head: head_checks_passed,
-                    base_output_excerpt: String::new(),
-                });
             }
+
+            hb_guard.stop();
+
+            // 8. ALWAYS destroy disposable Runner and wipe `active-runs/<ulid>/`!
+            let _ = self.cfg.runner.remove_container(&container_name).await;
+            let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
         }
-
-        hb_guard.stop();
-
-        // 8. ALWAYS destroy disposable Runner and wipe `active-runs/<ulid>/`!
-        let _ = self.cfg.runner.remove_container(&container_name).await;
-        let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
 
         if let Some(act_err) = cancelled_err {
             return Err(act_err);
@@ -2378,6 +2589,26 @@ fn adv_runner_failed(
         stage2_required: false,
         stage2_ui_grant: Stage2UiRuntimeToolGrant::None,
     }
+}
+
+fn append_heredoc_write_cmd(script: &mut String, path: &str, content: &str) {
+    let mut suffix = 0u32;
+    let delim = loop {
+        let cand = format!("__TSF_STAGE1_OVERLAY_{suffix}__");
+        if !content.contains(&cand) {
+            break cand;
+        }
+        suffix = suffix.saturating_add(1);
+    };
+    script.push_str(&format!(
+        "cat <<'{delim}' > {}\n",
+        shell_single_quote(path)
+    ));
+    script.push_str(content);
+    if !content.ends_with('\n') {
+        script.push('\n');
+    }
+    script.push_str(&format!("{delim}\n"));
 }
 
 fn read_git_changed_paths(mirror_dir: &Path, base_sha: &str, head_sha: &str) -> Vec<String> {

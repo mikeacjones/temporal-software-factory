@@ -385,6 +385,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     }
     check_cfg.github_client = gh_client.clone();
     adv_cfg.github_client = gh_client.clone();
+    check_cfg.ledger = shared_ledger.clone();
+    adv_cfg.ledger = shared_ledger.clone();
 
     let mut runner_impl = RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
         .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(check_cfg)))
@@ -419,6 +421,8 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     }
     macos_check_cfg.github_client = gh_client.clone();
     macos_adv_cfg.github_client = gh_client.clone();
+    macos_check_cfg.ledger = shared_ledger.clone();
+    macos_adv_cfg.ledger = shared_ledger.clone();
     let mut macos_runner_impl =
         RunnerActivitiesImpl::with_drain_flag(cfg.drain_deadline_expired.clone())
             .with_check_executor(Arc::new(RunnerCheckRunExecutor::new(macos_check_cfg)))

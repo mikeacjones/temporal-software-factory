@@ -8,12 +8,14 @@
 //!   failure classifier governed by `contract.expected_change_kind`, and
 //! - `adversarial-proof@1` event payload builder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AdversarialConfig, AdversarialProbeMode, AutonomyMode, RunnerPool};
+use crate::config::{
+    AdversarialConfig, AdversarialProbeMode, AutonomyMode, CheckStepConfig, RunnerPool,
+};
 use crate::contract::{
     VerificationContract, render_contract_prompt_section, resolve_workitem_verification_contract,
 };
@@ -21,6 +23,7 @@ use crate::implement::{
     CLARIFICATION_MARKER_PREFIX, MAX_PROMPT_PACKET_BYTES, PromptCommentInput, is_bot_status_comment,
 };
 use crate::mcp::{AdversarialProbeOutcome, AdversarialProbeProposal, ChangeKind, glob_match};
+use crate::triage::sha256_hex;
 use crate::truncate_utf8_bytes;
 use crate::workitem::DEFAULT_OPERATOR_LOGIN;
 
@@ -44,6 +47,68 @@ pub const DEFAULT_ADVERSARIAL_TEST_GLOBS: &[&str] = &[
     "**/*.spec.*",
     "*.spec.*",
 ];
+
+/// Fallback root-module file globs scanned for standalone test registrations when
+/// `[adversarial].test_root_globs` is empty (`#82`).
+pub const DEFAULT_TEST_ROOT_GLOBS: &[&str] = &[
+    "src/temporal.zig",
+    "src/root.zig",
+    "src/main.zig",
+    "src/lib.rs",
+    "src/main.rs",
+    "**/src/temporal.zig",
+    "**/src/root.zig",
+    "**/src/main.zig",
+    "**/src/lib.rs",
+    "**/src/main.rs",
+];
+
+/// Select the subset of `effective_checks` to run during Stage-1 `AdversarialVerify` (`#84`).
+///
+/// - When `stage1_check_names` is empty, returns all `effective_checks`.
+/// - Otherwise returns matching checks in `effective_checks` order, falling back to all
+///   `effective_checks` if none of the configured names match.
+pub fn select_stage1_checks(
+    effective_checks: &[CheckStepConfig],
+    stage1_check_names: &[String],
+) -> Vec<CheckStepConfig> {
+    let wanted: BTreeSet<&str> = stage1_check_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return effective_checks.to_vec();
+    }
+    let selected: Vec<CheckStepConfig> = effective_checks
+        .iter()
+        .filter(|c| wanted.contains(c.name.as_str()))
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        effective_checks.to_vec()
+    } else {
+        selected
+    }
+}
+
+/// Deterministic SHA-256 hex digest of the selected Stage-1 `(name, cmd)` pairs so
+/// `executed_test_count_cache` entries invalidate automatically whenever `.tsf.toml` checks
+/// change (`#84`).
+pub fn stage1_checks_hash(checks: &[CheckStepConfig]) -> String {
+    let mut canonical = String::from("stage1-checks-v1\n");
+    for check in checks {
+        let _ = writeln!(
+            &mut canonical,
+            "{}:{}\0{}:{}",
+            check.name.len(),
+            check.name,
+            check.cmd.len(),
+            check.cmd
+        );
+    }
+    sha256_hex(canonical.as_bytes())
+}
 
 /// Canonical `(pr_number, head_sha)` idempotency key for `Adversarial verification`.
 pub fn adversarial_idempotency_key(pr_number: u64, head_sha: &str) -> String {
@@ -224,6 +289,8 @@ fn is_test_declaration_line(code: &str) -> bool {
     code.starts_with("#[test]")
         || (code.starts_with("#[") && code.contains("::test"))
         || code.starts_with("test \"")
+        || code == "test {"
+        || code.starts_with("test { ")
         || code.starts_with("@Test")
         || code.starts_with("func test")
         || code.starts_with("test(")
@@ -591,6 +658,8 @@ pub fn classify_red_on_base_failure(
             || t.contains("AssertionError")
             || t.contains("Test Case '") && t.contains("' failed")
             || t.contains("error: TestUnexpectedResult")
+            || t.contains("error: TestExpected")
+            || t.contains("FAIL (Test")
     });
     if saw_runtime_test_execution {
         return RedOnBaseFailureKind::RuntimeTestFailure;
@@ -614,6 +683,7 @@ pub fn classify_red_on_base_failure(
         "error ts2",
         "syntaxerror:",
         "no such module",
+        "no file named",
     ];
     if COMPILE_OR_MISSING_SYMBOL_MARKERS
         .iter()
@@ -623,6 +693,754 @@ pub fn classify_red_on_base_failure(
     }
 
     RedOnBaseFailureKind::RuntimeTestFailure
+}
+
+/// A newly added inline test block extracted from a non-`test_globs` `.zig` or `.rs` source file
+/// in a unified diff (`#82`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineTestAddition {
+    pub path: String,
+    pub snippet: String,
+    #[serde(default)]
+    pub anchor_before: Vec<String>,
+    #[serde(default)]
+    pub anchor_after: Vec<String>,
+}
+
+/// One added test-registration line in a root-module file (e.g. Zig `_ = @import("foo_test.zig");`
+/// or Rust `mod foo_test;`) that registers one of `transplanted_test_paths` (`#82`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootTestImportOverlay {
+    pub root_path: String,
+    pub imported_test_path: String,
+    pub added_line: String,
+    #[serde(default)]
+    pub anchor_before: Vec<String>,
+    #[serde(default)]
+    pub anchor_after: Vec<String>,
+    #[serde(default)]
+    pub inside_zig_test_block: bool,
+}
+
+fn update_brace_depth(line: &str, depth: &mut i32, saw_open_brace: &mut bool) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_double && !in_single && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => {
+                // Distinguish char literals (`'{'`, `'\''`) from Rust lifetimes (`'a`, `'static`).
+                if (i + 2 < bytes.len() && bytes[i + 2] == b'\'')
+                    || (i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'')
+                {
+                    in_single = true;
+                }
+            }
+            b'{' => {
+                *depth += 1;
+                *saw_open_brace = true;
+            }
+            b'}' => {
+                *depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn extract_zig_inline_tests_from_added_run(
+    path: &str,
+    added_lines: &[String],
+    anchor_before: &[String],
+    anchor_after: &[String],
+    out: &mut Vec<InlineTestAddition>,
+) {
+    let mut i = 0usize;
+    while i < added_lines.len() {
+        let code = strip_code_line_comment(&added_lines[i]);
+        let is_named = code.starts_with("test \"");
+        let is_anon = code == "test {" || code.starts_with("test { ");
+        if !is_named && !is_anon {
+            i += 1;
+            continue;
+        }
+
+        let start = i;
+        let mut depth = 0i32;
+        let mut saw_open = false;
+        let mut end = None;
+        while i < added_lines.len() {
+            update_brace_depth(&added_lines[i], &mut depth, &mut saw_open);
+            if saw_open && depth <= 0 {
+                end = Some(i);
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+
+        if let Some(end_idx) = end {
+            let block_lines = &added_lines[start..=end_idx];
+            // Skip anonymous `test { _ = @import(...); }` registration-only blocks.
+            if is_anon {
+                let body_has_non_import = block_lines[1..block_lines.len().saturating_sub(1)]
+                    .iter()
+                    .map(|l| strip_code_line_comment(l))
+                    .filter(|c| !c.is_empty())
+                    .any(|c| !c.contains("@import(") && !c.contains("refAllDecls"));
+                if !body_has_non_import && block_lines.len() > 2 {
+                    continue;
+                }
+            }
+            out.push(InlineTestAddition {
+                path: path.to_string(),
+                snippet: block_lines.join("\n"),
+                anchor_before: anchor_before.to_vec(),
+                anchor_after: anchor_after.to_vec(),
+            });
+        }
+    }
+}
+
+fn is_rust_test_attr(code: &str) -> bool {
+    code == "#[test]"
+        || code.starts_with("#[test]")
+        || (code.starts_with("#[") && code.contains("::test"))
+}
+
+fn extract_rust_inline_tests_from_added_run(
+    path: &str,
+    added_lines: &[String],
+    anchor_before: &[String],
+    anchor_after: &[String],
+    out: &mut Vec<InlineTestAddition>,
+) {
+    let mut i = 0usize;
+    while i < added_lines.len() {
+        let code = strip_code_line_comment(&added_lines[i]);
+        let is_cfg_test = code.starts_with("#[cfg(test)]");
+        let is_test_fn = is_rust_test_attr(code);
+        if !is_cfg_test && !is_test_fn {
+            i += 1;
+            continue;
+        }
+
+        let start = i;
+        let mut depth = 0i32;
+        let mut saw_open = false;
+        let mut end = None;
+        let mut aborted_semicolon = false;
+
+        while i < added_lines.len() {
+            let cur_code = strip_code_line_comment(&added_lines[i]);
+            update_brace_depth(&added_lines[i], &mut depth, &mut saw_open);
+            // Reject `#[cfg(test)]\nmod external_test;` declarations (handled by root-import overlay).
+            if !saw_open && cur_code.ends_with(';') {
+                aborted_semicolon = true;
+                i += 1;
+                break;
+            }
+            if saw_open && depth <= 0 {
+                end = Some(i);
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+
+        if !aborted_semicolon && let Some(end_idx) = end {
+            out.push(InlineTestAddition {
+                path: path.to_string(),
+                snippet: added_lines[start..=end_idx].join("\n"),
+                anchor_before: anchor_before.to_vec(),
+                anchor_after: anchor_after.to_vec(),
+            });
+        }
+    }
+}
+
+/// Inspect unified diff hunks in non-`test_globs` `.zig` and `.rs` files and extract newly added
+/// complete inline test blocks (`#82`):
+/// - Zig: `test "..." { ... }` and `test { ... }` blocks,
+/// - Rust: `#[cfg(test)] mod ... { ... }` blocks and `#[test]` / `#[tokio::test]` functions.
+pub fn extract_added_inline_test_blocks(
+    unified_diff: &str,
+    test_globs: &[String],
+) -> Vec<InlineTestAddition> {
+    let patterns: Vec<&str> = if test_globs.is_empty() {
+        DEFAULT_ADVERSARIAL_TEST_GLOBS.to_vec()
+    } else {
+        test_globs
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .collect()
+    };
+
+    let mut out = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut pre_context: Vec<String> = Vec::new();
+    let mut pending_added: Vec<String> = Vec::new();
+    let mut pending_anchor_before: Vec<String> = Vec::new();
+    let mut pending_anchor_after: Vec<String> = Vec::new();
+    let mut collecting_after = false;
+
+    let flush_pending = |file_opt: &Option<String>,
+                         added: &mut Vec<String>,
+                         before: &mut Vec<String>,
+                         after: &mut Vec<String>,
+                         results: &mut Vec<InlineTestAddition>| {
+        if added.is_empty() {
+            return;
+        }
+        if let Some(path) = file_opt {
+            if path.ends_with(".zig") {
+                extract_zig_inline_tests_from_added_run(path, added, before, after, results);
+            } else if path.ends_with(".rs") {
+                extract_rust_inline_tests_from_added_run(path, added, before, after, results);
+            }
+        }
+        added.clear();
+        before.clear();
+        after.clear();
+    };
+
+    for raw_line in unified_diff.lines() {
+        if raw_line.starts_with("diff --git ") {
+            flush_pending(
+                &current_file,
+                &mut pending_added,
+                &mut pending_anchor_before,
+                &mut pending_anchor_after,
+                &mut out,
+            );
+            collecting_after = false;
+            pre_context.clear();
+            current_file = None;
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix("+++ ") {
+            let cleaned = rest.trim();
+            if cleaned == "/dev/null" {
+                current_file = None;
+            } else {
+                let path = cleaned.strip_prefix("b/").unwrap_or(cleaned);
+                let is_test_file = patterns.iter().any(|pat| glob_match(pat, path));
+                if !is_test_file && (path.ends_with(".zig") || path.ends_with(".rs")) {
+                    current_file = Some(path.to_string());
+                } else {
+                    current_file = None;
+                }
+            }
+            continue;
+        }
+        if raw_line.starts_with("--- ") {
+            continue;
+        }
+        if raw_line.starts_with("@@ ") {
+            flush_pending(
+                &current_file,
+                &mut pending_added,
+                &mut pending_anchor_before,
+                &mut pending_anchor_after,
+                &mut out,
+            );
+            collecting_after = false;
+            pre_context.clear();
+            continue;
+        }
+
+        if current_file.is_none() {
+            continue;
+        }
+
+        if let Some(added) = raw_line.strip_prefix('+') {
+            if collecting_after {
+                flush_pending(
+                    &current_file,
+                    &mut pending_added,
+                    &mut pending_anchor_before,
+                    &mut pending_anchor_after,
+                    &mut out,
+                );
+                collecting_after = false;
+            }
+            if pending_added.is_empty() {
+                pending_anchor_before = pre_context.clone();
+            }
+            pending_added.push(added.to_string());
+        } else if raw_line.starts_with('-') {
+            if !pending_added.is_empty() {
+                flush_pending(
+                    &current_file,
+                    &mut pending_added,
+                    &mut pending_anchor_before,
+                    &mut pending_anchor_after,
+                    &mut out,
+                );
+                collecting_after = false;
+            }
+            pre_context.clear();
+        } else if let Some(ctx_line) = raw_line.strip_prefix(' ') {
+            if !pending_added.is_empty() {
+                collecting_after = true;
+                if pending_anchor_after.len() < 3 {
+                    pending_anchor_after.push(ctx_line.to_string());
+                }
+            }
+            pre_context.push(ctx_line.to_string());
+            if pre_context.len() > 3 {
+                pre_context.remove(0);
+            }
+        }
+    }
+
+    flush_pending(
+        &current_file,
+        &mut pending_added,
+        &mut pending_anchor_before,
+        &mut pending_anchor_after,
+        &mut out,
+    );
+
+    out
+}
+
+fn normalize_rel_path(base_dir: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in base_dir.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn extract_zig_import_target(code: &str) -> Option<&str> {
+    let idx = code.find("@import(\"")?;
+    let after = &code[idx + "@import(\"".len()..];
+    let end = after.find('"')?;
+    Some(&after[..end])
+}
+
+fn extract_rust_mod_ident(code: &str) -> Option<&str> {
+    let mut rest = code.trim();
+    if let Some(r) = rest.strip_prefix("#[cfg(test)]") {
+        rest = r.trim_start();
+    }
+    if let Some(r) = rest.strip_prefix("pub(") {
+        let close = r.find(')')?;
+        rest = r[close + 1..].trim_start();
+    } else if let Some(r) = rest.strip_prefix("pub ") {
+        rest = r.trim_start();
+    }
+    let after_mod = rest.strip_prefix("mod ")?.trim_start();
+    let ident = after_mod.strip_suffix(';')?.trim();
+    if !ident.is_empty() && ident.bytes().all(is_ident_byte) {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+fn is_root_module_candidate(path: &str, test_root_globs: &[String]) -> bool {
+    let custom_hit = test_root_globs
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .any(|pat| glob_match(pat, path));
+    custom_hit
+        || DEFAULT_TEST_ROOT_GLOBS
+            .iter()
+            .any(|pat| glob_match(pat, path))
+}
+
+/// Find added lines in modified root-module files (matching `test_root_globs` or
+/// [`DEFAULT_TEST_ROOT_GLOBS`]) that register one of `transplanted_test_paths` (`#82`):
+/// - Zig: `_ = @import("..._test.zig");` / `@import("..._test.zig")`
+/// - Rust: `mod foo_test;` / `pub mod foo_test;`
+pub fn extract_root_module_test_imports(
+    unified_diff: &str,
+    transplanted_test_paths: &[String],
+    test_root_globs: &[String],
+) -> Vec<RootTestImportOverlay> {
+    if transplanted_test_paths.is_empty() {
+        return Vec::new();
+    }
+    let normalized_transplanted: Vec<String> = transplanted_test_paths
+        .iter()
+        .map(|p| p.trim().trim_start_matches("./").to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let transplanted_set: BTreeSet<&str> = normalized_transplanted
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut overlays: Vec<RootTestImportOverlay> = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut pre_context: Vec<String> = Vec::new();
+    let mut in_zig_test_block = false;
+    let mut pending_indices: Vec<usize> = Vec::new();
+    let mut pending_after: Vec<String> = Vec::new();
+    let mut collecting_after = false;
+
+    let finalize_after = |overlays: &mut [RootTestImportOverlay],
+                          indices: &mut Vec<usize>,
+                          after: &mut Vec<String>| {
+        if !indices.is_empty() && !after.is_empty() {
+            for &idx in indices.iter() {
+                if let Some(ov) = overlays.get_mut(idx) {
+                    ov.anchor_after = after.clone();
+                }
+            }
+        }
+        indices.clear();
+        after.clear();
+    };
+
+    for raw_line in unified_diff.lines() {
+        if raw_line.starts_with("diff --git ") {
+            finalize_after(&mut overlays, &mut pending_indices, &mut pending_after);
+            collecting_after = false;
+            pre_context.clear();
+            in_zig_test_block = false;
+            current_file = None;
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix("+++ ") {
+            let cleaned = rest.trim();
+            if cleaned == "/dev/null" {
+                current_file = None;
+            } else {
+                let path = cleaned.strip_prefix("b/").unwrap_or(cleaned);
+                if !transplanted_set.contains(path)
+                    && is_root_module_candidate(path, test_root_globs)
+                {
+                    current_file = Some(path.to_string());
+                } else {
+                    current_file = None;
+                }
+            }
+            continue;
+        }
+        if raw_line.starts_with("--- ") {
+            continue;
+        }
+        if raw_line.starts_with("@@ ") {
+            finalize_after(&mut overlays, &mut pending_indices, &mut pending_after);
+            collecting_after = false;
+            pre_context.clear();
+            // Hunk header may include trailing context like `@@ -40,4 +40,5 @@ test {`.
+            in_zig_test_block = raw_line.contains("@@ test {") || raw_line.contains("@@ test \"");
+            continue;
+        }
+
+        let Some(ref root_path) = current_file else {
+            continue;
+        };
+
+        if let Some(added) = raw_line.strip_prefix('+') {
+            if collecting_after {
+                finalize_after(&mut overlays, &mut pending_indices, &mut pending_after);
+                collecting_after = false;
+            }
+            let code = strip_code_line_comment(added);
+            if code.is_empty() {
+                continue;
+            }
+            if code == "test {" || code.starts_with("test { ") {
+                in_zig_test_block = true;
+            }
+            let root_dir = root_path
+                .rsplit_once('/')
+                .map(|(dir, _)| dir)
+                .unwrap_or("");
+
+            let matched_test_path: Option<String> = if root_path.ends_with(".zig") {
+                extract_zig_import_target(code).and_then(|import_rel| {
+                    let resolved = normalize_rel_path(root_dir, import_rel);
+                    if transplanted_set.contains(resolved.as_str()) {
+                        Some(resolved)
+                    } else {
+                        normalized_transplanted
+                            .iter()
+                            .find(|tp| {
+                                tp.as_str() == import_rel
+                                    || tp.ends_with(&format!("/{import_rel}"))
+                            })
+                            .cloned()
+                    }
+                })
+            } else if root_path.ends_with(".rs") {
+                extract_rust_mod_ident(code).and_then(|ident| {
+                    let cand1 = normalize_rel_path(root_dir, &format!("{ident}.rs"));
+                    let cand2 = normalize_rel_path(root_dir, &format!("{ident}/mod.rs"));
+                    if transplanted_set.contains(cand1.as_str()) {
+                        Some(cand1)
+                    } else if transplanted_set.contains(cand2.as_str()) {
+                        Some(cand2)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            if let Some(imported_test_path) = matched_test_path {
+                let inside_zig = root_path.ends_with(".zig")
+                    && (in_zig_test_block
+                        || pre_context.iter().any(|l| {
+                            let t = l.trim();
+                            t.starts_with("test {")
+                                || t.starts_with("_ = @import(")
+                                || t.contains("refAllDecls")
+                        }));
+                overlays.push(RootTestImportOverlay {
+                    root_path: root_path.clone(),
+                    imported_test_path,
+                    added_line: added.to_string(),
+                    anchor_before: pre_context.clone(),
+                    anchor_after: Vec::new(),
+                    inside_zig_test_block: inside_zig,
+                });
+                pending_indices.push(overlays.len() - 1);
+            }
+        } else if raw_line.starts_with('-') {
+            if !pending_indices.is_empty() {
+                finalize_after(&mut overlays, &mut pending_indices, &mut pending_after);
+                collecting_after = false;
+            }
+            pre_context.clear();
+        } else if let Some(ctx_line) = raw_line.strip_prefix(' ') {
+            let trimmed = ctx_line.trim();
+            if trimmed == "test {" || trimmed.starts_with("test { ") {
+                in_zig_test_block = true;
+            } else if trimmed == "}" {
+                // Keep `in_zig_test_block` intact for any pending overlays that preceded `}`,
+                // then clear once we pass it.
+                if !pending_indices.is_empty() {
+                    collecting_after = true;
+                    if pending_after.len() < 3 {
+                        pending_after.push(ctx_line.to_string());
+                    }
+                }
+                in_zig_test_block = false;
+                pre_context.push(ctx_line.to_string());
+                if pre_context.len() > 3 {
+                    pre_context.remove(0);
+                }
+                continue;
+            }
+
+            if !pending_indices.is_empty() {
+                collecting_after = true;
+                if pending_after.len() < 3 {
+                    pending_after.push(ctx_line.to_string());
+                }
+            }
+            pre_context.push(ctx_line.to_string());
+            if pre_context.len() > 3 {
+                pre_context.remove(0);
+            }
+        }
+    }
+
+    finalize_after(&mut overlays, &mut pending_indices, &mut pending_after);
+    overlays
+}
+
+fn find_unique_subslice(haystack: &[&str], needle: &[String]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let mut found = None;
+    for start in 0..=haystack.len() - needle.len() {
+        if haystack[start..start + needle.len()]
+            .iter()
+            .zip(needle.iter())
+            .all(|(h, n)| *h == n.as_str())
+        {
+            if found.is_some() {
+                return None; // ambiguous
+            }
+            found = Some(start);
+        }
+    }
+    found
+}
+
+fn insert_snippet_at_line(base_content: &str, insert_idx: usize, snippet: &str) -> String {
+    let mut lines: Vec<&str> = base_content.lines().collect();
+    let snippet_lines: Vec<&str> = snippet.lines().collect();
+    let idx = insert_idx.min(lines.len());
+    lines.splice(idx..idx, snippet_lines);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Deterministically graft a [`RootTestImportOverlay`] line onto `base_content` (`#82`).
+pub fn apply_root_module_test_import(
+    base_content: &str,
+    overlay: &RootTestImportOverlay,
+) -> String {
+    let needle_trimmed = overlay.added_line.trim();
+    if base_content.lines().any(|l| l.trim() == needle_trimmed) {
+        return base_content.to_string();
+    }
+
+    let lines: Vec<&str> = base_content.lines().collect();
+
+    // 1. Exact anchor_before match (try full context, then last non-empty line).
+    if let Some(pos) = find_unique_subslice(&lines, &overlay.anchor_before) {
+        return insert_snippet_at_line(
+            base_content,
+            pos + overlay.anchor_before.len(),
+            &overlay.added_line,
+        );
+    }
+
+    // 2. Exact anchor_after match.
+    if let Some(pos) = find_unique_subslice(&lines, &overlay.anchor_after) {
+        return insert_snippet_at_line(base_content, pos, &overlay.added_line);
+    }
+
+    // 3. Zig `test { ... }` block insertion fallback.
+    if overlay.inside_zig_test_block {
+        let mut best_close: Option<usize> = None;
+        let mut i = 0usize;
+        while i < lines.len() {
+            let trimmed = lines[i].trim();
+            if trimmed == "test {" || trimmed.starts_with("test { ") {
+                let mut depth = 0i32;
+                let mut saw_open = false;
+                let mut has_import = false;
+                let mut j = i;
+                while j < lines.len() {
+                    if lines[j].contains("@import(") || lines[j].contains("refAllDecls") {
+                        has_import = true;
+                    }
+                    update_brace_depth(lines[j], &mut depth, &mut saw_open);
+                    if saw_open && depth <= 0 {
+                        if has_import || best_close.is_none() {
+                            best_close = Some(j);
+                        }
+                        i = j;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if let Some(close_idx) = best_close {
+            return insert_snippet_at_line(base_content, close_idx, &overlay.added_line);
+        }
+        let mut out = base_content.to_string();
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = writeln!(&mut out, "\ntest {{\n{}\n}}", overlay.added_line);
+        return out;
+    }
+
+    // 4. Top-level append fallback (e.g., Rust `mod foo_test;`).
+    let mut out = base_content.to_string();
+    if !out.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    let _ = writeln!(&mut out, "{}", overlay.added_line);
+    out
+}
+
+/// Deterministically graft a newly added [`InlineTestAddition`] onto `base_content` (`#82`).
+pub fn apply_inline_test_addition(base_content: &str, addition: &InlineTestAddition) -> String {
+    if base_content.contains(&addition.snippet) {
+        return base_content.to_string();
+    }
+
+    let lines: Vec<&str> = base_content.lines().collect();
+
+    // 1. Exact anchor_before match.
+    if let Some(pos) = find_unique_subslice(&lines, &addition.anchor_before) {
+        return insert_snippet_at_line(
+            base_content,
+            pos + addition.anchor_before.len(),
+            &addition.snippet,
+        );
+    }
+
+    // 2. Exact anchor_after match.
+    if let Some(pos) = find_unique_subslice(&lines, &addition.anchor_after) {
+        return insert_snippet_at_line(base_content, pos, &addition.snippet);
+    }
+
+    // 3. For Rust `#[test]` functions (not wrapped in `#[cfg(test)]`), insert inside an existing
+    //    `#[cfg(test)]` module block if present so `use super::*;` and test helpers remain in scope.
+    if addition.path.ends_with(".rs") && !addition.snippet.trim_start().starts_with("#[cfg(test)]")
+    {
+        let mut i = 0usize;
+        while i < lines.len() {
+            if lines[i].trim().starts_with("#[cfg(test)]") {
+                let mut depth = 0i32;
+                let mut saw_open = false;
+                let mut j = i;
+                while j < lines.len() {
+                    update_brace_depth(lines[j], &mut depth, &mut saw_open);
+                    if saw_open && depth <= 0 {
+                        return insert_snippet_at_line(base_content, j, &addition.snippet);
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // 4. Append at EOF (works for Zig top-level `test "..." { ... }` and Rust `#[cfg(test)] mod`).
+    let mut out = base_content.to_string();
+    if !out.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    let _ = writeln!(&mut out, "\n{}", addition.snippet);
+    out
 }
 
 /// Outcome of executing one `expect_fail_on_base = true` [`crate::contract::ContractCheck`] on
@@ -771,17 +1589,35 @@ pub fn evaluate_stage1_adversarial(
             },
 
             ChangeKind::NewFeature => {
+                let valid_expect_fail = !input.expect_fail_on_base_results.is_empty()
+                    && input
+                        .expect_fail_on_base_results
+                        .iter()
+                        .all(|r| r.failed_on_base && r.passed_on_head);
+                let inline_additions =
+                    extract_added_inline_test_blocks(&input.unified_diff, &input.test_globs);
+                let has_inline_tests = !inline_additions.is_empty();
+
                 match &input.transplant_result {
                     None => {
-                        failure_reasons.push(
-                            "new_feature change modified code outside allow_untested_globs without adding any test_globs tests"
-                                .into(),
-                        );
+                        if input.expect_fail_on_base_results.is_empty() && !has_inline_tests {
+                            failure_reasons.push(
+                                "new_feature change modified code outside allow_untested_globs without adding any test_globs tests"
+                                    .into(),
+                            );
+                        }
                     }
                     Some(tr) => {
                         if tr.transplanted_paths.is_empty() {
-                            failure_reasons
-                                .push("new_feature change modified zero test_globs files".into());
+                            if input.expect_fail_on_base_results.is_empty() && !has_inline_tests {
+                                failure_reasons
+                                    .push("new_feature change modified zero test_globs files".into());
+                            } else if !tr.passed_on_head {
+                                failure_reasons.push(
+                                    "new_feature tests failed on head_sha during Stage-1 verification"
+                                        .into(),
+                                );
+                            }
                         } else {
                             if tr.failure_kind_on_base == RedOnBaseFailureKind::PassedUnexpectedly {
                                 failure_reasons.push(format!(
@@ -799,21 +1635,25 @@ pub fn evaluate_stage1_adversarial(
                     }
                 }
 
-                // Require >= 1 net-new passing test on head_sha.
-                match (input.base_executed_tests, input.head_executed_tests) {
-                    (Some(base_count), Some(head_count)) => {
-                        if head_count <= base_count {
-                            failure_reasons.push(format!(
-                                "new_feature requires >= 1 net-new passing test on head_sha (base_sha executed {base_count}, head_sha executed {head_count})"
-                            ));
+                // Require >= 1 net-new passing test on head_sha (unless an explicit
+                // `expect_fail_on_base` contract verification already proved new behavior
+                // failed on `base_sha` and passed on `head_sha`, `#82`).
+                if !valid_expect_fail {
+                    match (input.base_executed_tests, input.head_executed_tests) {
+                        (Some(base_count), Some(head_count)) => {
+                            if head_count <= base_count {
+                                failure_reasons.push(format!(
+                                    "new_feature requires >= 1 net-new passing test on head_sha (base_sha executed {base_count}, head_sha executed {head_count})"
+                                ));
+                            }
                         }
-                    }
-                    _ => {
-                        if tampering.net_new_test_declarations() < 1 {
-                            failure_reasons.push(
-                                "new_feature requires >= 1 net-new test added and passing on head_sha"
-                                    .into(),
-                            );
+                        _ => {
+                            if tampering.net_new_test_declarations() < 1 {
+                                failure_reasons.push(
+                                    "new_feature requires >= 1 net-new test added and passing on head_sha"
+                                        .into(),
+                                );
+                            }
                         }
                     }
                 }

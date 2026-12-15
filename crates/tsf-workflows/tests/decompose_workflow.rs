@@ -329,6 +329,7 @@ impl DecomposeTestActivities {
             policy_floor_relaxations: vec![],
             forbidden_path_failure: None,
             climb_measurement: None,
+            executed_tests: None,
         })
     }
 

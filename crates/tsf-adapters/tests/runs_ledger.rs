@@ -2,9 +2,9 @@ use std::time::Instant;
 
 use tsf_adapters::ledger::{
     BaseCheckCacheRow, CiHealthRow, ClimbScoreCacheRow, DiscoveryRow, EventInsert,
-    MAX_RUN_FTS_BYTES, ProjectRollupRow, QuotaSnapshotRow, RunFtsEntry, RunListFilter, RunRecord,
-    RunSearchFilter, RunsLedger, ScoutCursorRow, TicketDedupeRow, UiInboxStateRow,
-    WebhookDeliveryRow,
+    ExecutedTestCountCacheRow, MAX_RUN_FTS_BYTES, ProjectRollupRow, QuotaSnapshotRow, RunFtsEntry,
+    RunListFilter, RunRecord, RunSearchFilter, RunsLedger, ScoutCursorRow, TicketDedupeRow,
+    UiInboxStateRow, WebhookDeliveryRow,
 };
 
 fn sample_run(ulid: &str, project: &str, task: &str, started_at_ms: i64) -> RunRecord {
@@ -52,6 +52,7 @@ fn ledger_migrations_enable_wal_and_initialize_all_13_spec_tables_idempotently()
         "runs_fts",
         "quota_snapshots",
         "base_check_cache",
+        "executed_test_count_cache",
         "climb_score_cache",
         "events",
         "ui_inbox_state",
@@ -415,4 +416,62 @@ fn ledger_persists_all_auxiliary_control_plane_and_blackboard_tables() {
             .merged_delivery_prs,
         10
     );
+}
+
+#[test]
+fn executed_test_count_cache_supports_put_get_overwrite_and_key_isolation() {
+    let ledger = RunsLedger::open_in_memory().expect("open in-memory ledger");
+
+    assert_eq!(
+        ledger
+            .get_executed_test_count("mikeacjones/demo", "sha111", "hash-a")
+            .expect("get miss"),
+        None
+    );
+
+    ledger
+        .put_executed_test_count(&ExecutedTestCountCacheRow {
+            repo: "mikeacjones/demo".into(),
+            sha: "sha111".into(),
+            checks_hash: "hash-a".into(),
+            executed_tests: 42,
+            run_ulid: "01JFA000000000000000000101".into(),
+            recorded_at_ms: 1000,
+        })
+        .expect("put initial");
+
+    let hit = ledger
+        .get_executed_test_count("mikeacjones/demo", "sha111", "hash-a")
+        .expect("get hit")
+        .expect("row present");
+    assert_eq!(hit.executed_tests, 42);
+    assert_eq!(hit.run_ulid, "01JFA000000000000000000101");
+
+    // Different checks_hash (e.g., .tsf.toml checks changed) misses cleanly.
+    assert_eq!(
+        ledger
+            .get_executed_test_count("mikeacjones/demo", "sha111", "hash-b")
+            .expect("get different hash"),
+        None
+    );
+
+    // Overwrite same (repo, sha, checks_hash) updates count and run_ulid idempotently.
+    ledger
+        .put_executed_test_count(&ExecutedTestCountCacheRow {
+            repo: "mikeacjones/demo".into(),
+            sha: "sha111".into(),
+            checks_hash: "hash-a".into(),
+            executed_tests: 45,
+            run_ulid: "01JFA000000000000000000102".into(),
+            recorded_at_ms: 2000,
+        })
+        .expect("put overwrite");
+
+    let updated = ledger
+        .get_executed_test_count("mikeacjones/demo", "sha111", "hash-a")
+        .expect("get updated")
+        .expect("row present");
+    assert_eq!(updated.executed_tests, 45);
+    assert_eq!(updated.run_ulid, "01JFA000000000000000000102");
+    assert_eq!(updated.recorded_at_ms, 2000);
 }

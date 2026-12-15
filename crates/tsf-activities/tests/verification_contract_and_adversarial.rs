@@ -619,6 +619,8 @@ probe = "autonomous_only"
 
 struct LocalSandboxRunner {
     workspace_root: std::path::PathBuf,
+    start_calls: Mutex<usize>,
+    executed_scripts: Mutex<Vec<String>>,
 }
 
 impl LocalSandboxRunner {
@@ -626,7 +628,14 @@ impl LocalSandboxRunner {
         std::fs::create_dir_all(&root).unwrap();
         Self {
             workspace_root: root,
+            start_calls: Mutex::new(0),
+            executed_scripts: Mutex::new(Vec::new()),
         }
+    }
+
+    fn reset_recordings(&self) {
+        *self.start_calls.lock().unwrap() = 0;
+        self.executed_scripts.lock().unwrap().clear();
     }
 }
 
@@ -655,6 +664,7 @@ impl Runner for LocalSandboxRunner {
         &'a self,
         spec: &'a RunnerContainerSpec,
     ) -> Pin<Box<dyn Future<Output = Result<String, RunnerError>> + Send + 'a>> {
+        *self.start_calls.lock().unwrap() += 1;
         let name = spec.run_id.runner_name();
         let ws = self.workspace_root.clone();
         Box::pin(async move {
@@ -721,6 +731,10 @@ impl Runner for LocalSandboxRunner {
         workdir: Option<&'a str>,
         script: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<ContainerExecOutput, RunnerError>> + Send + 'a>> {
+        self.executed_scripts
+            .lock()
+            .unwrap()
+            .push(script.to_string());
         let dir = workdir
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| self.workspace_root.clone());
@@ -1590,5 +1604,538 @@ fi
     assert_eq!(
         surface.check_runs.lock().unwrap().last().unwrap().conclusion,
         Some(CheckRunConclusion::Neutral)
+    );
+}
+
+#[tokio::test]
+async fn issue_84_stage1_reuses_check_test_count_cache_skips_refactor_phase_c_uses_clean_fd_and_zero_container_fast_path()
+ {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let remotes_dir = tmp.path().join("remotes");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let tsf_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "sh scripts/unit.sh"
+[[checks]]
+name = "slow_e2e"
+tier = "host"
+cmd = "sh scripts/slow_e2e.sh"
+[adversarial]
+enabled = true
+test_globs = ["tests/**"]
+probe = "never"
+stage1_checks = ["unit"]
+"#;
+
+    let remote_bare = remotes_dir.join("mikeacjones").join("demo84.git");
+    std::fs::create_dir_all(&remote_bare).unwrap();
+    run_git(&remote_bare, &["init", "--bare", "--initial-branch=main"]);
+
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(seed.join("scripts")).unwrap();
+    std::fs::create_dir_all(seed.join("src")).unwrap();
+    std::fs::create_dir_all(seed.join("tests")).unwrap();
+    run_git(&seed, &["init", "--initial-branch=main"]);
+    std::fs::write(seed.join(".gitignore"), ".zig-cache/\n").unwrap();
+    std::fs::write(seed.join(".tsf.toml"), tsf_toml).unwrap();
+    std::fs::write(seed.join("src/flag.env"), "FIXED=0\n").unwrap();
+    std::fs::write(
+        seed.join("scripts/unit.sh"),
+        r#"#!/bin/sh
+set -e
+. ./src/flag.env
+mkdir -p .zig-cache
+echo warm > .zig-cache/warm.stamp
+count=5
+for f in tests/*_test.sh; do
+  [ -f "$f" ] || continue
+  sh "$f"
+  count=$((count + 1))
+done
+echo "All ${count} tests passed."
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        seed.join("scripts/slow_e2e.sh"),
+        "#!/bin/sh\necho 'All 10 tests passed.'\n",
+    )
+    .unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "base"]);
+    let base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+    );
+    run_git(&seed, &["push", "origin", "main"]);
+
+    // Refactor commit (modifies src/note.txt, keeps FIXED=0, same 5 unit tests).
+    std::fs::write(seed.join("src/note.txt"), "refactored\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "refactor"]);
+    let refactor_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", "origin", "HEAD:refs/heads/tsf/refactor"]);
+
+    // Bugfix commit (sets FIXED=1 and adds tests/repro_test.sh).
+    run_git(&seed, &["checkout", "--force", &base_sha]);
+    std::fs::write(seed.join("src/flag.env"), "FIXED=1\n").unwrap();
+    std::fs::write(
+        seed.join("tests/repro_test.sh"),
+        r#"#!/bin/sh
+. ./src/flag.env
+if [ "$FIXED" != "1" ]; then
+  echo "error: TestExpectedEqual" >&2
+  exit 1
+fi
+"#,
+    )
+    .unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "bugfix"]);
+    let bugfix_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(&seed, &["push", "origin", "HEAD:refs/heads/tsf/bugfix"]);
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo84".into(),
+            remote_url: remote_bare.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let sandbox = Arc::new(LocalSandboxRunner::new(tmp.path().join("sandbox84")));
+    let runner_trait: Arc<dyn Runner> = sandbox.clone();
+
+    let mut check_cfg =
+        RunnerCheckRunConfig::new(state_dir.clone(), cache_dir.clone(), runner_trait.clone());
+    check_cfg.free_ssd_floor_gib = 0;
+    check_cfg.verify_egress_guard = false;
+    check_cfg.sync_mirror_before_checkout = false;
+    check_cfg.ledger = Some(Arc::clone(&ledger));
+    let check_exec = RunnerCheckRunExecutor::new(check_cfg);
+
+    // 1. Run `Check` on `base_sha` (is_base_check = true), `refactor_sha`, and `bugfix_sha`.
+    //    Verify `ExecuteCheckRunOutput.executed_tests` reports full sum (unit + slow_e2e) AND
+    //    `executed_test_count_cache` populates BOTH full-checks hash AND `stage1_checks` ("unit") hash!
+    let base_check = check_exec
+        .run_without_temporal_ctx(
+            ExecuteCheckRunInput {
+                run_id: RunId::from_parts(1_765_800_000_000, 1),
+                workitem_id: None,
+                project_id: "demo84".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo84".into(),
+                head_sha: base_sha.clone(),
+                base_sha: None,
+                pr_number: None,
+                is_base_check: true,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                verification_contract: None,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(base_check.passed);
+    assert_eq!(base_check.executed_tests, Some(15)); // 5 unit + 10 slow_e2e
+
+    let refactor_check = check_exec
+        .run_without_temporal_ctx(
+            ExecuteCheckRunInput {
+                run_id: RunId::from_parts(1_765_800_000_000, 2),
+                workitem_id: Some("workitem/demo84/1".into()),
+                project_id: "demo84".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo84".into(),
+                head_sha: refactor_sha.clone(),
+                base_sha: Some(base_sha.clone()),
+                pr_number: Some(1),
+                is_base_check: false,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                verification_contract: None,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(refactor_check.passed);
+    assert_eq!(refactor_check.executed_tests, Some(15));
+
+    let bugfix_check = check_exec
+        .run_without_temporal_ctx(
+            ExecuteCheckRunInput {
+                run_id: RunId::from_parts(1_765_800_000_000, 3),
+                workitem_id: Some("workitem/demo84/2".into()),
+                project_id: "demo84".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo84".into(),
+                head_sha: bugfix_sha.clone(),
+                base_sha: Some(base_sha.clone()),
+                pr_number: Some(2),
+                is_base_check: false,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                verification_contract: None,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                climb_name: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(bugfix_check.passed);
+    assert_eq!(bugfix_check.executed_tests, Some(16)); // 6 unit + 10 slow_e2e
+
+    let mut adv_cfg = RunnerAdversarialStage1Config::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        runner_trait.clone(),
+    );
+    adv_cfg.free_ssd_floor_gib = 0;
+    adv_cfg.verify_egress_guard = false;
+    adv_cfg.sync_mirror_before_checkout = false;
+    adv_cfg.ledger = Some(Arc::clone(&ledger));
+    let adv_exec = RunnerAdversarialStage1Executor::new(adv_cfg);
+
+    // 2. Refactor with warm `head_sha` + `base_sha` caches takes ZERO-CONTAINER fast path!
+    sandbox.reset_recordings();
+    let adv_refactor = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_800_000_000, 4),
+                workitem_id: "workitem/demo84/1".into(),
+                project_id: "demo84".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo84".into(),
+                base_sha: base_sha.clone(),
+                head_sha: refactor_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                verification_contract: None,
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::Refactor),
+                autonomy_mode: AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(adv_refactor.passed, "{:?}", adv_refactor.failure_reasons);
+    assert_eq!(adv_refactor.base_executed_tests, Some(5));
+    assert_eq!(adv_refactor.head_executed_tests, Some(5));
+    assert_eq!(
+        *sandbox.start_calls.lock().unwrap(),
+        0,
+        "Refactor with warm caches must start 0 containers!"
+    );
+
+    // 3. Bugfix with warm `head_sha` + `base_sha` caches skips Phase A & Phase B, runs ONLY Phase C
+    //    with `stage1_checks` ("unit"), never runs `slow_e2e.sh`, and uses `git clean -fd` (NOT `-fdx`)!
+    sandbox.reset_recordings();
+    let adv_bugfix = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_800_000_000, 5),
+                workitem_id: "workitem/demo84/2".into(),
+                project_id: "demo84".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo84".into(),
+                base_sha: base_sha.clone(),
+                head_sha: bugfix_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                verification_contract: None,
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::Bugfix),
+                autonomy_mode: AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(adv_bugfix.passed, "{:?}", adv_bugfix.failure_reasons);
+    assert_eq!(adv_bugfix.base_executed_tests, Some(5));
+    assert_eq!(adv_bugfix.head_executed_tests, Some(6));
+    assert_eq!(
+        adv_bugfix.red_on_base_classification,
+        Some(RedOnBaseFailureKind::RuntimeTestFailure)
+    );
+    assert_eq!(*sandbox.start_calls.lock().unwrap(), 1);
+    let scripts = sandbox.executed_scripts.lock().unwrap().clone();
+    assert!(
+        scripts.iter().all(|s| !s.contains("git clean -fdx")),
+        "must never run git clean -fdx: {scripts:?}"
+    );
+    assert!(
+        scripts.iter().any(|s| s.contains("git clean -fd")),
+        "expected git clean -fd in Phase C: {scripts:?}"
+    );
+    assert!(
+        scripts.iter().all(|s| !s.contains("slow_e2e.sh")),
+        "Stage-1 must never execute non-stage1_checks step slow_e2e.sh: {scripts:?}"
+    );
+    let unit_runs = scripts.iter().filter(|s| s.contains("scripts/unit.sh")).count();
+    assert_eq!(
+        unit_runs, 1,
+        "warm head + base caches must run unit.sh ONLY once (Phase C), got {unit_runs}: {scripts:?}"
+    );
+}
+
+#[tokio::test]
+async fn issue_82_stage1_phase_c_grafts_zig_root_module_imports_and_inline_test_blocks() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let remotes_dir = tmp.path().join("remotes");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let tsf_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "sh scripts/run_zig_sim.sh"
+[adversarial]
+enabled = true
+test_globs = ["src/*_test.zig"]
+probe = "never"
+"#;
+
+    let remote_bare = remotes_dir.join("mikeacjones").join("demo82.git");
+    std::fs::create_dir_all(&remote_bare).unwrap();
+    run_git(&remote_bare, &["init", "--bare", "--initial-branch=main"]);
+
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(seed.join("scripts")).unwrap();
+    std::fs::create_dir_all(seed.join("src")).unwrap();
+    run_git(&seed, &["init", "--initial-branch=main"]);
+    std::fs::write(seed.join(".tsf.toml"), tsf_toml).unwrap();
+
+    // Simulated Zig test runner:
+    // 1. Only runs standalone `src/*_test.zig` files that are registered in `src/temporal.zig` via `_ = @import("...")`!
+    // 2. Also runs inline `test "..."` blocks inside `src/worker.zig`!
+    // 3. A test containing `EXPECT_FIXED` fails with `error: TestExpectedEqual` if `src/worker.zig` has `FIXED=0`.
+    std::fs::write(
+        seed.join("scripts/run_zig_sim.sh"),
+        r#"#!/bin/sh
+set -e
+is_fixed=0
+if grep -q 'FIXED=1' src/worker.zig; then
+  is_fixed=1
+fi
+count=1
+
+# Execute standalone test files registered in src/temporal.zig
+for tf in src/*_test.zig; do
+  [ -f "$tf" ] || continue
+  base="$(basename "$tf")"
+  if grep -q "@import(\"$base\")" src/temporal.zig; then
+    count=$((count + 1))
+    if grep -q 'EXPECT_FIXED' "$tf" && [ "$is_fixed" -eq 0 ]; then
+      echo "error: TestExpectedEqual (standalone $base failed on unfixed base)" >&2
+      exit 1
+    fi
+  fi
+done
+
+# Execute inline test blocks inside src/worker.zig
+if grep -q 'test "inline regression"' src/worker.zig; then
+  count=$((count + 1))
+  if grep -q 'EXPECT_FIXED' src/worker.zig && [ "$is_fixed" -eq 0 ]; then
+    echo "error: TestExpectedEqual (inline test failed on unfixed base)" >&2
+    exit 1
+  fi
+fi
+
+echo "All ${count} tests passed."
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        seed.join("src/temporal.zig"),
+        "pub const worker = @import(\"worker.zig\");\n\ntest {\n    _ = @import(\"worker.zig\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        seed.join("src/worker.zig"),
+        "// FIXED=0\npub fn run() void {}\n",
+    )
+    .unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "base"]);
+    let base_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+    );
+    run_git(&seed, &["push", "origin", "main"]);
+
+    // Case A: Standalone `src/repro_test.zig` registered in `src/temporal.zig`!
+    std::fs::write(
+        seed.join("src/worker.zig"),
+        "// FIXED=1\npub fn run() void {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        seed.join("src/repro_test.zig"),
+        "test \"standalone repro\" {\n    // EXPECT_FIXED\n    try testing.expect(true);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        seed.join("src/temporal.zig"),
+        "pub const worker = @import(\"worker.zig\");\n\ntest {\n    _ = @import(\"worker.zig\");\n    _ = @import(\"repro_test.zig\");\n}\n",
+    )
+    .unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "bugfix with root-registered test"]);
+    let root_import_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["push", "origin", "HEAD:refs/heads/tsf/root-import"],
+    );
+
+    // Case B: Inline `test "inline regression" { ... }` added directly inside `src/worker.zig` (ZERO test_globs files)!
+    run_git(&seed, &["checkout", "--force", &base_sha]);
+    std::fs::write(
+        seed.join("src/worker.zig"),
+        "// FIXED=1\npub fn run() void {}\n\ntest \"inline regression\" {\n    // EXPECT_FIXED\n    try testing.expect(true);\n}\n",
+    )
+    .unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "bugfix with inline test"]);
+    let inline_test_sha = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["push", "origin", "HEAD:refs/heads/tsf/inline-test"],
+    );
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo82".into(),
+            remote_url: remote_bare.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let runner: Arc<dyn Runner> =
+        Arc::new(LocalSandboxRunner::new(tmp.path().join("sandbox82")));
+    let mut cfg = RunnerAdversarialStage1Config::new(state_dir, cache_dir, runner);
+    cfg.free_ssd_floor_gib = 0;
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    let adv_exec = RunnerAdversarialStage1Executor::new(cfg);
+
+    // 1. Root-module test import overlay grafts `_ = @import("repro_test.zig");` onto base `src/temporal.zig`!
+    let res_root = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_810_000_000, 1),
+                workitem_id: "workitem/demo82/1".into(),
+                project_id: "demo82".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo82".into(),
+                base_sha: base_sha.clone(),
+                head_sha: root_import_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                verification_contract: None,
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::Bugfix),
+                autonomy_mode: AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        res_root.passed,
+        "root-module import overlay must make repro_test.zig execute & fail on base_sha: {:?}",
+        res_root.failure_reasons
+    );
+    assert_eq!(res_root.base_executed_tests, Some(1));
+    assert_eq!(res_root.head_executed_tests, Some(2));
+    assert_eq!(
+        res_root.red_on_base_classification,
+        Some(RedOnBaseFailureKind::RuntimeTestFailure)
+    );
+
+    // 2. Inline test block grafting appends ONLY the new `test "inline regression"` block onto base `src/worker.zig`!
+    let res_inline = adv_exec
+        .run_without_temporal_ctx(
+            ExecuteAdversarialStage1Input {
+                run_id: RunId::from_parts(1_765_810_000_000, 2),
+                workitem_id: "workitem/demo82/2".into(),
+                project_id: "demo82".into(),
+                owner: "mikeacjones".into(),
+                repo: "demo82".into(),
+                base_sha,
+                head_sha: inline_test_sha,
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(5),
+                extra_refspecs: Vec::new(),
+                verification_contract: None,
+                contract_sha256: None,
+                change_kind_hint: Some(ChangeKind::Bugfix),
+                autonomy_mode: AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        res_inline.passed,
+        "inline test block grafting must execute against buggy base_sha and fail at runtime: {:?}",
+        res_inline.failure_reasons
+    );
+    assert_eq!(res_inline.transplanted_test_paths, vec!["src/worker.zig".to_string()]);
+    assert_eq!(res_inline.base_executed_tests, Some(1));
+    assert_eq!(res_inline.head_executed_tests, Some(2));
+    assert_eq!(
+        res_inline.red_on_base_classification,
+        Some(RedOnBaseFailureKind::RuntimeTestFailure)
     );
 }

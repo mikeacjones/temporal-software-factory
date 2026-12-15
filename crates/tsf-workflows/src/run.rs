@@ -396,6 +396,7 @@ fn synthetic_check_failure(
         policy_floor_relaxations: Vec::new(),
         forbidden_path_failure: None,
         climb_measurement: None,
+        executed_tests: None,
     }
 }
 
@@ -817,11 +818,13 @@ impl RunWorkflow {
                                 )
                             } else {
                                 let msg = format_error_chain(&err);
-                                let reaped = matches!(
-                                    classify_activity_fault_code(&err),
-                                    Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
-                                );
-                                let failure_kind = reap_orphan_runner(
+                                let is_timeout = is_activity_timeout_error(&err, &msg);
+                                let reaped = !is_timeout
+                                    && matches!(
+                                        classify_activity_fault_code(&err),
+                                        Some(FaultCode::RunnerReaped | FaultCode::DrainStalled)
+                                    );
+                                let mut failure_kind = reap_orphan_runner(
                                     ctx,
                                     runner_queue,
                                     input.run_id,
@@ -829,6 +832,9 @@ impl RunWorkflow {
                                     msg.clone(),
                                 )
                                 .await;
+                                if is_timeout && failure_kind == RunnerFailureKind::RunnerReaped {
+                                    failure_kind = RunnerFailureKind::TimeoutExceeded;
+                                }
                                 let synth_out = synthetic_adversarial_failure(
                                     input.run_id,
                                     failure_kind,
@@ -1218,6 +1224,27 @@ impl RunWorkflow {
         self.granted_cli_slot = grant.cli_slot;
         self.lease_granted = true;
     }
+}
+
+fn is_activity_timeout_error(err: &ActivityExecutionError, msg: &str) -> bool {
+    let mut current = err.cause();
+    while let Some(incoming) = current {
+        if matches!(incoming, IncomingError::Timeout(_)) {
+            return true;
+        }
+        if let IncomingError::Application(app_err) = incoming
+            && app_err.type_name() == Some("TimeoutExceeded")
+        {
+            return true;
+        }
+        current = incoming.cause();
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("activity timed out")
+        || lower.contains("timeoutexceeded")
+        || lower.contains("timeout_exceeded")
+        || lower.contains("start_to_close")
+        || lower.contains("timed out")
 }
 
 fn classify_activity_fault_code(err: &ActivityExecutionError) -> Option<FaultCode> {

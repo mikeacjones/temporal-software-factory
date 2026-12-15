@@ -131,6 +131,17 @@ pub struct BaseCheckCacheRow {
     pub recorded_at_ms: i64,
 }
 
+/// One row of `executed_test_count_cache` (`#84`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutedTestCountCacheRow {
+    pub repo: String,
+    pub sha: String,
+    pub checks_hash: String,
+    pub executed_tests: i64,
+    pub run_ulid: String,
+    pub recorded_at_ms: i64,
+}
+
 /// One row of `climb_score_cache` (Spec §1.6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClimbScoreCacheRow {
@@ -718,6 +729,53 @@ impl RunsLedger {
                         failure_sig_hash: row.get(5)?,
                         run_ulid: row.get(6)?,
                         recorded_at_ms: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    pub fn put_executed_test_count(
+        &self,
+        row: &ExecutedTestCountCacheRow,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO executed_test_count_cache
+             (repo, sha, checks_hash, executed_tests, run_ulid, recorded_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                row.repo,
+                row.sha,
+                row.checks_hash,
+                row.executed_tests,
+                row.run_ulid,
+                row.recorded_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_executed_test_count(
+        &self,
+        repo: &str,
+        sha: &str,
+        checks_hash: &str,
+    ) -> Result<Option<ExecutedTestCountCacheRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT repo, sha, checks_hash, executed_tests, run_ulid, recorded_at_ms
+                 FROM executed_test_count_cache
+                 WHERE repo = ?1 AND sha = ?2 AND checks_hash = ?3",
+                params![repo, sha, checks_hash],
+                |row| {
+                    Ok(ExecutedTestCountCacheRow {
+                        repo: row.get(0)?,
+                        sha: row.get(1)?,
+                        checks_hash: row.get(2)?,
+                        executed_tests: row.get(3)?,
+                        run_ulid: row.get(4)?,
+                        recorded_at_ms: row.get(5)?,
                     })
                 },
             )
@@ -1367,6 +1425,16 @@ CREATE TABLE IF NOT EXISTS base_check_cache (
     run_ulid TEXT NOT NULL,
     recorded_at_ms INTEGER NOT NULL,
     PRIMARY KEY (repo, base_sha, check_config_sha)
+);
+
+CREATE TABLE IF NOT EXISTS executed_test_count_cache (
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    checks_hash TEXT NOT NULL,
+    executed_tests INTEGER NOT NULL,
+    run_ulid TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (repo, sha, checks_hash)
 );
 
 CREATE TABLE IF NOT EXISTS climb_score_cache (

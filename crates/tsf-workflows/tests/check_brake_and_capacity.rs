@@ -138,6 +138,7 @@ impl ScriptedActivities {
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
                 climb_measurement: None,
+                executed_tests: None,
             }),
             "sha-flaky" if attempt == 1 => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -160,6 +161,7 @@ impl ScriptedActivities {
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
                 climb_measurement: None,
+                executed_tests: None,
             }),
             "sha-broken-head" | "sha-broken-base" => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -182,6 +184,7 @@ impl ScriptedActivities {
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
                 climb_measurement: None,
+                executed_tests: None,
             }),
             _ => Ok(ExecuteCheckRunOutput {
                 run_id: input.run_id,
@@ -204,6 +207,7 @@ impl ScriptedActivities {
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
                 climb_measurement: None,
+                executed_tests: None,
             }),
         }
     }

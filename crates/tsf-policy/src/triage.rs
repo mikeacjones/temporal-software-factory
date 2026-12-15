@@ -33,6 +33,7 @@ pub enum RunnerFailureKind {
     RunnerReaped,
     ExecReadinessTimeout,
     RunnerOom,
+    TimeoutExceeded,
 }
 
 impl RunnerFailureKind {
@@ -41,6 +42,7 @@ impl RunnerFailureKind {
             Self::StartFailed | Self::ExecReadinessTimeout => FaultCode::StartFailed,
             Self::RunnerReaped => FaultCode::RunnerReaped,
             Self::RunnerOom => FaultCode::RunnerOom,
+            Self::TimeoutExceeded => FaultCode::TimeoutExceeded,
         }
     }
 }
@@ -181,13 +183,19 @@ pub fn evaluate_six_gate_triage(input: &CheckFailureTriageInput) -> TriageDecisi
     // Gate 1: Host / Runner fault (1x fresh-Runner retry on first StartFailed/RunnerReaped, immediate stop on RunnerOOM or 2nd fault)
     if let Some(runner_fail) = input.runner_failure {
         let fault = runner_fail.fault_code();
-        if runner_fail == RunnerFailureKind::RunnerOom {
+        if runner_fail == RunnerFailureKind::RunnerOom
+            || runner_fail == RunnerFailureKind::TimeoutExceeded
+        {
             return TriageDecision::Halt {
                 gate: 1,
                 fault,
                 conclusion: CheckRunConclusion::ActionRequired,
                 failure_sig_hash: None,
-                reason: "gate 1 runner OOM: halted without retry".into(),
+                reason: if runner_fail == RunnerFailureKind::RunnerOom {
+                    "gate 1 runner OOM: halted without retry".into()
+                } else {
+                    "gate 1 runner timeout exceeded: halted without retry".into()
+                },
                 triggers_autonomy_demotion: false,
             };
         }

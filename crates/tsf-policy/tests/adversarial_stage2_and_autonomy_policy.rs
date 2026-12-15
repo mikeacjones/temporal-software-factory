@@ -30,6 +30,8 @@ fn stage2_probe_activation_matrix_respects_probe_mode_autonomy_and_untested_exem
         test_globs: vec!["tests/**/*.zig".into()],
         allow_untested_globs: vec!["docs/**".into()],
         probe: AdversarialProbeMode::AutonomousOnly,
+        stage1_checks: Vec::new(),
+        test_root_globs: Vec::new(),
     };
     assert!(
         !should_run_stage2_adversarial_probe(Some(&auto_only), AutonomyMode::HumanMerge, false),

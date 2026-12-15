@@ -96,6 +96,7 @@ impl ScriptedAdvActivities {
                 policy_floor_relaxations: vec![msg.clone()],
                 forbidden_path_failure: Some(msg),
                 climb_measurement: None,
+                executed_tests: None,
             });
         }
         Ok(ExecuteCheckRunOutput {
@@ -119,6 +120,7 @@ impl ScriptedAdvActivities {
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
             climb_measurement: None,
+            executed_tests: None,
         })
     }
 
@@ -1047,6 +1049,135 @@ async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_pat
                 .get_result(WorkflowGetResultOptions::default())
                 .await
                 .unwrap();
+            shutdown_orch();
+            shutdown_runner();
+        })
+        .await;
+
+    let _ = env.shutdown().await;
+}
+
+#[derive(Clone)]
+struct TimeoutStage1Activities;
+
+#[allow(dead_code)]
+#[activities]
+impl TimeoutStage1Activities {
+    #[activity(definition = tsf_workflows::activities::ExecuteAdversarialStage1Run)]
+    async fn execute_adversarial_stage1_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        _input: ExecuteAdversarialStage1Input,
+    ) -> Result<ExecuteAdversarialStage1Output, ActivityError> {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        unreachable!("activity should time out before sleeping completes")
+    }
+
+    #[activity(definition = tsf_workflows::activities::ReapAndClassifyOrphanRun)]
+    async fn reap_and_classify_orphan_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReapOrphanRunInput,
+    ) -> Result<ReapOrphanRunOutput, ActivityError> {
+        Ok(ReapOrphanRunOutput {
+            run_id: input.run_id,
+            failure_kind: RunnerFailureKind::RunnerReaped,
+            container_removed: true,
+            detail: input.error_detail,
+        })
+    }
+}
+
+#[tokio::test]
+async fn stage1_activity_timeout_classifies_as_timeout_exceeded_instead_of_runner_reaped() {
+    use tsf_policy::id::RunId;
+    use tsf_workflows::run::{RunAdversarialStage1TaskInput, RunTaskKind, RunWorkflowInput};
+
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let acts = TimeoutStage1Activities;
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let shutdown_orch = orch_worker.shutdown_handle();
+    let shutdown_runner = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let _h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let _h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let run_id = RunId::from_parts(1_765_900_000_000, 1);
+            let mut timing = WorkflowTimingConfig::fast_test();
+            timing.run_timeout_secs = 1;
+            timing.heartbeat_timeout_secs = 1;
+
+            let handle = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id,
+                        workitem_id: Some("workitem/mikeacjones/demo/issue/84".into()),
+                        project_id: "demo".into(),
+                        task_kind: RunTaskKind::AdversarialStage1(RunAdversarialStage1TaskInput {
+                            owner: "mikeacjones".into(),
+                            repo: "demo".into(),
+                            base_sha: "base111".into(),
+                            head_sha: "head222".into(),
+                            pool: RunnerPool::LinuxStandard,
+                            timeout_minutes: Some(1),
+                            extra_refspecs: Vec::new(),
+                            priority: tsf_policy::capacity::LeasePriority::P1,
+                            max_project_workitems: 2,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            change_kind_hint: Some(ChangeKind::Bugfix),
+                            autonomy_mode: AutonomyMode::HumanMerge,
+                        }),
+                        coordinator_workflow_id: None,
+                        timing,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_id.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let out = handle
+                .get_result(WorkflowGetResultOptions::default())
+                .await
+                .unwrap();
+            assert!(!out.succeeded);
+            assert!(!out.reaped_on_drain);
+            let adv_out = out
+                .adversarial_stage1_outcome
+                .expect("adversarial_stage1_outcome");
+            assert_eq!(
+                adv_out.runner_failure,
+                Some(RunnerFailureKind::TimeoutExceeded),
+                "Stage-1 activity timeout must classify as TimeoutExceeded, got: {adv_out:?}"
+            );
+
             shutdown_orch();
             shutdown_runner();
         })

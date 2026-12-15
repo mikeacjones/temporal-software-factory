@@ -346,6 +346,7 @@ impl CheckRunExecutor for AlwaysPassCheckExecutor {
                 policy_floor_relaxations: Vec::new(),
                 forbidden_path_failure: None,
                 climb_measurement: None,
+                executed_tests: None,
             })
         })
     }

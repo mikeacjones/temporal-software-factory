@@ -619,6 +619,160 @@ fn verification_contract_validates_brace_globs_at_explore_time_and_matches_in_co
     );
 }
 
+#[test]
+fn adversarial_stage1_checks_and_test_root_globs_parse_and_anchor_to_base_sha() {
+    let base_full_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "zig build test"
+[[checks]]
+name = "e2e"
+tier = "host"
+cmd = "zig build e2e"
+[adversarial]
+enabled = true
+test_globs = ["src/*_test.zig"]
+probe = "autonomous_only"
+test_root_globs = ["src/temporal.zig"]
+"#;
+    let base_full = RepoConfig::from_toml_str(base_full_toml).unwrap();
+    let base_adv = base_full.adversarial.as_ref().unwrap();
+    assert!(base_adv.stage1_checks.is_empty());
+    assert_eq!(base_adv.test_root_globs, vec!["src/temporal.zig".to_string()]);
+
+    // 1. PR attempting to narrow empty base `stage1_checks` (all checks) to a subset OR drop
+    //    `test_root_globs` is rejected with ForbiddenPath under autonomous_squash and anchored under human_merge!
+    let narrowed_head_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "zig build test"
+[[checks]]
+name = "e2e"
+tier = "host"
+cmd = "zig build e2e"
+[adversarial]
+enabled = true
+test_globs = ["src/*_test.zig"]
+probe = "autonomous_only"
+stage1_checks = ["unit"]
+test_root_globs = []
+"#;
+    let narrowed_head = RepoConfig::from_toml_str(narrowed_head_toml).unwrap();
+    let auto_eval = evaluate_base_anchored_repo_config(
+        Some(&base_full),
+        &narrowed_head,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert_eq!(auto_eval.rejected_fault, Some(FaultCode::ForbiddenPath));
+    assert!(auto_eval.relaxations.iter().any(|r| r.contains("stage1_checks")));
+    assert!(auto_eval.relaxations.iter().any(|r| r.contains("test_root_globs")));
+
+    let human_eval = evaluate_base_anchored_repo_config(
+        Some(&base_full),
+        &narrowed_head,
+        AutonomyMode::HumanMerge,
+    );
+    assert_eq!(human_eval.rejected_fault, None);
+    assert!(human_eval.force_human_merge);
+    let eff_adv = human_eval.effective_adversarial.unwrap();
+    assert!(eff_adv.stage1_checks.is_empty(), "must remain anchored to base all-checks");
+    assert_eq!(eff_adv.test_root_globs, vec!["src/temporal.zig".to_string()]);
+
+    // 2. When base configures `stage1_checks = ["unit"]`:
+    //    - Adding another check to `stage1_checks` + adding a `test_root_globs` entry is strictly additive (0 relaxations).
+    //    - Clearing `stage1_checks = []` (run ALL checks) is strictly stricter (0 relaxations).
+    //    - Removing `"unit"` from `stage1_checks` is a relaxation and remains anchored to base!
+    let base_subset_toml = r#"
+version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "zig build test"
+[[checks]]
+name = "e2e"
+tier = "host"
+cmd = "zig build e2e"
+[adversarial]
+enabled = true
+test_globs = ["src/*_test.zig"]
+probe = "autonomous_only"
+stage1_checks = ["unit"]
+test_root_globs = ["src/temporal.zig"]
+"#;
+    let base_subset = RepoConfig::from_toml_str(base_subset_toml).unwrap();
+
+    let additive_head_toml = base_subset_toml
+        .replace(
+            r#"stage1_checks = ["unit"]"#,
+            r#"stage1_checks = ["unit", "e2e"]"#,
+        )
+        .replace(
+            r#"test_root_globs = ["src/temporal.zig"]"#,
+            r#"test_root_globs = ["src/temporal.zig", "src/extra_root.zig"]"#,
+        );
+    let additive_head = RepoConfig::from_toml_str(&additive_head_toml).unwrap();
+    let add_eval = evaluate_base_anchored_repo_config(
+        Some(&base_subset),
+        &additive_head,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert!(add_eval.relaxations.is_empty(), "{:?}", add_eval.relaxations);
+    assert_eq!(add_eval.rejected_fault, None);
+    let add_adv = add_eval.effective_adversarial.unwrap();
+    assert_eq!(add_adv.stage1_checks, vec!["unit".to_string(), "e2e".to_string()]);
+    assert_eq!(
+        add_adv.test_root_globs,
+        vec!["src/temporal.zig".to_string(), "src/extra_root.zig".to_string()]
+    );
+
+    let stricter_all_eval = evaluate_base_anchored_repo_config(
+        Some(&base_subset),
+        &base_full,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert!(stricter_all_eval.relaxations.is_empty());
+    assert!(stricter_all_eval.effective_adversarial.unwrap().stage1_checks.is_empty());
+
+    let weakened_subset_toml = base_subset_toml.replace(
+        r#"stage1_checks = ["unit"]"#,
+        r#"stage1_checks = ["e2e"]"#,
+    );
+    let weakened_subset = RepoConfig::from_toml_str(&weakened_subset_toml).unwrap();
+    let weak_eval = evaluate_base_anchored_repo_config(
+        Some(&base_subset),
+        &weakened_subset,
+        AutonomyMode::AutonomousSquash,
+    );
+    assert_eq!(weak_eval.rejected_fault, Some(FaultCode::ForbiddenPath));
+    assert!(weak_eval.relaxations.iter().any(|r| r.contains("'unit'")));
+    assert_eq!(
+        weak_eval.effective_adversarial.unwrap().stage1_checks,
+        vec!["unit".to_string(), "e2e".to_string()]
+    );
+}
+
 
 
 

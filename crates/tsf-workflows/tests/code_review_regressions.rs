@@ -113,6 +113,7 @@ impl GatedAgentActivities {
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
             climb_measurement: None,
+            executed_tests: None,
         })
     }
 
@@ -642,6 +643,7 @@ impl LifecycleActivities {
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
             climb_measurement: None,
+            executed_tests: None,
         })
     }
 
@@ -1342,6 +1344,7 @@ impl BaseCheckGateActivities {
             policy_floor_relaxations: Vec::new(),
             forbidden_path_failure: None,
             climb_measurement: None,
+            executed_tests: None,
         })
     }
 

@@ -160,6 +160,8 @@ pub struct ExecuteCheckRunOutput {
     pub forbidden_path_failure: Option<String>,
     #[serde(default)]
     pub climb_measurement: Option<ClimbCheckMeasurement>,
+    #[serde(default)]
+    pub executed_tests: Option<u64>,
 }
 
 /// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.

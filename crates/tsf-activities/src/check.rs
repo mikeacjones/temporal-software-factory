@@ -18,7 +18,8 @@ use tsf_adapters::github::{
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::ledger::{
-    BaseCheckCacheRow, CiHealthRow, EventInsert, RunFtsEntry, RunRecord, RunsLedger,
+    BaseCheckCacheRow, CiHealthRow, EventInsert, ExecutedTestCountCacheRow, RunFtsEntry, RunRecord,
+    RunsLedger,
 };
 use tsf_adapters::reaper::wipe_active_run_dir;
 use tsf_adapters::runner::{
@@ -26,12 +27,15 @@ use tsf_adapters::runner::{
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
+use tsf_policy::adversarial::{
+    parse_executed_test_count, select_stage1_checks, stage1_checks_hash,
+};
 use tsf_policy::capacity::runner_pool_as_str;
 use tsf_policy::climb::{
     compute_median_score, effective_climb_immutable_globs, parse_metric_sample_json,
     validate_climb_immutable_coverage,
 };
-use tsf_policy::config::{AutonomyMode, ClimbConfig, RepoConfig, RunnerPool};
+use tsf_policy::config::{AutonomyMode, CheckStepConfig, ClimbConfig, RepoConfig, RunnerPool};
 use tsf_policy::contract::{
     evaluate_base_anchored_repo_config, prepend_greppable_error_summary,
     validate_interactive_ui_checks,
@@ -114,6 +118,9 @@ pub struct RunnerCheckRunConfig {
     pub sync_mirror_before_checkout: bool,
     /// Readiness timeout for `xcrun simctl bootstatus <udid> -b` on `macos-xcode` (`90s` default, ADR-0005).
     pub simctl_boot_timeout: Duration,
+    /// Optional shared `RunsLedger` handle for caching executed test counts (`#84`).
+    /// When `None`, falls back to opening `<state_dir>/runs-ledger.db`.
+    pub ledger: Option<Arc<Mutex<RunsLedger>>>,
 }
 
 impl RunnerCheckRunConfig {
@@ -129,6 +136,7 @@ impl RunnerCheckRunConfig {
             verify_egress_guard: true,
             sync_mirror_before_checkout: true,
             simctl_boot_timeout: Duration::from_secs(SIMCTL_BOOTSTATUS_TIMEOUT_SECS),
+            ledger: None,
         }
     }
 }
@@ -141,6 +149,18 @@ pub struct RunnerCheckRunExecutor {
 impl RunnerCheckRunExecutor {
     pub fn new(cfg: RunnerCheckRunConfig) -> Self {
         Self { cfg }
+    }
+
+    fn store_executed_test_count(&self, row: &ExecutedTestCountCacheRow) {
+        if let Some(ref ledger) = self.cfg.ledger {
+            if let Ok(guard) = ledger.lock() {
+                let _ = guard.put_executed_test_count(row);
+            }
+            return;
+        }
+        if let Ok(ledger) = RunsLedger::open(self.cfg.state_dir.join("runs-ledger.db")) {
+            let _ = ledger.put_executed_test_count(row);
+        }
     }
 
     /// Execute a clean-room `Check` Brake Run directly (used by both Temporal `CheckRunExecutor`
@@ -190,6 +210,7 @@ impl RunnerCheckRunExecutor {
                     policy_floor_relaxations: Vec::new(),
                     forbidden_path_failure: None,
                     climb_measurement: None,
+                    executed_tests: None,
                 });
             }
         }
@@ -346,6 +367,7 @@ impl RunnerCheckRunExecutor {
                         policy_floor_relaxations: vec![msg.clone()],
                         forbidden_path_failure: Some(msg),
                         climb_measurement: None,
+                        executed_tests: None,
                     });
                 }
                 let mut out = preflight_failed_output(
@@ -393,6 +415,7 @@ impl RunnerCheckRunExecutor {
             effective_checks,
             effective_flaky_reruns,
             adversarial_enabled,
+            effective_stage1_checks,
             effective_ui_globs,
             force_human_merge,
             policy_floor_relaxations,
@@ -456,12 +479,18 @@ impl RunnerCheckRunExecutor {
                     policy_floor_relaxations: floor.relaxations,
                     forbidden_path_failure: Some(msg),
                     climb_measurement: None,
+                    executed_tests: None,
                 });
             }
             let adv_on = floor
                 .effective_adversarial
                 .as_ref()
                 .is_some_and(|a| a.enabled);
+            let s1_checks = floor
+                .effective_adversarial
+                .as_ref()
+                .map(|a| a.stage1_checks.clone())
+                .unwrap_or_default();
             let ui_globs = floor
                 .effective_evidence
                 .as_ref()
@@ -471,6 +500,7 @@ impl RunnerCheckRunExecutor {
                 floor.effective_checks,
                 floor.effective_triage.flaky_reruns,
                 adv_on,
+                s1_checks,
                 ui_globs,
                 floor.force_human_merge,
                 floor.relaxations,
@@ -478,6 +508,11 @@ impl RunnerCheckRunExecutor {
             )
         } else {
             let adv_on = repo_cfg.adversarial.as_ref().is_some_and(|a| a.enabled);
+            let s1_checks = repo_cfg
+                .adversarial
+                .as_ref()
+                .map(|a| a.stage1_checks.clone())
+                .unwrap_or_default();
             let ui_globs = repo_cfg
                 .evidence
                 .as_ref()
@@ -487,6 +522,7 @@ impl RunnerCheckRunExecutor {
                 repo_cfg.checks.clone(),
                 repo_cfg.triage.flaky_reruns,
                 adv_on,
+                s1_checks,
                 ui_globs,
                 false,
                 Vec::new(),
@@ -570,6 +606,7 @@ impl RunnerCheckRunExecutor {
                     policy_floor_relaxations,
                     forbidden_path_failure: Some(msg),
                     climb_measurement: None,
+                    executed_tests: None,
                 });
             }
             found
@@ -640,6 +677,7 @@ impl RunnerCheckRunExecutor {
                     policy_floor_relaxations,
                     forbidden_path_failure: None,
                     climb_measurement: None,
+                    executed_tests: None,
                 });
             }
         }
@@ -1060,6 +1098,8 @@ impl RunnerCheckRunExecutor {
         }
 
         // 8. Ordered `base_sha`-anchored `.tsf.toml` `[[checks]]` execution (`#46` AC 2).
+        let mut step_test_counts: Vec<(String, Option<u64>)> =
+            Vec::with_capacity(effective_checks.len());
         if runner_failure.is_none() && preflight_failure.is_none() && cancelled_err.is_none() {
             for step in &effective_checks {
                 let step_start = current_unix_ms();
@@ -1080,6 +1120,10 @@ impl RunnerCheckRunExecutor {
                 {
                     Ok(out) => {
                         let step_dur = current_unix_ms().saturating_sub(step_start) as u64;
+                        step_test_counts.push((
+                            step.name.clone(),
+                            parse_executed_test_count(&out.combined_output),
+                        ));
                         full_log.push_str(&out.combined_output);
                         if !full_log.ends_with('\n') {
                             full_log.push('\n');
@@ -1384,6 +1428,57 @@ impl RunnerCheckRunExecutor {
         let passed =
             preflight_failure.is_none() && runner_failure.is_none() && failing_step.is_none();
 
+        // 9b. Persist executed test count cache for both full `effective_checks` AND any
+        //     configured `[adversarial].stage1_checks` subset so Stage-1 `AdversarialVerify` can
+        //     reuse `head_sha` and `base_sha` counts at 0 re-run cost (`#84`).
+        let compute_subset_count = |subset: &[CheckStepConfig]| -> Option<u64> {
+            let mut sum = 0u64;
+            let mut saw_any = false;
+            for s in subset {
+                if let Some((_, Some(n))) = step_test_counts.iter().find(|(name, _)| name == &s.name)
+                {
+                    sum = sum.saturating_add(*n);
+                    saw_any = true;
+                }
+            }
+            saw_any.then_some(sum)
+        };
+        let executed_tests = if passed {
+            let repo_slug = format!("{}/{}", input.owner, input.repo);
+            let full_hash = stage1_checks_hash(&effective_checks);
+            let full_count = compute_subset_count(&effective_checks);
+            if let Some(count) = full_count {
+                self.store_executed_test_count(&ExecutedTestCountCacheRow {
+                    repo: repo_slug.clone(),
+                    sha: input.head_sha.clone(),
+                    checks_hash: full_hash.clone(),
+                    executed_tests: count as i64,
+                    run_ulid: input.run_id.to_string(),
+                    recorded_at_ms: finished_at_ms,
+                });
+            }
+            if !effective_stage1_checks.is_empty() {
+                let stage1_subset =
+                    select_stage1_checks(&effective_checks, &effective_stage1_checks);
+                let stage1_hash = stage1_checks_hash(&stage1_subset);
+                if stage1_hash != full_hash
+                    && let Some(sub_count) = compute_subset_count(&stage1_subset)
+                {
+                    self.store_executed_test_count(&ExecutedTestCountCacheRow {
+                        repo: repo_slug,
+                        sha: input.head_sha.clone(),
+                        checks_hash: stage1_hash,
+                        executed_tests: sub_count as i64,
+                        run_ulid: input.run_id.to_string(),
+                        recorded_at_ms: finished_at_ms,
+                    });
+                }
+            }
+            full_count
+        } else {
+            None
+        };
+
         let (archive_log, raw_excerpt) = if !passed && let Some(ref step_name) = failing_step {
             let passed_steps = step_results.iter().filter(|s| s.passed).count();
             let total_steps = step_results.len().max(1);
@@ -1463,6 +1558,7 @@ impl RunnerCheckRunExecutor {
             policy_floor_relaxations,
             forbidden_path_failure: None,
             climb_measurement,
+            executed_tests,
         })
     }
 }
@@ -1966,6 +2062,7 @@ fn preflight_failed_output(
         policy_floor_relaxations: Vec::new(),
         forbidden_path_failure: None,
         climb_measurement: None,
+        executed_tests: None,
     }
 }
 
@@ -1997,6 +2094,7 @@ fn runner_failed_output(
         policy_floor_relaxations: Vec::new(),
         forbidden_path_failure: None,
         climb_measurement: None,
+        executed_tests: None,
     }
 }
 
