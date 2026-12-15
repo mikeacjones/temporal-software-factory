@@ -475,7 +475,9 @@ For EVERY open `thread_id` listed in the prompt, decide one action:\n\
 Provide a concise, specific `reply` explaining the rationale; the orchestrator will reply and resolve the thread.\n\
 - `rework`: The judgement call actually exposes a real spec violation, correctness bug, missing edge case, \
 or weakened test guarantee that warrants automated rework. Provide a clear `reply` and a concrete \
-`rework_instruction` describing the exact fix required.\n\
+`rework_instruction` describing the exact fix required (specify targeted checks/tests to verify the fix; \
+do NOT ask Rework to run the full multi-profile CI/ReleaseSafe test matrix inside the coding container, \
+because clean-room `tsf/check` automatically runs the full matrix after push).\n\
 - `escalate_human`: The thread raises a genuine product/API/policy ambiguity requiring human operator judgement. \
 Provide a clear `reply` framing the decision; the orchestrator will tag the operator and leave the thread open.\n\
 Finish by calling `submit_proposal(JudgementCallDispositions)` covering EVERY listed `thread_id` \

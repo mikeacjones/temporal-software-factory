@@ -1376,10 +1376,7 @@ impl RunnerAgentRunExecutor {
         };
 
         // 4. Build exact CLI CommandSpec (`claude -p` or `agy -p=<prompt>`, `--effort high`).
-        let timeout_mins = input
-            .timeout_minutes
-            .unwrap_or(DEFAULT_AGENT_TIMEOUT_MINUTES)
-            .clamp(1, 40);
+        let timeout_mins = resolve_agent_timeout_minutes(input.timeout_minutes, base_repo_cfg);
         let budget_secs = u64::from(timeout_mins) * 60;
         let deadline_epoch = current_unix_secs().saturating_add(budget_secs);
 
@@ -2493,5 +2490,50 @@ fn record_inception_stage1_ledger(params: InceptionStage1LedgerParams<'_>) {
                 created_at_ms: finished_at_ms,
             });
         }
+    }
+}
+
+/// Resolve the effective per-run agent timeout in minutes (`#88`):
+/// explicit `input.timeout_minutes` override -> base-anchored `.tsf.toml` `[runner].timeout_minutes`
+/// -> `DEFAULT_AGENT_TIMEOUT_MINUTES` (25m), clamped to the host `1..=40` minute ceiling.
+fn resolve_agent_timeout_minutes(
+    input_override: Option<u32>,
+    base_repo_cfg: Option<&RepoConfig>,
+) -> u32 {
+    input_override
+        .or_else(|| base_repo_cfg.map(|cfg| cfg.runner.timeout_minutes))
+        .unwrap_or(DEFAULT_AGENT_TIMEOUT_MINUTES)
+        .clamp(1, 40)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_agent_timeout_minutes_honors_repo_config_and_clamps() {
+        let cfg = RepoConfig::from_toml_str(
+            r#"
+version = 1
+[runner]
+pool = "linux-heavy"
+timeout_minutes = 35
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+merge_method = "merge"
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+"#,
+        )
+        .expect("valid repo config");
+
+        assert_eq!(resolve_agent_timeout_minutes(None, None), 25);
+        assert_eq!(resolve_agent_timeout_minutes(None, Some(&cfg)), 35);
+        assert_eq!(resolve_agent_timeout_minutes(Some(15), Some(&cfg)), 15);
+        assert_eq!(resolve_agent_timeout_minutes(Some(99), Some(&cfg)), 40);
+        assert_eq!(resolve_agent_timeout_minutes(Some(0), Some(&cfg)), 1);
     }
 }

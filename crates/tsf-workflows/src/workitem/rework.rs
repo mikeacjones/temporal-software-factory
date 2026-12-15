@@ -131,6 +131,7 @@ pub(crate) async fn run_rework_task(
 Read /run/context/workitem.md (strictly the active failure packet, <= 3 prior-attempt rollups, and project discoveries), \
 read and apply the staged host engineering skills (`tdd`, `codebase-design`, `domain-modeling`, `diagnosing-bugs`, `pr`) as relevant to the rework, \
 and inspect failing check output via `get_check_log` when needed. {}{} \
+Verify your fix with fast targeted checks/tests inside the container and commit promptly — clean-room `tsf/check` automatically runs the full multi-profile verification matrix after push. \
 Never modify `.github/workflows/**` or empty `.tsf.toml` `[[checks]]`. \
 Finish by calling `submit_proposal(CodeChange)` (including `review_replies` for addressed review threads) \
 or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are genuinely ambiguous.",
