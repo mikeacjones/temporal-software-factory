@@ -245,6 +245,7 @@ async fn orbstack_live_egress_guard_cgroup_caps_and_bare_mirror_streaming() {
                 repo: "orb-smoke".into(),
                 commit_sha: head_sha.clone(),
                 extra_shas: vec![],
+                extra_refs: Vec::new(),
                 workspace_dir_name: Some("orb-smoke".into()),
                 remote_url: Some(origin_dir.display().to_string()),
             },

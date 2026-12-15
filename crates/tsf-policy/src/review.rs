@@ -468,7 +468,8 @@ non-blocking `**[Judgement call]**` inline review thread(s) that block merge und
 `required_review_thread_resolution: true`. \
 Inspect the clean-room checkout, `git diff --merge-base {base_sha} {head_sha}`, the ticket \
 specification/acceptance criteria, and repository standards (`AGENTS.md`, `GLOSSARY.md`, \
-`docs/adr/`, `.tsf.toml`). Do not commit or rely on dirty working-tree edits (this is a read-only turn). \
+`docs/adr/`, `.tsf.toml`). Before deciding thread dispositions, read and apply the staged \
+engineering skills (`code-review`, `codebase-design`, `domain-modeling`). Do not commit or rely on dirty working-tree edits (this is a read-only turn). \
 For EVERY open `thread_id` listed in the prompt, decide one action:\n\
 - `accept`: The implementation satisfies the spec and standards and the trade-off is sound. \
 Provide a concise, specific `reply` explaining the rationale; the orchestrator will reply and resolve the thread.\n\
@@ -671,4 +672,64 @@ pub fn evaluate_judgement_call_dispositions(
         escalated_human,
         overall,
     })
+}
+
+/// Exact verbatim operator instruction for the post-review `Simplify` pass (`#86`).
+pub const SIMPLIFY_DIFF_VERBATIM_DIRECTIVE: &str = "Now do a pass through this diff and look for any simplification opportunities (result in net less code). We want to avoid overdefensive validations that are already asserted ahead of time or result in acceptable errors downstream. We want to avoid overly generalized functions or small one-time-use helpers. We want to avoid tests that are redundant or not valuable enough. There may be none. If so, just say so.";
+
+/// Assemble the stateless `(system_prompt, user_prompt)` for the post-review
+/// `AgentTaskRole::Simplify` pass (`#86`, `#87`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_simplify_prompt(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    base_sha: &str,
+    head_sha: &str,
+    pr_title: &str,
+    context_markdown: &str,
+) -> (String, String) {
+    let system_prompt = format!(
+        "You are executing the stateless post-review Simplify pass for {owner}/{repo} PR #{pr_number} \
+(`{base_sha}`...`{head_sha}`).\n\n\
+{SIMPLIFY_DIFF_VERBATIM_DIRECTIVE}\n\n\
+Before making any simplification decisions, read and apply the staged engineering skills \
+(`codebase-design`, `tdd`, `domain-modeling`) along with repository standards (`AGENTS.md`, \
+`GLOSSARY.md`, `docs/adr/`, `.tsf.toml`).\n\n\
+Workflow & enforcement rules:\n\
+1. Inspect the full PR diff with `git diff --merge-base {base_sha} {head_sha}`.\n\
+2. If you identify concrete, behavior-preserving simplification opportunities, apply them, verify \
+your edits with targeted tests, leave the working tree clean, and commit cleanly on top of \
+`{head_sha}` (append-only; do NOT amend or rewrite `{head_sha}`).\n\
+3. Strict net-less-code gate: when `changed` is `true`, `git diff --numstat {head_sha}..HEAD` MUST \
+have strictly more deleted lines than added lines (`deletions > additions`). Do not touch forbidden \
+paths (`.github/workflows/**`, `.agents/**`) or weaken `.tsf.toml`.\n\
+4. Finish by calling `submit_proposal(SimplifyOutcome {{ changed, summary, changes_made }})`:\n\
+   - If you committed net-less-code simplifications, set `changed: true`, provide a clear `summary`, \
+and list the simplifications in `changes_made`.\n\
+   - If no worthwhile net-less-code simplification exists, leave the working tree clean with `0` \
+new commits ahead of `{head_sha}` and submit `changed: false`, `changes_made: []`, and a concise `summary`."
+    );
+
+    let mut user_prompt = String::new();
+    let _ = writeln!(
+        &mut user_prompt,
+        "# Post-Review Simplify Pass — `{owner}/{repo}` PR #{pr_number}: {}\n",
+        pr_title.trim()
+    );
+    let _ = writeln!(
+        &mut user_prompt,
+        "- **Base**: `{base_sha}`\n- **Head**: `{head_sha}`\n- **Diff Command**: `git diff --merge-base {base_sha} {head_sha}`\n"
+    );
+    let _ = writeln!(&mut user_prompt, "{SIMPLIFY_DIFF_VERBATIM_DIRECTIVE}\n");
+    user_prompt.push_str("## Review Context Packet\n\n");
+    let remaining = MAX_PROMPT_PACKET_BYTES.saturating_sub(user_prompt.len());
+    if context_markdown.len() <= remaining {
+        user_prompt.push_str(context_markdown);
+    } else if remaining > 32 {
+        user_prompt.push_str(truncate_utf8_bytes(context_markdown, remaining - 24));
+        user_prompt.push_str("\n...[truncated]\n");
+    }
+
+    (system_prompt, user_prompt)
 }

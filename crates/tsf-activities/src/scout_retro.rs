@@ -235,6 +235,7 @@ impl RetroBaseSweepRunner for DisposableRunnerRetroBaseSweep {
                 } else {
                     vec![base_sha]
                 },
+                extra_refs: Vec::new(),
                 workspace_dir_name: Some(repo.clone()),
                 remote_url: None,
             };

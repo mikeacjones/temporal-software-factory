@@ -144,6 +144,16 @@ pub struct GuestGitValidation {
     pub modified_tsf_toml: Option<String>,
 }
 
+/// Incremental diff line-count statistics relative to a `Simplify` pass's starting commit
+/// (`head_sha`, falling back to `base_sha`) used to enforce strictly net-less-code (`#86`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimplifyDiffStats {
+    pub base_ref: String,
+    pub commits_since: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 /// Companion working checkout (`companion_working`) staged alongside `primary` inside a Runner (`#34` AC 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanionCheckoutSpec {
@@ -194,6 +204,12 @@ pub trait GuestProposalValidator: Send + Sync {
         _slug: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn inspect_simplify_diff<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<SimplifyDiffStats, String>> + Send + 'a>> {
+        Box::pin(async { Ok(SimplifyDiffStats::default()) })
     }
 }
 
@@ -559,6 +575,59 @@ impl GuestProposalValidator for RunnerGuestProposalValidator {
                     "review anchor '{path}:{start_line}-{end_line}' does not overlap any changed diff hunk"
                 ))
             }
+        })
+    }
+
+    fn inspect_simplify_diff<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<SimplifyDiffStats, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let count_base = match self.head_sha.as_deref() {
+                Some(h) if !h.is_empty() && h != self.base_sha => h,
+                _ => self.base_sha.as_str(),
+            };
+            let script = format!(
+                "if ! git merge-base --is-ancestor {cb} HEAD 2>/dev/null; then \
+                    echo 'ERR:non-ancestor'; exit 0; \
+                 fi; \
+                 git rev-list --count {cb}..HEAD && echo '---TSF-NUMSTAT---' && git diff --numstat {cb}..HEAD",
+                cb = shell_single_quote(count_base),
+            );
+            let out = self
+                .runner
+                .exec_shell(&self.container_name, Some(&self.repo_workdir), &script)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "failed to inspect simplify git diff inside Runner ({}): {e}",
+                        self.repo_workdir
+                    )
+                })?;
+            if out.exit_code != Some(0) {
+                return Err(format!(
+                    "simplify git diff inspection failed ({}): {}",
+                    self.repo_workdir,
+                    out.combined_output.trim()
+                ));
+            }
+            let trimmed = out.combined_output.trim();
+            if trimmed == "ERR:non-ancestor" {
+                return Err(format!(
+                    "Simplify commits must be append-only on top of {count_base} (HEAD is not a descendant of {count_base})"
+                ));
+            }
+            let (count_part, numstat_part) = out
+                .combined_output
+                .split_once("---TSF-NUMSTAT---")
+                .unwrap_or((out.combined_output.as_str(), ""));
+            let commits_since = count_part.trim().parse::<u64>().unwrap_or(0);
+            let (additions, deletions) = parse_git_numstat_totals(numstat_part);
+            Ok(SimplifyDiffStats {
+                base_ref: count_base.to_string(),
+                commits_since,
+                additions,
+                deletions,
+            })
         })
     }
 }
@@ -1511,6 +1580,104 @@ impl HostMcpBroker {
             }
         }
 
+        if let RunProposal::SimplifyOutcome(prop) = &proposal {
+            let git_state = match self.inner.proposal_validator.validate_git_state().await {
+                Ok(g) => g,
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "simplify git validation error: {err}"
+                    ))]));
+                }
+            };
+            let diff_stats = match self.inner.proposal_validator.inspect_simplify_diff().await {
+                Ok(s) => s,
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "simplify diff validation error: {err}"
+                    ))]));
+                }
+            };
+            let base_ref = if diff_stats.base_ref.is_empty() {
+                "base commit"
+            } else {
+                diff_stats.base_ref.as_str()
+            };
+
+            let mut simplify_errors = Vec::new();
+            if !git_state.working_tree_clean {
+                if prop.changed {
+                    simplify_errors.push(format!(
+                        "working tree is not clean (commit or discard changes before submit_proposal): {}",
+                        git_state.dirty_files.join(", ")
+                    ));
+                } else {
+                    simplify_errors.push(format!(
+                        "SimplifyOutcome(changed=false) rejected: working tree is not clean ({}). Either discard uncommitted changes (`git reset --hard {base_ref}`) or commit and submit changed=true.",
+                        git_state.dirty_files.join(", ")
+                    ));
+                }
+            }
+
+            if !prop.changed {
+                if diff_stats.commits_since > 0 {
+                    simplify_errors.push(format!(
+                        "SimplifyOutcome(changed=false) rejected: found {} commit(s) ahead of {base_ref}. Either revert to {base_ref} (`git reset --hard {base_ref}`) or submit changed=true.",
+                        diff_stats.commits_since
+                    ));
+                }
+            } else {
+                if diff_stats.commits_since == 0 {
+                    simplify_errors.push(format!(
+                        "SimplifyOutcome(changed=true) rejected: found 0 commits ahead of {base_ref}. Commit your simplification changes cleanly or submit changed=false."
+                    ));
+                } else if diff_stats.deletions <= diff_stats.additions {
+                    simplify_errors.push(format!(
+                        "SimplifyOutcome(changed=true) rejected: diff must result in net less code (got +{} / -{} across {base_ref}..HEAD). Either simplify further so deletions strictly exceed additions, or reset to {base_ref} and submit changed=false.",
+                        diff_stats.additions, diff_stats.deletions
+                    ));
+                }
+
+                if !git_state.changed_paths.is_empty() {
+                    if let Err(path_errs) = validate_changed_paths(
+                        &git_state.changed_paths,
+                        &self.inner.immutable_globs,
+                    ) {
+                        simplify_errors.extend(path_errs);
+                    }
+                    if let Some(raw_toml) = &git_state.modified_tsf_toml {
+                        if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
+                            simplify_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+                        } else if let Ok(head_cfg) = RepoConfig::from_toml_str(raw_toml) {
+                            let (base_cfg_opt, autonomy_mode) = self
+                                .inner
+                                .base_repo_policy
+                                .lock()
+                                .expect("poisoned base repo policy lock")
+                                .clone();
+                            let floor = evaluate_base_anchored_repo_config(
+                                base_cfg_opt.as_ref(),
+                                &head_cfg,
+                                autonomy_mode,
+                            );
+                            if floor.rejected_fault == Some(FaultCode::ForbiddenPath) {
+                                simplify_errors.push(format!(
+                                    "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                    floor.relaxations.join("; ")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !simplify_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "simplify proposal validation failed — fix and call submit_proposal again: {}",
+                    simplify_errors.join("; ")
+                ))]));
+            }
+        }
+
         let variant = proposal.variant_name();
         {
             let mut st = self.inner.state.lock().expect("poisoned broker state");
@@ -1971,6 +2138,34 @@ fn matches_log_filter(line: &str, pattern: &str) -> bool {
         let p = part.trim();
         !p.is_empty() && line.contains(p)
     })
+}
+
+/// Parse `git diff --numstat` stdout into `(total_additions, total_deletions)`,
+/// ignoring binary file rows (`-\t-\t<path>`).
+pub fn parse_git_numstat_totals(numstat_output: &str) -> (u64, u64) {
+    let mut additions = 0u64;
+    let mut deletions = 0u64;
+    for raw_line in numstat_output.lines() {
+        let line = raw_line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let Some(add_str) = cols.next() else {
+            continue;
+        };
+        let Some(del_str) = cols.next() else {
+            continue;
+        };
+        if add_str == "-" || del_str == "-" {
+            continue;
+        }
+        if let (Ok(a), Ok(d)) = (add_str.parse::<u64>(), del_str.parse::<u64>()) {
+            additions = additions.saturating_add(a);
+            deletions = deletions.saturating_add(d);
+        }
+    }
+    (additions, deletions)
 }
 
 fn diff_contains_line_range(unified_diff: &str, start_line: i64, end_line: i64) -> bool {

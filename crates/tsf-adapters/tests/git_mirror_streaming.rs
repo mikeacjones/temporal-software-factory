@@ -285,6 +285,7 @@ cmd = "true"
                 repo: "app".into(),
                 commit_sha: app_sha_v1.clone(),
                 extra_shas: vec![],
+                extra_refs: Vec::new(),
                 workspace_dir_name: None,
                 remote_url: Some(app_remote.to_str().unwrap().into()),
             },
@@ -339,6 +340,7 @@ cmd = "true"
                 repo: "app".into(),
                 commit_sha: app_sha_v2.clone(),
                 extra_shas: vec![app_sha_v1.clone()],
+                extra_refs: Vec::new(),
                 workspace_dir_name: Some("custom-app".into()),
                 remote_url: Some(app_remote.to_str().unwrap().into()),
             },
@@ -505,6 +507,7 @@ fn sibling_submodules_pinning_same_commit_are_both_populated() {
                 repo: "dupapp".into(),
                 commit_sha: app_sha,
                 extra_shas: vec![],
+                extra_refs: Vec::new(),
                 workspace_dir_name: None,
                 remote_url: Some(app_remote.to_str().unwrap().into()),
             },
@@ -526,4 +529,114 @@ fn sibling_submodules_pinning_same_commit_are_both_populated() {
     );
     assert_eq!(git(&repo_dir.join("libs/first"), &["rev-parse", "HEAD"]), shared_sha);
     assert_eq!(git(&repo_dir.join("libs/second"), &["rev-parse", "HEAD"]), shared_sha);
+}
+
+#[test]
+fn stream_checkout_tar_materializes_extra_refs_for_offline_origin_base_merge() {
+    let tmp = TempDir::new().expect("tempdir");
+    let remotes = tmp.path().join("remotes");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&remotes).unwrap();
+
+    let remote_repo = remotes.join("demo.git");
+    init_bare_repo(&remote_repo);
+
+    let work = tmp.path().join("work");
+    clone_work(&remote_repo, &work);
+    fs::write(work.join("base.txt"), "base v1\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "base v1"]);
+    let base_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:main"]);
+
+    // Create feature branch from base_sha
+    git(&work, &["checkout", "-b", "tsf/issue-85-feature"]);
+    fs::write(work.join("feature.txt"), "feature work\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "feat: feature work"]);
+    let feature_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:tsf/issue-85-feature"]);
+
+    // Advance main ahead of base_sha
+    git(&work, &["checkout", "main"]);
+    fs::write(work.join("main_ahead.txt"), "main v2\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "main v2"]);
+    let main_v2_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", "origin", "HEAD:main"]);
+
+    let store = BareMirrorStore::in_state_dir(&state_dir);
+    store
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            remote_url: remote_repo.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![
+                "+refs/heads/tsf/issue-85-feature:refs/heads/tsf/issue-85-feature".into(),
+                "+refs/heads/main:refs/remotes/origin/main".into(),
+            ],
+            target_rev: Some(feature_sha.clone()),
+        })
+        .expect("sync mirror");
+
+    let resolved_origin_main = store
+        .resolve_commit_sha("mikeacjones", "demo", "refs/remotes/origin/main")
+        .expect("refs/remotes/origin/main resolved in bare mirror");
+    assert_eq!(resolved_origin_main, main_v2_sha);
+
+    let mut tar_bytes = Vec::new();
+    store
+        .stream_checkout_tar(
+            &CheckoutStreamRequest {
+                owner: "mikeacjones".into(),
+                repo: "demo".into(),
+                commit_sha: feature_sha.clone(),
+                extra_shas: vec![base_sha],
+                extra_refs: vec![("refs/remotes/origin/main".into(), main_v2_sha.clone())],
+                workspace_dir_name: Some("demo".into()),
+                remote_url: None,
+            },
+            &mut tar_bytes,
+        )
+        .expect("stream checkout with extra_refs");
+
+    let guest = tmp.path().join("guest");
+    extract_tar_bytes(&tar_bytes, &guest);
+    let repo_dir = guest.join("demo");
+    assert_eq!(git(&repo_dir, &["rev-parse", "HEAD"]), feature_sha);
+    assert_eq!(
+        git(&repo_dir, &["rev-parse", "origin/main"]),
+        main_v2_sha,
+        "offline guest checkout must have refs/remotes/origin/main staged"
+    );
+    // Offline `git merge origin/main` must work with zero network access!
+    git(&repo_dir, &["merge", "--no-edit", "origin/main"]);
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("main_ahead.txt")).unwrap(),
+        "main v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("feature.txt")).unwrap(),
+        "feature work\n"
+    );
+
+    // Invalid refname must be rejected cleanly
+    let mut bad_tar = Vec::new();
+    assert!(
+        store
+            .stream_checkout_tar(
+                &CheckoutStreamRequest {
+                    owner: "mikeacjones".into(),
+                    repo: "demo".into(),
+                    commit_sha: feature_sha,
+                    extra_shas: vec![],
+                    extra_refs: vec![("bad/../ref".into(), main_v2_sha)],
+                    workspace_dir_name: Some("demo".into()),
+                    remote_url: None,
+                },
+                &mut bad_tar,
+            )
+            .is_err()
+    );
 }

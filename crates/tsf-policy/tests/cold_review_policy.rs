@@ -8,17 +8,18 @@ use tsf_policy::implement::PromptCommentInput;
 use tsf_policy::mcp::{
     AgentTaskRole, ContextStreamKind, JudgementCallAction, JudgementCallDisposition,
     JudgementCallDispositionsProposal, McpToolKind, ReviewFinding, ReviewVerdictProposal,
-    RunProposal, can_call_tool, can_read_agent_pr_prose, can_read_context_stream,
-    can_read_prior_attempts, has_uint64_format, submit_proposal_json_schema,
-    validate_proposal_structure,
+    RunProposal, SimplifyOutcomeProposal, can_call_tool, can_read_agent_pr_prose,
+    can_read_context_stream, can_read_prior_attempts, has_uint64_format,
+    is_proposal_allowed_for_role, submit_proposal_json_schema, validate_proposal_structure,
 };
 use tsf_policy::review::{
     AUTOMATED_REVIEW_CHECK_NAME, ColdReviewOrigin, ColdReviewPromptInput,
-    JudgementCallOverallDisposition, OpenReviewThread, build_cold_review_prompt_packet,
-    build_judgement_call_arbiter_prompt, contains_review_run_marker,
-    evaluate_judgement_call_dispositions, evaluate_review_verdict_conclusion,
-    infer_coding_model_family, is_bot_blocking_thread, is_bot_judgement_call_thread,
-    render_inline_review_comments, render_pull_request_review_body, review_idempotency_key,
+    JudgementCallOverallDisposition, OpenReviewThread, SIMPLIFY_DIFF_VERBATIM_DIRECTIVE,
+    build_cold_review_prompt_packet, build_judgement_call_arbiter_prompt, build_simplify_prompt,
+    contains_review_run_marker, evaluate_judgement_call_dispositions,
+    evaluate_review_verdict_conclusion, infer_coding_model_family, is_bot_blocking_thread,
+    is_bot_judgement_call_thread, render_inline_review_comments, render_pull_request_review_body,
+    review_idempotency_key,
 };
 use tsf_policy::webhook::{RoutedWebhookDetail, WebhookRouteDecision, route_github_webhook};
 use tsf_policy::workitem::{
@@ -402,6 +403,9 @@ fn judgement_call_arbiter_prompt_and_disposition_evaluation_cover_all_outcomes()
     );
     assert!(sys_prompt.contains("JudgementCallDispositions"));
     assert!(sys_prompt.contains("git diff --merge-base aaaa1111 bbbb2222"));
+    assert!(sys_prompt.contains("code-review"));
+    assert!(sys_prompt.contains("codebase-design"));
+    assert!(sys_prompt.contains("domain-modeling"));
     assert!(user_prompt.contains("PRRT_1"));
     assert!(user_prompt.contains("src/router.rs:88"));
     assert!(user_prompt.contains("PRRT_2"));
@@ -535,4 +539,117 @@ fn judgement_call_arbiter_prompt_and_disposition_evaluation_cover_all_outcomes()
     };
     let err_unknown = evaluate_judgement_call_dispositions(&threads, &unknown).unwrap_err();
     assert!(err_unknown.contains("PRRT_UNKNOWN"), "got: {err_unknown}");
+}
+
+#[test]
+fn simplify_prompt_includes_verbatim_directive_skills_and_validates_proposals() {
+    assert_eq!(AgentTaskRole::Simplify.as_str(), "simplify");
+    assert!(!AgentTaskRole::Simplify.is_cold_brake());
+    assert!(!AgentTaskRole::Simplify.requires_git_commits());
+    assert!(AgentTaskRole::Simplify.extracts_git_bundle());
+    assert!(!can_read_prior_attempts(AgentTaskRole::Simplify));
+    assert!(can_read_context_stream(
+        AgentTaskRole::Simplify,
+        ContextStreamKind::IssueComments
+    ));
+    assert!(can_read_context_stream(
+        AgentTaskRole::Simplify,
+        ContextStreamKind::Commits
+    ));
+    assert!(can_read_context_stream(
+        AgentTaskRole::Simplify,
+        ContextStreamKind::PrThreads
+    ));
+    assert!(can_read_context_stream(
+        AgentTaskRole::Simplify,
+        ContextStreamKind::Discoveries
+    ));
+    assert!(!can_read_context_stream(
+        AgentTaskRole::Simplify,
+        ContextStreamKind::CiHealth
+    ));
+    assert!(can_call_tool(
+        AgentTaskRole::Simplify,
+        McpToolKind::GetContext
+    ));
+    assert!(can_call_tool(
+        AgentTaskRole::Simplify,
+        McpToolKind::SubmitProposal
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::Simplify,
+        McpToolKind::GetCheckLog
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::Simplify,
+        McpToolKind::RecordDiscovery
+    ));
+    assert!(!can_call_tool(
+        AgentTaskRole::Simplify,
+        McpToolKind::StageArtifact
+    ));
+
+    let (sys_prompt, user_prompt) = build_simplify_prompt(
+        "mikeacjones",
+        "demo",
+        42,
+        "base1111",
+        "head2222",
+        "feat: add widget",
+        "# Packet\nSpec AC1",
+    );
+    assert!(sys_prompt.contains(SIMPLIFY_DIFF_VERBATIM_DIRECTIVE));
+    assert!(user_prompt.contains(SIMPLIFY_DIFF_VERBATIM_DIRECTIVE));
+    assert!(sys_prompt.contains("codebase-design"));
+    assert!(sys_prompt.contains("tdd"));
+    assert!(sys_prompt.contains("domain-modeling"));
+    assert!(sys_prompt.contains("git diff --merge-base base1111 head2222"));
+    assert!(sys_prompt.contains("deletions > additions"));
+    assert!(user_prompt.contains("Spec AC1"));
+
+    let valid_noop = RunProposal::SimplifyOutcome(SimplifyOutcomeProposal {
+        changed: false,
+        summary: "Diff is already concise; no net-less-code simplifications found.".into(),
+        changes_made: vec![],
+    });
+    assert_eq!(valid_noop.variant_name(), "simplify_outcome");
+    assert!(!valid_noop.requires_git_commits());
+    assert!(is_proposal_allowed_for_role(
+        AgentTaskRole::Simplify,
+        &valid_noop
+    ));
+    assert!(!is_proposal_allowed_for_role(
+        AgentTaskRole::Implement,
+        &valid_noop
+    ));
+    validate_proposal_structure(AgentTaskRole::Simplify, &valid_noop, &BTreeSet::new())
+        .expect("valid changed=false SimplifyOutcome");
+
+    let valid_changed = RunProposal::SimplifyOutcome(SimplifyOutcomeProposal {
+        changed: true,
+        summary: "Inlined single-use helper and removed redundant check.".into(),
+        changes_made: vec!["Inlined helper_foo".into()],
+    });
+    validate_proposal_structure(AgentTaskRole::Simplify, &valid_changed, &BTreeSet::new())
+        .expect("valid changed=true SimplifyOutcome");
+
+    let empty_summary = RunProposal::SimplifyOutcome(SimplifyOutcomeProposal {
+        changed: false,
+        summary: "   ".into(),
+        changes_made: vec![],
+    });
+    assert!(
+        validate_proposal_structure(AgentTaskRole::Simplify, &empty_summary, &BTreeSet::new())
+            .is_err()
+    );
+
+    let contradictory = RunProposal::SimplifyOutcome(SimplifyOutcomeProposal {
+        changed: false,
+        summary: "Nothing changed".into(),
+        changes_made: vec!["Removed helper".into()],
+    });
+    assert!(
+        validate_proposal_structure(AgentTaskRole::Simplify, &contradictory, &BTreeSet::new())
+            .is_err()
+    );
 }

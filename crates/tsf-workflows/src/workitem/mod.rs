@@ -83,6 +83,9 @@ pub const MAX_REWORK_ATTEMPTS_PER_EPOCH: u8 = 3;
 /// Maximum automated pre-merge base-conflict resolution `Rework` attempts per epoch (`#33`).
 pub const MAX_CONFLICT_REWORK_PER_EPOCH: u8 = 1;
 
+/// Maximum post-review `Simplify` passes that produce new commits in a single epoch (`#86`).
+pub const MAX_SIMPLIFY_PASSES_PER_EPOCH: u8 = 2;
+
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +370,12 @@ pub struct WorkItemCarryOverState {
     pub wayfinder_ready_for_decompose: bool,
     #[serde(default)]
     pub last_wayfinder_initial_sha: Option<String>,
+    #[serde(default)]
+    pub simplify_passes_this_epoch: u8,
+    #[serde(default)]
+    pub simplified_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub completed_simplify_runs: u64,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -566,6 +575,10 @@ pub struct WorkItemWorkflowSnapshot {
     pub wayfinder_research_branch: Option<String>,
     #[serde(default)]
     pub wayfinder_ready_for_decompose: bool,
+    #[serde(default)]
+    pub simplify_passes_this_epoch: u8,
+    #[serde(default)]
+    pub completed_simplify_runs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -926,6 +939,10 @@ pub struct WorkItemWorkflow {
     pub(crate) wayfinder_research_branch: Option<String>,
     pub(crate) wayfinder_ready_for_decompose: bool,
     pub(crate) last_wayfinder_initial_sha: Option<String>,
+    // Post-review Simplify loop state (#86)
+    pub(crate) simplify_passes_this_epoch: u8,
+    pub(crate) simplified_keys: BTreeSet<String>,
+    pub(crate) completed_simplify_runs: u64,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -1053,6 +1070,9 @@ impl WorkItemWorkflow {
         self.wayfinder_research_branch = carried.wayfinder_research_branch;
         self.wayfinder_ready_for_decompose = carried.wayfinder_ready_for_decompose;
         self.last_wayfinder_initial_sha = carried.last_wayfinder_initial_sha;
+        self.simplify_passes_this_epoch = carried.simplify_passes_this_epoch;
+        self.simplified_keys = carried.simplified_keys;
+        self.completed_simplify_runs = carried.completed_simplify_runs;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -1155,6 +1175,9 @@ impl WorkItemWorkflow {
             wayfinder_research_branch: self.wayfinder_research_branch.clone(),
             wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
             last_wayfinder_initial_sha: self.last_wayfinder_initial_sha.clone(),
+            simplify_passes_this_epoch: self.simplify_passes_this_epoch,
+            simplified_keys: self.simplified_keys.clone(),
+            completed_simplify_runs: self.completed_simplify_runs,
         }
     }
 
@@ -1232,6 +1255,8 @@ impl WorkItemWorkflow {
             wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
             wayfinder_research_branch: self.wayfinder_research_branch.clone(),
             wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
+            simplify_passes_this_epoch: self.simplify_passes_this_epoch,
+            completed_simplify_runs: self.completed_simplify_runs,
         }
     }
 }

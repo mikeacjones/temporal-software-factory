@@ -42,6 +42,7 @@ pub enum AgentTaskRole {
     Rework,
     AutomatedReview,
     JudgementCallArbiter,
+    Simplify,
     AdversarialVerify,
     Explore,
     Decompose,
@@ -60,6 +61,7 @@ impl AgentTaskRole {
             Self::Rework => "rework",
             Self::AutomatedReview => "automated_review",
             Self::JudgementCallArbiter => "judgement_call_arbiter",
+            Self::Simplify => "simplify",
             Self::AdversarialVerify => "adversarial_verify",
             Self::Explore => "explore",
             Self::Decompose => "decompose",
@@ -96,9 +98,10 @@ impl AgentTaskRole {
 
     /// Return `true` for Tasks whose committed git output (mandatory or optional) must be extracted
     /// as `workspace-<repo>.bundle` before disposable Runner teardown (`Wayfinder` may optionally
-    /// commit `GLOSSARY.md`/ADR/spec updates or `research/<slug>` reports on `resolve_ticket`, `#48`).
+    /// commit `GLOSSARY.md`/ADR/spec updates or `research/<slug>` reports on `resolve_ticket`, `#48`;
+    /// `Simplify` conditionally commits net-less-code edits when `changed == true`, `#86`).
     pub const fn extracts_git_bundle(self) -> bool {
-        self.requires_git_commits() || matches!(self, Self::Wayfinder)
+        self.requires_git_commits() || matches!(self, Self::Wayfinder | Self::Simplify)
     }
 }
 
@@ -173,6 +176,7 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
             role,
             AgentTaskRole::Implement
                 | AgentTaskRole::Rework
+                | AgentTaskRole::Simplify
                 | AgentTaskRole::Explore
                 | AgentTaskRole::Decompose
                 | AgentTaskRole::Wayfinder
@@ -409,6 +413,15 @@ pub struct JudgementCallDispositionsProposal {
     pub dispositions: Vec<JudgementCallDisposition>,
 }
 
+/// Structured outcome submitted by the post-review `AgentTaskRole::Simplify` pass (`#86`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SimplifyOutcomeProposal {
+    pub changed: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub changes_made: Vec<String>,
+}
+
 /// Outcome of a Stage-2 `AdversarialVerify` probe Run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -577,6 +590,7 @@ pub enum RunProposal {
     NeedsClarification(NeedsClarificationProposal),
     ReviewVerdict(ReviewVerdictProposal),
     JudgementCallDispositions(JudgementCallDispositionsProposal),
+    SimplifyOutcome(SimplifyOutcomeProposal),
     AdversarialProbeResult(AdversarialProbeProposal),
     ExploreProposal(ExploreProposal),
     DecomposePlan(DecomposePlanProposal),
@@ -593,6 +607,7 @@ impl RunProposal {
             Self::NeedsClarification(_) => "needs_clarification",
             Self::ReviewVerdict(_) => "review_verdict",
             Self::JudgementCallDispositions(_) => "judgement_call_dispositions",
+            Self::SimplifyOutcome(_) => "simplify_outcome",
             Self::AdversarialProbeResult(_) => "adversarial_probe_result",
             Self::ExploreProposal(_) => "explore_proposal",
             Self::DecomposePlan(_) => "decompose_plan",
@@ -626,6 +641,7 @@ pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunPro
         AgentTaskRole::JudgementCallArbiter => {
             matches!(proposal, RunProposal::JudgementCallDispositions(_))
         }
+        AgentTaskRole::Simplify => matches!(proposal, RunProposal::SimplifyOutcome(_)),
         AgentTaskRole::AdversarialVerify => {
             matches!(proposal, RunProposal::AdversarialProbeResult(_))
         }
@@ -973,6 +989,17 @@ pub fn validate_proposal_structure(
                         "JudgementCallDispositions.dispositions[{idx}].reply must not be empty"
                     ));
                 }
+            }
+        }
+        RunProposal::SimplifyOutcome(prop) => {
+            if prop.summary.trim().is_empty() {
+                errors.push("SimplifyOutcome.summary must not be empty".into());
+            }
+            if !prop.changed && !prop.changes_made.is_empty() {
+                errors.push(
+                    "SimplifyOutcome with changed=false must not include changes_made entries"
+                        .into(),
+                );
             }
         }
     }

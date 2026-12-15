@@ -61,7 +61,8 @@ use tsf_policy::inception::InceptionOwner;
 use tsf_policy::macos::{SIMCTL_BOOTSTATUS_TIMEOUT_SECS, simulator_adhoc_signing_env};
 use tsf_policy::mcp::{
     AgentTaskRole, DEFAULT_MAX_SCREENSHOTS, RunProposal, SubmitProposalParams, WayfinderAction,
-    validate_proposal_structure, validate_required_screenshots,
+    validate_changed_paths, validate_proposal_structure, validate_required_screenshots,
+    validate_tsf_toml_update,
 };
 use tsf_policy::triage::RunnerFailureKind;
 use tsf_policy::wayfinder::{
@@ -577,6 +578,40 @@ impl RunnerAgentRunExecutor {
                 .map(|c| c.git.base_branch.clone())
                 .unwrap_or_else(|| "main".into());
 
+            let mut extra_refs: Vec<(String, String)> = Vec::new();
+            for spec in &input.extra_refspecs {
+                let trimmed = spec.trim().trim_start_matches('+');
+                if let Some((_src, dst)) = trimmed.split_once(':') {
+                    let dst = dst.trim();
+                    if dst.starts_with("refs/remotes/origin/")
+                        && !extra_refs.iter().any(|(r, _)| r == dst)
+                    {
+                        let branch_fallback = dst
+                            .strip_prefix("refs/remotes/origin/")
+                            .map(|b| format!("refs/heads/{b}"));
+                        let resolved = mirrors
+                            .resolve_commit_sha(&input.owner, &input.repo, dst)
+                            .or_else(|err| match &branch_fallback {
+                                Some(fb) => mirrors.resolve_commit_sha(&input.owner, &input.repo, fb),
+                                None => Err(err),
+                            });
+                        if let Ok(sha) = resolved {
+                            extra_refs.push((dst.to_string(), sha));
+                        }
+                    }
+                }
+            }
+            if input.role == AgentTaskRole::Rework && extra_refs.is_empty() {
+                let origin_ref = format!("refs/remotes/origin/{primary_base_branch}");
+                let head_ref = format!("refs/heads/{primary_base_branch}");
+                if let Ok(sha) = mirrors
+                    .resolve_commit_sha(&input.owner, &input.repo, &origin_ref)
+                    .or_else(|_| mirrors.resolve_commit_sha(&input.owner, &input.repo, &head_ref))
+                {
+                    extra_refs.push((origin_ref, sha));
+                }
+            }
+
             let checkout_req = CheckoutStreamRequest {
                 owner: input.owner.clone(),
                 repo: input.repo.clone(),
@@ -586,6 +621,7 @@ impl RunnerAgentRunExecutor {
                 } else {
                     vec![]
                 },
+                extra_refs,
                 workspace_dir_name: Some(input.repo.clone()),
                 remote_url: None,
             };
@@ -697,6 +733,7 @@ impl RunnerAgentRunExecutor {
                     } else {
                         vec![]
                     },
+                    extra_refs: Vec::new(),
                     workspace_dir_name: Some(comp.name.clone()),
                     remote_url: None,
                 };
@@ -1436,14 +1473,24 @@ impl RunnerAgentRunExecutor {
 
         let mut extracted_companion_bundles: Vec<(PersistedCompanionBundleMeta, Vec<u8>)> =
             Vec::new();
-        let bundle_bytes = if input.role.extracts_git_bundle() {
+        let skip_simplify_bundle = input.role == AgentTaskRole::Simplify
+            && matches!(
+                broker.accepted_proposal(),
+                Some(RunProposal::SimplifyOutcome(ref s)) if !s.changed
+            );
+        let mut bundle_bytes = if input.role.extracts_git_bundle() && !skip_simplify_bundle {
+            let bundle_range_base = if input.role == AgentTaskRole::Simplify {
+                checkout_sha
+            } else {
+                input.base_sha.as_str()
+            };
             let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
             let bundle_script = format!(
                 "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
                 shell_single_quote(checkout_sha),
-                shell_single_quote(&input.base_sha),
+                shell_single_quote(bundle_range_base),
                 shell_single_quote(&bundle_guest_path),
-                shell_single_quote(&input.base_sha),
+                shell_single_quote(bundle_range_base),
             );
             let _ = self
                 .cfg
@@ -1459,44 +1506,50 @@ impl RunnerAgentRunExecutor {
                 .ok()
                 .filter(|b| !b.is_empty());
 
-            for comp in companion_checkouts {
-                let comp_wd = format!("{workspace_root}/{}", comp.repo);
-                let comp_bundle_filename = format!("workspace-{}.bundle", comp.repo);
-                let comp_guest_path = format!("/tmp/{comp_bundle_filename}");
-                let comp_script = format!(
-                    "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
-                    shell_single_quote(&comp.checkout_sha),
-                    shell_single_quote(&comp.base_sha),
-                    shell_single_quote(&comp_guest_path),
-                    shell_single_quote(&comp.base_sha),
-                );
-                let _ = self
-                    .cfg
-                    .runner
-                    .exec_shell(container_name, Some(&comp_wd), &comp_script)
-                    .await;
-                if let Ok(comp_bytes) = self
-                    .cfg
-                    .runner
-                    .read_file_from_guest(container_name, &comp_guest_path, MAX_BUNDLE_STREAM_BYTES)
-                    .await
-                    && !comp_bytes.is_empty()
-                {
-                    extracted_companion_bundles.push((
-                        PersistedCompanionBundleMeta {
-                            owner: comp.owner.clone(),
-                            repo: comp.repo.clone(),
-                            base_branch: comp.base_branch.clone(),
-                            base_sha: comp.base_sha.clone(),
-                            expected_remote_tip: comp.existing_tip.clone(),
-                            bundle_filename: comp_bundle_filename,
-                            immutable_globs: comp.immutable_globs.clone(),
-                            require_pr_screenshots_on_globs: comp
-                                .require_pr_screenshots_on_globs
-                                .clone(),
-                        },
-                        comp_bytes,
-                    ));
+            if input.role != AgentTaskRole::Simplify {
+                for comp in companion_checkouts {
+                    let comp_wd = format!("{workspace_root}/{}", comp.repo);
+                    let comp_bundle_filename = format!("workspace-{}.bundle", comp.repo);
+                    let comp_guest_path = format!("/tmp/{comp_bundle_filename}");
+                    let comp_script = format!(
+                        "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
+                        shell_single_quote(&comp.checkout_sha),
+                        shell_single_quote(&comp.base_sha),
+                        shell_single_quote(&comp_guest_path),
+                        shell_single_quote(&comp.base_sha),
+                    );
+                    let _ = self
+                        .cfg
+                        .runner
+                        .exec_shell(container_name, Some(&comp_wd), &comp_script)
+                        .await;
+                    if let Ok(comp_bytes) = self
+                        .cfg
+                        .runner
+                        .read_file_from_guest(
+                            container_name,
+                            &comp_guest_path,
+                            MAX_BUNDLE_STREAM_BYTES,
+                        )
+                        .await
+                        && !comp_bytes.is_empty()
+                    {
+                        extracted_companion_bundles.push((
+                            PersistedCompanionBundleMeta {
+                                owner: comp.owner.clone(),
+                                repo: comp.repo.clone(),
+                                base_branch: comp.base_branch.clone(),
+                                base_sha: comp.base_sha.clone(),
+                                expected_remote_tip: comp.existing_tip.clone(),
+                                bundle_filename: comp_bundle_filename,
+                                immutable_globs: comp.immutable_globs.clone(),
+                                require_pr_screenshots_on_globs: comp
+                                    .require_pr_screenshots_on_globs
+                                    .clone(),
+                            },
+                            comp_bytes,
+                        ));
+                    }
                 }
             }
 
@@ -1540,6 +1593,11 @@ impl RunnerAgentRunExecutor {
         //     fallback validation (`[evidence].require_pr_screenshots_on_globs`).
         let fallback_git_state = if input.role.extracts_git_bundle() {
             proposal_validator.validate_git_state().await.ok()
+        } else {
+            None
+        };
+        let fallback_simplify_stats = if input.role == AgentTaskRole::Simplify {
+            Some(proposal_validator.inspect_simplify_diff().await)
         } else {
             None
         };
@@ -1776,6 +1834,76 @@ impl RunnerAgentRunExecutor {
                                 }
                             }
                         }
+                        if let RunProposal::SimplifyOutcome(ref simp) = prop {
+                            if let Some(ref gs) = fallback_git_state {
+                                if !gs.working_tree_clean {
+                                    collision_errs.push(
+                                        "working tree has uncommitted changes; commit or discard before finalizing SimplifyOutcome"
+                                            .into(),
+                                    );
+                                }
+                                if simp.changed && !gs.changed_paths.is_empty() {
+                                    if let Err(errs) = validate_changed_paths(
+                                        &gs.changed_paths,
+                                        &input.immutable_globs,
+                                    ) {
+                                        if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
+                                            fallback_fault_code = Some(FaultCode::ForbiddenPath);
+                                        }
+                                        collision_errs.extend(errs);
+                                    }
+                                    if let Some(ref raw_toml) = gs.modified_tsf_toml {
+                                        if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
+                                            collision_errs.push(format!(
+                                                "invalid .tsf.toml update: {toml_err}"
+                                            ));
+                                        } else if let Ok(head_cfg) =
+                                            RepoConfig::from_toml_str(raw_toml)
+                                        {
+                                            let floor = evaluate_base_anchored_repo_config(
+                                                base_repo_cfg,
+                                                &head_cfg,
+                                                input.autonomy_mode,
+                                            );
+                                            if floor.rejected_fault
+                                                == Some(FaultCode::ForbiddenPath)
+                                            {
+                                                fallback_fault_code =
+                                                    Some(FaultCode::ForbiddenPath);
+                                                collision_errs.push(format!(
+                                                    "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                                    floor.relaxations.join("; ")
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            match &fallback_simplify_stats {
+                                Some(Ok(stats)) => {
+                                    if !simp.changed && stats.commits_since > 0 {
+                                        collision_errs.push(format!(
+                                            "SimplifyOutcome(changed=false) rejected: found {} commit(s) ahead of {}",
+                                            stats.commits_since, stats.base_ref
+                                        ));
+                                    } else if simp.changed {
+                                        if stats.commits_since == 0 {
+                                            collision_errs.push(format!(
+                                                "SimplifyOutcome(changed=true) rejected: found 0 commits ahead of {}",
+                                                stats.base_ref
+                                            ));
+                                        } else if stats.deletions <= stats.additions {
+                                            collision_errs.push(format!(
+                                                "SimplifyOutcome(changed=true) rejected: diff must result in net less code (got +{} / -{} across {}..HEAD)",
+                                                stats.additions, stats.deletions, stats.base_ref
+                                            ));
+                                        }
+                                    }
+                                }
+                                Some(Err(err)) => collision_errs.push(err.clone()),
+                                None => {}
+                            }
+                        }
                         if collision_errs.is_empty() {
                             accepted_proposal = Some(prop);
                         } else {
@@ -1863,6 +1991,16 @@ impl RunnerAgentRunExecutor {
                     None,
                 )
             };
+
+        if input.role == AgentTaskRole::Simplify
+            && !matches!(
+                accepted_proposal,
+                Some(RunProposal::SimplifyOutcome(ref s)) if s.changed
+            )
+        {
+            bundle_bytes = None;
+            extracted_companion_bundles.clear();
+        }
 
         // 9. Atomically fsync transcript.ndjson.zst, hooks.ndjson, proposal.json,
         //    workspace-<repo>.bundle, and manifest.json on the host BEFORE returning to teardown!

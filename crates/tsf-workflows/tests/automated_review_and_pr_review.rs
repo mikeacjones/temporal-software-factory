@@ -22,8 +22,11 @@ use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::mcp::{
     AgentTaskRole, ChangeKind, CodeChangeProposal, JudgementCallAction, JudgementCallDisposition,
     JudgementCallDispositionsProposal, ReviewFinding, ReviewVerdictProposal, RunProposal,
+    SimplifyOutcomeProposal,
 };
-use tsf_policy::review::{OpenReviewThread, evaluate_review_verdict_conclusion};
+use tsf_policy::review::{
+    OpenReviewThread, SIMPLIFY_DIFF_VERBATIM_DIRECTIVE, evaluate_review_verdict_conclusion,
+};
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_policy::workitem::{
     QuietHoursConfig, WorkItemKind, compute_waking_deadline_ms,
@@ -66,6 +69,7 @@ struct ReviewWorkflowTestState {
     review_queue: VecDeque<ReviewVerdictProposal>,
     open_threads_queue: VecDeque<FetchOpenReviewThreadsOutput>,
     arbiter_queue: VecDeque<Result<JudgementCallDispositionsProposal, FaultCode>>,
+    simplify_queue: VecDeque<Result<(SimplifyOutcomeProposal, Option<String>), FaultCode>>,
     observed_agent_inputs: Vec<ExecuteAgentRunInput>,
     published_reviews: Vec<PublishReviewEffectsInput>,
     published_implements: Vec<PublishImplementEffectsInput>,
@@ -279,6 +283,85 @@ impl ScriptedReviewWorkflowActivities {
                     None => {
                         panic!("unexpected JudgementCallArbiter invocation with empty arbiter_queue")
                     }
+                }
+            }
+            AgentTaskRole::Simplify => {
+                let next = st.simplify_queue.pop_front().unwrap_or_else(|| {
+                    Ok((
+                        SimplifyOutcomeProposal {
+                            changed: false,
+                            summary: "No net-less-code simplification opportunities found.".into(),
+                            changes_made: vec![],
+                        },
+                        None,
+                    ))
+                });
+                match next {
+                    Ok((prop, landed_sha)) => {
+                        let bundle_path = if prop.changed {
+                            st.next_landed_sha =
+                                Some(landed_sha.unwrap_or_else(|| "sha-simplified".into()));
+                            Some(format!("/tmp/runs/{}/workspace-demo.bundle", input.run_id))
+                        } else {
+                            None
+                        };
+                        Ok(ExecuteAgentRunOutput {
+                            run_id: input.run_id,
+                            succeeded: true,
+                            harness: Some(HarnessKind::Agy),
+                            model: Some("gemini-4-neon-high".into()),
+                            proposal: Some(RunProposal::SimplifyOutcome(prop)),
+                            failure_bucket: None,
+                            fault_code: None,
+                            error_detail: None,
+                            quota_exhausted_reset_ms: None,
+                            runner_failure: None,
+                            disk_floor_refused: None,
+                            bundle_path,
+                            proposal_path: Some(format!(
+                                "/tmp/runs/{}/proposal.json",
+                                input.run_id
+                            )),
+                            transcript_path: None,
+                            hooks_path: None,
+                            manifest_path: None,
+                            staged_artifact_ids: vec![],
+                            discoveries_recorded: 0,
+                            num_turns: 1,
+                            usage: UsageStats::default(),
+                            duration_ms: 15,
+                            started_at_ms: 2200,
+                            finished_at_ms: 2215,
+                        })
+                    }
+                    Err(fault) => Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: false,
+                        harness: Some(HarnessKind::Agy),
+                        model: Some("gemini-4-neon-high".into()),
+                        proposal: None,
+                        failure_bucket: Some(FailureBucket::TaskFailure),
+                        fault_code: Some(fault),
+                        error_detail: Some(format!(
+                            "scripted simplify failure: {}",
+                            fault.as_str()
+                        )),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 1,
+                        usage: UsageStats::default(),
+                        duration_ms: 15,
+                        started_at_ms: 2200,
+                        finished_at_ms: 2215,
+                    }),
                 }
             }
             other => panic!("unexpected agent role in test: {other:?}"),
@@ -2173,6 +2256,547 @@ async fn judgement_call_arbiter_escalate_human_and_failure_degrade_to_human_revi
                     "superseded blocking threads should still be cleaned up on arbiter degradation"
                 );
             }
+
+            handle_b
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_b.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_review_simplify_noop_and_changed_loop_through_full_reverification() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([
+            // Workflow A (noop simplify)
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-noop-1".into(),
+            },
+            // Workflow B (simplify changes code once, then second pass says changed=false)
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-simp-1".into(),
+            },
+        ]),
+        review_queue: VecDeque::from([
+            // Workflow A: clean review
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+            // Workflow B: clean review #1 on sha-simp-1
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+            // Workflow B: clean review #2 on sha-simp-2 (after Simplify #1 committed)
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+        ]),
+        simplify_queue: VecDeque::from([
+            // Workflow A: Simplify returns changed=false -> immediate handoff with 0 extra commits/checks!
+            Ok((
+                SimplifyOutcomeProposal {
+                    changed: false,
+                    summary: "No net-less-code simplification opportunities found.".into(),
+                    changes_made: vec![],
+                },
+                None,
+            )),
+            // Workflow B pass 1: Simplify returns changed=true -> publishes signed commit keeping PR Draft & re-runs Check + Review!
+            Ok((
+                SimplifyOutcomeProposal {
+                    changed: true,
+                    summary: "Inlined single-use helper and removed redundant check.".into(),
+                    changes_made: vec!["Inlined helper_foo (-12/+3)".into()],
+                },
+                Some("sha-simp-2".into()),
+            )),
+            // Workflow B pass 2: Simplify returns changed=false -> undrafts & hands off!
+            Ok((
+                SimplifyOutcomeProposal {
+                    changed: false,
+                    summary: "Diff is now minimal.".into(),
+                    changes_made: vec![],
+                },
+                None,
+            )),
+        ]),
+        pr_is_draft: true,
+        pr_base_sha: "base-000".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // Sub-case A: Simplify changed=false -> undrafts with 0 extra commits/checks
+            let wf_a_id = workitem_issue_workflow_id("mikeacjones", "demo", 861);
+            let mut wf_a_input = make_workitem_input(
+                wf_a_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_a_input.enable_rework_execution = true;
+            let handle_a = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_a_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-861".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        issue_number: Some(861),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_a_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle_a
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_a: WorkItemWorkflowSnapshot = handle_a
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap_a.phase_label, "awaiting_human_review");
+            assert_eq!(snap_a.completed_check_runs, 1);
+            assert_eq!(snap_a.completed_review_runs, 1);
+            assert_eq!(snap_a.completed_simplify_runs, 1);
+            assert_eq!(snap_a.simplify_passes_this_epoch, 0);
+            {
+                let st = state.lock().unwrap();
+                assert!(!st.pr_is_draft);
+                assert_eq!(st.published_implements.len(), 1, "zero extra commits on changed=false");
+                let simp_in = st
+                    .observed_agent_inputs
+                    .iter()
+                    .find(|i| i.role == AgentTaskRole::Simplify)
+                    .expect("Simplify ran");
+                assert_eq!(simp_in.tier, RoutingTier::Standard);
+                assert!(simp_in.system_prompt.contains(SIMPLIFY_DIFF_VERBATIM_DIRECTIVE));
+                assert!(simp_in.system_prompt.contains("codebase-design"));
+                assert!(simp_in.system_prompt.contains("tdd"));
+                assert!(simp_in.system_prompt.contains("domain-modeling"));
+                let rev_in = st
+                    .observed_agent_inputs
+                    .iter()
+                    .find(|i| i.role == AgentTaskRole::AutomatedReview)
+                    .expect("AutomatedReview ran");
+                assert!(rev_in.system_prompt.contains("code-review"));
+                assert!(rev_in.system_prompt.contains("codebase-design"));
+                assert!(rev_in.system_prompt.contains("domain-modeling"));
+            }
+
+            handle_a
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_a.get_result(Default::default()).await.unwrap();
+
+            // Sub-case B: Simplify changed=true -> publishes signed commit keeping PR Draft -> re-runs Check + Review -> Simplify changed=false -> undrafts!
+            {
+                let mut st = state.lock().unwrap();
+                st.pr_is_draft = true;
+                st.published_implements.clear();
+                st.published_reviews.clear();
+                st.observed_agent_inputs.clear();
+            }
+            let wf_b_id = workitem_issue_workflow_id("mikeacjones", "demo", 862);
+            let mut wf_b_input = make_workitem_input(
+                wf_b_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_b_input.enable_rework_execution = true;
+            let handle_b = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_b_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-862".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        issue_number: Some(862),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_b_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle_b
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_b: WorkItemWorkflowSnapshot = handle_b
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap_b.phase_label, "awaiting_human_review");
+            assert_eq!(snap_b.completed_check_runs, 2);
+            assert_eq!(snap_b.completed_review_runs, 2);
+            assert_eq!(snap_b.completed_simplify_runs, 2);
+            assert_eq!(snap_b.simplify_passes_this_epoch, 1);
+            assert_eq!(snap_b.active_head_sha.as_deref(), Some("sha-simp-2"));
+            {
+                let st = state.lock().unwrap();
+                assert!(!st.pr_is_draft);
+                assert!(
+                    st.published_implements
+                        .iter()
+                        .any(|p| p.task_role == Some(AgentTaskRole::Simplify)),
+                    "Simplify must publish signed commit via PublishImplementEffects with task_role=Simplify"
+                );
+                let handoff_count = st
+                    .published_reviews
+                    .iter()
+                    .filter(|r| matches!(r.effect, ReviewEffectKind::HandoffToHumanReview { .. }))
+                    .count();
+                assert_eq!(
+                    handoff_count, 1,
+                    "PR must stay Draft until final clean review + Simplify(changed=false)"
+                );
+            }
+
+            handle_b
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_b.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_failure() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([
+            // Workflow A: cap test (MAX_SIMPLIFY_PASSES_PER_EPOCH = 2)
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-cap-1".into(),
+            },
+            // Workflow B: failure degradation test
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-fail-1".into(),
+            },
+        ]),
+        review_queue: VecDeque::from([
+            // Workflow A: 3 clean reviews (sha-cap-1, sha-cap-2, sha-cap-3)
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+            // Workflow B: 1 clean review
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![],
+            },
+        ]),
+        simplify_queue: VecDeque::from([
+            // Workflow A pass 1 -> sha-cap-2
+            Ok((
+                SimplifyOutcomeProposal {
+                    changed: true,
+                    summary: "Simplify pass 1".into(),
+                    changes_made: vec!["Pass 1".into()],
+                },
+                Some("sha-cap-2".into()),
+            )),
+            // Workflow A pass 2 -> sha-cap-3 (hits MAX_SIMPLIFY_PASSES_PER_EPOCH = 2!)
+            Ok((
+                SimplifyOutcomeProposal {
+                    changed: true,
+                    summary: "Simplify pass 2".into(),
+                    changes_made: vec!["Pass 2".into()],
+                },
+                Some("sha-cap-3".into()),
+            )),
+            // Workflow B: Simplify fails -> degrades gracefully to awaiting_human_review!
+            Err(FaultCode::TimeoutExceeded),
+        ]),
+        pr_is_draft: true,
+        pr_base_sha: "base-000".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // Sub-case A: Cap enforcement (2 passes max in epoch, then undrafts without 3rd Simplify)
+            let wf_a_id = workitem_issue_workflow_id("mikeacjones", "demo", 863);
+            let mut wf_a_input = make_workitem_input(
+                wf_a_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_a_input.enable_rework_execution = true;
+            let handle_a = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_a_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-863".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        issue_number: Some(863),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_a_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..120 {
+                let snap: WorkItemWorkflowSnapshot = handle_a
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_a: WorkItemWorkflowSnapshot = handle_a
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap_a.phase_label, "awaiting_human_review");
+            assert_eq!(snap_a.completed_check_runs, 3);
+            assert_eq!(snap_a.completed_review_runs, 3);
+            assert_eq!(snap_a.completed_simplify_runs, 2);
+            assert_eq!(snap_a.simplify_passes_this_epoch, 2);
+            assert_eq!(snap_a.active_head_sha.as_deref(), Some("sha-cap-3"));
+            assert!(!state.lock().unwrap().pr_is_draft);
+
+            handle_a
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_a.get_result(Default::default()).await.unwrap();
+
+            // Sub-case B: Simplify failure degrades gracefully to human review without halting or auto-merging
+            state.lock().unwrap().pr_is_draft = true;
+            let wf_b_id = workitem_issue_workflow_id("mikeacjones", "demo", 864);
+            let mut wf_b_input = make_workitem_input(
+                wf_b_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_b_input.enable_rework_execution = true;
+            wf_b_input.autonomy_mode = AutonomyMode::AutonomousSquash;
+            let handle_b = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_b_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-864".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        issue_number: Some(864),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_b_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..80 {
+                let snap: WorkItemWorkflowSnapshot = handle_b
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_b: WorkItemWorkflowSnapshot = handle_b
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap_b.phase_label, "awaiting_human_review");
+            assert!(!snap_b.halted, "Simplify failure must NEVER halt a clean PR");
+            assert!(snap_b.force_human_merge);
+            assert!(
+                state.lock().unwrap().automerge_calls.is_empty(),
+                "degraded Simplify must force human review instead of auto-merging"
+            );
+            assert!(!state.lock().unwrap().pr_is_draft);
 
             handle_b
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

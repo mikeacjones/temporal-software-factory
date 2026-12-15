@@ -128,6 +128,9 @@ pub struct CheckoutStreamRequest {
     pub commit_sha: String,
     /// Additional commit SHAs (such as `base_sha`) to fetch into `.git` for `git diff --merge-base`.
     pub extra_shas: Vec<String>,
+    /// Additional git refs `(refname, sha_or_rev)` (such as `("refs/remotes/origin/main", sha)`)
+    /// to fetch and materialize via `git update-ref` inside the offline guest checkout (`#85`).
+    pub extra_refs: Vec<(String, String)>,
     /// Optional top-level directory name inside the tar stream (defaults to `repo`).
     pub workspace_dir_name: Option<String>,
     /// Parent remote URL used to resolve relative `.gitmodules` URLs (falls back to bare mirror `remote.origin.url`).
@@ -328,15 +331,30 @@ impl BareMirrorStore {
         let repo_dir = staging.path().join(&workspace_dir_name);
         fs::create_dir_all(&repo_dir)?;
 
-        let mut extra_resolved = Vec::with_capacity(req.extra_shas.len());
+        let mut extra_resolved = Vec::with_capacity(req.extra_shas.len() + req.extra_refs.len());
         for extra in &req.extra_shas {
             let resolved = resolve_commit_in_git_dir(&mirror_path, extra)?;
             if resolved != commit_sha && !extra_resolved.contains(&resolved) {
                 extra_resolved.push(resolved);
             }
         }
+        let mut resolved_extra_refs = Vec::with_capacity(req.extra_refs.len());
+        for (refname, rev) in &req.extra_refs {
+            validate_extra_refname(refname)?;
+            let resolved = resolve_commit_in_git_dir(&mirror_path, rev)?;
+            if resolved != commit_sha && !extra_resolved.contains(&resolved) {
+                extra_resolved.push(resolved.clone());
+            }
+            resolved_extra_refs.push((refname.clone(), resolved));
+        }
 
-        materialize_clean_checkout(&mirror_path, &repo_dir, &commit_sha, &extra_resolved)?;
+        materialize_clean_checkout(
+            &mirror_path,
+            &repo_dir,
+            &commit_sha,
+            &extra_resolved,
+            &resolved_extra_refs,
+        )?;
 
         let mut populated = Vec::new();
         let mut active_stack = BTreeSet::new();
@@ -468,7 +486,7 @@ impl BareMirrorStore {
             let sub_dir = parent_checkout_dir.join(&entry.path);
             let step_res = (|| -> Result<(), GitMirrorError> {
                 fs::create_dir_all(&sub_dir)?;
-                materialize_clean_checkout(&sub_mirror, &sub_dir, pinned_sha, &[])?;
+                materialize_clean_checkout(&sub_mirror, &sub_dir, pinned_sha, &[], &[])?;
 
                 let display_path = join_display_path(parent.prefix, &entry.path);
                 out.push(PopulatedSubmodule {
@@ -746,6 +764,7 @@ fn materialize_clean_checkout(
     dest_dir: &Path,
     commit_sha: &str,
     extra_shas: &[String],
+    extra_refs: &[(String, String)],
 ) -> Result<(), GitMirrorError> {
     let mut init = git_command(&GitAuth::None, true);
     init.args(["init", "--quiet", "--initial-branch=main"])
@@ -776,6 +795,15 @@ fn materialize_clean_checkout(
         .arg(dest_dir)
         .args(["checkout", "--quiet", "--detach", commit_sha]);
     run_git_checked(checkout, &format!("checkout --detach {commit_sha}"))?;
+
+    for (refname, resolved_sha) in extra_refs {
+        let mut update = git_command(&GitAuth::None, false);
+        update
+            .arg("-C")
+            .arg(dest_dir)
+            .args(["update-ref", refname, resolved_sha]);
+        run_git_checked(update, &format!("update-ref {refname} {resolved_sha}"))?;
+    }
 
     Ok(())
 }
@@ -916,6 +944,26 @@ fn validate_identifier(seg: &str) -> Result<(), GitMirrorError> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(GitMirrorError::InvalidIdentifier(seg.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_extra_refname(refname: &str) -> Result<(), GitMirrorError> {
+    if !refname.starts_with("refs/")
+        || refname.len() <= "refs/".len()
+        || refname.ends_with('/')
+        || refname.ends_with('.')
+        || refname.ends_with(".lock")
+        || refname.contains("..")
+        || refname.contains("//")
+        || refname.contains("@{")
+        || refname.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+    {
+        return Err(GitMirrorError::InvalidIdentifier(refname.to_string()));
     }
     Ok(())
 }

@@ -1302,7 +1302,9 @@ test "$AD_HOC_CODE_SIGNING_ALLOWED" = "YES"
 grep -q '"mobilebuildmcp"' "/Users/admin/.tsf-run/mcp.json"
 grep -q '"SENTRY_DISABLED": "true"' "/Users/admin/.tsf-run/mcp.json"
 
-if [ -f ".agents/hooks.json" ] && grep -q "AutomatedReview" "/Users/admin/.tsf-run/system.md" 2>/dev/null; then
+if grep -qi "post-review simplify pass" "/Users/admin/.tsf-run/system.md" 2>/dev/null; then
+  ROLE="simplify"
+elif [ -f ".agents/hooks.json" ] && grep -q "AutomatedReview" "/Users/admin/.tsf-run/system.md" 2>/dev/null; then
   ROLE="review"
 elif grep -qi "cold automated review" "/Users/admin/.tsf-run/system.md" 2>/dev/null; then
   ROLE="review"
@@ -1415,6 +1417,32 @@ PY
   printf '{"event":"init","conversation_id":"conv-p2","init":{"model":"gemini-4-neon-high","tools":[]}}\n'
   printf '{"event":"step_update","conversation_id":"conv-p2","step_update":{"step_index":1,"state":"DONE","step_type":"finish"}}\n'
   printf '{"event":"result","conversation_id":"conv-p2","result":{"conversation_id":"conv-p2","status":"SUCCESS","response":"done","duration_seconds":0.5,"num_turns":2,"usage":{"input_tokens":120,"output_tokens":60,"thinking_tokens":15,"cache_read_tokens":10,"total_tokens":180}}}\n'
+  printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n' >> "/Users/admin/.tsf-run/hooks.ndjson"
+elif [ "$ROLE" = "simplify" ]; then
+  python3 - "$RELAY" "$SOCK" <<'PY' >/dev/null
+import json, subprocess, sys
+relay, sock = sys.argv[1], sys.argv[2]
+p = subprocess.Popen([relay, "connect", sock], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def rpc(msg):
+    p.stdin.write(json.dumps(msg) + "\n")
+    p.stdin.flush()
+    return json.loads(p.stdout.readline())
+rpc({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"guest-simplify","version":"1.0"}}})
+p.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"}) + "\n")
+p.stdin.flush()
+sub = rpc({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_proposal","arguments":{"proposal":{
+    "kind":"simplify_outcome",
+    "changed":False,
+    "summary":"No net-less-code simplifications needed.",
+    "changes_made":[]
+}}}})
+assert not sub["result"].get("isError"), f"simplify submit_proposal failed: {sub}"
+p.stdin.close()
+p.wait()
+PY
+  printf '{"event":"init","conversation_id":"conv-simp","init":{"model":"gemini-4-neon-high","tools":[]}}\n'
+  printf '{"event":"step_update","conversation_id":"conv-simp","step_update":{"step_index":1,"state":"DONE","step_type":"finish"}}\n'
+  printf '{"event":"result","conversation_id":"conv-simp","result":{"conversation_id":"conv-simp","status":"SUCCESS","response":"done","duration_seconds":0.2,"num_turns":1,"usage":{"input_tokens":50,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":0,"total_tokens":75}}}\n'
   printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n' >> "/Users/admin/.tsf-run/hooks.ndjson"
 else
   # Cross-family AutomatedReview (ClaudeHarness)
@@ -1669,7 +1697,8 @@ fi
 
             let handle_iron = client.get_workflow_handle::<WorkItemWorkflow>(&iron_wf_id);
             let mut iron_snap: Option<WorkItemWorkflowSnapshot> = None;
-            for _ in 0..200 {
+            let mut last_iron_snap: Option<WorkItemWorkflowSnapshot> = None;
+            for _ in 0..400 {
                 if let Ok(s) = handle_iron
                     .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                     .await
@@ -1684,11 +1713,15 @@ fi
                         iron_snap = Some(s);
                         break;
                     }
+                    last_iron_snap = Some(s);
                 }
                 tokio::time::sleep(Duration::from_millis(75)).await;
             }
-            let iron_snap = iron_snap
-                .expect("IronPath WorkItemWorkflow must reach green AutomatedReview on runner-macos");
+            let iron_snap = iron_snap.unwrap_or_else(|| {
+                panic!(
+                    "IronPath WorkItemWorkflow must reach green AutomatedReview on runner-macos; last_snap={last_iron_snap:?}"
+                )
+            });
             assert_eq!(iron_snap.phase_label, "awaiting_human_review");
 
             // --- PART 2: Pilot 2B — Multi-repo `audiobookshelf-ios` + `abs-companion-kit` + passive `SpokenShelf` ---
@@ -1722,7 +1755,7 @@ fi
 
             let handle_abs = client.get_workflow_handle::<WorkItemWorkflow>(&abs_wf_id);
             let mut abs_snap: Option<WorkItemWorkflowSnapshot> = None;
-            for _ in 0..240 {
+            for _ in 0..480 {
                 if let Ok(s) = handle_abs
                     .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
                     .await

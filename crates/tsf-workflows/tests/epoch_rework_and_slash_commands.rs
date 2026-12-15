@@ -234,6 +234,37 @@ impl ScriptedEpochReworkActivities {
                     finished_at_ms: 1115,
                 })
             }
+            AgentTaskRole::Simplify => Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: true,
+                harness: Some(HarnessKind::Agy),
+                model: Some("gemini-4-neon-high".into()),
+                proposal: Some(RunProposal::SimplifyOutcome(
+                    tsf_policy::mcp::SimplifyOutcomeProposal {
+                        changed: false,
+                        summary: "No simplification needed.".into(),
+                        changes_made: vec![],
+                    },
+                )),
+                failure_bucket: None,
+                fault_code: None,
+                error_detail: None,
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: vec![],
+                discoveries_recorded: 0,
+                num_turns: 1,
+                usage: UsageStats::default(),
+                duration_ms: 10,
+                started_at_ms: 1120,
+                finished_at_ms: 1130,
+            }),
             other => panic!("unexpected role {other:?}"),
         }
     }
@@ -695,7 +726,7 @@ async fn epoch_rework_enforces_3_strike_cap_active_failure_packets_slash_command
             ready.label = Some("tsf:ready".into());
             ready.has_tsf_ready_label = Some(true);
 
-            let handle = client
+            let _started_handle = client
                 .signal_with_start_workflow(
                     WorkItemWorkflow::run,
                     WorkItemWorkflowInput {
@@ -723,10 +754,11 @@ async fn epoch_rework_enforces_3_strike_cap_active_failure_packets_slash_command
                     },
                     WorkItemWorkflow::on_trigger,
                     ready,
-                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
                 )
                 .await
                 .unwrap();
+            let handle = client.get_workflow_handle::<WorkItemWorkflow>(&wf_id);
 
             // 1. Wait until 3 automated Rework attempts are exhausted and workflow halts at PolicyStop:ReworkCapReached!
             for _ in 0..160 {

@@ -5,11 +5,12 @@ use tsf_policy::mcp::{
     AgentTaskRole, ArtifactFormat, ChangeKind, ChildSpec, ClimbOutcomeProposal, ClimbStatus,
     CodeChangeProposal, ContextStreamKind, DecomposePlanProposal, GetCheckLogParams,
     GetContextParams, McpToolKind, ProposedTicket, RecordDiscoveryParams, ReviewFinding,
-    ReviewVerdictProposal, RunProposal, ScoutReportProposal, ScoutStatus, StageArtifactParams,
-    SubmitProposalParams, can_call_tool, can_read_agent_pr_prose, can_read_context_stream,
-    can_read_prior_attempts, detect_artifact_format, extract_tsf_artifact_refs, has_uint64_format,
-    is_proposal_allowed_for_role, validate_changed_paths, validate_decompose_dag,
-    validate_proposal_structure, validate_tsf_toml_update,
+    ReviewVerdictProposal, RunProposal, ScoutReportProposal, ScoutStatus, SimplifyOutcomeProposal,
+    StageArtifactParams, SubmitProposalParams, can_call_tool, can_read_agent_pr_prose,
+    can_read_context_stream, can_read_prior_attempts, detect_artifact_format,
+    extract_tsf_artifact_refs, has_uint64_format, is_proposal_allowed_for_role,
+    validate_changed_paths, validate_decompose_dag, validate_proposal_structure,
+    validate_tsf_toml_update,
 };
 
 #[test]
@@ -381,6 +382,7 @@ fn generated_mcp_tool_schemas_contain_zero_uint64_formats() {
         serde_json::to_value(schema_for!(SubmitProposalParams)).unwrap(),
         serde_json::to_value(schema_for!(RunProposal)).unwrap(),
         serde_json::to_value(schema_for!(ReviewVerdictProposal)).unwrap(),
+        serde_json::to_value(schema_for!(SimplifyOutcomeProposal)).unwrap(),
         serde_json::to_value(schema_for!(ClimbOutcomeProposal)).unwrap(),
     ];
 

@@ -481,6 +481,8 @@ mod main_v1_workitem_fixture {
                 wayfinder_spawned_issues: Vec::new(),
                 wayfinder_research_branch: None,
                 wayfinder_ready_for_decompose: false,
+                simplify_passes_this_epoch: 0,
+                completed_simplify_runs: 0,
             })
         }
 

@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use temporalio_sdk::activities::ActivityError;
@@ -484,16 +485,10 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                 ImplementEffectKind::ReworkCapReached { .. } => Some(AgentTaskRole::Rework),
                 _ => input.task_role,
             };
-            let is_rework_default = matches!(effective_role, Some(AgentTaskRole::Rework));
-            let default_task_name = if is_rework_default {
-                "rework"
-            } else {
-                "implement"
-            };
-            let default_task_display = if is_rework_default {
-                "Rework"
-            } else {
-                "Implement"
+            let (default_task_name, default_task_display) = match effective_role {
+                Some(AgentTaskRole::Rework) => ("rework", "Rework"),
+                Some(AgentTaskRole::Simplify) => ("simplify", "Simplify"),
+                _ => ("implement", "Implement"),
             };
 
             match &input.effect {
@@ -550,8 +545,12 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     autonomy_mode,
                 } => {
                     let is_rework = matches!(task_role, Some(AgentTaskRole::Rework));
-                    let task_name = if is_rework { "rework" } else { "implement" };
-                    let task_display = if is_rework { "Rework" } else { "Implement" };
+                    let is_simplify = matches!(task_role, Some(AgentTaskRole::Simplify));
+                    let (task_name, task_display) = match task_role {
+                        Some(AgentTaskRole::Rework) => ("rework", "Rework"),
+                        Some(AgentTaskRole::Simplify) => ("simplify", "Simplify"),
+                        _ => ("implement", "Implement"),
+                    };
                     // 1. Load host-persisted artifacts from `runs/<ulid>/` so retries NEVER re-spend LLM tokens.
                     let run_dir = self
                         .cfg
@@ -844,12 +843,14 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             }
                         };
 
-                        if let Err(screen_errs) = validate_required_screenshots(
-                            &preflight_paths,
-                            &target.require_pr_screenshots_on_globs,
-                            &effective_proposal,
-                            &staged_ids_set,
-                        ) {
+                        if !is_simplify
+                            && let Err(screen_errs) = validate_required_screenshots(
+                                &preflight_paths,
+                                &target.require_pr_screenshots_on_globs,
+                                &effective_proposal,
+                                &staged_ids_set,
+                            )
+                        {
                             let detail = screen_errs.join("; ");
                             let pinned_id = self
                                 .cfg
@@ -1152,7 +1153,8 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         }
                     }
 
-                    if let Some(contract) = verification_contract
+                    if !is_simplify
+                        && let Some(contract) = verification_contract
                         && let Err(failure) = validate_code_change_against_contract(
                             &effective_proposal,
                             &all_cumulative_paths,
@@ -1272,7 +1274,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             immutable_globs: target.immutable_globs,
                         };
 
-                        let t_push_result = match publish_bundle_signed_and_guarded(
+                        let mut t_push_result = match publish_bundle_signed_and_guarded(
                             &pub_req, &signer,
                         ) {
                             Ok(res) => res,
@@ -1437,6 +1439,16 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 )));
                             }
                         };
+
+                        // 3b. Refresh `base_sha` via `merge-base(origin/<base_branch>, pushed_head_sha)`
+                        //     so if `Rework` merged/rebased a newer base branch, downstream Check/
+                        //     Adversarial/Review diffs anchor to the refreshed merge-base (`#85`).
+                        t_push_result.base_sha = compute_refreshed_merge_base(
+                            &t_mirror_path,
+                            &target.base_branch,
+                            &t_push_result.head_sha,
+                            &t_push_result.base_sha,
+                        );
 
                         // 4. Open silent Draft PR idempotently (`draft: true`, `requested_reviewers: []`).
                         let empty_rewrites = BTreeMap::new();
@@ -1673,9 +1685,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                     // 6. Update ONE quiet pinned status comment in place (zero @mention spam).
                     let short = &display_repo.push_result.head_sha
                         [..display_repo.push_result.head_sha.len().min(12)];
-                    let pinned_msg = if is_rework {
+                    let pinned_msg = if is_rework || is_simplify {
                         format!(
-                            "`Rework` pushed {} signed commit(s) to PR #{} (`{}` at `{short}`, epoch {}); starting fresh-Runner `tsf/check`.",
+                            "`{task_display}` pushed {} signed commit(s) to PR #{} (`{}` at `{short}`, epoch {}); starting fresh-Runner `tsf/check`.",
                             display_repo.push_result.signed_commit_count,
                             display_repo.pr.number,
                             branch_name,
@@ -1705,9 +1717,9 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                         })?;
 
                     // 7. Record `runs` and `runs_fts` in `RunsLedger`.
-                    let summary = if is_rework {
+                    let summary = if is_rework || is_simplify {
                         format!(
-                            "Rework updated PR #{} ({}) to {}",
+                            "{task_display} updated PR #{} ({}) to {}",
                             display_repo.pr.number, branch_name, display_repo.push_result.head_sha
                         )
                     } else {
@@ -2413,5 +2425,162 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                 }
             }
         })
+    }
+}
+
+fn resolve_mirror_ref(mirror_path: &Path, rev: &str) -> Option<String> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+fn mirror_is_ancestor(mirror_path: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Compute refreshed `merge-base(origin/<base_branch>, pushed_head_sha)` inside the bare mirror
+/// after a signed push succeeds (`#85`). Returns the refreshed merge-base when strictly newer than
+/// (or equal to) `fallback_base_sha`, falling back to `fallback_base_sha` on any lookup error.
+fn compute_refreshed_merge_base(
+    mirror_path: &Path,
+    base_branch: &str,
+    pushed_head_sha: &str,
+    fallback_base_sha: &str,
+) -> String {
+    let origin_ref = format!("refs/remotes/origin/{base_branch}");
+    let head_ref = format!("refs/heads/{base_branch}");
+    let base_tip = match (
+        resolve_mirror_ref(mirror_path, &origin_ref),
+        resolve_mirror_ref(mirror_path, &head_ref),
+    ) {
+        (Some(o), Some(h)) => {
+            if o != h && mirror_is_ancestor(mirror_path, &o, &h) {
+                h
+            } else {
+                o
+            }
+        }
+        (Some(o), None) => o,
+        (None, Some(h)) => h,
+        (None, None) => return fallback_base_sha.to_string(),
+    };
+
+    let Ok(out) = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["merge-base", &base_tip, pushed_head_sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    else {
+        return fallback_base_sha.to_string();
+    };
+    if !out.status.success() {
+        return fallback_base_sha.to_string();
+    }
+    let merge_base = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if merge_base.len() != 40 || !merge_base.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fallback_base_sha.to_string();
+    }
+    if merge_base == fallback_base_sha || mirror_is_ancestor(mirror_path, fallback_base_sha, &merge_base)
+    {
+        merge_base
+    } else {
+        fallback_base_sha.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_refreshed_merge_base;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn compute_refreshed_merge_base_advances_when_branch_merges_newer_base() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let mirror = tmp.path().join("mirror.git");
+        fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "--initial-branch=main"]);
+        fs::write(work.join("base.txt"), "v1\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "base v1"]);
+        let base_v1 = git(&work, &["rev-parse", "HEAD"]);
+
+        git(&work, &["checkout", "-b", "tsf/issue-85"]);
+        fs::write(work.join("feat.txt"), "feat\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "feat"]);
+        let feat_before_merge = git(&work, &["rev-parse", "HEAD"]);
+
+        git(&work, &["checkout", "main"]);
+        fs::write(work.join("main2.txt"), "v2\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "base v2"]);
+        let base_v2 = git(&work, &["rev-parse", "HEAD"]);
+
+        git(&work, &["checkout", "tsf/issue-85"]);
+        git(&work, &["merge", "--no-edit", "main"]);
+        let feat_after_merge = git(&work, &["rev-parse", "HEAD"]);
+
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "--mirror",
+                work.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        assert_eq!(
+            compute_refreshed_merge_base(&mirror, "main", &feat_before_merge, &base_v1),
+            base_v1,
+            "before merging newer main, merge-base stays at base_v1"
+        );
+        assert_eq!(
+            compute_refreshed_merge_base(&mirror, "main", &feat_after_merge, &base_v1),
+            base_v2,
+            "after merging newer main, merge-base refreshes to base_v2"
+        );
     }
 }

@@ -688,6 +688,7 @@ impl RunnerCheckRunExecutor {
             repo: input.repo.clone(),
             commit_sha: input.head_sha.clone(),
             extra_shas: input.base_sha.iter().cloned().collect(),
+            extra_refs: Vec::new(),
             workspace_dir_name: Some(input.repo.clone()),
             remote_url: None,
         };
@@ -790,6 +791,7 @@ impl RunnerCheckRunExecutor {
                     } else {
                         vec![]
                     },
+                    extra_refs: Vec::new(),
                     workspace_dir_name: Some(comp.name.clone()),
                     remote_url: None,
                 };

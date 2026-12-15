@@ -309,6 +309,40 @@ impl RegressionActivities {
         ctx: ActivityContext,
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        if input.role == AgentTaskRole::Simplify {
+            return Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: true,
+                harness: Some(HarnessKind::Agy),
+                model: Some("gemini-4-neon-high".into()),
+                proposal: Some(RunProposal::SimplifyOutcome(
+                    tsf_policy::mcp::SimplifyOutcomeProposal {
+                        changed: false,
+                        summary: "No simplification needed.".into(),
+                        changes_made: Vec::new(),
+                    },
+                )),
+                failure_bucket: None,
+                fault_code: None,
+                error_detail: None,
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: Vec::new(),
+                discoveries_recorded: 0,
+                num_turns: 1,
+                usage: UsageStats::default(),
+                duration_ms: 10,
+                started_at_ms: 1,
+                finished_at_ms: 11,
+            });
+        }
+
         let (should_block, scripted) = {
             let mut g = self.state.lock().unwrap();
             g.agent_inputs.push(input.clone());

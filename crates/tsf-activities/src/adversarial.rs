@@ -631,6 +631,7 @@ impl RunnerAdversarialStage1Executor {
                 repo: input.repo.clone(),
                 commit_sha: input.head_sha.clone(),
                 extra_shas: vec![input.base_sha.clone()],
+                extra_refs: Vec::new(),
                 workspace_dir_name: Some(input.repo.clone()),
                 remote_url: None,
             };

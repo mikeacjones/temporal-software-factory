@@ -249,6 +249,37 @@ impl ScriptedAdvActivities {
                     finished_at_ms: 315,
                 })
             }
+            AgentTaskRole::Simplify => Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: true,
+                harness: Some(HarnessKind::Agy),
+                model: Some("gemini-4-neon-high".into()),
+                proposal: Some(RunProposal::SimplifyOutcome(
+                    tsf_policy::mcp::SimplifyOutcomeProposal {
+                        changed: false,
+                        summary: "No simplification needed.".into(),
+                        changes_made: Vec::new(),
+                    },
+                )),
+                failure_bucket: None,
+                fault_code: None,
+                error_detail: None,
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: Vec::new(),
+                discoveries_recorded: 0,
+                num_turns: 1,
+                usage: UsageStats::default(),
+                duration_ms: 10,
+                started_at_ms: 320,
+                finished_at_ms: 330,
+            }),
             other => panic!("unexpected role: {other:?}"),
         }
     }
@@ -1051,7 +1082,7 @@ async fn autonomous_squash_refuses_skip_verify_halts_on_base_floor_forbidden_pat
                     ReviewEffectKind::Verdict {
                         handoff_to_human_review: true,
                         ..
-                    }
+                    } | ReviewEffectKind::HandoffToHumanReview { .. }
                 ));
             }
 
