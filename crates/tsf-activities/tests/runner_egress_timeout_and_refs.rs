@@ -823,6 +823,8 @@ async fn agent_run_reconciles_egress_guard_and_maps_trapped_sigterm_timeout_to_t
         agy_in_flight: 0,
         claude_in_flight: 0,
         granted_cli_slot: None,
+        codex_in_flight: 0,
+        routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
         broker_context: BrokerContextSnapshot {
             check_logs: BTreeMap::new(),
             ..Default::default()

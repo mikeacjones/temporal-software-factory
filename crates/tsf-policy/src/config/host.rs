@@ -55,9 +55,17 @@ pub struct CapacityHostConfig {
     pub free_ssd_floor_gib: u32,
     pub max_concurrent_agy: u32,
     pub max_concurrent_claude: u32,
+    #[serde(default = "default_max_concurrent_codex_host")]
+    pub max_concurrent_codex: u32,
     pub reserve_pct_agy_gemini: u8,
     pub reserve_pct_claude_max: u8,
     pub reserve_pct_agy_3p: u8,
+    #[serde(default)]
+    pub reserve_pct_codex_chatgpt: u8,
+}
+
+const fn default_max_concurrent_codex_host() -> u32 {
+    2
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,15 +179,19 @@ impl CapacityHostConfig {
                 "capacity.free_ssd_floor_gib must be > 0",
             ));
         }
-        if self.max_concurrent_agy == 0 || self.max_concurrent_claude == 0 {
+        if self.max_concurrent_agy == 0
+            || self.max_concurrent_claude == 0
+            || self.max_concurrent_codex == 0
+        {
             return Err(ConfigError::validation(
-                "capacity.max_concurrent_agy and max_concurrent_claude must be >= 1",
+                "capacity.max_concurrent_agy, max_concurrent_claude, and max_concurrent_codex must be >= 1",
             ));
         }
         for (name, pct) in [
             ("reserve_pct_agy_gemini", self.reserve_pct_agy_gemini),
             ("reserve_pct_claude_max", self.reserve_pct_claude_max),
             ("reserve_pct_agy_3p", self.reserve_pct_agy_3p),
+            ("reserve_pct_codex_chatgpt", self.reserve_pct_codex_chatgpt),
         ] {
             if pct > 100 {
                 return Err(ConfigError::validation(format!(

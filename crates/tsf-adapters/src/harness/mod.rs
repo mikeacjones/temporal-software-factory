@@ -3,6 +3,7 @@
 
 pub mod agy;
 pub mod claude;
+pub mod codex;
 pub mod contracts;
 
 use serde::de::DeserializeOwned;
@@ -14,6 +15,7 @@ pub use agy::{
     parse_agy_usage_json, parse_rfc3339_ms,
 };
 pub use claude::{ClaudeHarness, ClaudeHookRecord, parse_claude_hooks};
+pub use codex::{CodexHarness, parse_codex_hook_usage};
 pub use contracts::{
     CliVersionChange, CliVersionDriftStatus, ContractCheckResult, ContractVerificationReport,
     LiveProbeOptions, VERIFIED_CLI_VERSIONS_FILENAME, VerifiedCliVersions, apply_command_spec,

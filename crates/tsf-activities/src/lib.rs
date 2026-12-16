@@ -359,6 +359,8 @@ impl RunnerActivitiesImpl {
                     succeeded: false,
                     harness: None,
                     model: None,
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: None,
                     failure_bucket: Some(FailureBucket::RunnerFault),
                     fault_code: Some(FaultCode::StartFailed),

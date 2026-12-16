@@ -327,6 +327,7 @@ pub fn build_gen_ai_run_span(input: &GenAiRunSpanInput) -> OtlpSpan {
         let provider = match harness {
             HarnessKind::Agy => "google",
             HarnessKind::Claude => "anthropic",
+            HarnessKind::Codex => "openai",
         };
         attrs.insert(
             "gen_ai.system".into(),

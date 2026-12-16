@@ -25,6 +25,8 @@ pub const DEFAULT_MACOS_SLOTS: u32 = 1;
 pub const DEFAULT_MAX_CONCURRENT_AGY: u32 = 2;
 /// Default concurrent `claude` CLI slots (`2`).
 pub const DEFAULT_MAX_CONCURRENT_CLAUDE: u32 = 2;
+/// Default concurrent `codex` CLI slots (`2`).
+pub const DEFAULT_MAX_CONCURRENT_CODEX: u32 = 2;
 /// Default per-Project concurrent active Work items (`2`).
 pub const DEFAULT_MAX_PROJECT_WORKITEMS: u32 = 2;
 /// Default TTL (5 minutes) for an inferred CLI provider fallback override (`agy -> claude`, `#74`).
@@ -95,6 +97,7 @@ pub enum LeasePriority {
 pub enum CliSlotKind {
     Agy,
     Claude,
+    Codex,
 }
 
 /// Machine-level capacity budget enforced by `CapacityCoordinatorWorkflow`.
@@ -114,6 +117,8 @@ pub struct CapacityBudget {
     pub max_concurrent_agy: u32,
     #[serde(default = "default_max_concurrent_claude")]
     pub max_concurrent_claude: u32,
+    #[serde(default = "default_max_concurrent_codex")]
+    pub max_concurrent_codex: u32,
 }
 
 const fn default_total_ram_gib() -> u32 {
@@ -137,6 +142,9 @@ const fn default_max_concurrent_agy() -> u32 {
 const fn default_max_concurrent_claude() -> u32 {
     DEFAULT_MAX_CONCURRENT_CLAUDE
 }
+const fn default_max_concurrent_codex() -> u32 {
+    DEFAULT_MAX_CONCURRENT_CODEX
+}
 
 impl Default for CapacityBudget {
     fn default() -> Self {
@@ -148,6 +156,7 @@ impl Default for CapacityBudget {
             macos_slots: DEFAULT_MACOS_SLOTS,
             max_concurrent_agy: DEFAULT_MAX_CONCURRENT_AGY,
             max_concurrent_claude: DEFAULT_MAX_CONCURRENT_CLAUDE,
+            max_concurrent_codex: DEFAULT_MAX_CONCURRENT_CODEX,
         }
     }
 }
@@ -162,6 +171,7 @@ impl From<&CapacityHostConfig> for CapacityBudget {
             macos_slots: cfg.macos_slots,
             max_concurrent_agy: cfg.max_concurrent_agy,
             max_concurrent_claude: cfg.max_concurrent_claude,
+            max_concurrent_codex: cfg.max_concurrent_codex,
         }
     }
 }
@@ -449,6 +459,61 @@ impl CapacityAdmissionState {
             .count() as u32
     }
 
+    /// Active `codex` CLI slots currently held.
+    pub fn used_codex_slots(&self) -> u32 {
+        self.active
+            .values()
+            .filter(|l| l.cli_slot == Some(CliSlotKind::Codex))
+            .count() as u32
+    }
+
+    /// Return `true` when `slot` has available concurrency headroom under `self.budget`.
+    pub fn has_cli_slot_capacity(&self, slot: CliSlotKind) -> bool {
+        match slot {
+            CliSlotKind::Agy => self.used_agy_slots() < self.budget.max_concurrent_agy,
+            CliSlotKind::Claude => self.used_claude_slots() < self.budget.max_concurrent_claude,
+            CliSlotKind::Codex => self.used_codex_slots() < self.budget.max_concurrent_codex,
+        }
+    }
+
+    /// Atomically rebind an active lease for `run_id` onto `target_slot` if `target_slot` has
+    /// concurrency headroom (returning `Ok(lease)`), or release the active lease and re-enqueue
+    /// `run_id` onto `target_slot` preserving its original priority when `target_slot` is full
+    /// (returning `Err(true)` if re-queued, `Err(false)` if `run_id` is unknown).
+    pub fn rebind_or_requeue_cli_slot(
+        &mut self,
+        run_id: RunId,
+        target_slot: CliSlotKind,
+        max_project_workitems: u32,
+    ) -> Result<GrantedLease, bool> {
+        let Some(existing) = self.active.get(&run_id).cloned() else {
+            return Err(false);
+        };
+        if existing.cli_slot == Some(target_slot) {
+            return Ok(existing);
+        }
+        if self.has_cli_slot_capacity(target_slot) {
+            let lease = self.active.get_mut(&run_id).expect("verified active");
+            lease.cli_slot = Some(target_slot);
+            return Ok(lease.clone());
+        }
+        // Target CLI slot is saturated: release current active lease and re-enqueue strictly on
+        // `target_slot` so the run cannot bypass `max_concurrent_{agy,claude,codex}` (`#91`).
+        self.active.remove(&run_id);
+        self.enqueue(LeaseRequest {
+            run_id,
+            pool: existing.pool,
+            cli_slot: Some(target_slot),
+            fallback_cli_slot: None,
+            workitem_id: existing.workitem_id,
+            project_id: existing.project_id,
+            max_project_workitems: max_project_workitems.max(1),
+            priority: existing.priority,
+            maintenance_barrier: existing.maintenance_barrier,
+        });
+        Err(true)
+    }
+
     /// Distinct active delivery Work item IDs currently running for `project_id`.
     ///
     /// Scheduled `post-merge-base-check` maintenance checks are excluded so they never
@@ -499,6 +564,7 @@ impl CapacityAdmissionState {
         let mut macos_blocked_at: Option<LeasePriority> = None;
         let mut agy_blocked_at: Option<LeasePriority> = None;
         let mut claude_blocked_at: Option<LeasePriority> = None;
+        let mut codex_blocked_at: Option<LeasePriority> = None;
         let mut project_blocked_at: BTreeMap<String, LeasePriority> = BTreeMap::new();
         let mut project_base_check_blocked_at: BTreeMap<String, LeasePriority> = BTreeMap::new();
 
@@ -528,6 +594,8 @@ impl CapacityAdmissionState {
                         && agy_blocked_at.is_some_and(|p| p < req.priority))
                     || (effective_slot == Some(CliSlotKind::Claude)
                         && claude_blocked_at.is_some_and(|p| p < req.priority))
+                    || (effective_slot == Some(CliSlotKind::Codex)
+                        && codex_blocked_at.is_some_and(|p| p < req.priority))
                     || project_starved;
 
             if starved_by_higher_priority {
@@ -564,6 +632,9 @@ impl CapacityAdmissionState {
                         }
                         BlockReason::ClaudeCap => {
                             claude_blocked_at.get_or_insert(req.priority);
+                        }
+                        BlockReason::CodexCap => {
+                            codex_blocked_at.get_or_insert(req.priority);
                         }
                         BlockReason::ProjectCap => {
                             project_blocked_at
@@ -652,6 +723,11 @@ impl CapacityAdmissionState {
             {
                 return AdmissionCheck::Blocked(BlockReason::ClaudeCap);
             }
+            Some(CliSlotKind::Codex)
+                if self.used_codex_slots() >= self.budget.max_concurrent_codex =>
+            {
+                return AdmissionCheck::Blocked(BlockReason::CodexCap);
+            }
             _ => {}
         }
 
@@ -682,6 +758,7 @@ enum BlockReason {
     TotalRam,
     AgyCap,
     ClaudeCap,
+    CodexCap,
     ProjectCap,
     ProjectBaseCheckCap,
     MaintenanceBarrier,

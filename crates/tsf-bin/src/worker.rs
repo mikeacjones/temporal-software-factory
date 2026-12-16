@@ -37,7 +37,7 @@ use tsf_activities::{
 use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::github::OpsFaultReport;
 use tsf_adapters::harness::contracts::{
-    CliVersionDriftStatus, VerifiedCliVersions, check_cli_version_drift, detect_cli_version,
+    CliVersionDriftStatus, VerifiedCliVersions, detect_cli_version,
     save_verified_cli_versions, verify_golden_contracts_from_opt_dir,
 };
 use tsf_adapters::reaper::ORPHAN_GRACE_WINDOW_MS;
@@ -538,11 +538,13 @@ pub async fn verify_cli_contracts_if_drifted(
 ) -> Result<bool, WorkerSupervisorError> {
     let current_claude = detect_cli_version("claude").await.ok();
     let current_agy = detect_cli_version("agy").await.ok();
+    let current_codex = detect_cli_version("codex").await.ok();
 
-    let status = check_cli_version_drift(
+    let status = tsf_adapters::harness::contracts::check_cli_version_drift_tri(
         state_dir,
         current_claude.as_deref(),
         current_agy.as_deref(),
+        current_codex.as_deref(),
     )
     .map_err(|e| WorkerSupervisorError::ContractCheckFailed(e.to_string()))?;
 
@@ -572,6 +574,7 @@ pub async fn verify_cli_contracts_if_drifted(
             let state = VerifiedCliVersions {
                 claude_version: current_claude,
                 agy_version: current_agy,
+                codex_version: current_codex,
                 verified_at_epoch_secs: current_unix_secs(),
                 golden_passed: true,
                 live_verified: false,

@@ -162,6 +162,8 @@ impl ScriptedEpochReworkActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-neon-high".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                         pr_title: "feat: zig poll".into(),
                         summary_md: "Implemented zig poll.".into(),
@@ -213,6 +215,8 @@ impl ScriptedEpochReworkActivities {
                     succeeded: true,
                     harness: Some(harness),
                     model: Some(model),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::ReviewVerdict(verdict)),
                     failure_bucket: None,
                     fault_code: None,
@@ -239,6 +243,8 @@ impl ScriptedEpochReworkActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::SimplifyOutcome(
                     tsf_policy::mcp::SimplifyOutcomeProposal {
                         changed: false,

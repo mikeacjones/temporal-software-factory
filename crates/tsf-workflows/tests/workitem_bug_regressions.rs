@@ -168,6 +168,8 @@ impl ScriptedRegressionActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Claude),
                     model: Some("claude-opus-5-5".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(proposal),
                     failure_bucket: None,
                     fault_code: None,
@@ -217,6 +219,8 @@ impl ScriptedRegressionActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-neon-high".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                         blocking: vec![],
                         judgement_calls: vec![],

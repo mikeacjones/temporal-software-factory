@@ -798,6 +798,8 @@ role = "primary"
             succeeded: true,
             harness: Some(HarnessKind::Agy),
             model: Some("gemini-4-neon-high".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::ScoutReport(ScoutReportProposal {
                 status: ScoutStatus::Noop,
                 reason: Some("No upstream sdk-core tags since v1.4.0".into()),
@@ -831,6 +833,8 @@ role = "primary"
             succeeded: true,
             harness: Some(HarnessKind::Agy),
             model: Some("gemini-4-neon-high".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::ScoutReport(ScoutReportProposal {
                 status: ScoutStatus::ProposeTickets,
                 reason: None,
@@ -878,6 +882,8 @@ role = "primary"
             succeeded: true,
             harness: Some(HarnessKind::Agy),
             model: Some("gemini-4-neon-high".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::ScoutReport(ScoutReportProposal {
                 status: ScoutStatus::ProposeTickets,
                 reason: None,
@@ -1243,6 +1249,8 @@ role = "primary"
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-carbon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                     pr_title: "chore(retro): retire missing errdefer defect class into check".into(),
                     summary_md: "Adds `scripts/check-errdefer.sh` to `.tsf.toml` `[[checks]]` and sweeps `base_branch`.".into(),
@@ -1279,6 +1287,8 @@ role = "primary"
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("opus".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                     blocking: vec![],
                     judgement_calls: vec![],

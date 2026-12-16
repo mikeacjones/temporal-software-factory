@@ -404,6 +404,8 @@ impl AgentRunExecutor for StubInceptionAgentExecutor {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::InceptionSlugs(InceptionSlugsProposal {
                     summary_md: "Proposed temporal-sa slugs".into(),
                     candidates: vec![
@@ -1308,6 +1310,8 @@ impl AgentRunExecutor for TraceTreeAgentExecutor {
                 succeeded: false,
                 harness: Some(HarnessKind::Claude),
                 model: Some("claude-opus-4-6".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: None,
                 failure_bucket: Some(tsf_policy::fault::FailureBucket::TaskFailure),
                 fault_code: Some(tsf_policy::fault::FaultCode::SchemaProposalInvalid),

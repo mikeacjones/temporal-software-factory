@@ -247,9 +247,14 @@ pub struct ExecuteAgentRunInput {
     pub agy_in_flight: u32,
     #[serde(default)]
     pub claude_in_flight: u32,
+    #[serde(default)]
+    pub codex_in_flight: u32,
     /// Coordinator-enforced CLI slot granted for this Run (`None` on legacy pre-fix histories).
     #[serde(default)]
     pub granted_cli_slot: Option<CliSlotKind>,
+    /// Versioned routing policy resolved in `RunWorkflow` (`LegacyDualCli` on pre-upgrade histories).
+    #[serde(default)]
+    pub routing_policy_version: tsf_policy::harness::RoutingPolicyVersion,
     /// Pre-loaded Work item context slices served by `HostMcpBroker::{get_context, get_check_log}`.
     #[serde(default)]
     pub broker_context: BrokerContextSnapshot,
@@ -272,6 +277,14 @@ pub struct ExecuteAgentRunOutput {
     pub harness: Option<HarnessKind>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Actual `ModelFamily` of the candidate that executed (`None` on pre-upgrade histories).
+    #[serde(default)]
+    pub observed_model_family: Option<tsf_policy::harness::ModelFamily>,
+    /// When `Some(slot)`, preflight determined the granted CLI slot lacks headroom while `slot`
+    /// has an eligible fallback candidate — `RunWorkflow` exchanges its coordinator lease before
+    /// re-invoking `ExecuteAgentRun` (zero LLM tokens spent, `#91`).
+    #[serde(default)]
+    pub rebind_cli_slot: Option<CliSlotKind>,
     #[serde(default)]
     pub proposal: Option<RunProposal>,
     #[serde(default)]

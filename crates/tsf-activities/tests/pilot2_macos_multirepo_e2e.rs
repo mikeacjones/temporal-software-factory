@@ -1236,6 +1236,15 @@ cmd = "xcodebuild test -scheme CompanionKit && grep -q 'syncSleepTimer' Sources/
     secrets
         .set_secret(CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, b"sk-ant-oat01-pilot2")
         .unwrap();
+    {
+        let codex_auth_path = tsf_adapters::codex_auth::codex_runner_auth_path(&state_dir);
+        fs::create_dir_all(codex_auth_path.parent().unwrap()).unwrap();
+        fs::write(
+            &codex_auth_path,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InRlc3QifQ.sig","refresh_token":"rt-test","id_token":"id-test","account_id":"acct-test"}}"#,
+        )
+        .unwrap();
+    }
     let ssh_key = generate_ed25519_signing_key("tsf-pilot2").unwrap();
     secrets
         .set_secret(
@@ -1466,8 +1475,10 @@ assert not sub["result"].get("isError"), f"review submit_proposal failed: {sub}"
 p.stdin.close()
 p.wait()
 PY
-  printf '{"type":"system","subtype":"init","session_id":"r1","model":"claude-opus-4-6","tools":[]}\n'
-  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":25,"num_turns":1,"result":"LGTM","session_id":"r1","usage":{"input_tokens":90,"output_tokens":30}}\n'
+  printf '{"type":"thread.started","thread_id":"r1"}\n'
+  printf '{"type":"turn.started"}\n'
+  printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"LGTM"}}\n'
+  printf '{"type":"turn.completed","usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":30}}\n'
 fi
 "#;
 

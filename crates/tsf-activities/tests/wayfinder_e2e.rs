@@ -1046,6 +1046,8 @@ impl AgentRunExecutor for StubWayfinderAgentExecutor {
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("claude-opus-4-6".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(proposal),
                 failure_bucket: None,
                 fault_code: None,

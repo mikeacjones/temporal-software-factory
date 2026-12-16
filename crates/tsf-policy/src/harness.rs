@@ -45,6 +45,7 @@ pub const FORBIDDEN_RUNNER_ENV_VARS: &[&str] = &[
 pub enum HarnessKind {
     Agy,
     Claude,
+    Codex,
 }
 
 impl HarnessKind {
@@ -52,6 +53,7 @@ impl HarnessKind {
         match self {
             Self::Agy => "agy",
             Self::Claude => "claude",
+            Self::Codex => "codex",
         }
     }
 
@@ -59,6 +61,7 @@ impl HarnessKind {
         match self {
             Self::Agy => CliSlotKind::Agy,
             Self::Claude => CliSlotKind::Claude,
+            Self::Codex => CliSlotKind::Codex,
         }
     }
 }
@@ -75,6 +78,7 @@ impl fmt::Display for HarnessKind {
 pub enum ModelFamily {
     Gemini,
     Claude,
+    OpenAi,
 }
 
 /// Subscription quota pool tracked for routing and reserve enforcement (ADR-0006).
@@ -84,6 +88,7 @@ pub enum QuotaPool {
     AgyGemini,
     ClaudeMax,
     Agy3p,
+    CodexChatgpt,
 }
 
 impl QuotaPool {
@@ -92,8 +97,20 @@ impl QuotaPool {
             Self::AgyGemini => "agy:gemini",
             Self::ClaudeMax => "claude:max",
             Self::Agy3p => "agy:3p",
+            Self::CodexChatgpt => "codex:chatgpt",
         }
     }
+}
+
+/// Versioned routing policy carried into activity inputs so replaying legacy workflows retains
+/// their original candidate tables while new workflows under `ctx.patched("codex-astra-routing-v1")`
+/// route non-Gemini tiers to Codex (`gpt-6.3-astra` `medium`) (ADR-0006 amendment, `#91`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingPolicyVersion {
+    #[default]
+    LegacyDualCli,
+    CodexAstraMediumV1,
 }
 
 impl fmt::Display for QuotaPool {
@@ -212,14 +229,26 @@ impl QuotaSnapshot {
             None => true,
         }
     }
+
+    /// Time-aware headroom check: expires stale exhausted/rejected snapshots once wall-clock
+    /// `now_ms` has advanced past a `resets_at_ms` that was strictly in the future when observed.
+    pub fn has_headroom_at(&self, reserve_pct: u8, now_ms: u64) -> bool {
+        if self.has_headroom(reserve_pct) {
+            return true;
+        }
+        self.resets_at_ms
+            .is_some_and(|reset| reset > self.observed_at_ms && now_ms >= reset)
+    }
 }
 
-/// Configurable per-pool interactive quota reserves (ADR-0006 defaults: 15% / 0% / 0%).
+/// Configurable per-pool interactive quota reserves (ADR-0006 defaults: 15% / 0% / 0% / 0%).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaReserves {
     pub agy_gemini_pct: u8,
     pub claude_max_pct: u8,
     pub agy_3p_pct: u8,
+    #[serde(default)]
+    pub codex_chatgpt_pct: u8,
 }
 
 impl Default for QuotaReserves {
@@ -228,6 +257,7 @@ impl Default for QuotaReserves {
             agy_gemini_pct: 15,
             claude_max_pct: 0,
             agy_3p_pct: 0,
+            codex_chatgpt_pct: 0,
         }
     }
 }
@@ -238,6 +268,7 @@ impl From<&CapacityHostConfig> for QuotaReserves {
             agy_gemini_pct: cfg.reserve_pct_agy_gemini,
             claude_max_pct: cfg.reserve_pct_claude_max,
             agy_3p_pct: cfg.reserve_pct_agy_3p,
+            codex_chatgpt_pct: cfg.reserve_pct_codex_chatgpt,
         }
     }
 }
@@ -248,6 +279,7 @@ impl QuotaReserves {
             QuotaPool::AgyGemini => self.agy_gemini_pct,
             QuotaPool::ClaudeMax => self.claude_max_pct,
             QuotaPool::Agy3p => self.agy_3p_pct,
+            QuotaPool::CodexChatgpt => self.codex_chatgpt_pct,
         }
     }
 }
@@ -257,10 +289,18 @@ impl QuotaReserves {
 pub struct HarnessAvailability {
     pub agy_in_flight: u32,
     pub claude_in_flight: u32,
+    #[serde(default)]
+    pub codex_in_flight: u32,
     pub max_concurrent_agy: u32,
     pub max_concurrent_claude: u32,
+    #[serde(default = "default_availability_max_concurrent_codex")]
+    pub max_concurrent_codex: u32,
     pub quotas: BTreeMap<QuotaPool, QuotaSnapshot>,
     pub reserves: QuotaReserves,
+}
+
+const fn default_availability_max_concurrent_codex() -> u32 {
+    crate::capacity::DEFAULT_MAX_CONCURRENT_CODEX
 }
 
 /// Reason why no candidate in a routing tier could be dispatched immediately.
@@ -285,136 +325,230 @@ impl RoutingError {
     }
 }
 
-/// Enumerate the ordered fallback candidates for a capability tier (spec §1.5, ADR-0006).
+/// Enumerate the ordered fallback candidates for a capability tier under the legacy dual-CLI
+/// policy (preserved for replay compatibility with pre-`codex-astra-routing-v1` histories).
 pub fn tier_candidates(tier: RoutingTier) -> Vec<HarnessCandidate> {
-    match tier {
-        RoutingTier::Standard => vec![
-            HarnessCandidate::new(
-                HarnessKind::Agy,
-                "gemini-4-neon-high",
-                ReasoningEffort::High,
-                ModelFamily::Gemini,
-                QuotaPool::AgyGemini,
-            ),
-            HarnessCandidate::new(
-                HarnessKind::Claude,
-                "opus",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::ClaudeMax,
-            ),
-            HarnessCandidate::new(
-                HarnessKind::Agy,
-                "claude-opus-5-5-high",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::Agy3p,
-            ),
-        ],
-        RoutingTier::Heavy => vec![
-            HarnessCandidate::new(
+    tier_candidates_for_policy(tier, RoutingPolicyVersion::LegacyDualCli)
+}
+
+/// Enumerate the ordered fallback candidates for a capability tier under `policy` (ADR-0006, `#91`).
+pub fn tier_candidates_for_policy(
+    tier: RoutingTier,
+    policy: RoutingPolicyVersion,
+) -> Vec<HarnessCandidate> {
+    match policy {
+        RoutingPolicyVersion::LegacyDualCli => match tier {
+            RoutingTier::Standard => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "gemini-4-neon-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Gemini,
+                    QuotaPool::AgyGemini,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Claude,
+                    "opus",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::ClaudeMax,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "claude-opus-5-5-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::Agy3p,
+                ),
+            ],
+            RoutingTier::Heavy => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "gemini-4-carbon-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Gemini,
+                    QuotaPool::AgyGemini,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Claude,
+                    "fable",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::ClaudeMax,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Claude,
+                    "opus",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::ClaudeMax,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "claude-opus-5-5-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::Agy3p,
+                ),
+            ],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Gemini,
+                heavy_origin: false,
+            } => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Claude,
+                    "opus",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::ClaudeMax,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "claude-opus-5-5-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::Agy3p,
+                ),
+            ],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Gemini,
+                heavy_origin: true,
+            } => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Claude,
+                    "fable",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::ClaudeMax,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Claude,
+                    "opus",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::ClaudeMax,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "claude-opus-5-5-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Claude,
+                    QuotaPool::Agy3p,
+                ),
+            ],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Claude | ModelFamily::OpenAi,
+                heavy_origin: _,
+            } => vec![HarnessCandidate::new(
                 HarnessKind::Agy,
                 "gemini-4-carbon-high",
                 ReasoningEffort::High,
                 ModelFamily::Gemini,
                 QuotaPool::AgyGemini,
-            ),
-            HarnessCandidate::new(
-                HarnessKind::Claude,
-                "fable",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::ClaudeMax,
-            ),
-            HarnessCandidate::new(
-                HarnessKind::Claude,
-                "opus",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::ClaudeMax,
-            ),
-            HarnessCandidate::new(
+            )],
+        },
+        RoutingPolicyVersion::CodexAstraMediumV1 => match tier {
+            RoutingTier::Standard => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "gemini-4-neon-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Gemini,
+                    QuotaPool::AgyGemini,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Codex,
+                    "gpt-6.3-astra",
+                    ReasoningEffort::Medium,
+                    ModelFamily::OpenAi,
+                    QuotaPool::CodexChatgpt,
+                ),
+            ],
+            RoutingTier::Heavy => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "gemini-4-carbon-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Gemini,
+                    QuotaPool::AgyGemini,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Codex,
+                    "gpt-6.3-astra",
+                    ReasoningEffort::Medium,
+                    ModelFamily::OpenAi,
+                    QuotaPool::CodexChatgpt,
+                ),
+            ],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Gemini,
+                heavy_origin: _,
+            } => vec![HarnessCandidate::new(
+                HarnessKind::Codex,
+                "gpt-6.3-astra",
+                ReasoningEffort::Medium,
+                ModelFamily::OpenAi,
+                QuotaPool::CodexChatgpt,
+            )],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::OpenAi | ModelFamily::Claude,
+                heavy_origin: _,
+            } => vec![HarnessCandidate::new(
                 HarnessKind::Agy,
-                "claude-opus-5-5-high",
+                "gemini-4-carbon-high",
                 ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::Agy3p,
-            ),
-        ],
-        RoutingTier::CrossFamilyBrake {
-            coded_by: ModelFamily::Gemini,
-            heavy_origin: false,
-        } => vec![
-            HarnessCandidate::new(
-                HarnessKind::Claude,
-                "opus",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::ClaudeMax,
-            ),
-            HarnessCandidate::new(
-                HarnessKind::Agy,
-                "claude-opus-5-5-high",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::Agy3p,
-            ),
-        ],
-        RoutingTier::CrossFamilyBrake {
-            coded_by: ModelFamily::Gemini,
-            heavy_origin: true,
-        } => vec![
-            HarnessCandidate::new(
-                HarnessKind::Claude,
-                "fable",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::ClaudeMax,
-            ),
-            HarnessCandidate::new(
-                HarnessKind::Claude,
-                "opus",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::ClaudeMax,
-            ),
-            HarnessCandidate::new(
-                HarnessKind::Agy,
-                "claude-opus-5-5-high",
-                ReasoningEffort::High,
-                ModelFamily::Claude,
-                QuotaPool::Agy3p,
-            ),
-        ],
-        RoutingTier::CrossFamilyBrake {
-            coded_by: ModelFamily::Claude,
-            heavy_origin: _,
-        } => vec![HarnessCandidate::new(
-            HarnessKind::Agy,
-            "gemini-4-carbon-high",
-            ReasoningEffort::High,
-            ModelFamily::Gemini,
-            QuotaPool::AgyGemini,
-        )],
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            )],
+        },
     }
 }
 
-/// Return the preferred coordinator [`CliSlotKind`] for a capability tier (first candidate in
-/// [`tier_candidates`], e.g. `Agy` for Gemini-first `Standard`/`Heavy` and `Claude` for
-/// Gemini-coded `CrossFamilyBrake`).
+/// Return the preferred coordinator [`CliSlotKind`] for a capability tier under the legacy policy.
 pub fn preferred_cli_slot(tier: RoutingTier) -> CliSlotKind {
-    tier_candidates(tier)
+    preferred_cli_slot_for_policy(tier, RoutingPolicyVersion::LegacyDualCli)
+}
+
+/// Return the preferred coordinator [`CliSlotKind`] for a capability tier under `policy`.
+pub fn preferred_cli_slot_for_policy(
+    tier: RoutingTier,
+    policy: RoutingPolicyVersion,
+) -> CliSlotKind {
+    tier_candidates_for_policy(tier, policy)
         .first()
         .map(|c| c.harness.cli_slot())
         .unwrap_or(CliSlotKind::Agy)
 }
 
-/// Select the first eligible candidate in `tier` honoring concurrency caps and quota reserves.
+/// Return the first alternate coordinator [`CliSlotKind`] distinct from `preferred` under `policy`.
+pub fn fallback_cli_slot_for_policy(
+    tier: RoutingTier,
+    policy: RoutingPolicyVersion,
+    preferred: CliSlotKind,
+) -> Option<CliSlotKind> {
+    tier_candidates_for_policy(tier, policy)
+        .into_iter()
+        .map(|c| c.harness.cli_slot())
+        .find(|&slot| slot != preferred)
+}
+
+/// Select the first eligible candidate in `tier` under the legacy policy.
 pub fn select_harness(
     tier: RoutingTier,
     availability: &HarnessAvailability,
 ) -> Result<HarnessCandidate, RoutingError> {
-    let candidates = tier_candidates(tier);
+    select_harness_for_policy(tier, availability, RoutingPolicyVersion::LegacyDualCli, None)
+}
+
+/// Select the first eligible candidate in `tier` under `policy` honoring concurrency caps and
+/// time-aware quota reserves (when `now_ms` is `Some`, expired exhausted snapshots auto-recover).
+pub fn select_harness_for_policy(
+    tier: RoutingTier,
+    availability: &HarnessAvailability,
+    policy: RoutingPolicyVersion,
+    now_ms: Option<u64>,
+) -> Result<HarnessCandidate, RoutingError> {
+    let candidates = tier_candidates_for_policy(tier, policy);
     let mut any_had_quota = false;
     let mut earliest_reset_ms: Option<u64> = None;
 
@@ -422,7 +556,10 @@ pub fn select_harness(
         let reserve_pct = availability.reserves.reserve_pct_for(candidate.pool);
         let quota_ok = match availability.quotas.get(&candidate.pool) {
             Some(snapshot) => {
-                let ok = snapshot.has_headroom(reserve_pct);
+                let ok = match now_ms {
+                    Some(now) => snapshot.has_headroom_at(reserve_pct, now),
+                    None => snapshot.has_headroom(reserve_pct),
+                };
                 if !ok && let Some(reset) = snapshot.resets_at_ms {
                     earliest_reset_ms = Some(match earliest_reset_ms {
                         Some(current) => current.min(reset),
@@ -444,6 +581,9 @@ pub fn select_harness(
             HarnessKind::Claude => {
                 availability.claude_in_flight < availability.max_concurrent_claude
             }
+            HarnessKind::Codex => {
+                availability.codex_in_flight < availability.max_concurrent_codex
+            }
         };
         if slot_ok {
             return Ok(candidate);
@@ -457,6 +597,78 @@ pub fn select_harness(
     }
 }
 
+/// Outcome of authoritative slot-aware candidate selection (`#91`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotSelectionOutcome {
+    /// Selected candidate matches the coordinator's granted CLI slot; safe to execute immediately.
+    Execute(HarnessCandidate),
+    /// Granted CLI slot's pool lacks quota headroom, while `target_slot` has an eligible fallback
+    /// candidate — caller must release/rebind its lease through `CoordinatorWorkflow` first!
+    RebindSlot {
+        target_slot: CliSlotKind,
+        candidate: HarnessCandidate,
+    },
+}
+
+/// Select an eligible candidate while strictly honoring `granted_slot` so fallback transitions can
+/// never bypass `CoordinatorWorkflow`'s per-CLI concurrency caps (`#91`).
+pub fn select_harness_for_granted_slot(
+    tier: RoutingTier,
+    availability: &HarnessAvailability,
+    policy: RoutingPolicyVersion,
+    granted_slot: Option<CliSlotKind>,
+    now_ms: Option<u64>,
+) -> Result<SlotSelectionOutcome, RoutingError> {
+    let candidates = tier_candidates_for_policy(tier, policy);
+    let mut earliest_reset_ms: Option<u64> = None;
+    let mut first_other_slot: Option<HarnessCandidate> = None;
+
+    for candidate in candidates {
+        let reserve_pct = availability.reserves.reserve_pct_for(candidate.pool);
+        let quota_ok = match availability.quotas.get(&candidate.pool) {
+            Some(snapshot) => {
+                let ok = match now_ms {
+                    Some(now) => snapshot.has_headroom_at(reserve_pct, now),
+                    None => snapshot.has_headroom(reserve_pct),
+                };
+                if !ok && let Some(reset) = snapshot.resets_at_ms {
+                    earliest_reset_ms = Some(match earliest_reset_ms {
+                        Some(current) => current.min(reset),
+                        None => reset,
+                    });
+                }
+                ok
+            }
+            None => true,
+        };
+        if !quota_ok {
+            continue;
+        }
+        match granted_slot {
+            Some(slot) if candidate.harness.cli_slot() == slot => {
+                return Ok(SlotSelectionOutcome::Execute(candidate));
+            }
+            Some(_) => {
+                if first_other_slot.is_none() {
+                    first_other_slot = Some(candidate);
+                }
+            }
+            None => {
+                return Ok(SlotSelectionOutcome::Execute(candidate));
+            }
+        }
+    }
+
+    if let Some(candidate) = first_other_slot {
+        return Ok(SlotSelectionOutcome::RebindSlot {
+            target_slot: candidate.harness.cli_slot(),
+            candidate,
+        });
+    }
+
+    Err(RoutingError::QuotaExhausted { earliest_reset_ms })
+}
+
 /// Pure, deterministic description of a CLI subprocess invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
@@ -464,6 +676,10 @@ pub struct CommandSpec {
     pub args: Vec<String>,
     pub env_set: BTreeMap<String, String>,
     pub env_unset: BTreeSet<String>,
+    /// Optional guest file path redirected to the CLI's stdin (`exec ... < '<stdin_file>'`)
+    /// so `codex exec ... -` reads prompts of arbitrary size without extra wrapper shells (`#92`).
+    #[serde(default)]
+    pub stdin_file: Option<String>,
 }
 
 /// Parameters for building a headless `claude -p` invocation (spec §1.5, ADR-0006).
@@ -635,6 +851,7 @@ pub fn build_claude_command(spec: &ClaudeInvocationSpec) -> CommandSpec {
         args,
         env_set,
         env_unset,
+        stdin_file: None,
     }
 }
 
@@ -706,10 +923,114 @@ pub fn build_agy_command(spec: &AgyInvocationSpec) -> CommandSpec {
         args,
         env_set,
         env_unset,
+        stdin_file: None,
     }
 }
 
-/// Token and cost accounting normalized across `claude` and `agy` runs.
+/// Parameters for building a headless `codex exec --json` invocation (ADR-0006 amendment, `#91`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexInvocationSpec {
+    /// Binary path/name (defaults to `"codex"`).
+    pub program: Option<String>,
+    pub model: String,
+    pub effort: ReasoningEffort,
+    pub codex_home: Option<String>,
+    pub prompt_file: Option<String>,
+    pub output_schema_path: Option<String>,
+    pub output_last_message_path: Option<String>,
+    pub run_deadline_epoch: Option<u64>,
+    pub extra_env: BTreeMap<String, String>,
+}
+
+impl CodexInvocationSpec {
+    /// Construct a minimal headless `codex exec` spec with Astra 6.3 Medium defaults.
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            program: None,
+            model: model.into(),
+            effort: ReasoningEffort::Medium,
+            codex_home: None,
+            prompt_file: None,
+            output_schema_path: None,
+            output_last_message_path: None,
+            run_deadline_epoch: None,
+            extra_env: BTreeMap::new(),
+        }
+    }
+}
+
+/// Environment variables specifically forbidden for ChatGPT-OAuth `codex exec` Runners (`#91`).
+pub const CODEX_FORBIDDEN_ENV_VARS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+];
+
+/// Build the exact headless `codex exec --json` command specification (ADR-0006 amendment, `#91`).
+///
+/// Guarantees:
+/// - Passes `-` so the prompt is piped via stdin and closed immediately (avoiding `ARG_MAX` and
+///   non-TTY stdin hangs).
+/// - Never passes `--trust` (untrusted repo `.codex/{config.toml,hooks.json}` stay blocked).
+/// - Passes `--strict-config`, `--dangerously-bypass-approvals-and-sandbox`,
+///   `--dangerously-bypass-hook-trust`, `--ephemeral`, `--color never`.
+/// - Explicitly unsets `OPENAI_API_KEY`, `CODEX_API_KEY`, and all `FORBIDDEN_RUNNER_ENV_VARS`.
+pub fn build_codex_command(spec: &CodexInvocationSpec) -> CommandSpec {
+    let mut args = vec![
+        "exec".to_string(),
+        "--json".to_string(),
+        "--strict-config".to_string(),
+        "--dangerously-bypass-approvals-and-sandbox".to_string(),
+        "--dangerously-bypass-hook-trust".to_string(),
+        "--ephemeral".to_string(),
+        "--color".to_string(),
+        "never".to_string(),
+        "--model".to_string(),
+        spec.model.clone(),
+    ];
+
+    if let Some(schema_path) = &spec.output_schema_path {
+        args.push("--output-schema".to_string());
+        args.push(schema_path.clone());
+    }
+    if let Some(out_path) = &spec.output_last_message_path {
+        args.push("-o".to_string());
+        args.push(out_path.clone());
+    }
+    // Always read prompt from stdin and close EOF cleanly (`#92`).
+    args.push("-".to_string());
+
+    let mut env_set = BTreeMap::new();
+    for (k, v) in &spec.extra_env {
+        if !is_forbidden_runner_env(k) && !CODEX_FORBIDDEN_ENV_VARS.contains(&k.as_str()) {
+            env_set.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(codex_home) = &spec.codex_home {
+        env_set.insert("CODEX_HOME".to_string(), codex_home.clone());
+    }
+    if let Some(deadline) = spec.run_deadline_epoch {
+        env_set.insert("TSF_RUN_DEADLINE_EPOCH".to_string(), deadline.to_string());
+    }
+
+    let mut env_unset = BTreeSet::new();
+    for forbidden in FORBIDDEN_RUNNER_ENV_VARS
+        .iter()
+        .chain(CODEX_FORBIDDEN_ENV_VARS.iter())
+    {
+        env_unset.insert((*forbidden).to_string());
+    }
+
+    CommandSpec {
+        program: spec.program.clone().unwrap_or_else(|| "codex".to_string()),
+        args,
+        env_set,
+        env_unset,
+        stdin_file: spec.prompt_file.clone(),
+    }
+}
+
+/// Token and cost accounting normalized across `claude`, `agy`, and `codex` runs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageStats {
     pub input_tokens: u64,

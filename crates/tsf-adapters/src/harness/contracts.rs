@@ -9,13 +9,14 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tsf_policy::fault::{FailureBucket, FailureClassification, FaultCode};
 use tsf_policy::harness::{
-    AgyInvocationSpec, ClaudeInvocationSpec, CommandSpec, FORBIDDEN_RUNNER_ENV_VARS, HarnessKind,
-    ModelFamily, QuotaPool, ReasoningEffort, RoutingTier, build_agy_command, build_claude_command,
-    tier_candidates,
+    AgyInvocationSpec, ClaudeInvocationSpec, CodexInvocationSpec, CommandSpec,
+    FORBIDDEN_RUNNER_ENV_VARS, HarnessKind, ModelFamily, QuotaPool, ReasoningEffort,
+    RoutingPolicyVersion, RoutingTier, build_agy_command, build_claude_command,
+    build_codex_command, tier_candidates, tier_candidates_for_policy,
 };
 
 use super::{
-    AgyHarness, ClaudeHarness, Harness, HarnessRunOutput, extract_fallback_proposal,
+    AgyHarness, ClaudeHarness, CodexHarness, Harness, HarnessRunOutput, extract_fallback_proposal,
     parse_agy_usage_json,
 };
 
@@ -57,6 +58,8 @@ impl ContractCheckResult {
 pub struct VerifiedCliVersions {
     pub claude_version: Option<String>,
     pub agy_version: Option<String>,
+    #[serde(default)]
+    pub codex_version: Option<String>,
     pub verified_at_epoch_secs: u64,
     pub golden_passed: bool,
     pub live_verified: bool,
@@ -114,8 +117,11 @@ impl ContractVerificationReport {
 pub struct LiveProbeOptions {
     pub claude_bin: String,
     pub agy_bin: String,
+    pub codex_bin: String,
     pub claude_model: String,
     pub agy_model: String,
+    pub codex_model: String,
+    pub require_claude: bool,
     pub timeout_secs: u64,
     pub workdir: Option<PathBuf>,
 }
@@ -125,8 +131,11 @@ impl Default for LiveProbeOptions {
         Self {
             claude_bin: "claude".to_string(),
             agy_bin: "agy".to_string(),
+            codex_bin: "codex".to_string(),
             claude_model: "sonnet".to_string(),
             agy_model: "gemini-4-neon-high".to_string(),
+            codex_model: "gpt-6.3-astra".to_string(),
+            require_claude: false,
             timeout_secs: 90,
             workdir: None,
         }
@@ -191,6 +200,16 @@ pub fn check_cli_version_drift(
     current_claude: Option<&str>,
     current_agy: Option<&str>,
 ) -> Result<CliVersionDriftStatus, std::io::Error> {
+    check_cli_version_drift_tri(state_dir, current_claude, current_agy, None)
+}
+
+/// Compare installed tri-CLI (`claude`, `agy`, `codex`) binary versions against recorded state.
+pub fn check_cli_version_drift_tri(
+    state_dir: &Path,
+    current_claude: Option<&str>,
+    current_agy: Option<&str>,
+    current_codex: Option<&str>,
+) -> Result<CliVersionDriftStatus, std::io::Error> {
     let Some(recorded) = load_verified_cli_versions(state_dir)? else {
         return Ok(CliVersionDriftStatus::NotVerified);
     };
@@ -211,6 +230,15 @@ pub fn check_cli_version_drift(
         changes.push(CliVersionChange {
             harness: HarnessKind::Agy,
             recorded: recorded.agy_version.clone(),
+            current: Some(cur.to_string()),
+        });
+    }
+    if let Some(cur) = current_codex
+        && recorded.codex_version.as_deref() != Some(cur)
+    {
+        changes.push(CliVersionChange {
+            harness: HarnessKind::Codex,
+            recorded: recorded.codex_version.clone(),
             current: Some(cur.to_string()),
         });
     }
@@ -881,9 +909,58 @@ fn check_policy_command_builders_and_routing() -> ContractCheckResult {
         );
     }
 
+    let codex_cmd = build_codex_command(&CodexInvocationSpec::new("gpt-6.3-astra"));
+    if codex_cmd.args.first().map(String::as_str) != Some("exec")
+        || codex_cmd.args.last().map(String::as_str) != Some("-")
+        || !codex_cmd.args.contains(&"--strict-config".to_string())
+        || codex_cmd.args.contains(&"--trust".to_string())
+        || !codex_cmd.env_unset.contains("OPENAI_API_KEY")
+    {
+        return ContractCheckResult::fail(
+            name,
+            FaultCode::DoctorContractFailed,
+            "codex command builder violated exec / stdin '-' / --strict-config / no --trust / OPENAI_API_KEY unset invariants",
+        );
+    }
+
+    let codex_brake = tier_candidates_for_policy(
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: false,
+        },
+        RoutingPolicyVersion::CodexAstraMediumV1,
+    );
+    if codex_brake.len() != 1
+        || codex_brake[0].harness != HarnessKind::Codex
+        || codex_brake[0].effort != ReasoningEffort::Medium
+    {
+        return ContractCheckResult::fail(
+            name,
+            FaultCode::DoctorContractFailed,
+            "CodexAstraMediumV1 Gemini Brake routing invariant failed",
+        );
+    }
+
+    let codex_golden = CodexHarness.parse_run(&HarnessRunOutput::stdout_only(
+        concat!(
+            r#"{"type":"thread.started","thread_id":"t-golden"}"#, "\n",
+            r#"{"type":"turn.started"}"#, "\n",
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"ok\":true}","phase":"final_answer"}}"#, "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5}}"#, "\n",
+        ),
+        Some(0),
+    ));
+    if !codex_golden.is_success() || codex_golden.usage.total_tokens != 120 {
+        return ContractCheckResult::fail(
+            name,
+            FaultCode::DoctorContractFailed,
+            "CodexHarness golden subset token accounting invariant failed",
+        );
+    }
+
     ContractCheckResult::pass(
         name,
-        "routing tiers (--effort high) and headless CLI builders (-p=<prompt>, 400000/400K, forbidden-env bans) verified",
+        "routing tiers (legacy + CodexAstraMediumV1) and headless CLI builders (claude, agy, codex) verified",
     )
 }
 
@@ -917,11 +994,18 @@ pub async fn verify_live_contracts(opts: &LiveProbeOptions) -> ContractVerificat
             Some(ver)
         }
         Err(err) => {
-            checks.push(ContractCheckResult::fail(
-                "live/claude-version",
-                FaultCode::DoctorContractFailed,
-                err,
-            ));
+            if opts.require_claude {
+                checks.push(ContractCheckResult::fail(
+                    "live/claude-version",
+                    FaultCode::DoctorContractFailed,
+                    err,
+                ));
+            } else {
+                checks.push(ContractCheckResult::pass(
+                    "live/claude-version",
+                    format!("optional claude CLI not required under active routing ({err})"),
+                ));
+            }
             None
         }
     };
@@ -944,11 +1028,31 @@ pub async fn verify_live_contracts(opts: &LiveProbeOptions) -> ContractVerificat
         }
     };
 
+    let codex_version = match detect_cli_version(&opts.codex_bin).await {
+        Ok(ver) => {
+            checks.push(ContractCheckResult::pass(
+                "live/codex-version",
+                format!("detected codex version: {ver}"),
+            ));
+            Some(ver)
+        }
+        Err(err) => {
+            checks.push(ContractCheckResult::fail(
+                "live/codex-version",
+                FaultCode::DoctorContractFailed,
+                err,
+            ));
+            None
+        }
+    };
+
     let schema_json = r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#;
     let prompt = "Do not call any tools. Return JSON with ok=true.";
 
-    // 2. Live 1-turn claude probe
-    checks.push(run_live_claude_probe(opts, &probe_dir, schema_json, prompt).await);
+    // 2. Live 1-turn claude probe (when installed or required)
+    if claude_version.is_some() || opts.require_claude {
+        checks.push(run_live_claude_probe(opts, &probe_dir, schema_json, prompt).await);
+    }
 
     // 3. Live 1-turn agy probe
     checks.push(run_live_agy_probe(opts, &probe_dir, schema_json, prompt).await);
@@ -961,17 +1065,19 @@ pub async fn verify_live_contracts(opts: &LiveProbeOptions) -> ContractVerificat
     }
 
     let all_live_passed = !checks.is_empty() && checks.iter().all(|c| c.passed);
-    let verified_versions = if claude_version.is_some() || agy_version.is_some() {
-        Some(VerifiedCliVersions {
-            claude_version,
-            agy_version,
-            verified_at_epoch_secs: current_epoch_secs(),
-            golden_passed: false,
-            live_verified: all_live_passed,
-        })
-    } else {
-        None
-    };
+    let verified_versions =
+        if claude_version.is_some() || agy_version.is_some() || codex_version.is_some() {
+            Some(VerifiedCliVersions {
+                claude_version,
+                agy_version,
+                codex_version,
+                verified_at_epoch_secs: current_epoch_secs(),
+                golden_passed: false,
+                live_verified: all_live_passed,
+            })
+        } else {
+            None
+        };
 
     ContractVerificationReport {
         checks,

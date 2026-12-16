@@ -380,6 +380,8 @@ impl ScriptedExploreActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Claude),
                     model: Some("claude-opus-4-6".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::ExploreProposal(proposal)),
                     failure_bucket: None,
                     fault_code: None,
@@ -417,6 +419,8 @@ impl ScriptedExploreActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-neon-high".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                         pr_title: "fix: implement contract".into(),
                         summary_md: "Implemented per verification contract.".into(),
@@ -452,6 +456,8 @@ impl ScriptedExploreActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Claude),
                     model: Some("claude-opus-4-6".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                         blocking: Vec::new(),
                         judgement_calls: Vec::new(),
@@ -487,6 +493,8 @@ impl ScriptedExploreActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Claude),
                     model: Some("claude-opus-4-6".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::WayfinderTurn(turn)),
                     failure_bucket: None,
                     fault_code: None,
@@ -519,6 +527,8 @@ impl ScriptedExploreActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Claude),
                     model: Some("claude-opus-4-6".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::DecomposePlan(plan)),
                     failure_bucket: None,
                     fault_code: None,
@@ -545,6 +555,8 @@ impl ScriptedExploreActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::SimplifyOutcome(
                     tsf_policy::mcp::SimplifyOutcomeProposal {
                         changed: false,

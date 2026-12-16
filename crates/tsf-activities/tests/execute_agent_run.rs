@@ -282,13 +282,17 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
     // Mark claude:max as rejected in ledger so ALL 3 candidates (agy:gemini 10% < 15%, claude:max rejected, agy:3p 0%) are exhausted!
     {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
         let g = ledger.lock().unwrap();
         g.insert_quota_snapshot(&tsf_adapters::ledger::QuotaSnapshotRow {
             snapshot_id: "qs-claude-rejected".into(),
-            captured_at_ms: 1_765_300_000_000,
+            captured_at_ms: now_ms,
             pool: "claude:max".into(),
             remaining_fraction: 0.0,
-            resets_at_ms: Some(1_796_868_000_000),
+            resets_at_ms: Some(now_ms + 3_600_000),
             source_run_ulid: None,
         })
         .unwrap();
@@ -332,6 +336,8 @@ async fn execute_agent_run_returns_quota_exhausted_without_starting_container_wh
                 agy_in_flight: 0,
                 claude_in_flight: 0,
                 granted_cli_slot: None,
+                codex_in_flight: 0,
+                routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
                 broker_context: Default::default(),
                 verification_contract: None,
                 contract_sha256: None,
@@ -593,6 +599,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 agy_in_flight: 0,
                 claude_in_flight: 0,
                 granted_cli_slot: None,
+                codex_in_flight: 0,
+                routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
                 broker_context: Default::default(),
                 verification_contract: None,
                 contract_sha256: None,
@@ -851,6 +859,8 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
                 agy_in_flight: 0,
                 claude_in_flight: 0,
                 granted_cli_slot: None,
+                codex_in_flight: 0,
+                routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
                 broker_context: Default::default(),
                 verification_contract: None,
                 contract_sha256: None,
@@ -1014,6 +1024,8 @@ fn build_broker_context_data_hydrates_input_slices_prior_attempts_and_archived_c
         agy_in_flight: 0,
         claude_in_flight: 0,
         granted_cli_slot: None,
+        codex_in_flight: 0,
+        routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
         broker_context: BrokerContextSnapshot {
             issue_comments: vec![BrokerContextItemDto {
                 id: "comment-1".into(),
@@ -1319,6 +1331,8 @@ async fn execute_agent_run_classifies_cli_spawn_failure_as_ok_start_failed_and_n
                 agy_in_flight: 0,
                 claude_in_flight: 0,
                 granted_cli_slot: None,
+                codex_in_flight: 0,
+                routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
                 broker_context: Default::default(),
                 verification_contract: None,
                 contract_sha256: None,
@@ -1717,6 +1731,8 @@ async fn cold_automated_review_discards_dirty_edits_skips_bundle_and_omits_forbi
         agy_in_flight: 0,
         claude_in_flight: 0,
         granted_cli_slot: None,
+        codex_in_flight: 0,
+        routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
         broker_context: BrokerContextSnapshot {
             issue_comments: vec![BrokerContextItemDto {
                 id: "c1".into(),
@@ -2051,6 +2067,8 @@ async fn execute_agent_run_streams_guest_gitconfig_and_sets_submit_proposal_env_
                 agy_in_flight: 0,
                 claude_in_flight: 0,
                 granted_cli_slot: None,
+                codex_in_flight: 0,
+                routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
                 broker_context: Default::default(),
                 verification_contract: None,
                 contract_sha256: None,

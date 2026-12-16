@@ -642,6 +642,8 @@ impl AgentRunExecutor for ScriptedAgentExecutor {
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-carbon-high".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::DecomposePlan(self.plan.clone())),
                     failure_bucket: None,
                     fault_code: None,
@@ -690,6 +692,8 @@ impl AgentRunExecutor for ScriptedAgentExecutor {
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-neon-high".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                         pr_title: "feat: implement child slice".into(),
                         summary_md: "summary".into(),
@@ -724,6 +728,8 @@ impl AgentRunExecutor for ScriptedAgentExecutor {
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("opus".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                     blocking: vec![],
                     judgement_calls: vec![],

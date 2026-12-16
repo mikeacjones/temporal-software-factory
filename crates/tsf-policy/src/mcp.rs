@@ -317,6 +317,128 @@ pub fn submit_proposal_json_schema() -> String {
     serde_json::to_string(&schema).unwrap_or_else(|_| r#"{"type":"object"}"#.into())
 }
 
+/// Allowed `RunProposal` `kind` discriminator values for `role` (`codex_output_schema_for_role`).
+fn allowed_proposal_kinds_for_role(role: AgentTaskRole) -> &'static [&'static str] {
+    match role {
+        AgentTaskRole::Implement | AgentTaskRole::Rework | AgentTaskRole::PublicRelease => {
+            &["code_change", "needs_clarification"]
+        }
+        AgentTaskRole::AutomatedReview => &["review_verdict"],
+        AgentTaskRole::JudgementCallArbiter => &["judgement_call_dispositions"],
+        AgentTaskRole::Simplify => &["simplify_outcome"],
+        AgentTaskRole::AdversarialVerify => &["adversarial_probe_result"],
+        AgentTaskRole::Explore => &["explore_proposal"],
+        AgentTaskRole::Decompose => &["decompose_plan"],
+        AgentTaskRole::Ratchet => &["climb_outcome"],
+        AgentTaskRole::Scout => &["scout_report"],
+        AgentTaskRole::Retro => &["code_change", "climb_outcome", "scout_report"],
+        AgentTaskRole::Inception => &["inception_slugs"],
+        AgentTaskRole::Wayfinder => &[],
+    }
+}
+
+/// Sanitize a JSON Schema tree in-place to satisfy OpenAI Responses API `strict: true` rules
+/// verified against `codex-cli 0.178.0` (`#92`):
+/// 1. Every object schema with `properties` sets `"additionalProperties": false` and lists every
+///    property key in `"required"`.
+/// 2. `"oneOf"` is rewritten to `"anyOf"`.
+/// 3. Any object containing `"$ref"` strips sibling keywords (`description`, `default`, `title`, etc.).
+fn sanitize_schema_for_openai_strict(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(ref_val) = map.get("$ref").cloned() {
+                map.clear();
+                map.insert("$ref".to_string(), ref_val);
+                return;
+            }
+            if let Some(one_of) = map.remove("oneOf") {
+                map.insert("anyOf".to_string(), one_of);
+            }
+            if let Some(serde_json::Value::Object(props)) = map.get("properties") {
+                let mut keys: Vec<serde_json::Value> = props
+                    .keys()
+                    .map(|k| serde_json::Value::String(k.clone()))
+                    .collect();
+                keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                map.insert("required".to_string(), serde_json::Value::Array(keys));
+                map.insert(
+                    "additionalProperties".to_string(),
+                    serde_json::Value::Bool(false),
+                );
+            }
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if let Some(child) = map.get_mut(&key) {
+                    sanitize_schema_for_openai_strict(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_schema_for_openai_strict(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Build an OpenAI strict-schema-compatible `--output-schema` JSON document scoped to the
+/// `RunProposal` variant(s) permitted for `role` (`#92`, ADR-0006 amendment).
+///
+/// Returns `None` for `AgentTaskRole::Wayfinder` (whose `child_modes` free-form map cannot be
+/// expressed under OpenAI `strict: true`; Wayfinder relies on `mcp__tsf__submit_proposal`).
+pub fn codex_output_schema_for_role(role: AgentTaskRole) -> Option<String> {
+    let allowed = allowed_proposal_kinds_for_role(role);
+    if allowed.is_empty() {
+        return None;
+    }
+    let root = schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<SubmitProposalParams>();
+    let mut val = serde_json::to_value(&root).ok()?;
+
+    // Filter `definitions.RunProposal.oneOf` to strictly the variant(s) permitted for `role`.
+    if let Some(run_prop) = val
+        .get_mut("definitions")
+        .and_then(|d| d.get_mut("RunProposal"))
+        .and_then(serde_json::Value::as_object_mut)
+        && let Some(serde_json::Value::Array(variants)) = run_prop.get_mut("oneOf")
+    {
+        variants.retain(|v| {
+            v.get("properties")
+                .and_then(|p| p.get("kind"))
+                .and_then(|k| {
+                    k.get("const")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            k.get("enum")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(serde_json::Value::as_str)
+                        })
+                })
+                .is_some_and(|kind| allowed.contains(&kind))
+        });
+        if variants.len() == 1 {
+            let single = variants.remove(0);
+            *run_prop = single.as_object().cloned().unwrap_or_default();
+        }
+    }
+
+    // Remove unused WayfinderTurnProposal definition (contains free-form BTreeMap `child_modes`).
+    if let Some(defs) = val
+        .get_mut("definitions")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        defs.remove("WayfinderTurnProposal");
+        defs.remove("WayfinderChildKind");
+        defs.remove("WayfinderTurnAction");
+    }
+
+    sanitize_schema_for_openai_strict(&mut val);
+    serde_json::to_string(&val).ok()
+}
+
 /// Categorization of a `CodeChange` PR (Spec §1.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

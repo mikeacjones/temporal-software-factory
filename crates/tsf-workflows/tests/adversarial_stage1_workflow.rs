@@ -191,6 +191,8 @@ impl ScriptedAdvActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                     pr_title: "fix: clamp zero timer".into(),
                     summary_md: "Clamped zero.".into(),
@@ -225,6 +227,8 @@ impl ScriptedAdvActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Claude),
                     model: Some("opus".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                         blocking: Vec::new(),
                         judgement_calls: Vec::new(),
@@ -254,6 +258,8 @@ impl ScriptedAdvActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::SimplifyOutcome(
                     tsf_policy::mcp::SimplifyOutcomeProposal {
                         changed: false,

@@ -37,6 +37,8 @@ fn build_synthetic_agent_failure(
         succeeded: outcome.succeeded,
         harness: None,
         model: None,
+        observed_model_family: None,
+        rebind_cli_slot: None,
         proposal: None,
         failure_bucket: None,
         fault_code: None,

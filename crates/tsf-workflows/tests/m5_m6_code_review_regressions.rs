@@ -315,6 +315,8 @@ impl RegressionActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::SimplifyOutcome(
                     tsf_policy::mcp::SimplifyOutcomeProposal {
                         changed: false,
@@ -373,6 +375,8 @@ impl RegressionActivities {
                 succeeded: false,
                 harness: Some(HarnessKind::Claude),
                 model: Some("opus".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: None,
                 failure_bucket: Some(fc.bucket()),
                 fault_code: Some(fc),
@@ -398,6 +402,8 @@ impl RegressionActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("opus".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                     blocking: Vec::new(),
                     judgement_calls: Vec::new(),
@@ -426,6 +432,8 @@ impl RegressionActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                     pr_title: title,
                     summary_md: "ok".into(),
@@ -460,6 +468,8 @@ impl RegressionActivities {
                         succeeded: true,
                         harness: Some(HarnessKind::Claude),
                         model: Some("opus".into()),
+                        observed_model_family: None,
+                        rebind_cli_slot: None,
                         proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                             blocking: Vec::new(),
                             judgement_calls: Vec::new(),
@@ -489,6 +499,8 @@ impl RegressionActivities {
                         succeeded: true,
                         harness: Some(HarnessKind::Agy),
                         model: Some("gemini-4-neon-high".into()),
+                        observed_model_family: None,
+                        rebind_cli_slot: None,
                         proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                             pr_title: "feat: default".into(),
                             summary_md: "ok".into(),

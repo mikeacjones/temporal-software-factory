@@ -136,7 +136,7 @@ impl GatedAgentActivities {
                         .count()
                         == 1
                 }
-                Some(CliSlotKind::Claude) => {
+                Some(CliSlotKind::Claude | CliSlotKind::Codex) => {
                     t.active_claude += 1;
                     t.max_active_claude = t.max_active_claude.max(t.active_claude);
                     false
@@ -148,7 +148,10 @@ impl GatedAgentActivities {
         if is_first_agy {
             self.first_agy_started.notify_one();
             self.release_first_agy.notified().await;
-        } else if input.granted_cli_slot == Some(CliSlotKind::Claude) {
+        } else if matches!(
+            input.granted_cli_slot,
+            Some(CliSlotKind::Claude | CliSlotKind::Codex)
+        ) {
             self.claude_started.notify_one();
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -157,7 +160,7 @@ impl GatedAgentActivities {
             let mut t = self.tracker.lock().unwrap();
             match input.granted_cli_slot {
                 Some(CliSlotKind::Agy) => t.active_agy -= 1,
-                Some(CliSlotKind::Claude) => t.active_claude -= 1,
+                Some(CliSlotKind::Claude | CliSlotKind::Codex) => t.active_claude -= 1,
                 None => {}
             }
         }
@@ -167,9 +170,12 @@ impl GatedAgentActivities {
             succeeded: true,
             harness: Some(match input.granted_cli_slot {
                 Some(CliSlotKind::Claude) => HarnessKind::Claude,
+                Some(CliSlotKind::Codex) => HarnessKind::Codex,
                 _ => HarnessKind::Agy,
             }),
             model: Some("test-model".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                 pr_title: "feat: gated run".into(),
                 summary_md: "ok".into(),
@@ -420,6 +426,7 @@ async fn per_cli_concurrency_cap_gates_concurrent_agent_runs_and_missing_coordin
             let budget = CapacityBudget {
                 max_concurrent_agy: 1,
                 max_concurrent_claude: 1,
+                max_concurrent_codex: 1,
                 ..CapacityBudget::default()
             };
             let coord_handle = client
@@ -659,6 +666,8 @@ impl LifecycleActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("opus".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                     blocking: vec![],
                     judgement_calls: vec![],
@@ -689,6 +698,8 @@ impl LifecycleActivities {
             succeeded: true,
             harness: Some(HarnessKind::Agy),
             model: Some("gemini-4-neon-high".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                 pr_title: "feat: implement".into(),
                 summary_md: "ok".into(),
@@ -1378,6 +1389,8 @@ impl BaseCheckGateActivities {
             succeeded: true,
             harness: Some(HarnessKind::Agy),
             model: Some("gemini-4-neon-high".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                 pr_title: "feat: delivery".into(),
                 summary_md: "ok".into(),
@@ -1703,13 +1716,13 @@ impl FallbackAgentActivities {
                 .push((input.run_id, input.granted_cli_slot));
             let harness = match input.tier {
                 RoutingTier::CrossFamilyBrake {
-                    coded_by: ModelFamily::Claude,
+                    coded_by: ModelFamily::Claude | ModelFamily::OpenAi,
                     ..
                 } => HarnessKind::Agy,
-                _ if t.agy_exhausted => HarnessKind::Claude,
+                _ if t.agy_exhausted => HarnessKind::Codex,
                 _ => HarnessKind::Agy,
             };
-            if harness == HarnessKind::Claude {
+            if harness == HarnessKind::Codex {
                 t.active_claude += 1;
                 t.max_active_claude = t.max_active_claude.max(t.active_claude);
             }
@@ -1722,7 +1735,7 @@ impl FallbackAgentActivities {
             self.release_gated.notified().await;
         }
 
-        if executed_harness == HarnessKind::Claude {
+        if executed_harness == HarnessKind::Codex {
             self.tracker.lock().unwrap().active_claude -= 1;
         }
 
@@ -1733,7 +1746,10 @@ impl FallbackAgentActivities {
             model: Some(match executed_harness {
                 HarnessKind::Claude => "opus".into(),
                 HarnessKind::Agy => "gemini-4-neon-high".into(),
+                HarnessKind::Codex => "gpt-6.3-astra".into(),
             }),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                 pr_title: "feat: fallback run".into(),
                 summary_md: "ok".into(),
@@ -1829,6 +1845,7 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
             let budget = CapacityBudget {
                 max_concurrent_agy: 1,
                 max_concurrent_claude: 1,
+                max_concurrent_codex: 1,
                 ..CapacityBudget::default()
             };
             let coord_handle = client
@@ -1887,16 +1904,16 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
                 )
                 .await
                 .unwrap();
-            assert_eq!(status_r2.used_claude_slots, 1);
+            assert_eq!(status_r2.used_codex_slots, 1);
             assert_eq!(status_r2.used_agy_slots, 0);
             assert_eq!(
                 status_r2.active_leases.get(&run_2).and_then(|l| l.cli_slot),
-                Some(CliSlotKind::Claude),
-                "fallback Run must hold a claude CLI slot on CapacityCoordinatorWorkflow"
+                Some(CliSlotKind::Codex),
+                "fallback Run must hold a codex CLI slot on CapacityCoordinatorWorkflow"
             );
             assert_eq!(
                 status_r2.active_cli_fallbacks.get(&CliSlotKind::Agy),
-                Some(&CliSlotKind::Claude)
+                Some(&CliSlotKind::Codex)
             );
 
             // 3. Run 3 (Standard, prefers Agy) MUST queue behind `max_concurrent_claude = 1`!
@@ -1924,7 +1941,7 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
                     )
                     .await
                     .unwrap();
-                if st.used_claude_slots == 1
+                if st.used_codex_slots == 1
                     && st.used_agy_slots == 0
                     && st.queued_run_ids.contains(&run_3)
                 {
@@ -1981,14 +1998,14 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
                 );
                 assert!(
                     t.seen_granted_slots
-                        .contains(&(run_2, Some(CliSlotKind::Claude))),
-                    "Run 2 must receive granted_cli_slot=Some(Claude), got {:?}",
+                        .contains(&(run_2, Some(CliSlotKind::Codex))),
+                    "Run 2 must receive granted_cli_slot=Some(Codex), got {:?}",
                     t.seen_granted_slots
                 );
                 assert!(
                     t.seen_granted_slots
-                        .contains(&(run_3, Some(CliSlotKind::Claude))),
-                    "Run 3 must receive granted_cli_slot=Some(Claude), got {:?}",
+                        .contains(&(run_3, Some(CliSlotKind::Codex))),
+                    "Run 3 must receive granted_cli_slot=Some(Codex), got {:?}",
                     t.seen_granted_slots
                 );
             }

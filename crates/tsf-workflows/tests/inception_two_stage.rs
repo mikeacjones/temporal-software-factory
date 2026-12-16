@@ -71,6 +71,8 @@ impl ScriptedInceptionActivities {
             succeeded: true,
             harness: Some(HarnessKind::Agy),
             model: Some("gemini-4-neon-high".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::InceptionSlugs(InceptionSlugsProposal {
                 candidates: vec![
                     SlugOption {

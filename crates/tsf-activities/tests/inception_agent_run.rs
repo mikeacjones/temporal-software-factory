@@ -326,6 +326,8 @@ printf '{"event":"Stop","payload":{"terminationReason":"TERMINAL_STEP_TYPE"}}\n'
                 agy_in_flight: 0,
                 claude_in_flight: 0,
                 granted_cli_slot: None,
+                codex_in_flight: 0,
+                routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::LegacyDualCli,
                 broker_context: Default::default(),
                 verification_contract: None,
                 contract_sha256: None,

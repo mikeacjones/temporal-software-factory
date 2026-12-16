@@ -14,11 +14,12 @@ use std::time::Duration;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::error::ApplicationFailure;
 use tokio::sync::mpsc;
+use tsf_adapters::codex_auth::preflight_codex_quota;
 use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
 use tsf_adapters::github::{GitHubAppClient, HumanSurface};
 use tsf_adapters::github_inception::LiveInceptionProposalValidator;
 use tsf_adapters::harness::{
-    AgyHarness, ClaudeHarness, Harness, HarnessRunOutput, extract_fallback_proposal,
+    AgyHarness, ClaudeHarness, CodexHarness, Harness, HarnessRunOutput, extract_fallback_proposal,
 };
 use tsf_adapters::host_checks::{GIB_BYTES, free_bytes_at};
 use tsf_adapters::keychain::SecretStore;
@@ -41,7 +42,8 @@ use tsf_adapters::stage_home::{
     build_agy_workspace_hooks_json_for_hooks_path, build_agy_workspace_mcp_json_for_pool,
     build_agy_workspace_mcp_json_for_stage2, build_claude_mcp_json_for_pool,
     build_claude_mcp_json_for_stage2, build_claude_settings_json_for_hooks_path,
-    preflight_agy_quota, stage_runner_home,
+    build_codex_config_toml, build_codex_hooks_json_for_hooks_path, preflight_agy_quota,
+    stage_runner_home,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
@@ -52,9 +54,11 @@ use tsf_policy::contract::{
 };
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{
-    AgyInvocationSpec, ClaudeInvocationSpec, CommandSpec, HarnessAvailability, HarnessCandidate,
-    HarnessKind, HarnessOutcome, QuotaPool, QuotaReserves, QuotaSnapshot, RoutingError, UsageStats,
-    build_agy_command, build_claude_command, select_harness,
+    AgyInvocationSpec, ClaudeInvocationSpec, CodexInvocationSpec, CommandSpec, HarnessAvailability,
+    HarnessCandidate, HarnessKind, HarnessOutcome, QuotaPool, QuotaReserves, QuotaSnapshot,
+    RoutingError, RoutingPolicyVersion, SlotSelectionOutcome, UsageStats, build_agy_command,
+    build_claude_command, build_codex_command, select_harness_for_granted_slot,
+    select_harness_for_policy, tier_candidates_for_policy,
 };
 use tsf_policy::id::RunId;
 use tsf_policy::inception::InceptionOwner;
@@ -126,6 +130,7 @@ pub struct RunnerAgentRunConfig {
     pub sigint_grace: Duration,
     pub max_concurrent_agy: u32,
     pub max_concurrent_claude: u32,
+    pub max_concurrent_codex: u32,
     pub quota_reserves: QuotaReserves,
     pub git_remote_base_url: Option<String>,
     pub github_client: Option<Arc<GitHubAppClient>>,
@@ -172,6 +177,7 @@ impl RunnerAgentRunConfig {
             sigint_grace: DEFAULT_SIGINT_GRACE,
             max_concurrent_agy: 2,
             max_concurrent_claude: 2,
+            max_concurrent_codex: 2,
             quota_reserves: QuotaReserves::default(),
             git_remote_base_url: None,
             github_client: None,
@@ -293,11 +299,51 @@ impl RunnerAgentRunExecutor {
             }
         }
 
+        // 3. Host-serialized Codex OAuth refresh & `/backend-api/wham/usage` preflight when
+        //    this tier can route to `HarnessKind::Codex` (`#93`, `#95`).
+        let tier_uses_codex = tier_candidates_for_policy(input.tier, input.routing_policy_version)
+            .iter()
+            .any(|c| c.harness == HarnessKind::Codex);
+        if tier_uses_codex {
+            let mut codex_snap: Option<QuotaSnapshot> = None;
+            if self.cfg.override_guest_cli_script.is_none() {
+                match preflight_codex_quota(
+                    &self.cfg.state_dir,
+                    Some(input.run_id),
+                    &self.cfg.ledger,
+                    now_ms,
+                )
+                .await
+                {
+                    Ok(Some(snap)) => {
+                        codex_snap = Some(snap);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(error = %err, "codex quota preflight unavailable; checking ledger snapshot");
+                    }
+                }
+            }
+            if codex_snap.is_none() {
+                let guard = self.cfg.ledger.lock().expect("poisoned ledger lock");
+                if let Ok(Some(row)) =
+                    guard.latest_quota_snapshot(QuotaPool::CodexChatgpt.as_str())
+                {
+                    codex_snap = Some(ledger_row_to_snapshot(QuotaPool::CodexChatgpt, row));
+                }
+            }
+            if let Some(snap) = codex_snap {
+                quotas.insert(QuotaPool::CodexChatgpt, snap);
+            }
+        }
+
         HarnessAvailability {
             agy_in_flight: input.agy_in_flight,
             claude_in_flight: input.claude_in_flight,
+            codex_in_flight: input.codex_in_flight,
             max_concurrent_agy: self.cfg.max_concurrent_agy,
             max_concurrent_claude: self.cfg.max_concurrent_claude,
+            max_concurrent_codex: self.cfg.max_concurrent_codex,
             quotas,
             reserves: self.cfg.quota_reserves,
         }
@@ -392,38 +438,122 @@ impl RunnerAgentRunExecutor {
         let availability = self
             .build_harness_availability(&input, started_at_ms as u64)
             .await;
-        let selected = match select_harness(input.tier, &availability) {
-            Ok(candidate) => candidate,
-            Err(RoutingError::QuotaExhausted { earliest_reset_ms }) => {
-                return Ok(failed_agent_output(FailedAgentOutputSpec {
-                    run_id: input.run_id,
-                    harness: None,
-                    model: None,
-                    failure_bucket: FailureBucket::PolicyStop,
-                    fault_code: FaultCode::QuotaExhausted,
-                    detail: "all eligible harness quota pools are exhausted or below reserve"
-                        .into(),
-                    quota_exhausted_reset_ms: earliest_reset_ms,
-                    runner_failure: None,
-                    disk_floor_refused: None,
-                    started_at_ms,
-                    finished_at_ms: current_unix_ms(),
-                }));
+        let selected = if input.routing_policy_version == RoutingPolicyVersion::CodexAstraMediumV1
+            && input.granted_cli_slot.is_some()
+        {
+            match select_harness_for_granted_slot(
+                input.tier,
+                &availability,
+                input.routing_policy_version,
+                input.granted_cli_slot,
+                Some(started_at_ms as u64),
+            ) {
+                Ok(SlotSelectionOutcome::Execute(candidate)) => candidate,
+                Ok(SlotSelectionOutcome::RebindSlot { target_slot, .. }) => {
+                    return Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: false,
+                        harness: None,
+                        model: None,
+                        observed_model_family: None,
+                        rebind_cli_slot: Some(target_slot),
+                        proposal: None,
+                        failure_bucket: None,
+                        fault_code: None,
+                        error_detail: Some(format!(
+                            "rebind coordinator CLI slot from {:?} to {:?}",
+                            input.granted_cli_slot, target_slot
+                        )),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: Vec::new(),
+                        discoveries_recorded: 0,
+                        num_turns: 0,
+                        usage: UsageStats::default(),
+                        duration_ms: 0,
+                        started_at_ms,
+                        finished_at_ms: current_unix_ms(),
+                    });
+                }
+                Err(RoutingError::QuotaExhausted { earliest_reset_ms }) => {
+                    return Ok(failed_agent_output(FailedAgentOutputSpec {
+                        run_id: input.run_id,
+                        harness: None,
+                        model: None,
+                        failure_bucket: FailureBucket::PolicyStop,
+                        fault_code: FaultCode::QuotaExhausted,
+                        detail: "all eligible harness quota pools are exhausted or below reserve"
+                            .into(),
+                        quota_exhausted_reset_ms: earliest_reset_ms,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        started_at_ms,
+                        finished_at_ms: current_unix_ms(),
+                    }));
+                }
+                Err(RoutingError::ConcurrencySaturated) => {
+                    return Ok(failed_agent_output(FailedAgentOutputSpec {
+                        run_id: input.run_id,
+                        harness: None,
+                        model: None,
+                        failure_bucket: FailureBucket::TransientInfra,
+                        fault_code: FaultCode::UpstreamOverloaded,
+                        detail: "all eligible harnesses are currently at concurrency capacity"
+                            .into(),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        started_at_ms,
+                        finished_at_ms: current_unix_ms(),
+                    }));
+                }
             }
-            Err(RoutingError::ConcurrencySaturated) => {
-                return Ok(failed_agent_output(FailedAgentOutputSpec {
-                    run_id: input.run_id,
-                    harness: None,
-                    model: None,
-                    failure_bucket: FailureBucket::TransientInfra,
-                    fault_code: FaultCode::UpstreamOverloaded,
-                    detail: "all eligible harnesses are currently at concurrency capacity".into(),
-                    quota_exhausted_reset_ms: None,
-                    runner_failure: None,
-                    disk_floor_refused: None,
-                    started_at_ms,
-                    finished_at_ms: current_unix_ms(),
-                }));
+        } else {
+            match select_harness_for_policy(
+                input.tier,
+                &availability,
+                input.routing_policy_version,
+                Some(started_at_ms as u64),
+            ) {
+                Ok(candidate) => candidate,
+                Err(RoutingError::QuotaExhausted { earliest_reset_ms }) => {
+                    return Ok(failed_agent_output(FailedAgentOutputSpec {
+                        run_id: input.run_id,
+                        harness: None,
+                        model: None,
+                        failure_bucket: FailureBucket::PolicyStop,
+                        fault_code: FaultCode::QuotaExhausted,
+                        detail: "all eligible harness quota pools are exhausted or below reserve"
+                            .into(),
+                        quota_exhausted_reset_ms: earliest_reset_ms,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        started_at_ms,
+                        finished_at_ms: current_unix_ms(),
+                    }));
+                }
+                Err(RoutingError::ConcurrencySaturated) => {
+                    return Ok(failed_agent_output(FailedAgentOutputSpec {
+                        run_id: input.run_id,
+                        harness: None,
+                        model: None,
+                        failure_bucket: FailureBucket::TransientInfra,
+                        fault_code: FaultCode::UpstreamOverloaded,
+                        detail: "all eligible harnesses are currently at concurrency capacity"
+                            .into(),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        started_at_ms,
+                        finished_at_ms: current_unix_ms(),
+                    }));
+                }
             }
         };
 
@@ -1147,36 +1277,43 @@ impl RunnerAgentRunExecutor {
             .clone()
             .unwrap_or_else(|| input.prompt.clone());
 
-        let (claude_mcp_json, agy_mcp_json) = if input.role == AgentTaskRole::AdversarialVerify {
-            let ui_grant = input.broker_context.stage2_ui_grant;
-            let playwright_mcp_installed =
-                if ui_grant == Stage2UiRuntimeToolGrant::PlaywrightReadOnly {
-                    self.cfg
-                        .runner
-                        .exec_shell(
-                            container_name,
-                            None,
-                            "command -v playwright-mcp >/dev/null 2>&1",
-                        )
-                        .await
-                        .is_ok_and(|o| o.exit_code == Some(0))
-                } else {
-                    false
-                };
-            (
-                build_claude_mcp_json_for_stage2(input.pool, ui_grant, playwright_mcp_installed),
-                build_agy_workspace_mcp_json_for_stage2(
-                    input.pool,
-                    ui_grant,
-                    playwright_mcp_installed,
-                ),
-            )
-        } else {
-            (
-                build_claude_mcp_json_for_pool(input.pool),
-                build_agy_workspace_mcp_json_for_pool(input.pool),
-            )
-        };
+        let (claude_mcp_json, agy_mcp_json, stage2_ui_grant) =
+            if input.role == AgentTaskRole::AdversarialVerify {
+                let ui_grant = input.broker_context.stage2_ui_grant;
+                let playwright_mcp_installed =
+                    if ui_grant == Stage2UiRuntimeToolGrant::PlaywrightReadOnly {
+                        self.cfg
+                            .runner
+                            .exec_shell(
+                                container_name,
+                                None,
+                                "command -v playwright-mcp >/dev/null 2>&1",
+                            )
+                            .await
+                            .is_ok_and(|o| o.exit_code == Some(0))
+                    } else {
+                        false
+                    };
+                (
+                    build_claude_mcp_json_for_stage2(
+                        input.pool,
+                        ui_grant,
+                        playwright_mcp_installed,
+                    ),
+                    build_agy_workspace_mcp_json_for_stage2(
+                        input.pool,
+                        ui_grant,
+                        playwright_mcp_installed,
+                    ),
+                    Some((ui_grant, playwright_mcp_installed)),
+                )
+            } else {
+                (
+                    build_claude_mcp_json_for_pool(input.pool),
+                    build_agy_workspace_mcp_json_for_pool(input.pool),
+                    None,
+                )
+            };
 
         for (path, content, mode) in [
             (
@@ -1209,7 +1346,65 @@ impl RunnerAgentRunExecutor {
             }
         }
 
-        if selected.harness == HarnessKind::Agy || self.cfg.override_guest_cli_script.is_some() {
+        if selected.harness == HarnessKind::Codex {
+            let codex_home = format!("{guest_home}/.codex");
+            let codex_config_path = format!("{codex_home}/config.toml");
+            let codex_hooks_path = format!("{codex_home}/hooks.json");
+            let codex_prompt_path = format!("{guest_run_dir}/codex-prompt.txt");
+            let dev_instructions = format!(
+                "{}\n\n## Host-Brokered MCP Tools (`mcp__tsf__*`)\n\
+                 Always call `mcp__tsf__submit_proposal` before finishing so the factory validates \
+                 your git commits, review anchors, and VerificationContract live in-turn. \
+                 Available `tsf` MCP tools (subject to role grants): `mcp__tsf__get_context`, \
+                 `mcp__tsf__get_check_log`, `mcp__tsf__record_discovery`, `mcp__tsf__stage_artifact`, \
+                 `mcp__tsf__submit_proposal`.",
+                input.system_prompt
+            );
+            let codex_config_toml = build_codex_config_toml(
+                &selected.model,
+                selected.effort,
+                &dev_instructions,
+                input.pool,
+                stage2_ui_grant,
+            );
+            let codex_hooks_json = build_codex_hooks_json_for_hooks_path(&hooks_ndjson_path);
+            for (path, content, mode) in [
+                (codex_config_path.as_str(), codex_config_toml, "0600"),
+                (codex_hooks_path.as_str(), codex_hooks_json, "0600"),
+                (codex_prompt_path.as_str(), input.prompt.clone(), "0644"),
+            ] {
+                if let Err(err) = self
+                    .cfg
+                    .runner
+                    .stream_file_to_guest(container_name, path, content.as_bytes(), mode, guest_chown)
+                    .await
+                {
+                    return start_fail(format!("stream {path} failed: {err}"));
+                }
+            }
+            if let Some(strict_schema) = tsf_policy::mcp::codex_output_schema_for_role(input.role) {
+                let codex_schema_path = format!("{guest_run_dir}/codex-output-schema.json");
+                if let Err(err) = self
+                    .cfg
+                    .runner
+                    .stream_file_to_guest(
+                        container_name,
+                        &codex_schema_path,
+                        strict_schema.as_bytes(),
+                        "0644",
+                        guest_chown,
+                    )
+                    .await
+                {
+                    return start_fail(format!("stream {codex_schema_path} failed: {err}"));
+                }
+            }
+        }
+
+        if selected.harness == HarnessKind::Agy
+            || (self.cfg.override_guest_cli_script.is_some()
+                && selected.harness != HarnessKind::Codex)
+        {
             let agents_mcp_path = format!("{workdir}/.agents/mcp_config.json");
             let agents_hooks_path = format!("{workdir}/.agents/hooks.json");
             let _ = self
@@ -1413,6 +1608,24 @@ impl RunnerAgentRunExecutor {
                 spec.json_schema_path = Some(proposal_schema_path);
                 spec.run_deadline_epoch = Some(deadline_epoch);
                 build_agy_command(&spec)
+            }
+            HarnessKind::Codex => {
+                let mut spec = CodexInvocationSpec::new(selected.model.clone());
+                spec.effort = selected.effort;
+                spec.codex_home = Some(format!("{guest_home}/.codex"));
+                spec.prompt_file = Some(format!("{guest_run_dir}/codex-prompt.txt"));
+                if tsf_policy::mcp::codex_output_schema_for_role(input.role).is_some() {
+                    spec.output_schema_path =
+                        Some(format!("{guest_run_dir}/codex-output-schema.json"));
+                }
+                spec.output_last_message_path =
+                    Some(format!("{guest_run_dir}/codex-last-message.txt"));
+                spec.run_deadline_epoch = Some(deadline_epoch);
+                if self.cfg.override_guest_cli_script.is_none() {
+                    spec.extra_env
+                        .insert("TSF_REQUIRE_SUBMIT_PROPOSAL".into(), "1".into());
+                }
+                build_codex_command(&spec)
             }
         };
 
@@ -1632,10 +1845,46 @@ impl RunnerAgentRunExecutor {
             deadline_exceeded: cli_out.deadline_exceeded,
             observed_at_ms: finished_at_ms as u64,
         };
-        let harness_result = match selected.harness {
+        let mut harness_result = match selected.harness {
             HarnessKind::Claude => ClaudeHarness.parse_run(&harness_input),
             HarnessKind::Agy => AgyHarness.parse_run(&harness_input),
+            HarnessKind::Codex => CodexHarness.parse_run(&harness_input),
         };
+        if harness_result.model.is_none() {
+            harness_result.model = Some(selected.model.clone());
+        }
+        // On confirmed Codex execution quota exhaustion, persist a rejected snapshot (`0.0`) so
+        // subsequent runs immediately see exhaustion without waiting for the next preflight (`#95`).
+        if selected.harness == HarnessKind::Codex
+            && harness_result
+                .failure()
+                .is_some_and(|f| f.fault_code == FaultCode::QuotaExhausted)
+        {
+            let refreshed_reset = preflight_codex_quota(
+                &self.cfg.state_dir,
+                Some(input.run_id),
+                &self.cfg.ledger,
+                finished_at_ms as u64,
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.resets_at_ms);
+            if let HarnessOutcome::Failure(ref mut f) = harness_result.outcome
+                && f.resets_at_ms.is_none()
+            {
+                f.resets_at_ms = refreshed_reset;
+            }
+            let guard = self.cfg.ledger.lock().expect("poisoned ledger lock");
+            let _ = guard.insert_quota_snapshot(&QuotaSnapshotRow {
+                snapshot_id: format!("qs-{}-codex_exhausted", finished_at_ms),
+                captured_at_ms: finished_at_ms,
+                pool: QuotaPool::CodexChatgpt.as_str().to_string(),
+                remaining_fraction: 0.0,
+                resets_at_ms: refreshed_reset.map(|v| v as i64),
+                source_run_ulid: Some(input.run_id.to_string()),
+            });
+        }
         crate::telemetry::record_current_run_tool_calls(harness_result.tool_calls.len() as u64);
 
         // Record any quota snapshots observed in stream (e.g., Claude `rate_limit_event`) to ledger.
@@ -2062,6 +2311,8 @@ impl RunnerAgentRunExecutor {
             succeeded,
             harness: Some(selected.harness),
             model: resolved_model,
+            observed_model_family: Some(selected.family),
+            rebind_cli_slot: None,
             proposal: accepted_proposal,
             failure_bucket,
             fault_code,
@@ -2315,6 +2566,8 @@ fn failed_agent_output(spec: FailedAgentOutputSpec) -> ExecuteAgentRunOutput {
         succeeded: false,
         harness: spec.harness,
         model: spec.model,
+        observed_model_family: None,
+        rebind_cli_slot: None,
         proposal: None,
         failure_bucket: Some(spec.failure_bucket),
         fault_code: Some(spec.fault_code),

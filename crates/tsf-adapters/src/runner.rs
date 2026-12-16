@@ -865,8 +865,14 @@ impl DockerRunner {
             for arg in &req.cmd_spec.args {
                 argv.push(shell_single_quote(arg));
             }
+            let stdin_redir = req
+                .cmd_spec
+                .stdin_file
+                .as_deref()
+                .map(|p| format!(" < {}", shell_single_quote(p)))
+                .unwrap_or_default();
             format!(
-                "echo $$ > /tmp/tsf-cli.pid; {unset_prefix}exec {}",
+                "echo $$ > /tmp/tsf-cli.pid; {unset_prefix}exec {}{stdin_redir}",
                 argv.join(" ")
             )
         };

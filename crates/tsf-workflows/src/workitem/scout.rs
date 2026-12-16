@@ -125,6 +125,8 @@ pub async fn execute_scheduled_scout(
         succeeded: run_outcome.succeeded,
         harness: None,
         model: None,
+        observed_model_family: None,
+        rebind_cli_slot: None,
         proposal: None,
         failure_bucket: None,
         fault_code: None,

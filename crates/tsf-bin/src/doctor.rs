@@ -7,8 +7,8 @@ use clap::Args;
 use thiserror::Error;
 use tsf_adapters::harness::contracts::{
     CliVersionDriftStatus, ContractCheckResult, ContractVerificationReport, LiveProbeOptions,
-    VerifiedCliVersions, check_cli_version_drift, detect_cli_version, save_verified_cli_versions,
-    verify_golden_contracts_from_opt_dir, verify_live_contracts,
+    VerifiedCliVersions, check_cli_version_drift_tri, detect_cli_version,
+    save_verified_cli_versions, verify_golden_contracts_from_opt_dir, verify_live_contracts,
 };
 use tsf_adapters::host_checks::{CheckStatus, DEFAULT_SWAG_WEBHOOK_URL};
 use tsf_adapters::keychain::default_state_dir;
@@ -107,6 +107,10 @@ pub struct DoctorArgs {
     #[arg(long, default_value = "agy")]
     pub agy_bin: String,
 
+    /// Path or executable name for `codex` CLI.
+    #[arg(long, default_value = "codex")]
+    pub codex_bin: String,
+
     /// Model name used for opt-in live 1-turn `claude` probe.
     #[arg(long, default_value = "sonnet")]
     pub claude_model: String,
@@ -114,6 +118,10 @@ pub struct DoctorArgs {
     /// Model name used for opt-in live 1-turn `agy` probe.
     #[arg(long, default_value = "gemini-4-neon-high")]
     pub agy_model: String,
+
+    /// Model name used for opt-in live 1-turn `codex` probe.
+    #[arg(long, default_value = "gpt-6.3-astra")]
+    pub codex_model: String,
 
     /// Per-probe timeout in seconds for `--verify-live`.
     #[arg(long, default_value_t = 90)]
@@ -162,14 +170,18 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
 
         let mut detected_claude: Option<String> = None;
         let mut detected_agy: Option<String> = None;
+        let mut detected_codex: Option<String> = None;
         let mut live_verified = false;
 
         if args.verify_live {
             let live = verify_live_contracts(&LiveProbeOptions {
                 claude_bin: args.claude_bin.clone(),
                 agy_bin: args.agy_bin.clone(),
+                codex_bin: args.codex_bin.clone(),
                 claude_model: args.claude_model.clone(),
                 agy_model: args.agy_model.clone(),
+                codex_model: args.codex_model.clone(),
+                require_claude: false,
                 timeout_secs: args.live_timeout_secs,
                 workdir: None,
             })
@@ -178,18 +190,21 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
             if let Some(vers) = &live.verified_versions {
                 detected_claude = vers.claude_version.clone();
                 detected_agy = vers.agy_version.clone();
+                detected_codex = vers.codex_version.clone();
             }
             report.merge(live);
         } else if golden_passed {
             // Best-effort binary version detection so startup checks detect CLI upgrades.
             detected_claude = detect_cli_version(&args.claude_bin).await.ok();
             detected_agy = detect_cli_version(&args.agy_bin).await.ok();
+            detected_codex = detect_cli_version(&args.codex_bin).await.ok();
         }
 
         if report.passed() {
             let state = VerifiedCliVersions {
                 claude_version: detected_claude,
                 agy_version: detected_agy,
+                codex_version: detected_codex,
                 verified_at_epoch_secs: current_unix_secs(),
                 golden_passed,
                 live_verified,
@@ -204,17 +219,19 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<(), DoctorError> {
     if args.check_upgrade {
         let current_claude = detect_cli_version(&args.claude_bin).await.ok();
         let current_agy = detect_cli_version(&args.agy_bin).await.ok();
+        let current_codex = detect_cli_version(&args.codex_bin).await.ok();
         let check = match &state_dir {
-            Some(dir) => match check_cli_version_drift(
+            Some(dir) => match check_cli_version_drift_tri(
                 dir,
                 current_claude.as_deref(),
                 current_agy.as_deref(),
+                current_codex.as_deref(),
             )? {
                 CliVersionDriftStatus::UpToDate { recorded } => ContractCheckResult::pass(
                     "cli/version-drift",
                     format!(
-                        "CLI versions match verified state (claude={:?}, agy={:?})",
-                        recorded.claude_version, recorded.agy_version
+                        "CLI versions match verified state (claude={:?}, agy={:?}, codex={:?})",
+                        recorded.claude_version, recorded.agy_version, recorded.codex_version
                     ),
                 ),
                 CliVersionDriftStatus::NotVerified => ContractCheckResult::fail(

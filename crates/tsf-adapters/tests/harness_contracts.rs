@@ -83,6 +83,7 @@ fn verified_cli_version_state_detects_upgrades_and_missing_state() {
     let state = VerifiedCliVersions {
         claude_version: Some("2.1.337 (Claude Code)".into()),
         agy_version: Some("1.5.27".into()),
+        codex_version: Some("codex-cli 0.178.0".into()),
         verified_at_epoch_secs: 1_796_840_000,
         golden_passed: true,
         live_verified: false,
@@ -199,11 +200,26 @@ cat "{}"
         .expect("detect fake agy version");
     assert_eq!(agy_ver, "1.5.27");
 
+    let fake_codex = tmp.path().join("fake-codex");
+    std::fs::write(
+        &fake_codex,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.178.0\"; exit 0; fi\nexit 0\n",
+    )
+    .expect("write fake codex");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake codex");
+    }
+
     let report = verify_live_contracts(&LiveProbeOptions {
         claude_bin: fake_claude.to_string_lossy().into_owned(),
         agy_bin: fake_agy.to_string_lossy().into_owned(),
+        codex_bin: fake_codex.to_string_lossy().into_owned(),
         claude_model: "sonnet".into(),
         agy_model: "gemini-4-neon-high".into(),
+        codex_model: "gpt-6.3-astra".into(),
+        require_claude: true,
         timeout_secs: 15,
         workdir: Some(tmp.path().to_path_buf()),
     })

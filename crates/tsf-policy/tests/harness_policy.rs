@@ -71,8 +71,10 @@ fn healthy_availability() -> HarnessAvailability {
     HarnessAvailability {
         agy_in_flight: 0,
         claude_in_flight: 0,
+        codex_in_flight: 0,
         max_concurrent_agy: 2,
         max_concurrent_claude: 2,
+        max_concurrent_codex: 2,
         quotas,
         reserves: QuotaReserves::default(),
     }
@@ -509,6 +511,234 @@ fn build_claude_command_disables_schedule_wakeup_and_cron_tools() {
             .map(String::as_str),
         Some("1")
     );
+}
+
+#[test]
+fn codex_astra_medium_v1_routing_replaces_claude_and_enforces_slot_rebind() {
+    use tsf_policy::capacity::{CapacityAdmissionState, CapacityBudget, CliSlotKind, LeasePriority, LeaseRequest};
+    use tsf_policy::config::RunnerPool;
+    use tsf_policy::harness::{
+        CODEX_FORBIDDEN_ENV_VARS, CodexInvocationSpec, RoutingPolicyVersion, SlotSelectionOutcome,
+        build_codex_command, select_harness_for_granted_slot, tier_candidates_for_policy,
+    };
+    use tsf_policy::id::RunId;
+    use tsf_policy::mcp::{AgentTaskRole, codex_output_schema_for_role};
+    use tsf_policy::review::infer_coding_model_family;
+
+    let std_cands =
+        tier_candidates_for_policy(RoutingTier::Standard, RoutingPolicyVersion::CodexAstraMediumV1);
+    assert_eq!(
+        std_cands
+            .iter()
+            .map(|c| (c.harness, c.model.as_str(), c.effort, c.family, c.pool))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                HarnessKind::Agy,
+                "gemini-4-neon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            ),
+            (
+                HarnessKind::Codex,
+                "gpt-6.3-astra",
+                ReasoningEffort::Medium,
+                ModelFamily::OpenAi,
+                QuotaPool::CodexChatgpt,
+            ),
+        ]
+    );
+
+    let brake_gemini = tier_candidates_for_policy(
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: true,
+        },
+        RoutingPolicyVersion::CodexAstraMediumV1,
+    );
+    assert_eq!(brake_gemini.len(), 1);
+    assert_eq!(brake_gemini[0].harness, HarnessKind::Codex);
+    assert_eq!(brake_gemini[0].model, "gpt-6.3-astra");
+    assert_eq!(brake_gemini[0].effort, ReasoningEffort::Medium);
+
+    let brake_openai = tier_candidates_for_policy(
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::OpenAi,
+            heavy_origin: false,
+        },
+        RoutingPolicyVersion::CodexAstraMediumV1,
+    );
+    assert_eq!(brake_openai.len(), 1);
+    assert_eq!(brake_openai[0].harness, HarnessKind::Agy);
+    assert_eq!(brake_openai[0].model, "gemini-4-carbon-high");
+
+    assert_eq!(
+        infer_coding_model_family(Some(HarnessKind::Codex), Some("gpt-6.3-astra")),
+        ModelFamily::OpenAi
+    );
+
+    // Exhaust agy:gemini -> Standard run holding Agy slot must request SlotRebind(Codex) instead of bypassing cap!
+    let mut avail = healthy_availability();
+    let observed_ms = avail.quotas[&QuotaPool::AgyGemini].observed_at_ms;
+    avail.quotas.get_mut(&QuotaPool::AgyGemini).unwrap().rejected = true;
+    avail
+        .quotas
+        .get_mut(&QuotaPool::AgyGemini)
+        .unwrap()
+        .resets_at_ms = Some(observed_ms + 500_000);
+    let sel = select_harness_for_granted_slot(
+        RoutingTier::Standard,
+        &avail,
+        RoutingPolicyVersion::CodexAstraMediumV1,
+        Some(CliSlotKind::Agy),
+        Some(observed_ms + 100_000),
+    )
+    .expect("fallback should signal rebind");
+    assert!(matches!(
+        sel,
+        SlotSelectionOutcome::RebindSlot {
+            target_slot: CliSlotKind::Codex,
+            ..
+        }
+    ));
+
+    // Once now_ms >= resets_at_ms, stale rejected snapshot expires and Agy is eligible again!
+    let recovered = select_harness_for_granted_slot(
+        RoutingTier::Standard,
+        &avail,
+        RoutingPolicyVersion::CodexAstraMediumV1,
+        Some(CliSlotKind::Agy),
+        Some(observed_ms + 500_000),
+    )
+    .expect("expired rejection must auto-recover");
+    assert!(matches!(recovered, SlotSelectionOutcome::Execute(c) if c.harness == HarnessKind::Agy));
+
+    // Mandatory acceptance check: occupy both Codex slots with Brakes, then rebind Standard runs ->
+    // neither may launch Codex until a Codex slot is released!
+    let mut state = CapacityAdmissionState::new(CapacityBudget::default());
+    let brake1 = RunId::from_parts(1_765_700_000_000, 1);
+    let brake2 = RunId::from_parts(1_765_700_000_000, 2);
+    let std1 = RunId::from_parts(1_765_700_000_000, 3);
+    let std2 = RunId::from_parts(1_765_700_000_000, 4);
+    for (id, slot, prio, wi) in [
+        (brake1, CliSlotKind::Codex, LeasePriority::P2, "wi-1"),
+        (brake2, CliSlotKind::Codex, LeasePriority::P2, "wi-2"),
+        (std1, CliSlotKind::Agy, LeasePriority::P3, "wi-3"),
+        (std2, CliSlotKind::Agy, LeasePriority::P3, "wi-4"),
+    ] {
+        state.enqueue(LeaseRequest {
+            run_id: id,
+            pool: RunnerPool::LinuxStandard,
+            cli_slot: Some(slot),
+            fallback_cli_slot: None,
+            workitem_id: Some(wi.into()),
+            project_id: "demo".into(),
+            max_project_workitems: 4,
+            priority: prio,
+            maintenance_barrier: false,
+        });
+    }
+    let admitted = state.admit_ready(false);
+    assert_eq!(admitted.len(), 4);
+    assert_eq!(state.used_codex_slots(), 2);
+    assert_eq!(state.used_agy_slots(), 2);
+
+    // Both Standard runs attempt to rebind Agy -> Codex while both Codex slots are full -> re-queued!
+    assert_eq!(
+        state.rebind_or_requeue_cli_slot(std1, CliSlotKind::Codex, 4),
+        Err(true)
+    );
+    assert_eq!(
+        state.rebind_or_requeue_cli_slot(std2, CliSlotKind::Codex, 4),
+        Err(true)
+    );
+    assert_eq!(state.used_codex_slots(), 2);
+    assert!(state.admit_ready(false).is_empty());
+
+    // Releasing brake1 admits ONLY std1 on Codex (still <= 2)!
+    assert!(state.release(brake1));
+    let next = state.admit_ready(false);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].run_id, std1);
+    assert_eq!(next[0].cli_slot, Some(CliSlotKind::Codex));
+    assert_eq!(state.used_codex_slots(), 2);
+
+    // Verify build_codex_command wire flags and env hygiene
+    let mut extra = BTreeMap::new();
+    extra.insert("OPENAI_API_KEY".into(), "sk-should-drop".into());
+    let mut spec = CodexInvocationSpec::new("gpt-6.3-astra");
+    spec.codex_home = Some("/home/runner/.codex".into());
+    spec.output_schema_path = Some("/tmp/schema.json".into());
+    spec.output_last_message_path = Some("/tmp/last.json".into());
+    spec.run_deadline_epoch = Some(1_797_002_000);
+    spec.extra_env = extra;
+    let cmd = build_codex_command(&spec);
+    assert_eq!(cmd.program, "codex");
+    assert_eq!(cmd.args.first().map(String::as_str), Some("exec"));
+    assert_eq!(cmd.args.last().map(String::as_str), Some("-"));
+    assert!(cmd.args.contains(&"--strict-config".to_string()));
+    assert!(cmd.args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+    assert!(cmd.args.contains(&"--dangerously-bypass-hook-trust".to_string()));
+    assert!(!cmd.args.contains(&"--trust".to_string()));
+    for k in CODEX_FORBIDDEN_ENV_VARS {
+        assert!(!cmd.env_set.contains_key(*k));
+        assert!(cmd.env_unset.contains(*k));
+    }
+
+    // Verify codex_output_schema_for_role satisfies OpenAI strict rules for all roles
+    assert!(codex_output_schema_for_role(AgentTaskRole::Wayfinder).is_none());
+    for role in [
+        AgentTaskRole::Implement,
+        AgentTaskRole::Rework,
+        AgentTaskRole::AutomatedReview,
+        AgentTaskRole::JudgementCallArbiter,
+        AgentTaskRole::Simplify,
+        AgentTaskRole::AdversarialVerify,
+        AgentTaskRole::Explore,
+        AgentTaskRole::Decompose,
+        AgentTaskRole::Ratchet,
+        AgentTaskRole::Scout,
+        AgentTaskRole::Retro,
+        AgentTaskRole::PublicRelease,
+        AgentTaskRole::Inception,
+    ] {
+        let raw = codex_output_schema_for_role(role).expect("role must have strict schema");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(!raw.contains("\"oneOf\""), "oneOf leaked for {role:?}");
+        fn assert_strict(v: &serde_json::Value) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    if m.contains_key("$ref") {
+                        assert_eq!(m.len(), 1, "$ref must not have sibling keys: {m:?}");
+                        return;
+                    }
+                    if let Some(serde_json::Value::Object(props)) = m.get("properties") {
+                        assert_eq!(
+                            m.get("additionalProperties"),
+                            Some(&serde_json::Value::Bool(false)),
+                            "missing additionalProperties:false on {m:?}"
+                        );
+                        let req = m
+                            .get("required")
+                            .and_then(serde_json::Value::as_array)
+                            .expect("required must be array");
+                        assert_eq!(req.len(), props.len(), "required must list every property");
+                    }
+                    for child in m.values() {
+                        assert_strict(child);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for child in arr {
+                        assert_strict(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_strict(&parsed);
+    }
 }
 
 

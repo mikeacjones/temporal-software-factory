@@ -6,6 +6,7 @@ FROM ubuntu:24.04
 ARG ARCH=aarch64
 ARG ZIG_VERSION=0.17.1
 ARG RUST_CHANNEL=1.95
+ARG CODEX_VERSION=0.178.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -35,11 +36,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         zstd \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pinned Zig toolchain globally in /opt + /usr/local/bin/zig.
+# Install pinned Zig toolchain globally in /opt + /usr/local/bin/zig,
+# and pinned statically-linked Codex CLI into /opt/codex + /usr/local/bin/codex (never colliding with /home/runner/.codex, #93).
 RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ARCH}-linux-${ZIG_VERSION}.tar.xz" \
         | tar -xJ -C /opt \
     && ln -s "/opt/zig-${ARCH}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig \
-    && zig version
+    && curl -fsSL https://chatgpt.com/codex/install.sh \
+        | CODEX_NON_INTERACTIVE=true CODEX_RELEASE="${CODEX_VERSION}" CODEX_HOME=/opt/codex CODEX_INSTALL_DIR=/usr/local/bin sh \
+    && chmod -R a+rX /opt/codex \
+    && zig version \
+    && codex --version
 
 # Rename Ubuntu 24.04's default UID 1000 `ubuntu` user to `runner` with NOPASSWD sudo (ADR-0005),
 # and pre-create workspace, context, and named cache volume mountpoints owned by `runner:runner`
@@ -77,4 +83,6 @@ RUN curl -fsSL https://sh.rustup.rs \
     && rustc --version \
     && cargo --version \
     && claude --version \
-    && agy --version
+    && agy --version \
+    && codex --version \
+    && rm -rf /home/runner/.codex

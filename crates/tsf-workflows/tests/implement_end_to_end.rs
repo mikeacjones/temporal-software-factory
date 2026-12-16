@@ -146,6 +146,8 @@ impl ScriptedImplementActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("opus".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                     blocking: vec![],
                     judgement_calls: vec![],
@@ -197,6 +199,8 @@ impl ScriptedImplementActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                     pr_title,
                     summary_md: "Implemented requested feature.".into(),
@@ -229,6 +233,8 @@ impl ScriptedImplementActivities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                     pr_title: "FORBIDDEN_PATH_MARKER".into(),
                     summary_md: "Touches forbidden workflow file.".into(),
@@ -262,6 +268,8 @@ impl ScriptedImplementActivities {
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-neon-high".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::NeedsClarification(NeedsClarificationProposal {
                         question_md: question,
                         options,
@@ -296,6 +304,8 @@ impl ScriptedImplementActivities {
                     succeeded: false,
                     harness: None,
                     model: None,
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: None,
                     failure_bucket: Some(FailureBucket::PolicyStop),
                     fault_code: Some(FaultCode::QuotaExhausted),
@@ -326,6 +336,8 @@ impl ScriptedImplementActivities {
                 succeeded: false,
                 harness: Some(HarnessKind::Claude),
                 model: Some("claude-opus-4-6".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: None,
                 failure_bucket: Some(bucket),
                 fault_code: Some(fault_code),

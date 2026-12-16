@@ -316,8 +316,9 @@ or `submit_proposal(NeedsClarification)` if requirements or merge conflicts are 
                 }
 
                 if pub_out.published_pr {
-                    let coding_family =
-                        infer_coding_model_family(agent_out.harness, agent_out.model.as_deref());
+                    let coding_family = agent_out.observed_model_family.unwrap_or_else(|| {
+                        infer_coding_model_family(agent_out.harness, agent_out.model.as_deref())
+                    });
                     let issue_opt = context.issue_number.or(pending.issue_number);
                     ctx.state_mut(|s| {
                         apply_published_companion_repos(s, &pub_out, issue_opt);

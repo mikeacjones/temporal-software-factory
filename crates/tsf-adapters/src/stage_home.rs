@@ -76,6 +76,12 @@ pub enum StageHomeError {
     #[error("missing factory agy credentials in '{0}' (run `tsf auth bootstrap --capture-agy`)")]
     MissingAgyCredentials(PathBuf),
 
+    #[error("missing factory codex credentials in '{0}' (run `tsf auth bootstrap --login-codex`)")]
+    MissingCodexCredentials(PathBuf),
+
+    #[error("codex credential staging failed: {0}")]
+    CodexAuthFailed(String),
+
     #[error("agy usage --json preflight failed: {0}")]
     AgyUsageFailed(String),
 
@@ -490,6 +496,55 @@ pub fn stage_runner_home(
                 0o600,
             )?;
         }
+
+        HarnessKind::Codex => {
+            // Stage dereferenced user skills into `<guest_home>/.agents/skills/` (`#94`),
+            // preferring host `~/.agents/skills/` with fallback to `~/.claude/skills/`.
+            let host_agents_skills = req.host_home_dir.join(".agents").join("skills");
+            let host_claude_skills = req.host_home_dir.join(".claude").join("skills");
+            let staged_skills = home_dir.join(".agents").join("skills");
+            if host_agents_skills.exists() {
+                deref_copy_dir(&host_agents_skills, &staged_skills)?;
+            } else if host_claude_skills.exists() {
+                deref_copy_dir(&host_claude_skills, &staged_skills)?;
+            }
+
+            let staged_codex = home_dir.join(".codex");
+            fs::create_dir_all(&staged_codex)?;
+            let _ = fs::set_permissions(&staged_codex, fs::Permissions::from_mode(0o700));
+
+            // Concatenate host `~/.claude/rules/*.md` and `~/.gemini/config/rules/*.md`
+            // (deduplicated by filename) into `$CODEX_HOME/AGENTS.override.md` so repo-level
+            // `AGENTS.md` still loads cleanly right after host rules with zero workspace leakage (`#94`).
+            let combined_rules = collect_host_rules_markdown(&req.host_home_dir);
+            if !combined_rules.trim().is_empty() {
+                write_file_mode(
+                    &staged_codex.join("AGENTS.override.md"),
+                    combined_rules.as_bytes(),
+                    0o600,
+                )?;
+            }
+
+            // Stage refreshless `auth_mode: "chatgptAuthTokens"` (`"refresh_token": ""`) so
+            // the factory OAuth refresh_token NEVER enters disposable Runners (`#93`).
+            let refreshless_json =
+                crate::codex_auth::synthesize_refreshless_codex_auth_json(&req.state_dir)
+                    .map_err(|err| match err {
+                        crate::codex_auth::CodexAuthError::MissingCredentials(p) => {
+                            let _ = fs::remove_dir_all(&staging_root);
+                            StageHomeError::MissingCodexCredentials(p)
+                        }
+                        other => {
+                            let _ = fs::remove_dir_all(&staging_root);
+                            StageHomeError::CodexAuthFailed(other.to_string())
+                        }
+                    })?;
+            write_file_mode(
+                &staged_codex.join("auth.json"),
+                refreshless_json.as_bytes(),
+                0o600,
+            )?;
+        }
     }
 
     Ok(StagedRunnerHome {
@@ -840,6 +895,247 @@ pub fn build_agy_workspace_hooks_json_for_hooks_path(
         }
     }))
     .expect("agy hooks JSON serialization cannot fail")
+}
+
+/// Build synthesized `$CODEX_HOME/config.toml` verified against `codex exec --strict-config`
+/// (`#92`, `#93`, `#94`).
+///
+/// Uses `developer_instructions` (NEVER `model_instructions_file`) so Codex keeps its built-in
+/// `gpt-6.3-astra` system prompt, disables all telemetry/analytics/updates/plugins/apps/memories/
+/// web_search, and wires `[mcp_servers.tsf]` with `required = true` and
+/// `default_tools_approval_mode = "approve"`.
+pub fn build_codex_config_toml(
+    model: &str,
+    effort: tsf_policy::harness::ReasoningEffort,
+    developer_instructions: &str,
+    pool: RunnerPool,
+    stage2_ui: Option<(Stage2UiRuntimeToolGrant, bool)>,
+) -> String {
+    fn toml_quote(s: &str) -> String {
+        serde_json::to_string(s).expect("TOML basic string escaping")
+    }
+    fn toml_str_array(items: &[&str]) -> String {
+        let joined = items
+            .iter()
+            .map(|s| toml_quote(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[{joined}]")
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("model = {}\n", toml_quote(model)));
+    out.push_str(&format!(
+        "model_reasoning_effort = {}\n",
+        toml_quote(effort.as_str())
+    ));
+    out.push_str("cli_auth_credentials_store = \"file\"\n");
+    out.push_str("approval_policy = \"never\"\n");
+    out.push_str("check_for_update_on_startup = false\n");
+    out.push_str("suppress_unstable_features_warning = true\n");
+    out.push_str("web_search = \"disabled\"\n");
+    if !developer_instructions.trim().is_empty() {
+        out.push_str(&format!(
+            "developer_instructions = {}\n",
+            toml_quote(developer_instructions)
+        ));
+    }
+    out.push_str(
+        r#"
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[history]
+persistence = "none"
+
+[otel]
+exporter = "none"
+metrics_exporter = "none"
+trace_exporter = "none"
+log_user_prompt = false
+
+[features]
+hooks = true
+plugins = false
+apps = false
+memories = false
+daemon_auto_start = false
+in_app_updates = false
+statsig_gates = false
+"#,
+    );
+
+    out.push_str(&format!(
+        r#"
+[mcp_servers.tsf]
+command = {cmd}
+args = ["connect", {sock}]
+enabled = true
+required = true
+startup_timeout_sec = 15
+tool_timeout_sec = 120
+default_tools_approval_mode = "approve"
+"#,
+        cmd = toml_quote(GUEST_RELAY_BIN_PATH),
+        sock = toml_quote(GUEST_RELAY_SOCK_PATH),
+    ));
+
+    match stage2_ui {
+        Some((Stage2UiRuntimeToolGrant::SimulatorReadOnly, _))
+            if pool == RunnerPool::MacosXcode =>
+        {
+            out.push_str(&format!(
+                r#"
+[mcp_servers.mobilebuildmcp]
+command = "mobilebuildmcp"
+args = ["mcp"]
+enabled = true
+startup_timeout_sec = 20
+tool_timeout_sec = 120
+default_tools_approval_mode = "approve"
+enabled_tools = {tools}
+
+[mcp_servers.mobilebuildmcp.env]
+MOBILEBUILDMCP_READ_ONLY = "1"
+"#,
+                tools = toml_str_array(READ_ONLY_SIMULATOR_MCP_TOOLS),
+            ));
+            for (k, v) in mobilebuildmcp_telemetry_disabled_env() {
+                out.push_str(&format!("{k} = {}\n", toml_quote(v)));
+            }
+        }
+        Some((Stage2UiRuntimeToolGrant::PlaywrightReadOnly, true)) => {
+            out.push_str(&format!(
+                r#"
+[mcp_servers.playwright]
+command = "playwright-mcp"
+args = ["--headless", "--isolated"]
+enabled = true
+startup_timeout_sec = 20
+tool_timeout_sec = 120
+default_tools_approval_mode = "approve"
+enabled_tools = {tools}
+"#,
+                tools = toml_str_array(READ_ONLY_PLAYWRIGHT_MCP_TOOLS),
+            ));
+        }
+        None if pool == RunnerPool::MacosXcode => {
+            out.push_str(
+                r#"
+[mcp_servers.mobilebuildmcp]
+command = "mobilebuildmcp"
+args = ["mcp"]
+enabled = true
+startup_timeout_sec = 20
+tool_timeout_sec = 120
+default_tools_approval_mode = "approve"
+
+[mcp_servers.mobilebuildmcp.env]
+"#,
+            );
+            for (k, v) in mobilebuildmcp_telemetry_disabled_env() {
+                out.push_str(&format!("{k} = {}\n", toml_quote(v)));
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+/// Build `$CODEX_HOME/hooks.json` implementing (`#94`):
+/// - `PreToolUse`: logs hook payload and emits `hookSpecificOutput.additionalContext` when
+///   `TSF_RUN_DEADLINE_EPOCH - now <= 180s` (top-level `systemMessage` is TUI-only in Codex!).
+/// - `PostToolUse`: appends tool completion to `hooks_path` (detecting `mcp__tsf__submit_proposal`).
+/// - `PostModelRequest`: logs per-API-call `token_usage` to `hooks_path` so `SIGTERM`/`SIGINT`
+///   interrupted Runs recover exact OpenAI subset token accounting.
+/// - `Stop`: blocks early exit when `TSF_REQUIRE_SUBMIT_PROPOSAL=1`, `stop_hook_active == false`,
+///   `mcp__tsf__submit_proposal` has not yet been called, and `rem > 45s`.
+pub fn build_codex_hooks_json_for_hooks_path(hooks_path: &str) -> String {
+    let pre_tool_cmd = format!(
+        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PreToolUse\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 180 ]; then printf "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"additionalContext\":\"DEADLINE WARNING: %ss remaining. Immediately commit cleanly and call mcp__tsf__submit_proposal now.\"}}}}\n" "$rem"; fi; fi'"#,
+        hooks = hooks_path,
+    );
+    let post_tool_cmd = format!(
+        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PostToolUse\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}'"#,
+        hooks = hooks_path,
+    );
+    let post_model_cmd = format!(
+        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"PostModelRequest\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}'"#,
+        hooks = hooks_path,
+    );
+    let stop_cmd = format!(
+        r#"bash -c 'payload=$(cat); printf "{{\"event\":\"Stop\",\"payload\":%s}}\n" "${{payload:-{{}}}}" >> {hooks}; if [ "${{TSF_REQUIRE_SUBMIT_PROPOSAL:-0}}" != "1" ]; then exit 0; fi; if printf "%s" "$payload" | grep -Fq "\"stop_hook_active\":true" 2>/dev/null; then exit 0; fi; if [ -n "${{TSF_RUN_DEADLINE_EPOCH:-}}" ]; then now=$(date +%s); rem=$((TSF_RUN_DEADLINE_EPOCH - now)); if [ "$rem" -le 45 ]; then exit 0; fi; fi; if [ -f "{hooks}" ] && grep -Fq "submit_proposal" "{hooks}" 2>/dev/null; then exit 0; fi; printf "{{\"decision\":\"block\",\"reason\":\"You have not called mcp__tsf__submit_proposal yet. Commit verified changes cleanly and call mcp__tsf__submit_proposal before stopping.\"}}\n"'"#,
+        hooks = hooks_path,
+    );
+
+    serde_json::to_string_pretty(&json!({
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": pre_tool_cmd }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": post_tool_cmd }
+                    ]
+                }
+            ],
+            "PostModelRequest": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": post_model_cmd }
+                    ]
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": stop_cmd }
+                    ]
+                }
+            ]
+        }
+    }))
+    .expect("codex hooks JSON serialization cannot fail")
+}
+
+fn collect_host_rules_markdown(host_home_dir: &Path) -> String {
+    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    for dir in [
+        host_home_dir.join(".claude").join("rules"),
+        host_home_dir.join(".gemini").join("config").join("rules"),
+    ] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".md") {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&path)
+                && !content.trim().is_empty()
+            {
+                by_name.insert(name, content);
+            }
+        }
+    }
+    by_name.into_values().collect::<Vec<_>>().join("\n\n")
 }
 
 /// Discover staged plugin leaf directories under `staged_plugin_cache` and map them to

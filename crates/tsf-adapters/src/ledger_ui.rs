@@ -885,6 +885,11 @@ impl RunsLedger {
                 "3P Fallback (agy)",
                 f64::from(reserves.agy_3p_pct) / 100.0,
             ),
+            (
+                QuotaPool::CodexChatgpt.as_str(),
+                "Codex (ChatGPT)",
+                f64::from(reserves.codex_chatgpt_pct) / 100.0,
+            ),
         ];
 
         let mut gauges = Vec::new();
@@ -907,6 +912,8 @@ impl RunsLedger {
                     f64::from(reserves.agy_gemini_pct) / 100.0
                 } else if pool.starts_with("claude:") {
                     f64::from(reserves.claude_max_pct) / 100.0
+                } else if pool.starts_with("codex:") {
+                    f64::from(reserves.codex_chatgpt_pct) / 100.0
                 } else {
                     f64::from(reserves.agy_3p_pct) / 100.0
                 };

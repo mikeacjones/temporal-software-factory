@@ -985,6 +985,8 @@ async fn climb_ac1_rung1_gate_forbidden_path_open_pr_guard_and_noop() {
             succeeded: true,
             harness: Some(HarnessKind::Agy),
             model: Some("gemini-4-neon-high".into()),
+            observed_model_family: None,
+            rebind_cli_slot: None,
             proposal: Some(RunProposal::ClimbOutcome(ClimbOutcomeProposal {
                 status: ClimbStatus::Noop,
                 hypothesis: "All candidate paths already exhausted".into(),
@@ -1301,6 +1303,8 @@ async fn climb_ac2_ac3_ac4_clean_room_pareto_discard_dead_end_memory_and_uphill_
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ClimbOutcome(ClimbOutcomeProposal {
                     status: ClimbStatus::Candidate,
                     hypothesis: "Use buffered batch writer on hot path".into(),
@@ -1350,6 +1354,8 @@ async fn climb_ac2_ac3_ac4_clean_room_pareto_discard_dead_end_memory_and_uphill_
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ClimbOutcome(ClimbOutcomeProposal {
                     status: ClimbStatus::Candidate,
                     hypothesis: "Replace mutex queue with lock-free ring buffer".into(),
@@ -1391,6 +1397,8 @@ async fn climb_ac2_ac3_ac4_clean_room_pareto_discard_dead_end_memory_and_uphill_
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("opus".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                     blocking: Vec::new(),
                     judgement_calls: Vec::new(),
@@ -1431,6 +1439,8 @@ async fn climb_ac2_ac3_ac4_clean_room_pareto_discard_dead_end_memory_and_uphill_
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ClimbOutcome(ClimbOutcomeProposal {
                     status: ClimbStatus::Candidate,
                     hypothesis: "Unsafe inline assembly skip check".into(),

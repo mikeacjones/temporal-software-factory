@@ -17,7 +17,9 @@ use tsf_policy::fault::{
     CheckRunConclusion, FailureBucket, FaultCode, FaultContext, RetryAction, SurfacingMode,
     classify_fault,
 };
-use tsf_policy::harness::{ModelFamily, RoutingTier, preferred_cli_slot};
+use tsf_policy::harness::{
+    ModelFamily, RoutingPolicyVersion, RoutingTier, preferred_cli_slot_for_policy,
+};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{AdversarialProbeOutcome, AgentTaskRole, RunProposal};
 use tsf_policy::readiness::{
@@ -1004,6 +1006,11 @@ pub(crate) async fn run_adversarial_stage2_task(
         "+refs/pull/{}/head:refs/pull/{}/head",
         stage2_ctx.pr_number, stage2_ctx.pr_number
     )];
+    let routing_policy = if ctx.patched("codex-astra-routing-v1") {
+        RoutingPolicyVersion::CodexAstraMediumV1
+    } else {
+        RoutingPolicyVersion::LegacyDualCli
+    };
     let agent_task = RunAgentTaskInput {
         owner: eff_owner.clone(),
         repo: eff_repo.clone(),
@@ -1021,7 +1028,7 @@ pub(crate) async fn run_adversarial_stage2_task(
         max_screenshots: None,
         agy_in_flight: 0,
         claude_in_flight: 0,
-        cli_slot: Some(preferred_cli_slot(tier)),
+        cli_slot: Some(preferred_cli_slot_for_policy(tier, routing_policy)),
         broker_context: Box::new(stage2_ctx.broker_context.clone()),
         priority: LeasePriority::P2,
         max_project_workitems: input.max_project_workitems,

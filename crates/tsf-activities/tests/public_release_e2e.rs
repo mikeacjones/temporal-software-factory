@@ -700,6 +700,8 @@ async fn public_release_two_step_pipeline_extracts_whitelist_enforces_public_own
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-flash".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                         pr_title: "Release 1.2.0".into(),
                         summary_md: "## Summary\n- Ship SpokenShelf 1.2.0 offline player.".into(),
@@ -1354,6 +1356,8 @@ async fn public_release_step1_fails_closed_on_forbidden_pattern_leak_before_push
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-4-flash".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                         pr_title: "Release 1.3.0".into(),
                         // Leaks forbidden private repository slug in PR body!

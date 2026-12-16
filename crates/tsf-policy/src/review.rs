@@ -68,6 +68,13 @@ pub fn infer_coding_model_family(
         {
             return ModelFamily::Claude;
         }
+        if lower.contains("gpt-")
+            || lower.contains("astra")
+            || lower.contains("codex")
+            || lower.contains("openai")
+        {
+            return ModelFamily::OpenAi;
+        }
         if lower.contains("gemini") {
             return ModelFamily::Gemini;
         }
@@ -75,8 +82,8 @@ pub fn infer_coding_model_family(
 
     match harness {
         Some(HarnessKind::Claude) => ModelFamily::Claude,
-        // Default Gemini-first coding tier (and standalone human PRs) route cold review
-        // to `Claude` `opus`/`fable` -> `Agy` `claude-opus-5-5-high`.
+        Some(HarnessKind::Codex) => ModelFamily::OpenAi,
+        // Default Gemini-first coding tier (and standalone human PRs).
         Some(HarnessKind::Agy) | None => ModelFamily::Gemini,
     }
 }

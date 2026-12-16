@@ -226,6 +226,7 @@ impl Runner for ReadOnlyExploreMockRunner {
     ) -> Pin<Box<dyn Future<Output = Result<DeadlineYieldOutcome, RunnerError>> + Send + 'a>> {
         let cwd = self.guest_root.join(req.workdir.trim_start_matches('/'));
         let sock = self.sock_path.clone();
+        let is_codex = req.cmd_spec.program == "codex";
         Box::pin(async move {
             // 1. Simulate dirty guest reproduction files & stray local commit (must NEVER be bundled or pushed!).
             fs::write(cwd.join("repro_scratch.rs"), "// dirty scratch\n").unwrap();
@@ -322,13 +323,27 @@ p.wait(timeout=10)
                 String::from_utf8_lossy(&py.stderr)
             );
 
-            let stdout = concat!(
-                r#"{"type":"system","subtype":"init","session_id":"exp-1","model":"claude-opus-4-6","tools":[]}"#,
-                "\n",
-                r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":35,"num_turns":2,"result":"explored","session_id":"exp-1","usage":{"input_tokens":180,"output_tokens":75}}"#,
-                "\n"
-            )
-            .to_string();
+            let stdout = if is_codex {
+                concat!(
+                    r#"{"type":"thread.started","thread_id":"exp-codex-1"}"#,
+                    "\n",
+                    r#"{"type":"turn.started"}"#,
+                    "\n",
+                    r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"explored"}}"#,
+                    "\n",
+                    r#"{"type":"turn.completed","usage":{"input_tokens":180,"cached_input_tokens":0,"output_tokens":75}}"#,
+                    "\n"
+                )
+                .to_string()
+            } else {
+                concat!(
+                    r#"{"type":"system","subtype":"init","session_id":"exp-1","model":"claude-opus-4-6","tools":[]}"#,
+                    "\n",
+                    r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":35,"num_turns":2,"result":"explored","session_id":"exp-1","usage":{"input_tokens":180,"output_tokens":75}}"#,
+                    "\n"
+                )
+                .to_string()
+            };
 
             Ok(DeadlineYieldOutcome {
                 exit_code: Some(0),
@@ -659,6 +674,26 @@ async fn explore_executes_read_only_at_base_branch_records_discoveries_stamps_co
     secrets
         .set_secret(CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, b"sk-ant-oat01-explore-test")
         .unwrap();
+    // Stage a valid host-side Codex runner auth file (exp = 2100-01-01) so fallback from exhausted Agy -> Codex works offline!
+    {
+        let jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDAsInN1YiI6ImV4cGxvcmUtdGVzdCJ9.sig";
+        let auth_path = tsf_adapters::codex_auth::codex_runner_auth_path(&state_dir);
+        fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        fs::write(
+            &auth_path,
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": jwt,
+                    "refresh_token": "rt-explore-test",
+                    "id_token": "id-explore-test",
+                    "account_id": "acct-explore-test"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
     let runner: Arc<dyn Runner> = Arc::new(ReadOnlyExploreMockRunner {
         guest_root,
         sock_path: PathBuf::from(format!("/tmp/tsf-exp-{}.sock", std::process::id())),

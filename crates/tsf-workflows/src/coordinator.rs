@@ -144,6 +144,8 @@ pub struct CoordinatorStatus {
     #[serde(default)]
     pub used_claude_slots: u32,
     #[serde(default)]
+    pub used_codex_slots: u32,
+    #[serde(default)]
     pub active_cli_fallbacks: BTreeMap<CliSlotKind, CliSlotKind>,
 }
 
@@ -195,6 +197,7 @@ impl CapacityCoordinatorWorkflow {
             used_macos_gib: self.admission.used_macos_gib(),
             used_agy_slots: self.admission.used_agy_slots(),
             used_claude_slots: self.admission.used_claude_slots(),
+            used_codex_slots: self.admission.used_codex_slots(),
             active_cli_fallbacks: self.admission.active_cli_fallbacks(now_ms),
         }
     }

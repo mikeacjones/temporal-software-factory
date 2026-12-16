@@ -13,7 +13,10 @@ use tsf_policy::fault::{
     CheckRunConclusion, FailureBucket, FaultCode, FaultContext, RetryAction, SurfacingMode,
     classify_fault,
 };
-use tsf_policy::harness::{ModelFamily, RoutingTier, UsageStats, preferred_cli_slot};
+use tsf_policy::harness::{
+    ModelFamily, RoutingPolicyVersion, RoutingTier, UsageStats, preferred_cli_slot,
+    preferred_cli_slot_for_policy,
+};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewFinding, RunProposal};
 use tsf_policy::readiness::{
@@ -251,6 +254,11 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         "+refs/pull/{}/head:refs/pull/{}/head",
         context.pr_number, context.pr_number
     )];
+    let routing_policy = if ctx.patched("codex-astra-routing-v1") {
+        RoutingPolicyVersion::CodexAstraMediumV1
+    } else {
+        RoutingPolicyVersion::LegacyDualCli
+    };
     let agent_task = RunAgentTaskInput {
         owner: eff_owner.clone(),
         repo: eff_repo.clone(),
@@ -268,7 +276,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         max_screenshots: None,
         agy_in_flight: 0,
         claude_in_flight: 0,
-        cli_slot: Some(preferred_cli_slot(tier)),
+        cli_slot: Some(preferred_cli_slot_for_policy(tier, routing_policy)),
         broker_context: Box::new(context.broker_context.clone()),
         priority: LeasePriority::P2,
         max_project_workitems: input.max_project_workitems,
@@ -417,9 +425,32 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     s.stall_deadline_ms = None;
                                 });
 
-                                let reviewed_by = match coded_by {
-                                    ModelFamily::Gemini => ModelFamily::Claude,
-                                    ModelFamily::Claude => ModelFamily::Gemini,
+                                let reviewed_by = if routing_policy
+                                    == RoutingPolicyVersion::CodexAstraMediumV1
+                                {
+                                    agent_out.observed_model_family.unwrap_or_else(|| {
+                                        if agent_out.harness.is_some() || agent_out.model.is_some()
+                                        {
+                                            tsf_policy::review::infer_coding_model_family(
+                                                agent_out.harness,
+                                                agent_out.model.as_deref(),
+                                            )
+                                        } else {
+                                            match coded_by {
+                                                ModelFamily::Gemini => ModelFamily::OpenAi,
+                                                ModelFamily::OpenAi | ModelFamily::Claude => {
+                                                    ModelFamily::Gemini
+                                                }
+                                            }
+                                        }
+                                    })
+                                } else {
+                                    match coded_by {
+                                        ModelFamily::Gemini => ModelFamily::Claude,
+                                        ModelFamily::Claude | ModelFamily::OpenAi => {
+                                            ModelFamily::Gemini
+                                        }
+                                    }
                                 };
                                 let arbiter_tier = RoutingTier::CrossFamilyBrake {
                                     coded_by: reviewed_by,
@@ -463,7 +494,10 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     max_screenshots: None,
                                     agy_in_flight: 0,
                                     claude_in_flight: 0,
-                                    cli_slot: Some(preferred_cli_slot(arbiter_tier)),
+                                    cli_slot: Some(preferred_cli_slot_for_policy(
+                                        arbiter_tier,
+                                        routing_policy,
+                                    )),
                                     broker_context: Box::new(arbiter_broker_context),
                                     priority: LeasePriority::P2,
                                     max_project_workitems: input.max_project_workitems,

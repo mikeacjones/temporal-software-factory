@@ -37,10 +37,11 @@ pub const DEFAULT_SSH_SIGNING_ACCOUNT: &str = "github-ssh-signing-ed25519";
 pub const DEFAULT_CLAUDE_TOKEN_ACCOUNT: &str = "claude-code-oauth-token";
 pub const DEFAULT_UI_SECRET_ACCOUNT: &str = "tsf-ui-operator-secret";
 pub const DEFAULT_AGY_BIN: &str = "agy";
+pub const DEFAULT_CODEX_BIN: &str = "codex";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error("specify at least one action: --init-keychain, --init-ledger, --import-github-app, --import-claude-token, --capture-agy, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
+    #[error("specify at least one action: --init-keychain, --init-ledger, --import-github-app, --import-claude-token, --capture-agy, --login-codex, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
     NoActionSpecified,
 
     #[error("missing required argument: {0}")]
@@ -72,6 +73,9 @@ pub enum AuthError {
 
     #[error("agy usage probe failed: {0}")]
     AgyProbeFailed(String),
+
+    #[error("codex auth bootstrap failed: {0}")]
+    CodexAuthFailed(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -171,6 +175,23 @@ pub struct AuthBootstrapArgs {
     #[arg(long)]
     pub skip_agy_probe: bool,
 
+    /// Provision an independent factory-owned Codex ChatGPT OAuth session inside
+    /// `<state-dir>/auth/codex-runner/` (`0600`) via `codex login` (`#93`).
+    #[arg(long)]
+    pub login_codex: bool,
+
+    /// Use `--device-auth` when running `codex login` under `--login-codex`.
+    #[arg(long)]
+    pub codex_device_auth: bool,
+
+    /// Override `codex` CLI executable path used by `--login-codex`.
+    #[arg(long, default_value = DEFAULT_CODEX_BIN)]
+    pub codex_bin: String,
+
+    /// Skip live Codex `/backend-api/wham/usage` verification probe after `--login-codex`.
+    #[arg(long)]
+    pub skip_codex_probe: bool,
+
     /// Write `[profile.factory]` to `~/.config/temporalio/temporal.toml`.
     #[arg(long)]
     pub write_temporal_profile: bool,
@@ -229,6 +250,8 @@ pub struct BootstrapReport {
     pub claude_token_imported: bool,
     pub agy_credentials_captured: bool,
     pub agy_probe_ok: bool,
+    pub codex_credentials_provisioned: bool,
+    pub codex_probe_ok: bool,
     pub runs_ledger_initialized: bool,
     pub temporal_profile_written: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -242,6 +265,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         && !args.import_github_app
         && !args.import_claude_token
         && !args.capture_agy
+        && !args.login_codex
         && !args.write_temporal_profile
         && !args.install_launch_agents
         && !args.reconcile_temporal
@@ -383,6 +407,55 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         if !args.skip_agy_probe {
             probe_agy_usage_json()?;
             report.agy_probe_ok = true;
+        }
+    }
+
+    if args.login_codex {
+        let auth_dir = tsf_adapters::codex_auth::codex_runner_auth_dir(&state_dir);
+        fs::create_dir_all(&auth_dir)?;
+        fs::set_permissions(&auth_dir, fs::Permissions::from_mode(0o700))?;
+        let cfg_path = auth_dir.join("config.toml");
+        if !cfg_path.exists() {
+            fs::write(&cfg_path, "cli_auth_credentials_store = \"file\"\n")?;
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))?;
+        }
+        let mut cmd = Command::new(&args.codex_bin);
+        cmd.arg("login");
+        if args.codex_device_auth {
+            cmd.arg("--device-auth");
+        }
+        cmd.env("CODEX_HOME", &auth_dir)
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY");
+        let status = cmd
+            .status()
+            .map_err(|e| AuthError::CodexAuthFailed(format!("failed to launch codex login: {e}")))?;
+        if !status.success() {
+            return Err(AuthError::CodexAuthFailed(format!(
+                "codex login exited with status {:?}",
+                status.code()
+            )));
+        }
+        let summary = tsf_adapters::codex_auth::inspect_codex_auth_summary(&state_dir)
+            .map_err(|e| AuthError::CodexAuthFailed(e.to_string()))?;
+        if !summary.has_access_token || !summary.has_refresh_token {
+            return Err(AuthError::CodexAuthFailed(
+                "codex login completed without both access_token and refresh_token in auth.json"
+                    .into(),
+            ));
+        }
+        report.codex_credentials_provisioned = true;
+        if !args.skip_codex_probe {
+            let ledger = std::sync::Arc::new(std::sync::Mutex::new(
+                RunsLedger::open_in_memory()?,
+            ));
+            let now_ms = tsf_adapters::time::current_unix_ms() as u64;
+            let snap = tsf_adapters::codex_auth::preflight_codex_quota(
+                &state_dir, None, &ledger, now_ms,
+            )
+            .await
+            .map_err(|e| AuthError::CodexAuthFailed(e.to_string()))?;
+            report.codex_probe_ok = snap.is_some();
         }
     }
 
@@ -731,9 +804,11 @@ pub fn default_host_config() -> HostConfig {
             free_ssd_floor_gib: 80,
             max_concurrent_agy: 2,
             max_concurrent_claude: 2,
+            max_concurrent_codex: 2,
             reserve_pct_agy_gemini: 15,
             reserve_pct_claude_max: 0,
             reserve_pct_agy_3p: 0,
+            reserve_pct_codex_chatgpt: 0,
         },
         signing: SigningHostConfig {
             committer_name: "Michael Jones".into(),

@@ -539,6 +539,8 @@ mod main_v1_workitem_fixture {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                     pr_title: "feat: v1".into(),
                     summary_md: "ok".into(),

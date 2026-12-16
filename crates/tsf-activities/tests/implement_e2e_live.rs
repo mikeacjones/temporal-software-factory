@@ -771,6 +771,16 @@ cmd = "grep -q 'WIDGET_OK' feature.txt"
     secrets
         .set_secret(CLAUDE_OAUTH_KEYCHAIN_ACCOUNT, b"dummy-claude-token")
         .unwrap();
+    // Stage factory Codex runner auth (exp = 2100-01-01) for CrossFamilyBrake (`codex` Astra 6.3 Medium).
+    {
+        let codex_auth_path = tsf_adapters::codex_auth::codex_runner_auth_path(&state_dir);
+        fs::create_dir_all(codex_auth_path.parent().unwrap()).unwrap();
+        fs::write(
+            &codex_auth_path,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDAsInN1YiI6InRlc3QifQ.sig","refresh_token":"rt-test","id_token":"id-test","account_id":"acct-test"}}"#,
+        )
+        .unwrap();
+    }
     let ssh_key = generate_ed25519_signing_key("tsf-e2e-signing").unwrap();
     secrets
         .set_secret(
@@ -859,8 +869,10 @@ verdict_res = mcp_exchange([
 assert not verdict_res[1].get("result", {}).get("isError", False), f"ReviewVerdict rejected: {verdict_res[1]}"
 PY
 
-    printf '{"type":"system","subtype":"init","session_id":"s-rev","model":"claude-opus-4-6","tools":[]}\n'
-    printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":25,"num_turns":1,"result":"clean","session_id":"s-rev","usage":{"input_tokens":80,"output_tokens":30}}\n'
+    printf '{"type":"thread.started","thread_id":"s-rev"}\n'
+    printf '{"type":"turn.started"}\n'
+    printf '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"clean"}}\n'
+    printf '{"type":"turn.completed","usage":{"input_tokens":80,"cached_input_tokens":0,"output_tokens":30}}\n'
     exit 0
 fi
 

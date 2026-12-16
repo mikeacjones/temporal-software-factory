@@ -449,6 +449,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             agent_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
             agent_cfg.max_concurrent_agy = hc.capacity.max_concurrent_agy;
             agent_cfg.max_concurrent_claude = hc.capacity.max_concurrent_claude;
+            agent_cfg.max_concurrent_codex = hc.capacity.max_concurrent_codex;
             agent_cfg.quota_reserves = QuotaReserves::from(&hc.capacity);
             agent_cfg.committer_name = hc.signing.committer_name.clone();
             agent_cfg.committer_email = hc.signing.committer_email.clone();
@@ -471,6 +472,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
             macos_agent_cfg.free_ssd_floor_gib = u64::from(hc.capacity.free_ssd_floor_gib);
             macos_agent_cfg.max_concurrent_agy = hc.capacity.max_concurrent_agy;
             macos_agent_cfg.max_concurrent_claude = hc.capacity.max_concurrent_claude;
+            macos_agent_cfg.max_concurrent_codex = hc.capacity.max_concurrent_codex;
             macos_agent_cfg.quota_reserves = QuotaReserves::from(&hc.capacity);
             macos_agent_cfg.committer_name = hc.signing.committer_name.clone();
             macos_agent_cfg.committer_email = hc.signing.committer_email.clone();

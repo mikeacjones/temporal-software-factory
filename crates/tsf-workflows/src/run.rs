@@ -20,7 +20,8 @@ use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{
-    HarnessKind, RoutingTier, UsageStats, preferred_cli_slot, tier_candidates,
+    HarnessKind, RoutingPolicyVersion, RoutingTier, UsageStats, fallback_cli_slot_for_policy,
+    preferred_cli_slot_for_policy,
 };
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{AgentTaskRole, ChangeKind};
@@ -226,11 +227,12 @@ pub struct RunWorkflow {
     granted_cli_slot: Option<CliSlotKind>,
 }
 
-fn fallback_cli_slot_for(tier: RoutingTier, preferred: CliSlotKind) -> Option<CliSlotKind> {
-    tier_candidates(tier)
-        .into_iter()
-        .map(|c| c.harness.cli_slot())
-        .find(|slot| *slot != preferred)
+fn fallback_cli_slot_for(
+    tier: RoutingTier,
+    policy: RoutingPolicyVersion,
+    preferred: CliSlotKind,
+) -> Option<CliSlotKind> {
+    fallback_cli_slot_for_policy(tier, policy, preferred)
 }
 
 fn task_queue_for_pool(pool: RunnerPool) -> &'static str {
@@ -410,6 +412,8 @@ fn synthetic_agent_failure(
         succeeded: false,
         harness: None,
         model: None,
+        observed_model_family: None,
+        rebind_cli_slot: None,
         proposal: None,
         failure_bucket: Some(FailureBucket::RunnerFault),
         fault_code: Some(failure_kind.fault_code()),
@@ -870,8 +874,15 @@ impl RunWorkflow {
 
             RunTaskKind::Agent(req) => {
                 let runner_queue = task_queue_for_pool(req.pool);
-                let preferred_slot = req.cli_slot.unwrap_or_else(|| preferred_cli_slot(req.tier));
-                let fallback_slot = fallback_cli_slot_for(req.tier, preferred_slot);
+                let routing_policy = if ctx.patched("codex-astra-routing-v1") {
+                    RoutingPolicyVersion::CodexAstraMediumV1
+                } else {
+                    RoutingPolicyVersion::LegacyDualCli
+                };
+                let preferred_slot = req
+                    .cli_slot
+                    .unwrap_or_else(|| preferred_cli_slot_for_policy(req.tier, routing_policy));
+                let fallback_slot = fallback_cli_slot_for(req.tier, routing_policy, preferred_slot);
 
                 // 1. Acquire budgeted capacity + per-CLI slot lease from CapacityCoordinatorWorkflow.
                 if let Some(coord_id) = input.coordinator_workflow_id.as_deref() {
@@ -915,47 +926,164 @@ impl RunWorkflow {
 
                 // Use the actual CLI slot granted by CapacityCoordinatorWorkflow (which may have
                 // redirected onto `fallback_slot` when `preferred_slot` is in fallback, `#74`).
-                let granted_cli_slot = ctx.state(|s| s.granted_cli_slot).unwrap_or(preferred_slot);
+                let mut granted_cli_slot = ctx.state(|s| s.granted_cli_slot).unwrap_or(preferred_slot);
+                let broker_context = *req.broker_context;
 
                 // 2. Execute paid Agent Run (`maximum_attempts = 1`, `15s` heartbeat / `60s` timeout).
-                let agent_input = ExecuteAgentRunInput {
-                    run_id: input.run_id,
-                    workitem_id: input.workitem_id.clone(),
-                    project_id: input.project_id.clone(),
-                    owner: req.owner.clone(),
-                    repo: req.repo.clone(),
-                    role: req.role,
-                    tier: req.tier,
-                    base_sha: req.base_sha.clone(),
-                    head_sha: req.head_sha.clone(),
-                    system_prompt: req.system_prompt.clone(),
-                    prompt: req.prompt.clone(),
-                    context_markdown: req.context_markdown.clone(),
-                    pool: req.pool,
-                    timeout_minutes: req.timeout_minutes,
-                    extra_refspecs: req.extra_refspecs.clone(),
-                    immutable_globs: req.immutable_globs.clone(),
-                    max_screenshots: req.max_screenshots,
-                    agy_in_flight: req.agy_in_flight,
-                    claude_in_flight: req.claude_in_flight,
-                    granted_cli_slot: Some(granted_cli_slot),
-                    broker_context: *req.broker_context,
-                    verification_contract: req.verification_contract.clone(),
-                    contract_sha256: req.contract_sha256.clone(),
-                    autonomy_mode: req.autonomy_mode,
+                //    Under `codex-astra-routing-v1`, if preflight determines `granted_cli_slot`
+                //    lacks quota headroom while `target_slot` is eligible, `ExecuteAgentRun` returns
+                //    immediately with `rebind_cli_slot = Some(target_slot)` (zero tokens spent) and
+                //    we atomically release & re-acquire strictly on `target_slot` before executing!
+                let mut agent_res = {
+                    let agent_input = ExecuteAgentRunInput {
+                        run_id: input.run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: req.owner.clone(),
+                        repo: req.repo.clone(),
+                        role: req.role,
+                        tier: req.tier,
+                        base_sha: req.base_sha.clone(),
+                        head_sha: req.head_sha.clone(),
+                        system_prompt: req.system_prompt.clone(),
+                        prompt: req.prompt.clone(),
+                        context_markdown: req.context_markdown.clone(),
+                        pool: req.pool,
+                        timeout_minutes: req.timeout_minutes,
+                        extra_refspecs: req.extra_refspecs.clone(),
+                        immutable_globs: req.immutable_globs.clone(),
+                        max_screenshots: req.max_screenshots,
+                        agy_in_flight: req.agy_in_flight,
+                        claude_in_flight: req.claude_in_flight,
+                        codex_in_flight: 0,
+                        granted_cli_slot: input
+                            .coordinator_workflow_id
+                            .as_ref()
+                            .map(|_| granted_cli_slot),
+                        routing_policy_version: routing_policy,
+                        broker_context: broker_context.clone(),
+                        verification_contract: req.verification_contract.clone(),
+                        contract_sha256: req.contract_sha256.clone(),
+                        autonomy_mode: req.autonomy_mode,
+                    };
+
+                    let agent_opts =
+                        ActivityOptions::with_start_to_close_timeout(input.timing.run_timeout())
+                            .task_queue(runner_queue)
+                            .heartbeat_timeout(input.timing.heartbeat_timeout())
+                            .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+                            .build();
+
+                    ctx.execute_activity(RunnerActivities::execute_agent_run, agent_input, agent_opts)
+                        .await
                 };
 
-                let agent_opts =
-                    ActivityOptions::with_start_to_close_timeout(input.timing.run_timeout())
-                        .task_queue(runner_queue)
-                        .heartbeat_timeout(input.timing.heartbeat_timeout())
-                        .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
-                        .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
-                        .build();
-
-                let agent_res = ctx
-                    .execute_activity(RunnerActivities::execute_agent_run, agent_input, agent_opts)
+                if routing_policy == RoutingPolicyVersion::CodexAstraMediumV1
+                    && let Ok(ref out) = agent_res
+                    && let Some(target_slot) = out.rebind_cli_slot
+                    && target_slot != granted_cli_slot
+                    && let Some(coord_id) = input.coordinator_workflow_id.as_deref()
+                {
+                    let _ = release_agent_coordinator_lease(
+                        ctx,
+                        coord_id,
+                        ReleaseAgentLeaseRequest {
+                            run_id: input.run_id,
+                            preferred_cli_slot: preferred_slot,
+                            fallback_cli_slot: fallback_slot,
+                            observed_cli_slot: Some(target_slot),
+                        },
+                    )
                     .await;
+                    ctx.state_mut(|s| {
+                        s.lease_granted = false;
+                        s.granted_cli_slot = None;
+                    });
+
+                    let rebind_req = LeaseRequest {
+                        run_id: input.run_id,
+                        pool: req.pool,
+                        cli_slot: Some(target_slot),
+                        fallback_cli_slot: None,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        max_project_workitems: req.max_project_workitems,
+                        priority: req.priority,
+                        maintenance_barrier: false,
+                    };
+                    match acquire_coordinator_lease(ctx, coord_id, rebind_req).await {
+                        LeaseAcquireOutcome::Acquired => {
+                            granted_cli_slot =
+                                ctx.state(|s| s.granted_cli_slot).unwrap_or(target_slot);
+                            let retry_input = ExecuteAgentRunInput {
+                                run_id: input.run_id,
+                                workitem_id: input.workitem_id.clone(),
+                                project_id: input.project_id.clone(),
+                                owner: req.owner.clone(),
+                                repo: req.repo.clone(),
+                                role: req.role,
+                                tier: req.tier,
+                                base_sha: req.base_sha.clone(),
+                                head_sha: req.head_sha.clone(),
+                                system_prompt: req.system_prompt.clone(),
+                                prompt: req.prompt.clone(),
+                                context_markdown: req.context_markdown.clone(),
+                                pool: req.pool,
+                                timeout_minutes: req.timeout_minutes,
+                                extra_refspecs: req.extra_refspecs.clone(),
+                                immutable_globs: req.immutable_globs.clone(),
+                                max_screenshots: req.max_screenshots,
+                                agy_in_flight: req.agy_in_flight,
+                                claude_in_flight: req.claude_in_flight,
+                                codex_in_flight: 0,
+                                granted_cli_slot: Some(granted_cli_slot),
+                                routing_policy_version: routing_policy,
+                                broker_context,
+                                verification_contract: req.verification_contract.clone(),
+                                contract_sha256: req.contract_sha256.clone(),
+                                autonomy_mode: req.autonomy_mode,
+                            };
+                            let retry_opts = ActivityOptions::with_start_to_close_timeout(
+                                input.timing.run_timeout(),
+                            )
+                            .task_queue(runner_queue)
+                            .heartbeat_timeout(input.timing.heartbeat_timeout())
+                            .retry_policy(RetryPolicy::builder().maximum_attempts(1).build())
+                            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+                            .build();
+                            agent_res = ctx
+                                .execute_activity(
+                                    RunnerActivities::execute_agent_run,
+                                    retry_input,
+                                    retry_opts,
+                                )
+                                .await;
+                        }
+                        LeaseAcquireOutcome::Cancelled => {
+                            return Ok(cancelled_before_lease_output(input.run_id));
+                        }
+                        LeaseAcquireOutcome::SignalFailed(err_msg) => {
+                            return Ok(RunWorkflowOutput {
+                                run_id: input.run_id,
+                                succeeded: false,
+                                effects_published: false,
+                                lease_released: true,
+                                reaped_on_drain: false,
+                                runner_output: None,
+                                error_summary: Some(err_msg.clone()),
+                                check_outcome: None,
+                                agent_outcome: Some(synthetic_agent_failure(
+                                    input.run_id,
+                                    RunnerFailureKind::StartFailed,
+                                    err_msg,
+                                )),
+                                adversarial_stage1_outcome: None,
+                                cancelled: false,
+                            });
+                        }
+                    }
+                }
 
                 let (succeeded, reaped_on_drain, cancelled, agent_outcome, error_summary) =
                     match agent_res {

@@ -185,6 +185,8 @@ impl ScriptedStage2Activities {
                 succeeded: true,
                 harness: Some(HarnessKind::Claude),
                 model: Some("claude-opus-4-6".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::CodeChange(CodeChangeProposal {
                     pr_title: "feat: add Pause button".into(),
                     summary_md: "Added Pause button.".into(),
@@ -229,6 +231,8 @@ impl ScriptedStage2Activities {
                     succeeded: true,
                     harness: Some(HarnessKind::Agy),
                     model: Some("gemini-2.5-pro".into()),
+                    observed_model_family: None,
+                    rebind_cli_slot: None,
                     proposal: Some(RunProposal::AdversarialProbeResult(probe)),
                     failure_bucket: None,
                     fault_code: None,
@@ -255,6 +259,8 @@ impl ScriptedStage2Activities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-2.5-pro".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::ReviewVerdict(ReviewVerdictProposal {
                     blocking: Vec::new(),
                     judgement_calls: Vec::new(),
@@ -283,6 +289,8 @@ impl ScriptedStage2Activities {
                 succeeded: true,
                 harness: Some(HarnessKind::Agy),
                 model: Some("gemini-4-neon-high".into()),
+                observed_model_family: None,
+                rebind_cli_slot: None,
                 proposal: Some(RunProposal::SimplifyOutcome(
                     tsf_policy::mcp::SimplifyOutcomeProposal {
                         changed: false,
