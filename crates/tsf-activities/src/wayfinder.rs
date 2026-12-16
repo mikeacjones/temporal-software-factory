@@ -882,7 +882,9 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                 let run_id = input.run_id;
                                 let base = base_sha.clone();
                                 move || {
-                                    inspect_bundle_changed_paths(&mp, &b, run_id, &base, None, &[])
+                                    inspect_bundle_changed_paths(
+                                        &mp, &b, run_id, &base, None, None, &[],
+                                    )
                                 }
                             })
                             .await
@@ -970,6 +972,7 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                 bundle_path: bp_path,
                                 run_id: input.run_id,
                                 base_sha: base_sha.clone(),
+                                base_branch: None,
                                 branch_name: branch_name.clone(),
                                 expected_remote_tip,
                                 allow_force_with_lease_rebase: true,

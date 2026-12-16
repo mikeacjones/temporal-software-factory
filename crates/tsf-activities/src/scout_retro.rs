@@ -1552,6 +1552,7 @@ impl ScoutRetroExecutor for LiveScoutRetroExecutor {
                 &bundle_path,
                 input.run_id,
                 &input.base_sha,
+                None,
             )
             .map_err(|e| {
                 ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
@@ -1787,6 +1788,7 @@ impl ScoutRetroExecutor for LiveScoutRetroExecutor {
                     bundle_path,
                     run_id: input.run_id,
                     base_sha: input.base_sha.clone(),
+                    base_branch: None,
                     branch_name: branch_name.clone(),
                     expected_remote_tip: None,
                     allow_force_with_lease_rebase: false,

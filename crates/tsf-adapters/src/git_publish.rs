@@ -66,6 +66,9 @@ pub struct BundlePublishRequest {
     pub bundle_path: PathBuf,
     pub run_id: RunId,
     pub base_sha: String,
+    /// Optional base branch name (e.g., `"main"`). When set, host validation and commit walking
+    /// anchor to `merge-base(origin/<base_branch>, staging_ref)` when newer than `base_sha` (`#90`).
+    pub base_branch: Option<String>,
     pub branch_name: String,
     /// Expected remote tip SHA on `refs/heads/<branch_name>` (`None` enforces brand-new branch creation).
     pub expected_remote_tip: Option<String>,
@@ -135,17 +138,102 @@ impl Drop for StagingRefGuard {
     }
 }
 
+fn resolve_ref_in_git_dir(git_dir: &Path, ref_name: &str) -> Option<String> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["rev-parse", "--verify", "--quiet", ref_name])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+}
+
+/// Resolve the effective base SHA for `target_rev` inside the host bare mirror (`#85`, `#90`).
+///
+/// When `base_branch` is provided and `refs/remotes/origin/<base_branch>` or
+/// `refs/heads/<base_branch>` exists in `mirror_path`, computes
+/// `merge-base(<base_tip>, target_rev)`. If that merge-base is equal to or a descendant of
+/// `fallback_base_sha`, returns it; otherwise falls back to `fallback_base_sha`.
+pub fn resolve_effective_base_in_git_dir(
+    mirror_path: &Path,
+    base_branch: Option<&str>,
+    target_rev: &str,
+    fallback_base_sha: &str,
+) -> String {
+    let Some(branch) = base_branch.filter(|b| !b.trim().is_empty()) else {
+        return fallback_base_sha.to_string();
+    };
+    let origin_ref = format!("refs/remotes/origin/{branch}");
+    let head_ref = format!("refs/heads/{branch}");
+    let base_tip = match (
+        resolve_ref_in_git_dir(mirror_path, &origin_ref),
+        resolve_ref_in_git_dir(mirror_path, &head_ref),
+    ) {
+        (Some(o), Some(h)) => {
+            if o != h && is_ancestor_in_git_dir(mirror_path, &o, &h) {
+                h
+            } else {
+                o
+            }
+        }
+        (Some(o), None) => o,
+        (None, Some(h)) => h,
+        (None, None) => return fallback_base_sha.to_string(),
+    };
+
+    let Ok(out) = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["merge-base", &base_tip, target_rev])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    else {
+        return fallback_base_sha.to_string();
+    };
+    if !out.status.success() {
+        return fallback_base_sha.to_string();
+    }
+    let merge_base = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if merge_base.len() != 40 || !merge_base.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fallback_base_sha.to_string();
+    }
+    if merge_base == fallback_base_sha
+        || is_ancestor_in_git_dir(mirror_path, fallback_base_sha, &merge_base)
+    {
+        merge_base
+    } else {
+        fallback_base_sha.to_string()
+    }
+}
+
 fn validate_staged_diff_and_tree(
     mirror_path: &Path,
     commit_walk_base: &str,
+    base_sha: &str,
+    effective_base_sha: &str,
     staging_ref: &str,
     immutable_globs: &[String],
 ) -> Result<Vec<String>, GitPublishError> {
+    let merged_newer_base = effective_base_sha != base_sha;
+    let policy_diff_base = if merged_newer_base {
+        effective_base_sha
+    } else {
+        commit_walk_base
+    };
     let diff_names_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
         cmd.arg("--git-dir")
             .arg(mirror_path)
-            .args(["diff", "--name-only", &format!("{commit_walk_base}..{staging_ref}")]);
+            .args([
+                "diff",
+                "--name-only",
+                &format!("{policy_diff_base}..{staging_ref}"),
+            ]);
         run_git_checked(cmd, "diff --name-only base..staging")?
     };
     let changed_paths: Vec<String> = diff_names_out
@@ -154,7 +242,7 @@ fn validate_staged_diff_and_tree(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    if changed_paths.is_empty() {
+    if changed_paths.is_empty() && !merged_newer_base {
         return Err(GitPublishError::EmptyDiff {
             base_sha: commit_walk_base.to_string(),
         });
@@ -165,8 +253,9 @@ fn validate_staged_diff_and_tree(
 
     // Verify zero TSF-injected ephemeral `.agents/{mcp_config.json,hooks.json}` files exist anywhere
     // in the final commit tree, and reject any newly introduced `.agents/*` file that was not already
-    // tracked on `commit_walk_base` (preserving pre-existing repo-tracked `.agents/skills/*` files).
-    let base_agents_files: std::collections::BTreeSet<String> = {
+    // tracked on `commit_walk_base` or `effective_base_sha` (preserving pre-existing repo-tracked
+    // `.agents/skills/*` files, including ones brought in by merging a newer `origin/<base_branch>`).
+    let mut base_agents_files: std::collections::BTreeSet<String> = {
         let mut cmd = git_cmd(&GitAuth::None, false);
         cmd.arg("--git-dir")
             .arg(mirror_path)
@@ -178,6 +267,19 @@ fn validate_staged_diff_and_tree(
             .map(str::to_string)
             .collect()
     };
+    if effective_base_sha != commit_walk_base {
+        let mut cmd = git_cmd(&GitAuth::None, false);
+        cmd.arg("--git-dir")
+            .arg(mirror_path)
+            .args(["ls-tree", "-r", "--name-only", effective_base_sha]);
+        for p in run_git_checked(cmd, "ls-tree -r --name-only effective_base")?
+            .lines()
+            .map(str::trim)
+            .filter(|p| *p == ".agents" || p.starts_with(".agents/"))
+        {
+            base_agents_files.insert(p.to_string());
+        }
+    }
     let tree_files_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
         cmd.arg("--git-dir")
@@ -225,6 +327,7 @@ pub fn inspect_bundle_changed_paths(
     bundle_path: &Path,
     run_id: RunId,
     base_sha: &str,
+    base_branch: Option<&str>,
     expected_remote_tip: Option<&str>,
     immutable_globs: &[String],
 ) -> Result<Vec<String>, GitPublishError> {
@@ -250,29 +353,40 @@ pub fn inspect_bundle_changed_paths(
         .arg(format!("HEAD:{staging_ref}"));
     run_git_checked(fetch_cmd, "fetch bundle into preflight staging ref")?;
 
+    let effective_base_sha =
+        resolve_effective_base_in_git_dir(mirror_path, base_branch, &staging_ref, base_sha);
     let commit_walk_base = match expected_remote_tip {
         Some(tip) if is_ancestor_in_git_dir(mirror_path, tip, &staging_ref) => tip,
-        _ => base_sha,
+        _ => effective_base_sha.as_str(),
     };
 
-    validate_staged_diff_and_tree(mirror_path, commit_walk_base, &staging_ref, immutable_globs)
+    validate_staged_diff_and_tree(
+        mirror_path,
+        commit_walk_base,
+        base_sha,
+        &effective_base_sha,
+        &staging_ref,
+        immutable_globs,
+    )
 }
 
-/// Cumulative `base_sha..HEAD` changed paths and `.tsf.toml` blob inspected from a Run bundle
-/// prior to remote push (`#46` AC 1 & AC 2).
+/// Cumulative `effective_base_sha..HEAD` changed paths and `.tsf.toml` blob inspected from a Run
+/// bundle prior to remote push (`#46` AC 1 & AC 2, `#90`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleBaseInspection {
     pub cumulative_changed_paths: Vec<String>,
     pub head_tsf_toml: Option<String>,
+    pub effective_base_sha: String,
 }
 
-/// Inspect cumulative `base_sha..HEAD` modified paths and `HEAD:.tsf.toml` from `bundle_path`
-/// inside `mirror_path` without pushing any remote branch.
+/// Inspect cumulative `effective_base_sha..HEAD` modified paths and `HEAD:.tsf.toml` from
+/// `bundle_path` inside `mirror_path` without pushing any remote branch.
 pub fn inspect_bundle_against_base(
     mirror_path: &Path,
     bundle_path: &Path,
     run_id: RunId,
     base_sha: &str,
+    base_branch: Option<&str>,
 ) -> Result<BundleBaseInspection, GitPublishError> {
     if !mirror_path.exists() {
         return Err(GitPublishError::MirrorNotFound(mirror_path.to_path_buf()));
@@ -296,12 +410,16 @@ pub fn inspect_bundle_against_base(
         .arg(format!("HEAD:{staging_ref}"));
     run_git_checked(fetch_cmd, "fetch bundle into contract preflight staging ref")?;
 
+    let effective_base_sha =
+        resolve_effective_base_in_git_dir(mirror_path, base_branch, &staging_ref, base_sha);
     let diff_names_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
-        cmd.arg("--git-dir")
-            .arg(mirror_path)
-            .args(["diff", "--name-only", &format!("{base_sha}..{staging_ref}")]);
-        run_git_checked(cmd, "diff --name-only base_sha..staging")?
+        cmd.arg("--git-dir").arg(mirror_path).args([
+            "diff",
+            "--name-only",
+            &format!("{effective_base_sha}..{staging_ref}"),
+        ]);
+        run_git_checked(cmd, "diff --name-only effective_base_sha..staging")?
     };
     let cumulative_changed_paths: Vec<String> = diff_names_out
         .lines()
@@ -328,6 +446,7 @@ pub fn inspect_bundle_against_base(
     Ok(BundleBaseInspection {
         cumulative_changed_paths,
         head_tsf_toml,
+        effective_base_sha,
     })
 }
 
@@ -363,6 +482,12 @@ pub fn publish_bundle_signed_and_guarded(
     run_git_checked(fetch_cmd, "fetch bundle into staging ref")?;
 
     // 2. Enumerate commits in chronological order and enforce append-only Rework vs pre-review rebase.
+    let effective_base_sha = resolve_effective_base_in_git_dir(
+        &req.mirror_path,
+        req.base_branch.as_deref(),
+        &staging_ref,
+        &req.base_sha,
+    );
     let target_ref = format!("refs/heads/{}", req.branch_name);
     let is_local = is_local_git_url(&req.remote_url);
     let (commit_walk_base, initial_parent) =
@@ -370,7 +495,7 @@ pub fn publish_bundle_signed_and_guarded(
             if is_ancestor_in_git_dir(&req.mirror_path, expected_tip, &staging_ref) {
                 (expected_tip, expected_tip.to_string())
             } else if req.allow_force_with_lease_rebase {
-                (req.base_sha.as_str(), req.base_sha.clone())
+                (effective_base_sha.as_str(), effective_base_sha.clone())
             } else {
                 // Before flagging NonAppendOnlyRework, check if the remote tip moved away from
                 // `expected_tip` (e.g., a direct human commit landed concurrently).
@@ -396,14 +521,19 @@ pub fn publish_bundle_signed_and_guarded(
                 });
             }
         } else {
-            (req.base_sha.as_str(), req.base_sha.clone())
+            (effective_base_sha.as_str(), effective_base_sha.clone())
         };
 
+    // Walk `--first-parent` so merging a newer `origin/<base_branch>` only re-signs the PR's new
+    // merge/follow-up commits and preserves the base branch second parent verbatim (`#90`).
     let rev_list_out = {
         let mut cmd = git_cmd(&GitAuth::None, false);
-        cmd.arg("--git-dir")
-            .arg(&req.mirror_path)
-            .args(["rev-list", "--reverse", &format!("{commit_walk_base}..{staging_ref}")]);
+        cmd.arg("--git-dir").arg(&req.mirror_path).args([
+            "rev-list",
+            "--reverse",
+            "--first-parent",
+            &format!("{commit_walk_base}..{staging_ref}"),
+        ]);
         run_git_checked(cmd, "rev-list base..staging")?
     };
     let commits: Vec<String> = rev_list_out
@@ -422,6 +552,8 @@ pub fn publish_bundle_signed_and_guarded(
     let changed_paths = validate_staged_diff_and_tree(
         &req.mirror_path,
         commit_walk_base,
+        &req.base_sha,
+        &effective_base_sha,
         &staging_ref,
         &req.immutable_globs,
     )?;
@@ -513,7 +645,7 @@ pub fn publish_bundle_signed_and_guarded(
             .output();
         return Ok(BundlePublishResult {
             head_sha: signed_head_sha,
-            base_sha: req.base_sha.clone(),
+            base_sha: effective_base_sha,
             branch_name: req.branch_name.clone(),
             signed_commit_count: commits.len(),
             changed_paths,
@@ -564,7 +696,7 @@ pub fn publish_bundle_signed_and_guarded(
 
     Ok(BundlePublishResult {
         head_sha: signed_head_sha,
-        base_sha: req.base_sha.clone(),
+        base_sha: effective_base_sha,
         branch_name: req.branch_name.clone(),
         signed_commit_count: commits.len(),
         changed_paths,

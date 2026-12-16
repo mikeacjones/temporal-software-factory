@@ -373,21 +373,31 @@ async fn inspect_single_checkout_git_state(
         .collect();
     let working_tree_clean = dirty_files.is_empty();
 
-    // 2. Check committed diff against starting checkout SHA (for Rework) and base_sha.
+    // 2. Check committed diff against starting checkout SHA (for Rework) and effective base SHA.
     //    Inspect both the incremental delta relative to `count_base` (`---TSF-DELTA---`,
     //    matching host `inspect_bundle_changed_paths` so empty/net-zero Rework commits are
     //    rejected in-turn rather than failing host publication, `#79`) AND the cumulative
-    //    `base_sha..HEAD` file list (`---TSF-FILES---`, used for VerificationContract & policy checks).
+    //    `eff_base..HEAD` file list (`---TSF-FILES---`, used for VerificationContract & policy checks).
+    //    When Rework merges or rebases onto a newer `refs/remotes/origin/<base_branch>` (`#85`, `#90`),
+    //    advance `eff_base` to `merge-base(origin/<branch>, HEAD)` so files modified only on the base
+    //    branch by sibling PRs do not trip `ForbiddenPath` or `must_not_modify_globs`.
     let count_base = match head_sha {
         Some(h) if !h.is_empty() && h != base_sha => h,
         _ => base_sha,
     };
     let diff_script = format!(
-        "if git merge-base --is-ancestor {cb} HEAD 2>/dev/null; then \
+        "eff_base={base}; \
+         for r in $(git for-each-ref --format='%(refname)' refs/remotes/origin/ 2>/dev/null); do \
+           mb=$(git merge-base \"$r\" HEAD 2>/dev/null) || continue; \
+           if [ -n \"$mb\" ] && git merge-base --is-ancestor \"$eff_base\" \"$mb\" 2>/dev/null; then \
+             eff_base=\"$mb\"; \
+           fi; \
+         done; \
+         if git merge-base --is-ancestor {cb} HEAD 2>/dev/null; then \
             git rev-list --count {cb}..HEAD && echo '---TSF-DELTA---' && git diff --name-only {cb}..HEAD; \
          elif [ \"$(git rev-parse HEAD)\" != {cb} ]; then \
-            git rev-list --count {base}..HEAD && echo '---TSF-DELTA---' && git diff --name-only {base}..HEAD; \
-         else echo 0 && echo '---TSF-DELTA---'; fi && echo '---TSF-FILES---' && git diff --name-only {base}..HEAD",
+            git rev-list --count \"$eff_base\"..HEAD && echo '---TSF-DELTA---' && git diff --name-only \"$eff_base\"..HEAD; \
+         else echo 0 && echo '---TSF-DELTA---'; fi && echo '---TSF-EFF-BASE---' && echo \"$eff_base\" && echo '---TSF-FILES---' && git diff --name-only \"$eff_base\"..HEAD",
         cb = shell_single_quote(count_base),
         base = shell_single_quote(base_sha),
     );
@@ -403,10 +413,14 @@ async fn inspect_single_checkout_git_state(
             diff_out.combined_output.trim()
         ));
     }
-    let (head_part, files_part) = diff_out
+    let (pre_files_part, files_part) = diff_out
         .combined_output
         .split_once("---TSF-FILES---")
         .unwrap_or((diff_out.combined_output.as_str(), ""));
+    let (head_part, eff_base_part) = match pre_files_part.split_once("---TSF-EFF-BASE---") {
+        Some((h, eb)) => (h, Some(eb.trim())),
+        None => (pre_files_part, None),
+    };
     let (count_part, delta_part) = match head_part.split_once("---TSF-DELTA---") {
         Some((c, d)) => (c, Some(d)),
         None => (head_part, None),
@@ -418,10 +432,12 @@ async fn inspect_single_checkout_git_state(
         .filter(|l| !l.is_empty())
         .map(ToString::to_string)
         .collect();
-    let delta_non_empty = match delta_part {
-        Some(d) => d.lines().any(|l| !l.trim().is_empty()),
-        None => !changed_paths.is_empty(),
-    };
+    let merged_newer_base = eff_base_part.is_some_and(|eb| !eb.is_empty() && eb != base_sha);
+    let delta_non_empty = merged_newer_base
+        || match delta_part {
+            Some(d) => d.lines().any(|l| !l.trim().is_empty()),
+            None => !changed_paths.is_empty(),
+        };
 
     // 3. If `.tsf.toml` was modified, read HEAD:.tsf.toml for schema/non-empty checks validation.
     let modified_tsf_toml = if changed_paths.iter().any(|p| p == ".tsf.toml") {

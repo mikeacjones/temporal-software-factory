@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use temporalio_sdk::activities::ActivityError;
@@ -15,6 +14,7 @@ use tsf_adapters::git_publish::{
     ArtifactBranchPublishRequest, BundlePublishRequest, GitPublishError,
     inspect_bundle_against_base, inspect_bundle_changed_paths, ls_remote_branch_sha,
     publish_bundle_signed_and_guarded, publish_staged_artifacts_branch,
+    resolve_effective_base_in_git_dir,
 };
 use tsf_adapters::github::{CreatePullRequestRequest, HumanSurface, OpsFaultReport};
 use tsf_adapters::keychain::SecretStore;
@@ -748,6 +748,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             &target.bundle_path,
                             input.run_id,
                             &target.base_sha,
+                            Some(target.base_branch.as_str()),
                             target.expected_remote_tip.as_deref(),
                             &target.immutable_globs,
                         ) {
@@ -899,6 +900,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             &target.bundle_path,
                             input.run_id,
                             &target.base_sha,
+                            Some(target.base_branch.as_str()),
                         ) {
                             Ok(insp) => insp,
                             Err(
@@ -1002,7 +1004,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                                 .read_blob(
                                     &target.owner,
                                     &target.repo,
-                                    &target.base_sha,
+                                    &base_inspection.effective_base_sha,
                                     ".tsf.toml",
                                 )
                                 .ok()
@@ -1263,6 +1265,7 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             bundle_path: target.bundle_path,
                             run_id: input.run_id,
                             base_sha: target.base_sha.clone(),
+                            base_branch: Some(target.base_branch.clone()),
                             branch_name: branch_name.clone(),
                             expected_remote_tip: target.expected_remote_tip.clone(),
                             allow_force_with_lease_rebase: *allow_force_with_lease_rebase,
@@ -2428,84 +2431,20 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
     }
 }
 
-fn resolve_mirror_ref(mirror_path: &Path, rev: &str) -> Option<String> {
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(mirror_path)
-        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(sha)
-    } else {
-        None
-    }
-}
-
-fn mirror_is_ancestor(mirror_path: &Path, ancestor: &str, descendant: &str) -> bool {
-    Command::new("git")
-        .arg("--git-dir")
-        .arg(mirror_path)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 /// Compute refreshed `merge-base(origin/<base_branch>, pushed_head_sha)` inside the bare mirror
-/// after a signed push succeeds (`#85`). Returns the refreshed merge-base when strictly newer than
-/// (or equal to) `fallback_base_sha`, falling back to `fallback_base_sha` on any lookup error.
+/// after a signed push succeeds (`#85`, `#90`).
 fn compute_refreshed_merge_base(
     mirror_path: &Path,
     base_branch: &str,
     pushed_head_sha: &str,
     fallback_base_sha: &str,
 ) -> String {
-    let origin_ref = format!("refs/remotes/origin/{base_branch}");
-    let head_ref = format!("refs/heads/{base_branch}");
-    let base_tip = match (
-        resolve_mirror_ref(mirror_path, &origin_ref),
-        resolve_mirror_ref(mirror_path, &head_ref),
-    ) {
-        (Some(o), Some(h)) => {
-            if o != h && mirror_is_ancestor(mirror_path, &o, &h) {
-                h
-            } else {
-                o
-            }
-        }
-        (Some(o), None) => o,
-        (None, Some(h)) => h,
-        (None, None) => return fallback_base_sha.to_string(),
-    };
-
-    let Ok(out) = Command::new("git")
-        .arg("--git-dir")
-        .arg(mirror_path)
-        .args(["merge-base", &base_tip, pushed_head_sha])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-    else {
-        return fallback_base_sha.to_string();
-    };
-    if !out.status.success() {
-        return fallback_base_sha.to_string();
-    }
-    let merge_base = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if merge_base.len() != 40 || !merge_base.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return fallback_base_sha.to_string();
-    }
-    if merge_base == fallback_base_sha || mirror_is_ancestor(mirror_path, fallback_base_sha, &merge_base)
-    {
-        merge_base
-    } else {
-        fallback_base_sha.to_string()
-    }
+    resolve_effective_base_in_git_dir(
+        mirror_path,
+        Some(base_branch),
+        pushed_head_sha,
+        fallback_base_sha,
+    )
 }
 
 #[cfg(test)]

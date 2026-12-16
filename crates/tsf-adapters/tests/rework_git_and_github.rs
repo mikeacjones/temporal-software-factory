@@ -13,8 +13,8 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest, git_commit_exists};
 use tsf_adapters::git_publish::{
-    BundlePublishRequest, GitPublishError, inspect_bundle_changed_paths, ls_remote_branch_sha,
-    publish_bundle_signed_and_guarded,
+    BundlePublishRequest, GitPublishError, inspect_bundle_against_base,
+    inspect_bundle_changed_paths, ls_remote_branch_sha, publish_bundle_signed_and_guarded,
 };
 use tsf_adapters::github::{GitHubAppClient, HumanSurface};
 use tsf_adapters::time::current_unix_ms;
@@ -122,6 +122,7 @@ fn rework_bundle_publish_enforces_append_only_commits_permits_only_prereview_reb
             bundle_path: impl_bundle,
             run_id: RunId::from_parts(1_765_500_000_000, 1),
             base_sha: base_sha.clone(),
+            base_branch: None,
             branch_name: branch.into(),
             expected_remote_tip: None,
             allow_force_with_lease_rebase: false,
@@ -169,6 +170,7 @@ fn rework_bundle_publish_enforces_append_only_commits_permits_only_prereview_reb
             bundle_path: rework_bundle,
             run_id: RunId::from_parts(1_765_500_010_000, 2),
             base_sha: base_sha.clone(),
+            base_branch: None,
             branch_name: branch.into(),
             expected_remote_tip: Some(sha_1.clone()),
             allow_force_with_lease_rebase: false,
@@ -227,6 +229,7 @@ fn rework_bundle_publish_enforces_append_only_commits_permits_only_prereview_reb
             bundle_path: rewrite_bundle,
             run_id: RunId::from_parts(1_765_500_020_000, 3),
             base_sha: base_sha.clone(),
+            base_branch: None,
             branch_name: branch.into(),
             expected_remote_tip: Some(sha_2.clone()),
             allow_force_with_lease_rebase: false,
@@ -308,6 +311,7 @@ fn rework_bundle_publish_enforces_append_only_commits_permits_only_prereview_reb
             bundle_path: rebased_bundle,
             run_id: RunId::from_parts(1_765_500_030_000, 4),
             base_sha: base_2.clone(),
+            base_branch: None,
             branch_name: branch.into(),
             expected_remote_tip: Some(sha_2),
             allow_force_with_lease_rebase: true,
@@ -634,6 +638,7 @@ fn inspect_bundle_changed_paths_reports_diff_and_cleans_preflight_staging_ref() 
         run_id,
         &base_sha,
         None,
+        None,
         &[],
     )
     .expect("inspect_bundle_changed_paths must succeed without touching remote");
@@ -654,5 +659,243 @@ fn inspect_bundle_changed_paths_reports_diff_and_cleans_preflight_staging_ref() 
     assert!(
         staging_refs.is_empty(),
         "preflight staging ref must be deleted on return, got: {staging_refs}"
+    );
+}
+
+#[test]
+fn rework_merge_of_newer_main_excludes_main_files_and_preserves_second_parent() {
+    let tmp = TempDir::new().unwrap();
+    let remote_bare = tmp.path().join("remote.git");
+    fs::create_dir_all(&remote_bare).unwrap();
+    run_git(&remote_bare, &["init", "--bare", "--initial-branch=main"]);
+
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    run_git(&seed, &["init", "--initial-branch=main"]);
+    fs::create_dir_all(seed.join("src")).unwrap();
+    fs::create_dir_all(seed.join("docs/spec")).unwrap();
+    fs::create_dir_all(seed.join(".github/workflows")).unwrap();
+    fs::write(seed.join("src/feature.zig"), "pub const v = 0;\n").unwrap();
+    fs::write(seed.join("src/sibling.zig"), "pub const s = 0;\n").unwrap();
+    fs::write(seed.join("docs/spec/immutable.md"), "spec v1\n").unwrap();
+    fs::write(seed.join(".github/workflows/ci.yml"), "name: ci v1\n").unwrap();
+    run_git(&seed, &["add", "."]);
+    run_git(&seed, &["commit", "-m", "seed main v1"]);
+    let base_v1 = run_git(&seed, &["rev-parse", "HEAD"]);
+    run_git(
+        &seed,
+        &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+    );
+    run_git(&seed, &["push", "origin", "main"]);
+
+    let state_dir = tmp.path().join("state");
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    let sync = mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "temporal-sdk-zig".into(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/main:refs/remotes/origin/main".into()],
+            target_rev: Some(base_v1.clone()),
+        })
+        .unwrap();
+    let mirror_path = sync.mirror_path;
+    let key = generate_ed25519_signing_key("tsf-test-merge").unwrap();
+    let signer = SshCommitSigner::from_openssh_pem(&key.private_key_openssh_pem).unwrap();
+
+    // 1. Initial PR branch touches ONLY `src/feature.zig`.
+    fs::write(seed.join("src/feature.zig"), "pub const v = 1;\n").unwrap();
+    run_git(&seed, &["add", "src/feature.zig"]);
+    run_git(&seed, &["commit", "-m", "feat: slice 2 feature"]);
+    let impl_bundle = tmp.path().join("impl.bundle");
+    run_git(
+        &seed,
+        &[
+            "bundle",
+            "create",
+            impl_bundle.to_str().unwrap(),
+            &format!("{base_v1}..HEAD"),
+        ],
+    );
+    let branch = "tsf/issue-780-event-groups";
+    let first = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            mirror_path: mirror_path.clone(),
+            bundle_path: impl_bundle,
+            run_id: RunId::from_parts(1_765_600_000_000, 1),
+            base_sha: base_v1.clone(),
+            base_branch: Some("main".into()),
+            branch_name: branch.into(),
+            expected_remote_tip: None,
+            allow_force_with_lease_rebase: false,
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_600_000,
+            immutable_globs: vec!["docs/spec/**".into()],
+        },
+        &signer,
+    )
+    .expect("initial PR publish");
+    let pr_tip = first.head_sha;
+
+    // 2. Sibling PR lands on `main` touching forbidden/immutable/sibling/tracked-.agents files!
+    let main_adv = tmp.path().join("main_adv");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-b",
+            "main",
+            remote_bare.to_str().unwrap(),
+            main_adv.to_str().unwrap(),
+        ],
+    );
+    fs::write(main_adv.join("src/sibling.zig"), "pub const s = 2;\n").unwrap();
+    fs::write(main_adv.join("docs/spec/immutable.md"), "spec v2\n").unwrap();
+    fs::write(main_adv.join(".github/workflows/ci.yml"), "name: ci v2\n").unwrap();
+    fs::create_dir_all(main_adv.join(".agents/skills/new-skill")).unwrap();
+    fs::write(
+        main_adv.join(".agents/skills/new-skill/SKILL.md"),
+        "# New Skill\n",
+    )
+    .unwrap();
+    run_git(&main_adv, &["add", "-f", "."]);
+    run_git(&main_adv, &["commit", "-m", "sibling PR on main"]);
+    let base_v2 = run_git(&main_adv, &["rev-parse", "HEAD"]);
+    run_git(&main_adv, &["push", "origin", "main"]);
+
+    // Sync host bare mirror (matching `#85` Rework sync refspec).
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "temporal-sdk-zig".into(),
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/heads/main:refs/remotes/origin/main".into()],
+            target_rev: Some(pr_tip.clone()),
+        })
+        .unwrap();
+
+    // 3. Rework merges `origin/main` (`base_v2`) into `pr_tip` without touching any forbidden path.
+    let rework = tmp.path().join("rework");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-b",
+            branch,
+            remote_bare.to_str().unwrap(),
+            rework.to_str().unwrap(),
+        ],
+    );
+    run_git(&rework, &["merge", "--no-edit", "origin/main"]);
+    let merge_bundle = tmp.path().join("merge-rework.bundle");
+    run_git(
+        &rework,
+        &[
+            "bundle",
+            "create",
+            merge_bundle.to_str().unwrap(),
+            &format!("{base_v1}..HEAD"),
+        ],
+    );
+
+    let immutable = vec!["docs/spec/**".to_string()];
+    let preflight = inspect_bundle_changed_paths(
+        &mirror_path,
+        &merge_bundle,
+        RunId::from_parts(1_765_600_010_000, 2),
+        &base_v1,
+        Some("main"),
+        Some(&pr_tip),
+        &immutable,
+    )
+    .expect("merging newer origin/main must not trip ForbiddenPath on main's files");
+    assert_eq!(preflight, vec!["src/feature.zig".to_string()]);
+
+    let base_insp = inspect_bundle_against_base(
+        &mirror_path,
+        &merge_bundle,
+        RunId::from_parts(1_765_600_010_000, 3),
+        &base_v1,
+        Some("main"),
+    )
+    .expect("base inspection must succeed");
+    assert_eq!(base_insp.effective_base_sha, base_v2);
+    assert_eq!(
+        base_insp.cumulative_changed_paths,
+        vec!["src/feature.zig".to_string()]
+    );
+
+    let merged_push = publish_bundle_signed_and_guarded(
+        &BundlePublishRequest {
+            mirror_path: mirror_path.clone(),
+            bundle_path: merge_bundle,
+            run_id: RunId::from_parts(1_765_600_010_000, 4),
+            base_sha: base_v1.clone(),
+            base_branch: Some("main".into()),
+            branch_name: branch.into(),
+            expected_remote_tip: Some(pr_tip.clone()),
+            allow_force_with_lease_rebase: false,
+            remote_url: remote_bare.display().to_string(),
+            auth: GitAuth::None,
+            committer_name: "Michael Jones".into(),
+            committer_email: "25686778+mikeacjones@users.noreply.github.com".into(),
+            timestamp_secs: 1_765_600_010,
+            immutable_globs: immutable.clone(),
+        },
+        &signer,
+    )
+    .expect("signed publish of merge commit must succeed");
+    assert_eq!(
+        merged_push.signed_commit_count, 1,
+        "must sign ONLY the merge commit and NEVER re-sign origin/main commits"
+    );
+    assert_eq!(merged_push.base_sha, base_v2);
+    assert_eq!(
+        merged_push.changed_paths,
+        vec!["src/feature.zig".to_string()]
+    );
+
+    // Verify pushed merge commit preserves exact parents: ^1 == pr_tip and ^2 == base_v2!
+    let parents_line = run_git(
+        &remote_bare,
+        &["rev-list", "--parents", "-n", "1", &merged_push.head_sha],
+    );
+    let parts: Vec<&str> = parents_line.split_whitespace().collect();
+    assert_eq!(parts.len(), 3, "expected 2-parent merge commit: {parents_line}");
+    assert_eq!(parts[1], pr_tip);
+    assert_eq!(parts[2], base_v2);
+
+    // 4. Security check: sneaking a forbidden edit into the merge commit MUST STILL fail closed!
+    fs::write(rework.join(".github/workflows/ci.yml"), "name: EVIL\n").unwrap();
+    run_git(&rework, &["add", ".github/workflows/ci.yml"]);
+    run_git(&rework, &["commit", "--amend", "--no-edit"]);
+    let evil_bundle = tmp.path().join("evil-merge.bundle");
+    run_git(
+        &rework,
+        &[
+            "bundle",
+            "create",
+            evil_bundle.to_str().unwrap(),
+            &format!("{base_v1}..HEAD"),
+        ],
+    );
+    let evil_err = inspect_bundle_changed_paths(
+        &mirror_path,
+        &evil_bundle,
+        RunId::from_parts(1_765_600_020_000, 5),
+        &base_v1,
+        Some("main"),
+        Some(&pr_tip),
+        &immutable,
+    )
+    .expect_err("sneaking forbidden edit into merge commit must fail closed");
+    assert!(
+        matches!(evil_err, GitPublishError::ForbiddenPath(_)),
+        "expected ForbiddenPath, got {evil_err:?}"
     );
 }
