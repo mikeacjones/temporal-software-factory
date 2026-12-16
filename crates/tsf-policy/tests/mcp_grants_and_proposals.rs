@@ -422,3 +422,54 @@ fn generated_mcp_tool_schemas_contain_zero_uint64_formats() {
         "ReviewFinding.suggestion description must forbid prose in GitHub suggestion blocks: {suggestion_desc}"
     );
 }
+
+#[test]
+fn explore_proposal_routing_outcomes_validate_and_serialize_cleanly() {
+    use tsf_policy::mcp::{ExploreCloseReason, ExploreOutcome, ExploreProposal};
+
+    let staged = BTreeSet::new();
+    for (outcome, expected_wire) in [
+        (ExploreOutcome::NeedsWayfinderSpec, "\"needs_wayfinder_spec\""),
+        (ExploreOutcome::NeedsDecompose, "\"needs_decompose\""),
+    ] {
+        assert_eq!(serde_json::to_string(&outcome).unwrap(), expected_wire);
+        assert_eq!(
+            serde_json::from_str::<ExploreOutcome>(expected_wire).unwrap(),
+            outcome
+        );
+
+        let valid = RunProposal::ExploreProposal(ExploreProposal {
+            outcome,
+            close_reason: None,
+            findings_md: "Large cross-cutting feature spanning storage, policy, and CLI.".into(),
+            repro_cmd: None,
+            contract: None,
+        });
+        assert!(is_proposal_allowed_for_role(AgentTaskRole::Explore, &valid));
+        assert!(validate_proposal_structure(AgentTaskRole::Explore, &valid, &staged).is_ok());
+
+        // Rejects empty findings_md
+        let empty_findings = RunProposal::ExploreProposal(ExploreProposal {
+            outcome,
+            close_reason: None,
+            findings_md: "   ".into(),
+            repro_cmd: None,
+            contract: None,
+        });
+        let errs = validate_proposal_structure(AgentTaskRole::Explore, &empty_findings, &staged)
+            .expect_err("empty findings_md must be rejected");
+        assert!(errs.iter().any(|e| e.contains("findings_md")));
+
+        // Rejects close_reason when outcome != RecommendClose
+        let bad_close = RunProposal::ExploreProposal(ExploreProposal {
+            outcome,
+            close_reason: Some(ExploreCloseReason::OutOfScope),
+            findings_md: "Needs spec".into(),
+            repro_cmd: None,
+            contract: None,
+        });
+        let errs = validate_proposal_structure(AgentTaskRole::Explore, &bad_close, &staged)
+            .expect_err("close_reason must be rejected on routing outcomes");
+        assert!(errs.iter().any(|e| e.contains("close_reason")));
+    }
+}

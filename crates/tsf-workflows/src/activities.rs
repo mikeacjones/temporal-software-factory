@@ -1949,6 +1949,10 @@ pub struct PublishExploreEffectsOutput {
     #[serde(default)]
     pub proceed_to_implement: bool,
     #[serde(default)]
+    pub routed_to_wayfinder: bool,
+    #[serde(default)]
+    pub routed_to_decompose: bool,
+    #[serde(default)]
     pub applied_needs_human: bool,
     #[serde(default)]
     pub ledger_recorded: bool,
@@ -2177,6 +2181,8 @@ pub enum WayfinderEffectKind {
         prompt_rev: u32,
         #[serde(default)]
         issue_body_sha256: String,
+        #[serde(default)]
+        auto_decompose_after_wayfinder: bool,
     },
     QuotaPaused {
         mode: WayfinderTicketMode,

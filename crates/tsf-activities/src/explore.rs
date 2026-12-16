@@ -28,6 +28,7 @@ use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, is_bot_status_comment,
 };
 use tsf_policy::mcp::ExploreOutcome;
+use tsf_policy::wayfinder::WAYFINDER_MAP_LABEL;
 use tsf_policy::workitem::DEFAULT_OPERATOR_LOGIN;
 use tsf_workflows::activities::{
     BrokerContextItemDto, BrokerContextSnapshot, ExploreEffectKind, FetchExploreContextInput,
@@ -704,6 +705,80 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                             )
                             .await;
                     }
+                    if plan.route_to_wayfinder {
+                        self.cfg
+                            .github
+                            .add_labels(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &[WAYFINDER_MAP_LABEL.into()],
+                            )
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error(
+                                    "add_labels(explore wayfinder:map)",
+                                    err,
+                                )
+                            })?;
+                        let _ = self
+                            .cfg
+                            .github
+                            .remove_label(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                "tsf:ready",
+                            )
+                            .await;
+                        let _ = self
+                            .cfg
+                            .github
+                            .remove_label(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                "tsf:intake",
+                            )
+                            .await;
+                    }
+                    if plan.route_to_decompose {
+                        self.cfg
+                            .github
+                            .add_labels(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                &["tsf:decompose".into()],
+                            )
+                            .await
+                            .map_err(|err| {
+                                github_error_to_activity_error(
+                                    "add_labels(explore tsf:decompose)",
+                                    err,
+                                )
+                            })?;
+                        let _ = self
+                            .cfg
+                            .github
+                            .remove_label(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                "tsf:ready",
+                            )
+                            .await;
+                        let _ = self
+                            .cfg
+                            .github
+                            .remove_label(
+                                &input.owner,
+                                &input.repo,
+                                input.issue_number,
+                                "tsf:intake",
+                            )
+                            .await;
+                    }
                     if plan.apply_needs_human {
                         self.cfg
                             .github
@@ -740,6 +815,12 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                                 )
                             }
                         }
+                        ExploreOutcome::NeedsWayfinderSpec => format!(
+                            "`Explore` (`{run_id_str}`) routed large/design-heavy ticket to `Wayfinder` (`/to-spec`) -> `Decompose` (`/to-tickets`) -> parallel `Implement`."
+                        ),
+                        ExploreOutcome::NeedsDecompose => format!(
+                            "`Explore` (`{run_id_str}`) routed multi-slice ticket to `Decompose` (`/to-tickets`) -> parallel `Implement`."
+                        ),
                         ExploreOutcome::NeedsClarification => format!(
                             "`Explore` (`{run_id_str}`) parked at `PolicyStop:NeedsClarification` (`prompt_rev={prompt_rev}`, `0` epoch strikes)."
                         ),
@@ -784,6 +865,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                         stamped_contract_sha256,
                         promoted_to_ready: plan.promote_intake_to_ready,
                         proceed_to_implement: plan.proceed_to_implement,
+                        routed_to_wayfinder: plan.route_to_wayfinder,
+                        routed_to_decompose: plan.route_to_decompose,
                         applied_needs_human: plan.apply_needs_human,
                         ledger_recorded: true,
                         event_id,
@@ -854,6 +937,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                         stamped_contract_sha256: None,
                         promoted_to_ready: false,
                         proceed_to_implement: false,
+                        routed_to_wayfinder: false,
+                        routed_to_decompose: false,
                         applied_needs_human: *escalate_needs_human,
                         ledger_recorded: true,
                         event_id: None,
@@ -957,6 +1042,8 @@ impl ExploreEffectsPublisher for LiveExploreEffectsPublisher {
                         stamped_contract_sha256: None,
                         promoted_to_ready: false,
                         proceed_to_implement: false,
+                        routed_to_wayfinder: false,
+                        routed_to_decompose: false,
                         applied_needs_human: add_labels.iter().any(|l| l == "needs-human"),
                         ledger_recorded: true,
                         event_id,

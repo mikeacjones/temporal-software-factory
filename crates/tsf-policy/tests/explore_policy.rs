@@ -575,3 +575,134 @@ fn webhook_routing_extracts_explore_and_intake_labels_contract_sha_and_operator_
         other => panic!("expected bot issue_comment.edited to be dropped, got {other:?}"),
     }
 }
+
+#[test]
+fn explore_sizing_check_routes_large_or_multi_slice_tickets_to_wayfinder_or_decompose() {
+    let staged = BTreeSet::new();
+
+    // 1. System prompt explicitly enforces scope & design sizing check before ready_with_findings.
+    let sys_prompt = build_explore_system_prompt(
+        "mikeacjones",
+        "demo",
+        89,
+        "main",
+        "deadbeef1234",
+        ExploreTriggerMode::PreCodeSynthesis,
+    );
+    assert!(sys_prompt.contains("Scope & design sizing check"));
+    assert!(sys_prompt.contains("needs_wayfinder_spec"));
+    assert!(sys_prompt.contains("needs_decompose"));
+    assert!(sys_prompt.contains("/to-spec"));
+    assert!(sys_prompt.contains("/to-tickets"));
+
+    // 2. NeedsWayfinderSpec disposition & comment rendering.
+    let wf_prop = ExploreProposal {
+        outcome: ExploreOutcome::NeedsWayfinderSpec,
+        close_reason: None,
+        findings_md: "Feature requires choosing between two incompatible public API schemas and updating 4 crates.".into(),
+        repro_cmd: None,
+        contract: None,
+    };
+    assert!(
+        validate_proposal_structure(
+            AgentTaskRole::Explore,
+            &RunProposal::ExploreProposal(wf_prop.clone()),
+            &staged,
+        )
+        .is_ok()
+    );
+    for mode in [
+        ExploreTriggerMode::IntakeTriage,
+        ExploreTriggerMode::ExplicitExplore,
+        ExploreTriggerMode::PreCodeSynthesis,
+    ] {
+        let plan = evaluate_explore_disposition(&ExploreDispositionInput {
+            mode,
+            explore_auto_ready: true,
+            has_tsf_intake_label: true,
+            has_tsf_ready_label: mode == ExploreTriggerMode::PreCodeSynthesis,
+            proposal: &wf_prop,
+        });
+        assert!(plan.route_to_wayfinder);
+        assert!(!plan.route_to_decompose);
+        assert!(!plan.promote_intake_to_ready);
+        assert!(!plan.proceed_to_implement);
+        assert!(!plan.apply_needs_human);
+        assert!(!plan.auto_close_ticket);
+        assert_eq!(plan.park_with_fault, None);
+        assert_eq!(plan.stamped_contract, None);
+    }
+
+    let body_sha = compute_issue_body_sha256("Build plugin architecture with custom hook API.");
+    let wf_comment = render_explore_comment(&ExploreCommentRenderInput {
+        run_id: "01JEXPLORERUN0000000000089",
+        issue_body_sha256: &body_sha,
+        prompt_rev: 0,
+        operator_login: DEFAULT_OPERATOR_LOGIN,
+        proposal: &wf_prop,
+        promoted_to_ready: false,
+    });
+    assert!(has_explore_run_marker(&wf_comment, "01JEXPLORERUN0000000000089"));
+    assert!(wf_comment.contains("Wayfinder"));
+    assert!(wf_comment.contains("/to-spec"));
+    assert!(wf_comment.contains("Decompose"));
+    assert!(wf_comment.contains("/to-tickets"));
+    assert!(wf_comment.contains("two incompatible public API schemas"));
+    assert_eq!(
+        parse_clarification_marker(&wf_comment),
+        None,
+        "Wayfinder routing must not emit clarification halt marker"
+    );
+
+    // 3. NeedsDecompose disposition & comment rendering.
+    let dec_prop = ExploreProposal {
+        outcome: ExploreOutcome::NeedsDecompose,
+        close_reason: None,
+        findings_md: "Spec is settled; split cleanly into 3 slices: policy types, activity executor, and CLI view.".into(),
+        repro_cmd: None,
+        contract: None,
+    };
+    assert!(
+        validate_proposal_structure(
+            AgentTaskRole::Explore,
+            &RunProposal::ExploreProposal(dec_prop.clone()),
+            &staged,
+        )
+        .is_ok()
+    );
+    for mode in [
+        ExploreTriggerMode::IntakeTriage,
+        ExploreTriggerMode::ExplicitExplore,
+        ExploreTriggerMode::PreCodeSynthesis,
+    ] {
+        let plan = evaluate_explore_disposition(&ExploreDispositionInput {
+            mode,
+            explore_auto_ready: true,
+            has_tsf_intake_label: true,
+            has_tsf_ready_label: mode == ExploreTriggerMode::PreCodeSynthesis,
+            proposal: &dec_prop,
+        });
+        assert!(!plan.route_to_wayfinder);
+        assert!(plan.route_to_decompose);
+        assert!(!plan.promote_intake_to_ready);
+        assert!(!plan.proceed_to_implement);
+        assert!(!plan.apply_needs_human);
+        assert!(!plan.auto_close_ticket);
+        assert_eq!(plan.park_with_fault, None);
+        assert_eq!(plan.stamped_contract, None);
+    }
+
+    let dec_comment = render_explore_comment(&ExploreCommentRenderInput {
+        run_id: "01JEXPLORERUN0000000000090",
+        issue_body_sha256: &body_sha,
+        prompt_rev: 0,
+        operator_login: DEFAULT_OPERATOR_LOGIN,
+        proposal: &dec_prop,
+        promoted_to_ready: false,
+    });
+    assert!(has_explore_run_marker(&dec_comment, "01JEXPLORERUN0000000000090"));
+    assert!(dec_comment.contains("Decompose"));
+    assert!(dec_comment.contains("/to-tickets"));
+    assert!(dec_comment.contains("split cleanly into 3 slices"));
+    assert_eq!(parse_clarification_marker(&dec_comment), None);
+}

@@ -447,6 +447,12 @@ pub struct AdversarialProbeProposal {
 #[serde(rename_all = "snake_case")]
 pub enum ExploreOutcome {
     ReadyWithFindings,
+    /// Work is large or has meaningful public API / architecture / domain trade-offs ->
+    /// route to `Wayfinder` (`/to-spec`) -> `Decompose` (`/to-tickets`) -> parallel `Implement`.
+    NeedsWayfinderSpec,
+    /// Spec/requirements are clear and unambiguous, yet the work spans multiple independent or
+    /// staged slices (>1 PR) -> route directly to `Decompose` (`/to-tickets`) -> parallel `Implement`.
+    NeedsDecompose,
     NeedsClarification,
     RecommendClose,
 }
@@ -840,6 +846,19 @@ pub fn validate_proposal_structure(
                     }
                 },
                 ExploreOutcome::NeedsClarification => {
+                    if let Some(contract) = &exp.contract
+                        && let Err(c_errs) = contract.validate()
+                    {
+                        errors.extend(c_errs);
+                    }
+                }
+                ExploreOutcome::NeedsWayfinderSpec | ExploreOutcome::NeedsDecompose => {
+                    if exp.close_reason.is_some() {
+                        errors.push(
+                            "ExploreProposal.close_reason is only valid when outcome=recommend_close"
+                                .into(),
+                        );
+                    }
                     if let Some(contract) = &exp.contract
                         && let Err(c_errs) = contract.validate()
                     {

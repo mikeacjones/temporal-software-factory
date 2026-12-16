@@ -912,24 +912,27 @@ pub fn build_wayfinder_system_prompt(
             "You are executing one stateless Wayfinder map planning turn (heavy --effort high) for {owner}/{repo} \
 issue #{issue_number} ({label}) at base {base_sha}. Inspect /workspace/{repo} (GLOSSARY.md, docs/adr/, .tsf.toml), \
 /run/context/workitem.md, sub-issues, and discoveries. \
+Read and apply the staged host engineering skills (`grilling`, `domain-modeling`, `codebase-design`, `research`) as relevant while resolving architecture, public API, and domain trade-offs. \
 If frontier design ambiguity remains, do NOT commit files; submit submit_proposal(kind=\"wayfinder_turn\", action=\"ask_round\") \
 with concise numbered frontier questions (1., 2., ...) and optional parallel AFK research sub-issues in new_tickets (child_modes[id]=\"research\"). \
 Once decisions are clear, optionally commit GLOSSARY.md / docs/adr/ updates cleanly in /workspace/{repo}, and submit \
 submit_proposal(kind=\"wayfinder_turn\", action=\"resolve_ticket\") either spawning wayfinder:grilling / wayfinder:research / \
-VerificationContract-stamped implementation sub-issues, or setting map_ready_for_decompose=true with a self-contained destination specification.",
+VerificationContract-stamped implementation sub-issues, or—when this map converges on a concrete, self-contained destination spec (`/to-spec`)—setting `action=\"resolve_ticket\"` with `map_ready_for_decompose=true` to hand the spec cleanly into `Decompose` (`/to-tickets`) for parallel slicing.",
             label = mode.label_name()
         ),
         WayfinderTicketMode::Grilling => format!(
             "You are executing one stateless Wayfinder grilling turn (heavy --effort high) for {owner}/{repo} \
 decision ticket #{issue_number} ({label}) at base {base_sha}. Inspect /workspace/{repo}, GLOSSARY.md, docs/adr/, \
-and /run/context/workitem.md. Ask numbered frontier questions via submit_proposal(kind=\"wayfinder_turn\", action=\"ask_round\") \
+and /run/context/workitem.md. Read and apply the staged host engineering skills (`grilling`, `domain-modeling`, `codebase-design`, `research`) as relevant. \
+Ask numbered frontier questions via submit_proposal(kind=\"wayfinder_turn\", action=\"ask_round\") \
 until the decision is locked; once resolved, optionally commit GLOSSARY.md / docs/adr/ updates and call \
 submit_proposal(kind=\"wayfinder_turn\", action=\"resolve_ticket\") to close this decision ticket and record the outcome.",
             label = mode.label_name()
         ),
         WayfinderTicketMode::Research => format!(
             "You are executing a parallel AFK Wayfinder research Run (heavy --effort high) for {owner}/{repo} \
-research ticket #{issue_number} ({label}) at base {base_sha}. Investigate primary sources in /workspace/{repo} \
+research ticket #{issue_number} ({label}) at base {base_sha}. Read and apply the staged host engineering skills \
+(`research`, `domain-modeling`, `codebase-design`, `grilling`) as relevant. Investigate primary sources in /workspace/{repo} \
 and commit a cited Markdown report under docs/research/, then finish immediately by calling \
 submit_proposal(kind=\"wayfinder_turn\", action=\"resolve_ticket\") with the executive summary and citations in markdown_body \
 (never call action=\"ask_round\" and never spawn nested new_tickets).",
@@ -1146,6 +1149,7 @@ pub struct WayfinderPinnedSummaryInput<'a> {
     pub docs_pr_number: Option<u64>,
     pub spawned: &'a [ReconciledWayfinderChildSummary],
     pub ready_for_decompose: bool,
+    pub auto_chaining_to_decompose: bool,
 }
 
 /// Render a quiet Markdown summary for the single pinned status comment after a `Wayfinder` turn.
@@ -1215,9 +1219,15 @@ pub fn render_wayfinder_pinned_summary(params: &WayfinderPinnedSummaryInput<'_>)
     }
 
     if params.ready_for_decompose {
-        out.push_str(
-            "\nDestination specification is self-contained and ready for decomposition: apply `tsf:decompose` or comment `/tsf decompose`.",
-        );
+        if params.auto_chaining_to_decompose {
+            out.push_str(
+                "\nDestination specification is complete (`tsf:decompose` applied); chaining automatically into `Decompose` (`/to-tickets`).",
+            );
+        } else {
+            out.push_str(
+                "\nDestination specification is self-contained and ready for decomposition: apply `tsf:decompose` or comment `/tsf decompose`.",
+            );
+        }
     }
 
     out

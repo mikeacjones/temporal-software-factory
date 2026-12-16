@@ -465,6 +465,13 @@ fn wayfinder_commit_paths_markers_destination_spec_and_prompt_packet_enforce_bou
         build_wayfinder_system_prompt("mikeacjones", "greenfield-demo", 1, WayfinderTicketMode::Map, "base123");
     assert!(sys_prompt.contains("heavy --effort high"));
     assert!(sys_prompt.contains("wayfinder_turn"));
+    assert!(sys_prompt.contains("grilling"));
+    assert!(sys_prompt.contains("domain-modeling"));
+    assert!(sys_prompt.contains("codebase-design"));
+    assert!(sys_prompt.contains("research"));
+    assert!(sys_prompt.contains("/to-spec"));
+    assert!(sys_prompt.contains("/to-tickets"));
+    assert!(sys_prompt.contains("map_ready_for_decompose=true"));
 
     let packet = build_wayfinder_prompt_packet(&WayfinderPromptPacketInput {
         owner: "mikeacjones".into(),

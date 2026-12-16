@@ -181,6 +181,8 @@ pub(crate) async fn run_wayfinder_task(
                     ctx.state(|s| s.prompt_rev)
                 };
 
+                let auto_decompose_after_wayfinder =
+                    ctx.state(|s| s.wayfinder_auto_decompose);
                 let pub_out = publish_wayfinder_effects(
                     ctx,
                     PublishWayfinderEffectsInput {
@@ -213,6 +215,7 @@ pub(crate) async fn run_wayfinder_task(
                             operator_login,
                             prompt_rev: effective_prompt_rev,
                             issue_body_sha256: context.issue_body_sha256,
+                            auto_decompose_after_wayfinder,
                         },
                     },
                 )
@@ -230,6 +233,12 @@ pub(crate) async fn run_wayfinder_task(
                     });
                     return Ok(());
                 }
+
+                // Short-circuit `wayfinder_auto_decompose` BEFORE calling `ctx.patched(...)` so
+                // existing manual `wayfinder:map` histories never record an extra patch marker.
+                let auto_chain_to_decompose = pub_out.ready_for_decompose
+                    && ctx.state(|s| s.wayfinder_auto_decompose)
+                    && ctx.patched("p2-explore-wayfinder-decompose-routing");
 
                 let spawned_nums: Vec<u64> = pub_out
                     .reconciled_children
@@ -268,7 +277,13 @@ pub(crate) async fn run_wayfinder_task(
                     } else if pub_out.ready_for_decompose {
                         s.awaiting_wayfinder_reply = false;
                         s.wayfinder_ready_for_decompose = true;
-                        s.phase_label = "wayfinder_destination_ready".into();
+                        if auto_chain_to_decompose {
+                            s.wayfinder_auto_decompose = false;
+                            s.pending_decompose = Some(pending.issue_number);
+                            s.phase_label = "queued_decompose".into();
+                        } else {
+                            s.phase_label = "wayfinder_destination_ready".into();
+                        }
                     } else {
                         s.awaiting_wayfinder_reply = false;
                         s.phase_label = "wayfinder_turn_resolved".into();

@@ -25,6 +25,7 @@ use tsf_policy::contract::{
     ContractCheck, VerificationContract, compute_contract_sha256,
     render_verification_contract_marker, resolve_workitem_verification_contract,
 };
+use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::explore::{
     ExploreCommentRenderInput, ExploreDispositionInput, ExplorePromptInput, ExploreTriggerMode,
     build_explore_prompt_packet, build_explore_system_prompt, evaluate_explore_disposition,
@@ -37,22 +38,29 @@ use tsf_policy::implement::{
     compute_issue_body_sha256,
 };
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, CodeChangeProposal, ExploreCloseReason, ExploreOutcome,
-    ExploreProposal, ReviewVerdictProposal, RunProposal,
+    AgentTaskRole, ChangeKind, ChildSpec, CodeChangeProposal, DecomposePlanProposal,
+    ExploreCloseReason, ExploreOutcome, ExploreProposal, ReviewVerdictProposal, RunProposal,
+    WayfinderAction, WayfinderTurnProposal,
 };
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
+use tsf_policy::wayfinder::{
+    WAYFINDER_MAP_LABEL, WayfinderTicketMode, render_wayfinder_destination_spec_body,
+};
 use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::activities::{
-    BrokerContextSnapshot, ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output,
-    ExecuteAgentRunInput, ExecuteAgentRunOutput, ExecuteCheckRunInput, ExecuteCheckRunOutput,
-    ExploreEffectKind, FetchExploreContextInput, FetchExploreContextOutput,
+    BrokerContextSnapshot, DecomposeEffectKind, ExecuteAdversarialStage1Input,
+    ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
+    ExecuteCheckRunInput, ExecuteCheckRunOutput, ExploreEffectKind, FetchDecomposeContextInput,
+    FetchDecomposeContextOutput, FetchExploreContextInput, FetchExploreContextOutput,
     FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
-    FetchReworkContextOutput, FetchWorkItemContextInput, FetchWorkItemContextOutput,
-    ImplementEffectKind, LookupBaseCheckCacheInput, PublishCheckEffectsInput,
-    PublishCheckEffectsOutput, PublishExploreEffectsInput, PublishExploreEffectsOutput,
-    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishReviewEffectsInput,
-    PublishReviewEffectsOutput, PublishRunEffectsInput, PublishRunEffectsOutput,
-    ReapOrphanRunInput, ReapOrphanRunOutput,
+    FetchReworkContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
+    FetchWorkItemContextInput, FetchWorkItemContextOutput, ImplementEffectKind,
+    LookupBaseCheckCacheInput, PublishCheckEffectsInput, PublishCheckEffectsOutput,
+    PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput, PublishExploreEffectsInput,
+    PublishExploreEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
+    PublishRunEffectsOutput, PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput,
+    ReapOrphanRunInput, ReapOrphanRunOutput, WayfinderEffectKind,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -93,9 +101,15 @@ struct ScriptedExploreState {
     next_comment_id: u64,
     base_sha: String,
     explore_script: VecDeque<ExploreProposal>,
+    wayfinder_script: VecDeque<WayfinderTurnProposal>,
+    decompose_script: VecDeque<DecomposePlanProposal>,
     explore_calls: Vec<FetchExploreContextInput>,
     explore_agent_inputs: Vec<ExecuteAgentRunInput>,
     explore_publish_calls: Vec<PublishExploreEffectsInput>,
+    wayfinder_agent_inputs: Vec<ExecuteAgentRunInput>,
+    wayfinder_publish_calls: Vec<PublishWayfinderEffectsInput>,
+    decompose_agent_inputs: Vec<ExecuteAgentRunInput>,
+    decompose_publish_calls: Vec<PublishDecomposeEffectsInput>,
     implement_agent_inputs: Vec<ExecuteAgentRunInput>,
     rework_agent_inputs: Vec<ExecuteAgentRunInput>,
     implement_publish_calls: Vec<PublishImplementEffectsInput>,
@@ -219,6 +233,18 @@ impl ScriptedExploreActivities {
                         st.labels.push("tsf:ready".into());
                     }
                 }
+                if plan.route_to_wayfinder {
+                    st.labels.retain(|l| l != "tsf:ready" && l != "tsf:intake");
+                    if !st.labels.iter().any(|l| l == WAYFINDER_MAP_LABEL) {
+                        st.labels.push(WAYFINDER_MAP_LABEL.into());
+                    }
+                }
+                if plan.route_to_decompose {
+                    st.labels.retain(|l| l != "tsf:ready" && l != "tsf:intake");
+                    if !st.labels.iter().any(|l| l == "tsf:decompose") {
+                        st.labels.push("tsf:decompose".into());
+                    }
+                }
                 if plan.apply_needs_human && !st.labels.iter().any(|l| l == "needs-human") {
                     st.labels.push("needs-human".into());
                 }
@@ -233,6 +259,8 @@ impl ScriptedExploreActivities {
                     stamped_contract: plan.stamped_contract.map(|c| c.contract),
                     promoted_to_ready: plan.promote_intake_to_ready,
                     proceed_to_implement: plan.proceed_to_implement,
+                    routed_to_wayfinder: plan.route_to_wayfinder,
+                    routed_to_decompose: plan.route_to_decompose,
                     applied_needs_human: plan.apply_needs_human,
                     ledger_recorded: true,
                     event_id: Some(cid as i64),
@@ -247,6 +275,8 @@ impl ScriptedExploreActivities {
                     stamped_contract_sha256: None,
                     promoted_to_ready: false,
                     proceed_to_implement: false,
+                    routed_to_wayfinder: false,
+                    routed_to_decompose: false,
                     applied_needs_human: true,
                     ledger_recorded: true,
                     event_id: None,
@@ -444,6 +474,70 @@ impl ScriptedExploreActivities {
                     duration_ms: 15,
                     started_at_ms: 300,
                     finished_at_ms: 315,
+                })
+            }
+            AgentTaskRole::Wayfinder => {
+                st.wayfinder_agent_inputs.push(input.clone());
+                let turn = st
+                    .wayfinder_script
+                    .pop_front()
+                    .expect("scripted WayfinderTurnProposal");
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(HarnessKind::Claude),
+                    model: Some("claude-opus-4-6".into()),
+                    proposal: Some(RunProposal::WayfinderTurn(turn)),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: Vec::new(),
+                    discoveries_recorded: 0,
+                    num_turns: 2,
+                    usage: UsageStats::default(),
+                    duration_ms: 40,
+                    started_at_ms: 250,
+                    finished_at_ms: 290,
+                })
+            }
+            AgentTaskRole::Decompose => {
+                st.decompose_agent_inputs.push(input.clone());
+                let plan = st
+                    .decompose_script
+                    .pop_front()
+                    .expect("scripted DecomposePlanProposal");
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(HarnessKind::Claude),
+                    model: Some("claude-opus-4-6".into()),
+                    proposal: Some(RunProposal::DecomposePlan(plan)),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: Vec::new(),
+                    discoveries_recorded: 0,
+                    num_turns: 2,
+                    usage: UsageStats::default(),
+                    duration_ms: 35,
+                    started_at_ms: 300,
+                    finished_at_ms: 335,
                 })
             }
             AgentTaskRole::Simplify => Ok(ExecuteAgentRunOutput {
@@ -670,6 +764,138 @@ impl ScriptedExploreActivities {
         _input: ExecuteAdversarialStage1Input,
     ) -> Result<ExecuteAdversarialStage1Output, ActivityError> {
         unreachable!("adversarial disabled in explore workflow tests")
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchWayfinderContext)]
+    async fn fetch_wayfinder_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchWayfinderContextInput,
+    ) -> Result<FetchWayfinderContextOutput, ActivityError> {
+        let st = self.state.lock().unwrap();
+        Ok(FetchWayfinderContextOutput {
+            issue_number: input.issue_number,
+            issue_title: st.issue_title.clone(),
+            mode: input.mode_hint.unwrap_or(WayfinderTicketMode::Map),
+            parent_issue_number: None,
+            issue_body_sha256: compute_issue_body_sha256(&st.issue_body),
+            base_branch: input.base_branch,
+            base_sha: st.base_sha.clone(),
+            prompt_packet_md: format!("# Wayfinder {}\n\n{}", st.issue_title, st.issue_body),
+            existing_sub_issues_count: 0,
+            included_discoveries: 0,
+            broker_context: BrokerContextSnapshot::default(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishWayfinderEffects)]
+    async fn publish_wayfinder_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishWayfinderEffectsInput,
+    ) -> Result<PublishWayfinderEffectsOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        st.wayfinder_publish_calls.push(input.clone());
+        let mut ready_for_decompose = false;
+        let mut updated_issue_body_sha256 = None;
+        if let WayfinderEffectKind::Turn {
+            mode: WayfinderTicketMode::Map,
+            turn,
+            auto_decompose_after_wayfinder,
+            ..
+        } = &input.effect
+            && turn.action == WayfinderAction::ResolveTicket
+            && turn.map_ready_for_decompose
+        {
+            let new_body = render_wayfinder_destination_spec_body(&st.issue_body, &turn.markdown_body);
+            updated_issue_body_sha256 = Some(compute_issue_body_sha256(&new_body));
+            st.issue_body = new_body;
+            ready_for_decompose = true;
+            if *auto_decompose_after_wayfinder && !st.labels.iter().any(|l| l == "tsf:decompose") {
+                st.labels.push("tsf:decompose".into());
+            }
+        }
+        Ok(PublishWayfinderEffectsOutput {
+            run_id: input.run_id,
+            committed_branch: None,
+            committed_head_sha: None,
+            docs_pr_number: None,
+            reconciled_children: Vec::new(),
+            started_child_issues: Vec::new(),
+            ticket_closed: false,
+            ready_for_decompose,
+            updated_issue_body_sha256,
+            pinned_comment_id: Some(920),
+            fault_code: None,
+            fault_detail: None,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchDecomposeContext)]
+    async fn fetch_decompose_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchDecomposeContextInput,
+    ) -> Result<FetchDecomposeContextOutput, ActivityError> {
+        let st = self.state.lock().unwrap();
+        Ok(FetchDecomposeContextOutput {
+            parent_issue_number: input.parent_issue_number,
+            parent_issue_title: st.issue_title.clone(),
+            issue_body_sha256: compute_issue_body_sha256(&st.issue_body),
+            base_branch: input.base_branch,
+            base_sha: st.base_sha.clone(),
+            prompt_packet_md: format!("# Decompose {}\n\n{}", st.issue_title, st.issue_body),
+            existing_sub_issues_count: 0,
+            included_discoveries: 0,
+            broker_context: BrokerContextSnapshot::default(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishDecomposeEffects)]
+    async fn publish_decompose_effects(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishDecomposeEffectsInput,
+    ) -> Result<PublishDecomposeEffectsOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
+        st.decompose_publish_calls.push(input.clone());
+        let reconciled_nodes = match &input.effect {
+            DecomposeEffectKind::Plan { plan, .. } => plan
+                .children
+                .iter()
+                .enumerate()
+                .map(|(idx, child)| {
+                    let issue_number = 500 + idx as u64;
+                    ReconciledDecomposeNodeSummary {
+                        node_slug: child.id.clone(),
+                        issue_number,
+                        issue_database_id: 50_000 + idx as u64,
+                        title: child.title.clone(),
+                        created: true,
+                        blocked_by_issue_numbers: if child.depends_on.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![500]
+                        },
+                        initial_label: "tsf:intake".into(),
+                        contract_sha256: child
+                            .contract
+                            .as_ref()
+                            .map(compute_contract_sha256)
+                            .unwrap_or_default(),
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(PublishDecomposeEffectsOutput {
+            run_id: input.run_id,
+            reconciled_nodes,
+            frontier_started: Vec::new(),
+            pinned_comment_id: Some(930),
+            fault_code: None,
+            fault_detail: None,
+        })
     }
 
     #[activity(definition = tsf_workflows::activities::PublishRunEffects)]
@@ -1853,6 +2079,374 @@ async fn human_edit_of_body_or_contract_resets_epoch_and_skips_duplicate_explore
                 .await
                 .unwrap();
             let _ = h_body.get_result(Default::default()).await.unwrap();
+
+            runner_sd();
+            orch_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_needs_wayfinder_spec_chains_through_wayfinder_into_decompose() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let feature_body = "Build a pluggable webhook transformer architecture with custom DSL and sandboxed execution.";
+    let feature_body_sha = compute_issue_body_sha256(feature_body);
+
+    let state = Arc::new(Mutex::new(ScriptedExploreState {
+        issue_title: "Add pluggable webhook transformer architecture".into(),
+        issue_body: feature_body.into(),
+        issue_state: "open".into(),
+        labels: vec!["tsf:ready".into()],
+        comments: Vec::new(),
+        next_comment_id: 500,
+        base_sha: "base890000000001".into(),
+        explore_script: VecDeque::from([ExploreProposal {
+            outcome: ExploreOutcome::NeedsWayfinderSpec,
+            close_reason: None,
+            findings_md: "Large cross-cutting feature with open public API and sandbox trade-offs; needs /to-spec."
+                .into(),
+            repro_cmd: None,
+            contract: None,
+        }]),
+        wayfinder_script: VecDeque::from([WayfinderTurnProposal {
+            action: WayfinderAction::ResolveTicket,
+            markdown_body: "## Destination Specification\n\n1. Pure policy AST.\n2. Activity executor."
+                .into(),
+            new_tickets: Vec::new(),
+            child_modes: Default::default(),
+            map_ready_for_decompose: true,
+        }]),
+        decompose_script: VecDeque::from([DecomposePlanProposal {
+            rationale_md: Some("Two parallelizable slices.".into()),
+            children: vec![
+                ChildSpec {
+                    id: "policy-ast".into(),
+                    title: "Add transformer policy AST".into(),
+                    body_md: "Implement pure AST types.".into(),
+                    depends_on: Vec::new(),
+                    contract: Some(sample_contract(
+                        ChangeKind::NewFeature,
+                        "cargo test policy_ast",
+                    )),
+                },
+                ChildSpec {
+                    id: "activity-exec".into(),
+                    title: "Wire transformer activity executor".into(),
+                    body_md: "Execute AST in activity.".into(),
+                    depends_on: vec!["policy-ast".into()],
+                    contract: Some(sample_contract(
+                        ChangeKind::NewFeature,
+                        "cargo test activity_exec",
+                    )),
+                },
+            ],
+        }]),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedExploreActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    LocalSet::new()
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 891);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    explore_delivery_input(891, false),
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-891-ready".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some(DEFAULT_OPERATOR_LOGIN.into()),
+                        payload_summary: "labeled tsf:ready".into(),
+                        issue_number: Some(891),
+                        by_human: Some(true),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        issue_body_sha256: Some(feature_body_sha),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_decompose_runs >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap.completed_explore_runs, 1);
+            assert_eq!(snap.completed_implement_runs, 0, "must NOT run Implement");
+            assert_eq!(snap.completed_wayfinder_runs, 1);
+            assert!(snap.wayfinder_ready_for_decompose);
+            assert!(!snap.wayfinder_auto_decompose);
+            assert_eq!(snap.completed_decompose_runs, 1);
+            assert_eq!(snap.decomposed_child_issues, vec![500, 501]);
+            assert_eq!(snap.phase_label, "awaiting_plan_approval");
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.explore_agent_inputs.len(), 1);
+                assert!(st.implement_agent_inputs.is_empty());
+                assert_eq!(st.wayfinder_agent_inputs.len(), 1);
+                assert_eq!(st.decompose_agent_inputs.len(), 1);
+                assert!(st.labels.contains(&WAYFINDER_MAP_LABEL.to_string()));
+                assert!(st.labels.contains(&"tsf:decompose".to_string()));
+                assert!(!st.labels.contains(&"tsf:ready".to_string()));
+                match &st.wayfinder_publish_calls[0].effect {
+                    WayfinderEffectKind::Turn {
+                        auto_decompose_after_wayfinder,
+                        ..
+                    } => assert!(*auto_decompose_after_wayfinder),
+                    other => panic!("expected WayfinderEffectKind::Turn, got {other:?}"),
+                }
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_sd();
+            orch_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_needs_decompose_routes_directly_to_decompose() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let spec_body = "Detailed settled spec covering policy types, activity executor, and CLI output.";
+    let spec_body_sha = compute_issue_body_sha256(spec_body);
+
+    let state = Arc::new(Mutex::new(ScriptedExploreState {
+        issue_title: "Roll out structured audit export across 3 crates".into(),
+        issue_body: spec_body.into(),
+        issue_state: "open".into(),
+        labels: vec!["tsf:ready".into()],
+        comments: Vec::new(),
+        next_comment_id: 600,
+        base_sha: "base890000000002".into(),
+        explore_script: VecDeque::from([ExploreProposal {
+            outcome: ExploreOutcome::NeedsDecompose,
+            close_reason: None,
+            findings_md: "Spec is unambiguous; splits into 2 independent slices.".into(),
+            repro_cmd: None,
+            contract: None,
+        }]),
+        decompose_script: VecDeque::from([DecomposePlanProposal {
+            rationale_md: Some("Direct 2-slice decomposition.".into()),
+            children: vec![
+                ChildSpec {
+                    id: "audit-schema".into(),
+                    title: "Add audit export schema".into(),
+                    body_md: "Add pure types.".into(),
+                    depends_on: Vec::new(),
+                    contract: Some(sample_contract(
+                        ChangeKind::NewFeature,
+                        "cargo test audit_schema",
+                    )),
+                },
+                ChildSpec {
+                    id: "audit-cli".into(),
+                    title: "Add audit export CLI subcommand".into(),
+                    body_md: "Wire CLI output.".into(),
+                    depends_on: vec!["audit-schema".into()],
+                    contract: Some(sample_contract(
+                        ChangeKind::NewFeature,
+                        "cargo test audit_cli",
+                    )),
+                },
+            ],
+        }]),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedExploreActivities {
+        state: Arc::clone(&state),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_sd = orch_worker.shutdown_handle();
+    let runner_sd = runner_worker.shutdown_handle();
+
+    LocalSet::new()
+        .run_until(async {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 892);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    explore_delivery_input(892, false),
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-892-ready".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some(DEFAULT_OPERATOR_LOGIN.into()),
+                        payload_summary: "labeled tsf:ready".into(),
+                        issue_number: Some(892),
+                        by_human: Some(true),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        issue_body_sha256: Some(spec_body_sha),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_decompose_runs >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap.completed_explore_runs, 1);
+            assert_eq!(snap.completed_implement_runs, 0, "must skip Implement");
+            assert_eq!(snap.completed_wayfinder_runs, 0, "must skip Wayfinder");
+            assert_eq!(snap.completed_decompose_runs, 1);
+            assert_eq!(snap.decomposed_child_issues, vec![500, 501]);
+            assert_eq!(snap.phase_label, "awaiting_plan_approval");
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.explore_agent_inputs.len(), 1);
+                assert!(st.implement_agent_inputs.is_empty());
+                assert!(st.wayfinder_agent_inputs.is_empty());
+                assert_eq!(st.decompose_agent_inputs.len(), 1);
+                assert!(st.labels.contains(&"tsf:decompose".to_string()));
+                assert!(!st.labels.contains(&"tsf:ready".to_string()));
+                assert!(!st.labels.contains(&WAYFINDER_MAP_LABEL.to_string()));
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
 
             runner_sd();
             orch_sd();

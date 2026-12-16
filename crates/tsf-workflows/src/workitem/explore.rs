@@ -16,6 +16,7 @@ use tsf_policy::fault::{
 use tsf_policy::harness::{RoutingTier, preferred_cli_slot};
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{AgentTaskRole, ExploreOutcome, RunProposal};
+use tsf_policy::wayfinder::WayfinderTicketMode;
 
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE};
 use crate::activities::{
@@ -30,7 +31,8 @@ use crate::scheduled::{
 
 use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::{
-    PendingExplore, WorkItemWorkflow, WorkItemWorkflowInput, deterministic_workflow_time_ms,
+    PendingExplore, PendingWayfinder, WorkItemWorkflow, WorkItemWorkflowInput,
+    deterministic_workflow_time_ms,
 };
 
 fn with_explore_engineering_skills_directive(base: &str) -> String {
@@ -297,6 +299,59 @@ async fn execute_explore_core(
                                     proceed_to_implement: proceed,
                                 });
                             }
+                            return Ok(ExploreRunOutcome::HaltedOrParked);
+                        }
+                        ExploreOutcome::NeedsWayfinderSpec => {
+                            let route_in_workflow =
+                                ctx.patched("p2-explore-wayfinder-decompose-routing");
+                            ctx.state_mut(|s| {
+                                s.completed_explore_runs =
+                                    s.completed_explore_runs.saturating_add(1);
+                                s.consecutive_runner_faults = 0;
+                                s.last_explored_body_sha256 =
+                                    Some(explore_ctx.issue_body_sha256.clone());
+                                s.issue_body_sha256 = Some(explore_ctx.issue_body_sha256.clone());
+                                s.has_tsf_ready_label = false;
+                                s.pending_implement = None;
+                                s.awaiting_clarification = false;
+                                s.halted = false;
+                                s.last_fault_code = None;
+                                if route_in_workflow {
+                                    s.wayfinder_auto_decompose = true;
+                                    s.wayfinder_mode = Some(WayfinderTicketMode::Map);
+                                    s.pending_wayfinder = Some(PendingWayfinder {
+                                        issue_number,
+                                        mode: WayfinderTicketMode::Map,
+                                    });
+                                    s.phase_label = "queued_wayfinder".into();
+                                } else {
+                                    s.phase_label = "explore_routed_wayfinder".into();
+                                }
+                            });
+                            return Ok(ExploreRunOutcome::HaltedOrParked);
+                        }
+                        ExploreOutcome::NeedsDecompose => {
+                            let route_in_workflow =
+                                ctx.patched("p2-explore-wayfinder-decompose-routing");
+                            ctx.state_mut(|s| {
+                                s.completed_explore_runs =
+                                    s.completed_explore_runs.saturating_add(1);
+                                s.consecutive_runner_faults = 0;
+                                s.last_explored_body_sha256 =
+                                    Some(explore_ctx.issue_body_sha256.clone());
+                                s.issue_body_sha256 = Some(explore_ctx.issue_body_sha256.clone());
+                                s.has_tsf_ready_label = false;
+                                s.pending_implement = None;
+                                s.awaiting_clarification = false;
+                                s.halted = false;
+                                s.last_fault_code = None;
+                                if route_in_workflow {
+                                    s.pending_decompose = Some(issue_number);
+                                    s.phase_label = "queued_decompose".into();
+                                } else {
+                                    s.phase_label = "explore_routed_decompose".into();
+                                }
+                            });
                             return Ok(ExploreRunOutcome::HaltedOrParked);
                         }
                         ExploreOutcome::NeedsClarification => {
@@ -773,8 +828,8 @@ pub async fn execute_scheduled_explore(
         child_workflow_id,
         succeeded: fault.is_none(),
         detail: Some(format!(
-            "explored issue #{issue_number} (promoted_to_ready={})",
-            pub_out.promoted_to_ready
+            "explored issue #{issue_number} (promoted_to_ready={}, routed_to_wayfinder={}, routed_to_decompose={})",
+            pub_out.promoted_to_ready, pub_out.routed_to_wayfinder, pub_out.routed_to_decompose
         )),
         skipped: false,
         opened_pr_number: None,

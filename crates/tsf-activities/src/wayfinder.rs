@@ -815,6 +815,7 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                     operator_login,
                     prompt_rev,
                     issue_body_sha256,
+                    auto_decompose_after_wayfinder,
                 } => {
                     let ordered: Vec<OrderedWayfinderChild> =
                         match validate_wayfinder_turn_for_mode(*mode, turn) {
@@ -1477,6 +1478,23 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                                     updated_issue_body_sha256 =
                                         Some(compute_issue_body_sha256(&updated.body));
                                     ready_for_decompose = true;
+                                    if *auto_decompose_after_wayfinder {
+                                        self.cfg
+                                            .github
+                                            .add_labels(
+                                                &input.owner,
+                                                &input.repo,
+                                                input.issue_number,
+                                                &["tsf:decompose".into()],
+                                            )
+                                            .await
+                                            .map_err(|err| {
+                                                github_error_to_activity_error(
+                                                    "add_labels(wayfinder_auto_decompose)",
+                                                    err,
+                                                )
+                                            })?;
+                                    }
                                 }
                             }
                             WayfinderTicketMode::Grilling => {
@@ -1578,6 +1596,8 @@ impl WayfinderExecutor for LiveWayfinderExecutor {
                         docs_pr_number,
                         spawned: &reconciled_children,
                         ready_for_decompose,
+                        auto_chaining_to_decompose: ready_for_decompose
+                            && *auto_decompose_after_wayfinder,
                     });
                     self.record_wayfinder_run(
                         &input,

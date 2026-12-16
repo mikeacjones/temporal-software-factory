@@ -369,6 +369,8 @@ pub struct WorkItemCarryOverState {
     #[serde(default)]
     pub wayfinder_ready_for_decompose: bool,
     #[serde(default)]
+    pub wayfinder_auto_decompose: bool,
+    #[serde(default)]
     pub last_wayfinder_initial_sha: Option<String>,
     #[serde(default)]
     pub simplify_passes_this_epoch: u8,
@@ -575,6 +577,8 @@ pub struct WorkItemWorkflowSnapshot {
     pub wayfinder_research_branch: Option<String>,
     #[serde(default)]
     pub wayfinder_ready_for_decompose: bool,
+    #[serde(default)]
+    pub wayfinder_auto_decompose: bool,
     #[serde(default)]
     pub simplify_passes_this_epoch: u8,
     #[serde(default)]
@@ -938,6 +942,7 @@ pub struct WorkItemWorkflow {
     pub(crate) wayfinder_spawned_issues: Vec<u64>,
     pub(crate) wayfinder_research_branch: Option<String>,
     pub(crate) wayfinder_ready_for_decompose: bool,
+    pub(crate) wayfinder_auto_decompose: bool,
     pub(crate) last_wayfinder_initial_sha: Option<String>,
     // Post-review Simplify loop state (#86)
     pub(crate) simplify_passes_this_epoch: u8,
@@ -1069,6 +1074,7 @@ impl WorkItemWorkflow {
         self.wayfinder_spawned_issues = carried.wayfinder_spawned_issues;
         self.wayfinder_research_branch = carried.wayfinder_research_branch;
         self.wayfinder_ready_for_decompose = carried.wayfinder_ready_for_decompose;
+        self.wayfinder_auto_decompose = carried.wayfinder_auto_decompose;
         self.last_wayfinder_initial_sha = carried.last_wayfinder_initial_sha;
         self.simplify_passes_this_epoch = carried.simplify_passes_this_epoch;
         self.simplified_keys = carried.simplified_keys;
@@ -1174,6 +1180,7 @@ impl WorkItemWorkflow {
             wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
             wayfinder_research_branch: self.wayfinder_research_branch.clone(),
             wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
+            wayfinder_auto_decompose: self.wayfinder_auto_decompose,
             last_wayfinder_initial_sha: self.last_wayfinder_initial_sha.clone(),
             simplify_passes_this_epoch: self.simplify_passes_this_epoch,
             simplified_keys: self.simplified_keys.clone(),
@@ -1255,6 +1262,7 @@ impl WorkItemWorkflow {
             wayfinder_spawned_issues: self.wayfinder_spawned_issues.clone(),
             wayfinder_research_branch: self.wayfinder_research_branch.clone(),
             wayfinder_ready_for_decompose: self.wayfinder_ready_for_decompose,
+            wayfinder_auto_decompose: self.wayfinder_auto_decompose,
             simplify_passes_this_epoch: self.simplify_passes_this_epoch,
             completed_simplify_runs: self.completed_simplify_runs,
         }

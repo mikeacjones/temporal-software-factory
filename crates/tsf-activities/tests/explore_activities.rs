@@ -969,10 +969,128 @@ async fn explore_executes_read_only_at_base_branch_records_discoveries_stamps_co
         .unwrap();
     assert!(pub_close.applied_needs_human);
     assert!(!pub_close.promoted_to_ready);
+    assert!(!pub_close.routed_to_wayfinder);
+    assert!(!pub_close.routed_to_decompose);
     {
         let g = gh_state.lock().unwrap();
         assert_eq!(g.issue_state, "open", "Explore must NEVER close human/public tickets");
         assert!(g.labels.contains(&"needs-human".to_string()));
         assert!(!g.labels.contains(&"tsf:ready".to_string()));
+    }
+
+    // 7. NeedsWayfinderSpec swaps `tsf:ready`/`tsf:intake` -> `wayfinder:map` and updates pinned status.
+    gh_state.lock().unwrap().labels = vec!["tsf:ready".into(), "tsf:intake".into()];
+    let run_id_wf = RunId::from_parts(1_765_410_030_000, 0x4704);
+    let pub_wf = publisher
+        .publish_explore_effects(PublishExploreEffectsInput {
+            run_id: run_id_wf,
+            workitem_id: "workitem/mikeacjones/demo/issue/19".into(),
+            project_id: "demo".into(),
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            issue_number: 19,
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: None,
+            model: None,
+            discoveries_recorded: 0,
+            num_turns: 1,
+            duration_ms: 10,
+            started_at_ms: 300,
+            finished_at_ms: 310,
+            usage: UsageStats::default(),
+            effect: ExploreEffectKind::Proposal {
+                proposal: Box::new(ExploreProposal {
+                    outcome: ExploreOutcome::NeedsWayfinderSpec,
+                    close_reason: None,
+                    findings_md: "Public API design and cross-crate state machine need /to-spec."
+                        .into(),
+                    repro_cmd: None,
+                    contract: None,
+                }),
+                mode: ExploreTriggerMode::PreCodeSynthesis,
+                explore_auto_ready: false,
+                has_tsf_intake_label: true,
+                has_tsf_ready_label: true,
+                prompt_rev: 0,
+                issue_body_sha256: "body-sha-wf".into(),
+                base_sha: "base-sha-wf".into(),
+                operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(pub_wf.routed_to_wayfinder);
+    assert!(!pub_wf.routed_to_decompose);
+    assert!(!pub_wf.proceed_to_implement);
+    assert!(!pub_wf.applied_needs_human);
+    {
+        let g = gh_state.lock().unwrap();
+        assert!(g.labels.contains(&"wayfinder:map".to_string()));
+        assert!(!g.labels.contains(&"tsf:ready".to_string()));
+        assert!(!g.labels.contains(&"tsf:intake".to_string()));
+        let pinned = g.pinned_status.as_deref().unwrap_or("");
+        assert!(
+            pinned.contains("Wayfinder") && pinned.contains("Decompose"),
+            "unexpected pinned status for NeedsWayfinderSpec: {pinned}"
+        );
+    }
+
+    // 8. NeedsDecompose swaps `tsf:ready`/`tsf:intake` -> `tsf:decompose` and updates pinned status.
+    gh_state.lock().unwrap().labels = vec!["tsf:ready".into(), "tsf:intake".into()];
+    let run_id_dec = RunId::from_parts(1_765_410_040_000, 0x4705);
+    let pub_dec = publisher
+        .publish_explore_effects(PublishExploreEffectsInput {
+            run_id: run_id_dec,
+            workitem_id: "workitem/mikeacjones/demo/issue/19".into(),
+            project_id: "demo".into(),
+            owner: "mikeacjones".into(),
+            repo: "demo".into(),
+            issue_number: 19,
+            epoch_id: 1,
+            pool: RunnerPool::LinuxStandard,
+            harness: None,
+            model: None,
+            discoveries_recorded: 0,
+            num_turns: 1,
+            duration_ms: 10,
+            started_at_ms: 400,
+            finished_at_ms: 410,
+            usage: UsageStats::default(),
+            effect: ExploreEffectKind::Proposal {
+                proposal: Box::new(ExploreProposal {
+                    outcome: ExploreOutcome::NeedsDecompose,
+                    close_reason: None,
+                    findings_md: "Requirements are clear; split into 3 independent PR slices."
+                        .into(),
+                    repro_cmd: None,
+                    contract: None,
+                }),
+                mode: ExploreTriggerMode::PreCodeSynthesis,
+                explore_auto_ready: false,
+                has_tsf_intake_label: true,
+                has_tsf_ready_label: true,
+                prompt_rev: 0,
+                issue_body_sha256: "body-sha-dec".into(),
+                base_sha: "base-sha-dec".into(),
+                operator_login: DEFAULT_OPERATOR_LOGIN.into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(!pub_dec.routed_to_wayfinder);
+    assert!(pub_dec.routed_to_decompose);
+    assert!(!pub_dec.proceed_to_implement);
+    assert!(!pub_dec.applied_needs_human);
+    {
+        let g = gh_state.lock().unwrap();
+        assert!(g.labels.contains(&"tsf:decompose".to_string()));
+        assert!(!g.labels.contains(&"tsf:ready".to_string()));
+        assert!(!g.labels.contains(&"tsf:intake".to_string()));
+        let pinned = g.pinned_status.as_deref().unwrap_or("");
+        assert!(
+            pinned.contains("Decompose") && pinned.contains("multi-slice"),
+            "unexpected pinned status for NeedsDecompose: {pinned}"
+        );
     }
 }
