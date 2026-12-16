@@ -84,7 +84,7 @@ pub const MAX_REWORK_ATTEMPTS_PER_EPOCH: u8 = 3;
 pub const MAX_CONFLICT_REWORK_PER_EPOCH: u8 = 1;
 
 /// Maximum post-review `Simplify` passes that produce new commits in a single epoch (`#86`).
-pub const MAX_SIMPLIFY_PASSES_PER_EPOCH: u8 = 2;
+pub const MAX_SIMPLIFY_PASSES_PER_EPOCH: u8 = 1;
 
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).

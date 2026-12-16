@@ -2339,15 +2339,6 @@ async fn post_review_simplify_noop_and_changed_loop_through_full_reverification(
                 },
                 Some("sha-simp-2".into()),
             )),
-            // Workflow B pass 2: Simplify returns changed=false -> undrafts & hands off!
-            Ok((
-                SimplifyOutcomeProposal {
-                    changed: false,
-                    summary: "Diff is now minimal.".into(),
-                    changes_made: vec![],
-                },
-                None,
-            )),
         ]),
         pr_is_draft: true,
         pr_base_sha: "base-000".into(),
@@ -2474,7 +2465,7 @@ async fn post_review_simplify_noop_and_changed_loop_through_full_reverification(
                 .unwrap();
             let _ = handle_a.get_result(Default::default()).await.unwrap();
 
-            // Sub-case B: Simplify changed=true -> publishes signed commit keeping PR Draft -> re-runs Check + Review -> Simplify changed=false -> undrafts!
+            // Sub-case B: Simplify changed=true -> publishes signed commit keeping PR Draft -> re-runs Check + Review -> cap (1) reached -> undrafts!
             {
                 let mut st = state.lock().unwrap();
                 st.pr_is_draft = true;
@@ -2528,7 +2519,7 @@ async fn post_review_simplify_noop_and_changed_loop_through_full_reverification(
             assert_eq!(snap_b.phase_label, "awaiting_human_review");
             assert_eq!(snap_b.completed_check_runs, 2);
             assert_eq!(snap_b.completed_review_runs, 2);
-            assert_eq!(snap_b.completed_simplify_runs, 2);
+            assert_eq!(snap_b.completed_simplify_runs, 1);
             assert_eq!(snap_b.simplify_passes_this_epoch, 1);
             assert_eq!(snap_b.active_head_sha.as_deref(), Some("sha-simp-2"));
             {
@@ -2540,14 +2531,25 @@ async fn post_review_simplify_noop_and_changed_loop_through_full_reverification(
                         .any(|p| p.task_role == Some(AgentTaskRole::Simplify)),
                     "Simplify must publish signed commit via PublishImplementEffects with task_role=Simplify"
                 );
-                let handoff_count = st
+                let handoff_shas: Vec<&str> = st
                     .published_reviews
                     .iter()
-                    .filter(|r| matches!(r.effect, ReviewEffectKind::HandoffToHumanReview { .. }))
-                    .count();
+                    .filter(|r| {
+                        matches!(
+                            r.effect,
+                            ReviewEffectKind::HandoffToHumanReview { .. }
+                                | ReviewEffectKind::Verdict {
+                                    handoff_to_human_review: true,
+                                    ..
+                                }
+                        )
+                    })
+                    .map(|r| r.head_sha.as_str())
+                    .collect();
                 assert_eq!(
-                    handoff_count, 1,
-                    "PR must stay Draft until final clean review + Simplify(changed=false)"
+                    handoff_shas,
+                    vec!["sha-simp-2"],
+                    "PR must stay Draft through Simplify(changed=true) and hand off once on sha-simp-2"
                 );
             }
 
@@ -2584,7 +2586,7 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
 
     let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
         coding_queue: VecDeque::from([
-            // Workflow A: cap test (MAX_SIMPLIFY_PASSES_PER_EPOCH = 2)
+            // Workflow A: cap test (MAX_SIMPLIFY_PASSES_PER_EPOCH = 1)
             ScriptedCodingReply {
                 harness: HarnessKind::Agy,
                 model: "gemini-4-neon-high".into(),
@@ -2598,11 +2600,7 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
             },
         ]),
         review_queue: VecDeque::from([
-            // Workflow A: 3 clean reviews (sha-cap-1, sha-cap-2, sha-cap-3)
-            ReviewVerdictProposal {
-                blocking: vec![],
-                judgement_calls: vec![],
-            },
+            // Workflow A: 2 clean reviews (sha-cap-1, sha-cap-2)
             ReviewVerdictProposal {
                 blocking: vec![],
                 judgement_calls: vec![],
@@ -2618,7 +2616,7 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
             },
         ]),
         simplify_queue: VecDeque::from([
-            // Workflow A pass 1 -> sha-cap-2
+            // Workflow A pass 1 -> sha-cap-2 (hits MAX_SIMPLIFY_PASSES_PER_EPOCH = 1!)
             Ok((
                 SimplifyOutcomeProposal {
                     changed: true,
@@ -2626,15 +2624,6 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
                     changes_made: vec!["Pass 1".into()],
                 },
                 Some("sha-cap-2".into()),
-            )),
-            // Workflow A pass 2 -> sha-cap-3 (hits MAX_SIMPLIFY_PASSES_PER_EPOCH = 2!)
-            Ok((
-                SimplifyOutcomeProposal {
-                    changed: true,
-                    summary: "Simplify pass 2".into(),
-                    changes_made: vec!["Pass 2".into()],
-                },
-                Some("sha-cap-3".into()),
             )),
             // Workflow B: Simplify fails -> degrades gracefully to awaiting_human_review!
             Err(FaultCode::TimeoutExceeded),
@@ -2685,7 +2674,7 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
                 .await
                 .unwrap();
 
-            // Sub-case A: Cap enforcement (2 passes max in epoch, then undrafts without 3rd Simplify)
+            // Sub-case A: Cap enforcement (1 pass max in epoch, then undrafts without 2nd Simplify)
             let wf_a_id = workitem_issue_workflow_id("mikeacjones", "demo", 863);
             let mut wf_a_input = make_workitem_input(
                 wf_a_id.clone(),
@@ -2730,11 +2719,11 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
                 .await
                 .unwrap();
             assert_eq!(snap_a.phase_label, "awaiting_human_review");
-            assert_eq!(snap_a.completed_check_runs, 3);
-            assert_eq!(snap_a.completed_review_runs, 3);
-            assert_eq!(snap_a.completed_simplify_runs, 2);
-            assert_eq!(snap_a.simplify_passes_this_epoch, 2);
-            assert_eq!(snap_a.active_head_sha.as_deref(), Some("sha-cap-3"));
+            assert_eq!(snap_a.completed_check_runs, 2);
+            assert_eq!(snap_a.completed_review_runs, 2);
+            assert_eq!(snap_a.completed_simplify_runs, 1);
+            assert_eq!(snap_a.simplify_passes_this_epoch, 1);
+            assert_eq!(snap_a.active_head_sha.as_deref(), Some("sha-cap-2"));
             assert!(!state.lock().unwrap().pr_is_draft);
 
             handle_a
