@@ -2222,7 +2222,14 @@ impl AdversarialEffectsPublisher for LiveAdversarialEffectsPublisher {
                             runner_pool: runner_pool_as_str(input.pool).into(),
                             harness: harness.map(|h| h.as_str().to_string()),
                             model: model.clone(),
-                            effort: Some("high".into()),
+                            effort: Some(
+                                if *harness == Some(tsf_policy::harness::HarnessKind::Codex) {
+                                    "medium"
+                                } else {
+                                    "high"
+                                }
+                                .into(),
+                            ),
                             epoch_id: i64::from(input.epoch_id),
                             base_sha: Some(input.base_sha.clone()),
                             head_sha: Some(input.head_sha.clone()),

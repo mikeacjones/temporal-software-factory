@@ -555,7 +555,14 @@ impl LiveScoutRetroExecutor {
             runner_pool: pool.as_str().to_string(),
             harness: agent_out.harness.map(|h| h.as_str().to_string()),
             model: agent_out.model.clone(),
-            effort: Some("high".into()),
+            effort: Some(
+                if agent_out.harness == Some(tsf_policy::harness::HarnessKind::Codex) {
+                    "medium"
+                } else {
+                    "high"
+                }
+                .into(),
+            ),
             epoch_id: 1,
             base_sha: (!base_sha.is_empty()).then(|| base_sha.to_string()),
             head_sha: head_sha.map(str::to_string),

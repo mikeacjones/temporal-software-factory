@@ -335,7 +335,15 @@ impl LiveClimbExecutor {
             runner_pool: pool.as_str().to_string(),
             harness: agent_out.and_then(|a| a.harness.map(|h| h.as_str().to_string())),
             model: agent_out.and_then(|a| a.model.clone()),
-            effort: Some("high".into()),
+            effort: Some(
+                if agent_out.and_then(|a| a.harness) == Some(tsf_policy::harness::HarnessKind::Codex)
+                {
+                    "medium"
+                } else {
+                    "high"
+                }
+                .into(),
+            ),
             epoch_id: 1,
             base_sha: (!base_sha.is_empty()).then(|| base_sha.to_string()),
             head_sha: head_sha.map(str::to_string),

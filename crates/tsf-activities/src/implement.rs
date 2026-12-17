@@ -403,7 +403,14 @@ impl LiveImplementEffectsPublisher {
             runner_pool: input.pool.as_str().into(),
             harness: input.harness.map(|h| h.as_str().to_string()),
             model: input.model.clone(),
-            effort: Some("high".into()),
+            effort: Some(
+                if input.harness == Some(tsf_policy::harness::HarnessKind::Codex) {
+                    "medium"
+                } else {
+                    "high"
+                }
+                .into(),
+            ),
             epoch_id: i64::from(input.epoch_id),
             base_sha: entry.base_sha,
             head_sha: entry.head_sha,

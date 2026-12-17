@@ -1619,7 +1619,7 @@ impl RunnerAgentRunExecutor {
                         Some(format!("{guest_run_dir}/codex-output-schema.json"));
                 }
                 spec.output_last_message_path =
-                    Some(format!("{guest_run_dir}/codex-last-message.txt"));
+                    Some(format!("{guest_home}/.codex/last-message.txt"));
                 spec.run_deadline_epoch = Some(deadline_epoch);
                 if self.cfg.override_guest_cli_script.is_none() {
                     spec.extra_env
@@ -2687,7 +2687,7 @@ fn record_inception_stage1_ledger(params: InceptionStage1LedgerParams<'_>) {
         runner_pool: pool_str.into(),
         harness: Some(selected.harness.as_str().to_string()),
         model: resolved_model.map(str::to_string),
-        effort: Some("high".into()),
+        effort: Some(selected.effort.as_str().to_string()),
         epoch_id: 1,
         base_sha: None,
         head_sha: None,
