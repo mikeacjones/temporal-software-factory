@@ -724,6 +724,25 @@ async fn finalize_public_release_step2(
         .await;
     };
 
+    let expected_tree_sha = staged.final_tree_sha.trim().to_string();
+    if expected_tree_sha.is_empty() {
+        return halt_public_release(
+            ctx,
+            input,
+            FaultCode::SchemaProposalInvalid,
+            format!(
+                "Public Release `{}` finalization refused: missing expected_tree_sha",
+                tag.tag()
+            ),
+            format!(
+                "Fail-closed: staged PR #{} (head {}) is missing recorded final_tree_sha; refusing to finalize without tree verification",
+                staged.pr_number, staged.signed_head_sha
+            ),
+            None,
+        )
+        .await;
+    }
+
     ctx.state_mut(|s| {
         s.phase_label = "finalizing_public_release".into();
     });
@@ -739,6 +758,7 @@ async fn finalize_public_release_step2(
                 tag: tag.tag().to_string(),
                 pr_number: staged.pr_number,
                 merge_commit_sha: Some(verified_merge_sha),
+                expected_tree_sha: Some(expected_tree_sha),
                 release_notes_md: staged.pr_body,
             },
             orch_opts,
@@ -830,11 +850,12 @@ async fn run_public_release_pipeline(
 
         if let Some(RoutedWebhookDetail::PublicReleasePrClosed {
             tag: closed_tag,
+            pr_number,
             merged,
             merge_commit_sha,
-            ..
         }) = parse_routed_webhook_detail(&sig.payload_summary)
             && closed_tag == tag.tag()
+            && pr_number == staged.pr_number
         {
             if !merged {
                 ctx.state_mut(|s| {

@@ -864,3 +864,207 @@ max_diff_lines = 250
         "simulator check must not run after NaN measurement failure"
     );
 }
+
+#[tokio::test]
+async fn perf_guard_diff_catches_renames_special_chars_and_fails_closed_on_git_diff_error() {
+    use tsf_activities::check::list_mirror_changed_paths;
+
+    let tmp = TempDir::new().unwrap();
+    let origin_dir = tmp.path().join("origin");
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let guest_root = tmp.path().join("guest");
+    std::fs::create_dir_all(origin_dir.join("Benchmarks")).unwrap();
+    std::fs::create_dir_all(origin_dir.join("src")).unwrap();
+
+    run_git(&origin_dir, &["init", "-b", "main"]);
+    run_git(&origin_dir, &["config", "user.email", "tsf@example.com"]);
+    run_git(&origin_dir, &["config", "user.name", "TSF Test"]);
+    std::fs::write(origin_dir.join("src/val.txt"), "100.0\n").unwrap();
+    std::fs::write(
+        origin_dir.join("Benchmarks/harness.sh"),
+        "#!/bin/sh\necho '{\"value\": 100.0}'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin_dir.join("Benchmarks/café \"quoted\".txt"),
+        "baseline fixture\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin_dir.join(".tsf.toml"),
+        r#"version = 1
+[runner]
+pool = "linux-standard"
+timeout_minutes = 5
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[[checks]]
+name = "unit"
+tier = "host"
+cmd = "echo OK"
+
+[[perf_guards]]
+name = "bench-guard"
+tier = "host"
+cmd = "cat src/val.txt"
+direction = "lower_is_better"
+mode = "blocking"
+max_regression_abs = 5.0
+max_regression_rel = 0.05
+samples = 1
+paired = false
+harness_globs = ["Benchmarks/**"]
+immutable_globs = ["Benchmarks/**"]
+"#,
+    )
+    .unwrap();
+    run_git(&origin_dir, &["add", "."]);
+    run_git(&origin_dir, &["commit", "-m", "base"]);
+    let base_sha = run_git(&origin_dir, &["rev-parse", "HEAD"]);
+
+    // 1. Rename a protected benchmark harness OUT of `Benchmarks/**` into `tmp/moved.sh`.
+    //    Without `--no-renames`, `git diff --name-only` only reports `tmp/moved.sh`!
+    run_git(&origin_dir, &["checkout", "-b", "feat/rename-bypass", &base_sha]);
+    std::fs::create_dir_all(origin_dir.join("tmp")).unwrap();
+    run_git(&origin_dir, &["mv", "Benchmarks/harness.sh", "tmp/moved.sh"]);
+    run_git(&origin_dir, &["commit", "-m", "rename harness out of Benchmarks"]);
+    let rename_sha = run_git(&origin_dir, &["rev-parse", "HEAD"]);
+
+    // 2. Edit a filename containing non-ASCII UTF-8 + embedded double quotes inside `Benchmarks/**`.
+    //    Without `-z`, git C-quotes the path (`"Benchmarks/caf\303\251 \"quoted\".txt"`), bypassing globs!
+    run_git(&origin_dir, &["checkout", "-b", "feat/special-char-bypass", &base_sha]);
+    std::fs::write(
+        origin_dir.join("Benchmarks/café \"quoted\".txt"),
+        "tampered fixture\n",
+    )
+    .unwrap();
+    run_git(&origin_dir, &["add", "."]);
+    run_git(&origin_dir, &["commit", "-m", "modify special-char fixture"]);
+    let special_sha = run_git(&origin_dir, &["rev-parse", "HEAD"]);
+
+    sync_origin_into_mirror(&state_dir, &origin_dir, &rename_sha);
+    sync_origin_into_mirror(&state_dir, &origin_dir, &special_sha);
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    let mirror_dir = mirrors.repo_mirror_path("mikeacjones", "perf-demo").unwrap();
+
+    // Direct helper checks:
+    let rename_paths = list_mirror_changed_paths(&mirror_dir, &base_sha, &rename_sha)
+        .expect("diff for rename commit must succeed");
+    assert!(
+        rename_paths.iter().any(|p| p == "Benchmarks/harness.sh"),
+        "expected Benchmarks/harness.sh to be reported with --no-renames, got: {rename_paths:?}"
+    );
+    assert!(
+        rename_paths.iter().any(|p| p == "tmp/moved.sh"),
+        "expected tmp/moved.sh to be reported, got: {rename_paths:?}"
+    );
+
+    let special_paths = list_mirror_changed_paths(&mirror_dir, &base_sha, &special_sha)
+        .expect("diff for special-char commit must succeed");
+    assert_eq!(
+        special_paths,
+        vec!["Benchmarks/café \"quoted\".txt".to_string()],
+        "expected raw NUL-parsed unquoted filename"
+    );
+
+    // Git diff error fails closed (returns Err instead of empty Vec):
+    let err_bad_sha = list_mirror_changed_paths(
+        &mirror_dir,
+        "0000000000000000000000000000000000000000",
+        &rename_sha,
+    )
+    .expect_err("invalid base_sha must return Err (fail closed)");
+    assert!(err_bad_sha.contains("git diff --no-renames --name-only -z"));
+
+    let err_missing_mirror = list_mirror_changed_paths(
+        &tmp.path().join("nonexistent-mirror.git"),
+        &base_sha,
+        &rename_sha,
+    )
+    .expect_err("missing mirror must return Err (fail closed)");
+    assert!(err_missing_mirror.contains("does not exist"));
+
+    // End-to-end check execution catches BOTH rename-out and special-char tampering as ForbiddenPath:
+    let r_rename = Arc::new(LocalPerfTestRunner::new(guest_root.join("rename")));
+    let out_rename = build_check_executor(&state_dir, &cache_dir, Arc::clone(&r_rename))
+        .run_without_temporal_ctx(
+            check_input(30, &base_sha, &rename_sha, AutonomyMode::HumanMerge),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out_rename.passed);
+    assert_eq!(
+        out_rename.failing_step.as_deref(),
+        Some("perf-guard-immutable")
+    );
+    assert!(
+        out_rename
+            .forbidden_path_failure
+            .as_deref()
+            .unwrap_or("")
+            .contains("Benchmarks/harness.sh"),
+        "expected ForbiddenPath for renamed Benchmarks/harness.sh, got: {:?}",
+        out_rename.forbidden_path_failure
+    );
+    assert!(r_rename.executed_commands().is_empty());
+
+    let r_special = Arc::new(LocalPerfTestRunner::new(guest_root.join("special")));
+    let out_special = build_check_executor(&state_dir, &cache_dir, Arc::clone(&r_special))
+        .run_without_temporal_ctx(
+            check_input(31, &base_sha, &special_sha, AutonomyMode::HumanMerge),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out_special.passed);
+    assert_eq!(
+        out_special.failing_step.as_deref(),
+        Some("perf-guard-immutable")
+    );
+    assert!(
+        out_special
+            .forbidden_path_failure
+            .as_deref()
+            .unwrap_or("")
+            .contains("Benchmarks/café \"quoted\".txt"),
+        "expected ForbiddenPath for special-char filename, got: {:?}",
+        out_special.forbidden_path_failure
+    );
+    assert!(r_special.executed_commands().is_empty());
+
+    // End-to-end check execution ALSO fails closed when git diff fails (unresolvable base_sha):
+    let r_diff_err = Arc::new(LocalPerfTestRunner::new(guest_root.join("diff-err")));
+    let out_diff_err = build_check_executor(&state_dir, &cache_dir, Arc::clone(&r_diff_err))
+        .run_without_temporal_ctx(
+            check_input(
+                32,
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                &rename_sha,
+                AutonomyMode::HumanMerge,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out_diff_err.passed);
+    assert_eq!(
+        out_diff_err.failing_step.as_deref(),
+        Some("perf-guard-immutable")
+    );
+    assert!(
+        out_diff_err
+            .forbidden_path_failure
+            .as_deref()
+            .unwrap_or("")
+            .contains("failed to compute changed paths"),
+        "expected fail-closed ForbiddenPath on git diff failure, got: {:?}",
+        out_diff_err.forbidden_path_failure
+    );
+    assert!(r_diff_err.executed_commands().is_empty());
+}

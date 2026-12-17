@@ -1215,6 +1215,41 @@ ingest_public_issues = true
                 );
             }
 
+            // Closing an unrelated PR (`number: 999`) for the same tag must be ignored while
+            // parked at `awaiting_release_merge` (must require exact `staged.pr_number == 17`).
+            processor
+                .process_delivery(IncomingWebhookDelivery {
+                    delivery_guid: "rel-pr-closed-unrelated-v120".into(),
+                    owner_app: "mikeacjones".into(),
+                    event_type: "pull_request".into(),
+                    payload: json!({
+                        "action": "closed",
+                        "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+                        "pull_request": {
+                            "number": 999,
+                            "title": "Release 1.2.0",
+                            "merged": false,
+                            "merge_commit_sha": null,
+                            "head": {
+                                "ref": "release/v1.2.0",
+                                "sha": release_head_sha,
+                                "repo": { "full_name": "mikeacjones/SpokenShelf" }
+                            }
+                        },
+                        "sender": { "login": "mikeacjones" }
+                    }),
+                    received_at_ms: 1_770_100_055_000,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let still_waiting = rel_handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(still_waiting.phase_label, "awaiting_release_merge");
+            assert!(!still_waiting.closed);
+
             // Simulate human (`mikeacjones`) merging `Release 1.2.0` PR into `main` on `public_remote`.
             git(
                 &public_remote,
@@ -1639,6 +1674,7 @@ async fn public_release_step2_fails_when_public_pages_url_returns_non_200() {
     git(&public_work, &["add", "."]);
     git(&public_work, &["commit", "-m", "Release 1.4.0"]);
     let merged_sha = git(&public_work, &["rev-parse", "HEAD"]);
+    let merged_tree_sha = git(&public_work, &["rev-parse", "HEAD^{tree}"]);
     git(
         &public_work,
         &["remote", "add", "origin", public_remote.to_str().unwrap()],
@@ -1726,6 +1762,7 @@ ingest_public_issues = true
             public_base_branch: "main".into(),
             tag: "v1.4.0".into(),
             merge_commit_sha: Some(merged_sha),
+            expected_tree_sha: Some(merged_tree_sha),
             pr_number: 22,
             release_notes_md: "Release 1.4.0".into(),
         })

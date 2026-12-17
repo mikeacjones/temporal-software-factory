@@ -160,6 +160,14 @@ fn system_time_to_ms(time: Option<std::time::SystemTime>) -> u64 {
         .unwrap_or(0)
 }
 
+/// Signal payload for non-`RunWorkflow` workflows (e.g. `ReleaseStagingWorkflow`) requesting a
+/// budgeted priority lease and specifying the workflow ID that should receive `lease_granted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowLeaseRequest {
+    pub lease: LeaseRequest,
+    pub target_workflow_id: String,
+}
+
 /// Singleton Mac Studio capacity coordinator (`coordinator/mac-studio`).
 #[workflow]
 #[derive(Default)]
@@ -172,6 +180,7 @@ pub struct CapacityCoordinatorWorkflow {
     shutdown_requested: bool,
     admission: CapacityAdmissionState,
     pending_grants: Vec<RunId>,
+    grant_targets: BTreeMap<RunId, String>,
     last_workflow_time_ms: u64,
 }
 
@@ -236,8 +245,11 @@ impl CapacityCoordinatorWorkflow {
                 let Some((granted_slot, requested_slot)) = active_grant else {
                     continue;
                 };
+                let target_workflow_id = ctx
+                    .state(|s| s.grant_targets.get(&run_id).cloned())
+                    .unwrap_or_else(|| run_id.workflow_id());
                 let signal_res = if granted_slot != requested_slot {
-                    ctx.external_workflow(run_id.workflow_id(), None)
+                    ctx.external_workflow(target_workflow_id, None)
                         .signal(
                             RunWorkflow::lease_granted_with_slot,
                             LeaseGrantNotice {
@@ -248,7 +260,7 @@ impl CapacityCoordinatorWorkflow {
                         )
                         .await
                 } else {
-                    ctx.external_workflow(run_id.workflow_id(), None)
+                    ctx.external_workflow(target_workflow_id, None)
                         .signal(
                             RunWorkflow::lease_granted,
                             run_id,
@@ -257,11 +269,12 @@ impl CapacityCoordinatorWorkflow {
                         .await
                 };
                 if signal_res.is_err() {
-                    // Target `run/<ulid>` already completed/cancelled before receiving the grant:
+                    // Target workflow already completed/cancelled before receiving the grant:
                     // immediately reclaim its lease and admit the next queued waiter.
                     let now_ms = system_time_to_ms(ctx.workflow_time());
                     ctx.state_mut(|s| {
                         s.admission.release(run_id);
+                        s.grant_targets.remove(&run_id);
                         if s.active_leases.remove(&run_id).is_some() {
                             s.total_released = s.total_released.saturating_add(1);
                         }
@@ -336,10 +349,27 @@ impl CapacityCoordinatorWorkflow {
         self.admit_pending(system_time_to_ms(ctx.workflow_time()));
     }
 
+    /// Enqueue a budgeted priority lease request on behalf of a non-`RunWorkflow` workflow
+    /// (such as `ReleaseStagingWorkflow`), delivering `lease_granted` to `req.target_workflow_id`.
+    #[signal(name = "request_workflow_lease")]
+    pub fn request_workflow_lease(
+        &mut self,
+        ctx: &mut SyncWorkflowContext<Self>,
+        req: WorkflowLeaseRequest,
+    ) {
+        if !req.target_workflow_id.trim().is_empty() {
+            self.grant_targets
+                .insert(req.lease.run_id, req.target_workflow_id);
+        }
+        self.admission.enqueue(req.lease);
+        self.admit_pending(system_time_to_ms(ctx.workflow_time()));
+    }
+
     /// Cancel a queued lease request or release an already-granted lease for `run_id`.
     #[signal(name = "cancel_lease_request")]
     pub fn cancel_lease_request(&mut self, ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
         self.admission.cancel_waiter(run_id);
+        self.grant_targets.remove(&run_id);
         if self.active_leases.remove(&run_id).is_some() {
             self.total_released = self.total_released.saturating_add(1);
         }
@@ -427,6 +457,7 @@ impl CapacityCoordinatorWorkflow {
     #[signal(name = "release_lease")]
     pub fn release_lease(&mut self, ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
         self.admission.release(run_id);
+        self.grant_targets.remove(&run_id);
         self.pending_grants.retain(|id| *id != run_id);
         if self.active_leases.remove(&run_id).is_some() {
             self.total_released = self.total_released.saturating_add(1);
@@ -444,6 +475,7 @@ impl CapacityCoordinatorWorkflow {
     ) {
         let now_ms = system_time_to_ms(ctx.workflow_time());
         self.admission.release(req.run_id);
+        self.grant_targets.remove(&req.run_id);
         self.pending_grants.retain(|id| *id != req.run_id);
         if self.active_leases.remove(&req.run_id).is_some() {
             self.total_released = self.total_released.saturating_add(1);

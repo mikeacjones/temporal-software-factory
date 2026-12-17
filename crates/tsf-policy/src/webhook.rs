@@ -1458,7 +1458,8 @@ fn route_public_release_repo_webhook(
                     },
                 )?;
                 let merge_commit_sha = str_at(payload, &["pull_request", "merge_commit_sha"])
-                    .or_else(|| str_at(payload, &["pull_request", "head", "sha"]))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 let workflow_id =
                     workitem_release_workflow_id(&primary_repo.0, &primary_repo.1, &release_tag);

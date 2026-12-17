@@ -946,6 +946,45 @@ ingest_public_issues = true
         }
         other => panic!("expected PublicReleasePrClosed dispatch, got {other:?}"),
     }
+
+    // Missing/null `merge_commit_sha` MUST remain `None` (NEVER fall back to `pull_request.head.sha`).
+    let release_pr_missing_merge_sha = json!({
+        "action": "closed",
+        "repository": { "name": "SpokenShelf", "owner": { "login": "mikeacjones" } },
+        "pull_request": {
+            "number": 15,
+            "title": "Release 1.2.0",
+            "merged": true,
+            "merge_commit_sha": null,
+            "head": {
+                "ref": "release/v1.2.0",
+                "sha": "1122334455667788990011223344556677889900",
+                "repo": { "full_name": "mikeacjones/SpokenShelf" }
+            }
+        },
+        "sender": { "login": "mikeacjones" }
+    });
+    match route_github_webhook(
+        "pull_request",
+        &release_pr_missing_merge_sha,
+        &projects,
+        DEFAULT_OPERATOR_LOGIN,
+    )
+    .unwrap()
+    {
+        WebhookRouteDecision::Dispatch(d) => {
+            assert_eq!(
+                d.detail,
+                RoutedWebhookDetail::PublicReleasePrClosed {
+                    tag: "v1.2.0".into(),
+                    pr_number: 15,
+                    merged: true,
+                    merge_commit_sha: None,
+                }
+            );
+        }
+        other => panic!("expected PublicReleasePrClosed dispatch, got {other:?}"),
+    }
 }
 
 #[test]

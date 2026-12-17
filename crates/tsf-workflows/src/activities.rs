@@ -167,6 +167,8 @@ pub struct PerfEvidenceSnapshot {
     pub optimize_enabled: bool,
     #[serde(default)]
     pub eligible_optimize_guards: Vec<String>,
+    #[serde(default)]
+    pub optimize_min_gain_rel: Option<f64>,
 }
 
 /// Structured output returned by `RunnerActivities::execute_check_run` for all expected
@@ -1950,6 +1952,8 @@ pub struct FinalizePublicReleaseInput {
     pub pr_number: u64,
     #[serde(default)]
     pub merge_commit_sha: Option<String>,
+    #[serde(default)]
+    pub expected_tree_sha: Option<String>,
     pub release_notes_md: String,
 }
 

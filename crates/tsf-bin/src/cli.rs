@@ -16,15 +16,20 @@ use tsf_activities::implement::{
     ImplementPublisherConfig, LiveImplementEffectsPublisher, LiveWorkItemContextFetcher,
 };
 use tsf_activities::reaper::LiveOrphanReconcileExecutor;
+use tsf_activities::release_staging::{
+    DefaultHostReleaseCommandRunner, KeychainAscClientProvider, LiveReleaseStagingExecutor,
+    OrchestratorReleaseStagingConfig, OrchestratorReleaseStagingExecutor,
+};
 use tsf_activities::review::{
     LiveReviewContextFetcher, LiveReviewEffectsPublisher, ReviewPublisherConfig,
 };
+use tsf_activities::upstream_watch::{LiveUpstreamWatchConfig, LiveUpstreamWatchExecutor};
 use tsf_activities::webhook::{
     FileProjectsProvider, GitHubWebhookReplayer, TemporalTriggerClient, WebhookProcessor,
 };
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, ReporterOpsAlertSink,
-    RunnerActivitiesImpl, WebhookReplayExecutor,
+    RunnerActivitiesImpl, TrustedReleaseActivitiesImpl, WebhookReplayExecutor,
 };
 use tsf_adapters::github::{
     CheckPublishSurface, GitHubAppClient, HumanSurface, NoopNotifier, OpsFaultReporter,
@@ -33,6 +38,7 @@ use tsf_adapters::github::{
 use tsf_adapters::keychain::{FactoryKeychain, default_state_dir};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
+use tsf_adapters::upstream_watch::UpstreamSourceClient;
 use tsf_policy::capacity::CapacityBudget;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
 use tsf_policy::harness::QuotaReserves;
@@ -640,6 +646,27 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         },
                     ),
                 ));
+            match UpstreamSourceClient::new(Some(state_dir.clone())) {
+                Ok(upstream_client) => {
+                    let kc = FactoryKeychain::in_dir(&state_dir);
+                    let upstream_client = upstream_client.with_pat_from_secret_store(&kc);
+                    orch_impl = orch_impl.with_upstream_watch_executor(Arc::new(
+                        LiveUpstreamWatchExecutor::new(LiveUpstreamWatchConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            upstream_client,
+                            git_remote_base_url: None,
+                        }),
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to initialize UpstreamSourceClient; upstream watch activities disabled"
+                    );
+                }
+            }
             if let Some(hc) = &host_cfg {
                 let app_ids_by_owner = hc.github.app_ids_by_owner();
                 orch_impl = orch_impl.with_implement_publisher(Arc::new(
@@ -690,7 +717,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                         },
                     ),
                 ));
-                orch_impl = orch_impl.with_public_release_executor(Arc::new(
+                let public_release_exec = Arc::new(
                     tsf_activities::public_release::LivePublicReleaseExecutor::new(
                         tsf_activities::public_release::LivePublicReleaseConfig {
                             state_dir: state_dir.clone(),
@@ -705,7 +732,25 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                             git_host_override: None,
                         },
                     ),
-                ));
+                );
+                orch_impl = orch_impl
+                    .with_public_release_executor(
+                        Arc::clone(&public_release_exec)
+                            as Arc<dyn tsf_activities::public_release::PublicReleaseExecutor>,
+                    )
+                    .with_release_staging_executor(Arc::new(
+                        OrchestratorReleaseStagingExecutor::new(OrchestratorReleaseStagingConfig {
+                            state_dir: state_dir.clone(),
+                            ledger: Arc::clone(&ledger),
+                            github: Arc::clone(&human_surface),
+                            secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
+                            signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
+                            committer_name: hc.signing.committer_name.clone(),
+                            committer_email: hc.signing.committer_email.clone(),
+                            git_remote_base_url: None,
+                            public_release: public_release_exec,
+                        }),
+                    ));
                 orch_impl = orch_impl.with_scout_retro_executor(Arc::new(
                     tsf_activities::scout_retro::LiveScoutRetroExecutor::new(
                         tsf_activities::scout_retro::LiveScoutRetroConfig {
@@ -730,7 +775,7 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     tsf_activities::climb::LiveClimbExecutor::new(
                         tsf_activities::climb::LiveClimbConfig {
                             state_dir: state_dir.clone(),
-                            ledger,
+                            ledger: Arc::clone(&ledger),
                             github: human_surface,
                             secret_store: Arc::new(FactoryKeychain::in_dir(&state_dir)),
                             signing_key_account: hc.signing.ssh_signing_keychain_account.clone(),
@@ -741,6 +786,28 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
                     ),
                 ));
             }
+        }
+
+        if cfg!(target_os = "macos") {
+            let release_kc: Arc<dyn tsf_adapters::keychain::SecretStore> =
+                Arc::new(FactoryKeychain::in_dir(&state_dir));
+            cfg.trusted_release_activities = Some(
+                TrustedReleaseActivitiesImpl::default().with_executor(Arc::new(
+                    LiveReleaseStagingExecutor::new(
+                        Arc::new(ProjectsConfig {
+                            version: 1,
+                            projects: Vec::new(),
+                        }),
+                        Arc::clone(&ledger),
+                        Arc::new(KeychainAscClientProvider::new(Arc::clone(&release_kc))),
+                        Arc::new(DefaultHostReleaseCommandRunner::new(
+                            state_dir.clone(),
+                            release_kc,
+                        )),
+                    )
+                    .with_projects_path(state_dir.join("projects.toml")),
+                )),
+            );
         }
     }
 

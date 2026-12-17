@@ -23,7 +23,10 @@ use temporalio_workflow::{
     SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext, WorkflowContextView,
     WorkflowResult,
 };
-use tsf_policy::capacity::{DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB, LeasePriority};
+use tsf_policy::capacity::{
+    DEFAULT_MAX_PROJECT_WORKITEMS, LeasePriority, LeaseRequest,
+};
+use tsf_policy::config::RunnerPool;
 use tsf_policy::id::RunId;
 use tsf_policy::public_release::SemverReleaseTag;
 use tsf_policy::release_staging::ReleaseStagingState;
@@ -33,7 +36,8 @@ use crate::activities::{
     PollTestFlightProcessingInput, StageReleaseMetadataInput, StageSpokenShelfDraftPrInput,
     TestFlightProcessingStatus, UpsertTestFlightWhatToTestInput,
 };
-use crate::coordinator::{ActiveLease, CapacityCoordinatorWorkflow};
+use crate::coordinator::{CapacityCoordinatorWorkflow, WorkflowLeaseRequest};
+use crate::run::LeaseGrantNotice;
 use crate::select::{RaceOutcome, race_biased};
 use crate::{
     COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, TRUSTED_MACOS_RELEASE_TASK_QUEUE,
@@ -144,6 +148,7 @@ pub struct ReleaseStagingWorkflow {
     asc_build_id: Option<String>,
     test_plan_md: Option<String>,
     capacity_lease_held: bool,
+    granted_lease_run_id: Option<RunId>,
     poll_attempts: u32,
     cancelled: bool,
     summary: String,
@@ -169,6 +174,7 @@ impl Default for ReleaseStagingWorkflow {
             asc_build_id: None,
             test_plan_md: None,
             capacity_lease_held: false,
+            granted_lease_run_id: None,
             poll_attempts: 0,
             cancelled: false,
             summary: String::new(),
@@ -306,20 +312,130 @@ fn finish_cancelled(
     ctx.state(|s| s.build_output())
 }
 
-/// Acquire a `trusted_macos_release` capacity lease (`0` CLI slots, `max_concurrent = 1`),
-/// execute `ArchiveAndUploadTestFlight` on `TRUSTED_MACOS_RELEASE_TASK_QUEUE` (`maximum_attempts = 1`),
-/// and IMMEDIATELY release the capacity lease in the `finally` path before returning!
+enum LeaseRunOutcome {
+    Completed(ArchiveAndUploadTestFlightOutput),
+    Cancelled(String),
+    Failed(String),
+}
+
+fn lease_admission_wait_budget(timing: WorkflowTimingConfig) -> Duration {
+    Duration::from_secs(timing.drain_lease_ttl_secs.max(5))
+}
+
+fn lease_release_retry_backoff(timing: WorkflowTimingConfig) -> Duration {
+    if timing.stall_deadline_secs <= 5 {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+/// Request and await a budgeted `trusted_macos_release` capacity lease (`0` CLI slots,
+/// `max_concurrent = 1`, charged against host RAM) via `CapacityCoordinatorWorkflow`'s real
+/// admission handshake, execute `ArchiveAndUploadTestFlight` on `TRUSTED_MACOS_RELEASE_TASK_QUEUE`
+/// (`maximum_attempts = 1`), and ALWAYS release the capacity lease before returning!
 async fn run_archive_and_upload_under_lease(
     ctx: &mut WorkflowContext<ReleaseStagingWorkflow>,
     input: &ReleaseStagingWorkflowInput,
     candidate_id: &str,
     version: &str,
     resume_build_number: Option<u64>,
-) -> Result<ArchiveAndUploadTestFlightOutput, String> {
+) -> LeaseRunOutcome {
+    const MAX_RELEASE_ATTEMPTS: usize = 3;
+
     let upload_run_id = allocate_deterministic_run_id(ctx);
     let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+    let target_workflow_id = ctx.workflow_id().to_string();
 
     ctx.state_mut(|s| {
+        s.phase_label = "awaiting_capacity_lease".into();
+        s.capacity_lease_held = false;
+        s.granted_lease_run_id = None;
+    });
+
+    // 1. Submit real admission request (`request_workflow_lease`) to `CapacityCoordinatorWorkflow`.
+    //    Fail closed immediately if the coordinator cannot be signaled — NEVER proceed without a lease!
+    let lease_req = WorkflowLeaseRequest {
+        lease: LeaseRequest {
+            run_id: upload_run_id,
+            pool: RunnerPool::MacosXcode,
+            cli_slot: None,
+            fallback_cli_slot: None,
+            workitem_id: Some(candidate_id.to_string()),
+            project_id: input.project_id.clone(),
+            max_project_workitems: DEFAULT_MAX_PROJECT_WORKITEMS,
+            priority: LeasePriority::P3,
+            maintenance_barrier: false,
+            trusted_macos_release: true,
+        },
+        target_workflow_id,
+    };
+    if let Err(err) = ctx
+        .external_workflow(COORDINATOR_WORKFLOW_ID.to_string(), None)
+        .signal(
+            CapacityCoordinatorWorkflow::request_workflow_lease,
+            lease_req,
+            SignalWorkflowOptions::default(),
+        )
+        .await
+    {
+        if ctx.state(|s| s.cancelled) || ctx.cancellation_token().is_cancelled() {
+            return LeaseRunOutcome::Cancelled(format!(
+                "Release staging cancelled while requesting trusted_macos_release lease for v{version}"
+            ));
+        }
+        return LeaseRunOutcome::Failed(format!(
+            "failed to request trusted_macos_release capacity lease from '{COORDINATOR_WORKFLOW_ID}': {err}"
+        ));
+    }
+
+    // 2. Await real `lease_granted` admission signal with bounded timeout + cancellation support.
+    let wait_budget = lease_admission_wait_budget(input.timing);
+    let wait_outcome = race_biased(
+        ctx.wait_condition(|s| s.granted_lease_run_id == Some(upload_run_id) || s.cancelled),
+        ctx.timer(wait_budget),
+    )
+    .await;
+
+    let admitted = match wait_outcome {
+        RaceOutcome::First(Ok(())) => {
+            ctx.state(|s| s.granted_lease_run_id == Some(upload_run_id) && !s.cancelled)
+        }
+        RaceOutcome::First(Err(_)) | RaceOutcome::Second(_) => false,
+    };
+
+    if !admitted {
+        // Cancel queued waiter (or reclaim a simultaneous grant) using a detached token so
+        // coordinator capacity can never leak.
+        let detached = WorkflowCancellationToken::new();
+        let _ = ctx
+            .external_workflow(COORDINATOR_WORKFLOW_ID.to_string(), None)
+            .signal(
+                CapacityCoordinatorWorkflow::cancel_lease_request,
+                upload_run_id,
+                SignalWorkflowOptions::builder()
+                    .cancellation_token(detached)
+                    .build(),
+            )
+            .await;
+        ctx.state_mut(|s| {
+            s.capacity_lease_held = false;
+            s.granted_lease_run_id = None;
+        });
+
+        if ctx.state(|s| s.cancelled) || ctx.cancellation_token().is_cancelled() {
+            return LeaseRunOutcome::Cancelled(format!(
+                "Release staging cancelled while awaiting trusted_macos_release capacity lease for v{version}"
+            ));
+        }
+        return LeaseRunOutcome::Failed(format!(
+            "timed out after {}s waiting for trusted_macos_release capacity lease from '{COORDINATOR_WORKFLOW_ID}'",
+            wait_budget.as_secs()
+        ));
+    }
+
+    ctx.state_mut(|s| {
+        s.capacity_lease_held = true;
         s.phase_label = if resume_build_number.is_some() {
             "reuploading_testflight".into()
         } else {
@@ -327,32 +443,7 @@ async fn run_archive_and_upload_under_lease(
         };
     });
 
-    // 1. Acquire `trusted_macos_release` lease (`0` CLI slots, charged against host RAM budget).
-    let lease = ActiveLease {
-        run_id: upload_run_id,
-        pool: "macos-xcode".to_string(),
-        workitem_id: Some(candidate_id.to_string()),
-        project_id: input.project_id.clone(),
-        ram_gib: DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB,
-        cli_slot: None,
-        priority: LeasePriority::P3,
-        maintenance_barrier: false,
-        trusted_macos_release: true,
-    };
-    let lease_acquired = ctx
-        .external_workflow(COORDINATOR_WORKFLOW_ID.to_string(), None)
-        .signal(
-            CapacityCoordinatorWorkflow::acquire_lease,
-            lease,
-            SignalWorkflowOptions::default(),
-        )
-        .await
-        .is_ok();
-    ctx.state_mut(|s| {
-        s.capacity_lease_held = lease_acquired;
-    });
-
-    // 2. Execute `ArchiveAndUploadTestFlight` on dedicated `trusted-macos-release` queue
+    // 3. Execute `ArchiveAndUploadTestFlight` on dedicated `trusted-macos-release` queue
     //    (`maximum_attempts = 1` so ambiguous uploads reconcile explicitly rather than
     //    double-allocating build numbers).
     let upload_opts = ActivityOptions::with_start_to_close_timeout(input.timing.run_timeout())
@@ -380,11 +471,14 @@ async fn run_archive_and_upload_under_lease(
         )
         .await;
 
-    // 3. ALWAYS release the `trusted_macos_release` lease in `finally` right after upload finishes
-    //    (BEFORE Temporal timer-based ASC processing poll begins!).
-    if lease_acquired {
+    // 4. ALWAYS release the `trusted_macos_release` lease right after upload finishes
+    //    (BEFORE Temporal timer-based ASC processing poll begins!), retrying transient signal
+    //    failures and failing explicitly if the coordinator never acknowledges release.
+    let retry_backoff = lease_release_retry_backoff(input.timing);
+    let mut release_err: Option<String> = None;
+    for attempt in 0..MAX_RELEASE_ATTEMPTS {
         let detached = WorkflowCancellationToken::new();
-        let _ = ctx
+        match ctx
             .external_workflow(COORDINATOR_WORKFLOW_ID.to_string(), None)
             .signal(
                 CapacityCoordinatorWorkflow::release_lease,
@@ -393,13 +487,47 @@ async fn run_archive_and_upload_under_lease(
                     .cancellation_token(detached)
                     .build(),
             )
-            .await;
+            .await
+        {
+            Ok(()) => {
+                release_err = None;
+                break;
+            }
+            Err(err) => {
+                release_err = Some(err.to_string());
+                if attempt + 1 < MAX_RELEASE_ATTEMPTS {
+                    ctx.timer(retry_backoff).await;
+                }
+            }
+        }
     }
+
+    if let Some(err) = release_err {
+        ctx.state_mut(|s| {
+            s.granted_lease_run_id = None;
+        });
+        return LeaseRunOutcome::Failed(format!(
+            "failed to release trusted_macos_release capacity lease {upload_run_id} on '{COORDINATOR_WORKFLOW_ID}' after {MAX_RELEASE_ATTEMPTS} attempts: {err}"
+        ));
+    }
+
     ctx.state_mut(|s| {
         s.capacity_lease_held = false;
+        s.granted_lease_run_id = None;
     });
 
-    upload_res.map_err(|e| e.to_string())
+    match upload_res {
+        Ok(out) => LeaseRunOutcome::Completed(out),
+        Err(err) => {
+            if ctx.state(|s| s.cancelled) || ctx.cancellation_token().is_cancelled() {
+                LeaseRunOutcome::Cancelled(format!(
+                    "Release staging cancelled during TestFlight archive/upload for v{version}: {err}"
+                ))
+            } else {
+                LeaseRunOutcome::Failed(err.to_string())
+            }
+        }
+    }
 }
 
 #[workflow_methods]
@@ -543,8 +671,11 @@ impl ReleaseStagingWorkflow {
             )
             .await
             {
-                Ok(out) => out,
-                Err(err) => {
+                LeaseRunOutcome::Completed(out) => out,
+                LeaseRunOutcome::Cancelled(msg) => {
+                    return Ok(finish_cancelled(ctx, msg));
+                }
+                LeaseRunOutcome::Failed(err) => {
                     return Ok(finish_failed(
                         ctx,
                         format!(
@@ -687,8 +818,11 @@ impl ReleaseStagingWorkflow {
                                 )
                                 .await
                                 {
-                                    Ok(out) => out,
-                                    Err(err) => {
+                                    LeaseRunOutcome::Completed(out) => out,
+                                    LeaseRunOutcome::Cancelled(msg) => {
+                                        return Ok(finish_cancelled(ctx, msg));
+                                    }
+                                    LeaseRunOutcome::Failed(err) => {
                                         return Ok(finish_failed(
                                             ctx,
                                             format!(
@@ -859,7 +993,24 @@ impl ReleaseStagingWorkflow {
         Ok(ctx.state(|s| s.build_output()))
     }
 
-    /// Operator cancellation signal interrupting bounded TestFlight polling timers cleanly.
+    /// Capacity lease grant notification delivered by `CapacityCoordinatorWorkflow` once the
+    /// `trusted_macos_release` admission slot is available.
+    #[signal(name = "lease_granted")]
+    pub fn lease_granted(&mut self, _ctx: &mut SyncWorkflowContext<Self>, run_id: RunId) {
+        self.granted_lease_run_id = Some(run_id);
+    }
+
+    /// Capacity lease grant notification variant carrying an explicit CLI slot notice.
+    #[signal(name = "lease_granted_with_slot")]
+    pub fn lease_granted_with_slot(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        notice: LeaseGrantNotice,
+    ) {
+        self.granted_lease_run_id = Some(notice.run_id);
+    }
+
+    /// Operator cancellation signal interrupting admission wait or bounded TestFlight polling timers cleanly.
     #[signal(name = "cancel")]
     pub fn cancel(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
         self.cancelled = true;

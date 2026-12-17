@@ -270,50 +270,63 @@ write_env PROFILE_WATCH_WIDGETS "$PROFILE_WATCH_WIDGETS"
 
 # ── Stage 5: Provision Isolated Signing Keychain (Zero login.keychain-db) ─
 stage "Isolated Signing Account ($TSF_SIGNING_USER) & Isolated Signing Keychain"
-say "Import the Apple Distribution .p12 and 4 manual profiles into an ISOLATED Keychain."
+say "Import the Apple Distribution .p12 and 4 manual profiles into an ISOLATED Keychain owned by '$TSF_SIGNING_USER'."
 warn "NEVER import release signing certs into operator login.keychain-db or inside Tart VMs (ADR-0015 / Gate-0)."
-ask SIGNING_KEYCHAIN_PATH "Isolated signing keychain path (default: $TSF_STATE_DIR/tsf-release-signing.keychain-db):"
-SIGNING_KEYCHAIN_PATH="${SIGNING_KEYCHAIN_PATH:-$TSF_STATE_DIR/tsf-release-signing.keychain-db}"
+DEFAULT_SIGNING_KC="/Users/$TSF_SIGNING_USER/Library/Keychains/tsf-signing.keychain-db"
+ask SIGNING_KEYCHAIN_PATH "Isolated signing keychain path (default: $DEFAULT_SIGNING_KC):"
+SIGNING_KEYCHAIN_PATH="${SIGNING_KEYCHAIN_PATH:-$DEFAULT_SIGNING_KC}"
 write_env SIGNING_KEYCHAIN_PATH "$SIGNING_KEYCHAIN_PATH"
 
 step "If you haven't created non-admin user '$TSF_SIGNING_USER', create it via System Settings → Users & Groups (Standard user)."
-say "Commands to initialize the isolated Keychain and import the .p12 without GUI prompts:"
-note "  security create-keychain -p '<STRONG_KEYCHAIN_PASS>' \"$SIGNING_KEYCHAIN_PATH\""
-note "  chmod 0600 \"$SIGNING_KEYCHAIN_PATH\""
-note "  security set-keychain-settings \"$SIGNING_KEYCHAIN_PATH\"   # disable autolock"
-note "  security unlock-keychain -p '<STRONG_KEYCHAIN_PASS>' \"$SIGNING_KEYCHAIN_PATH\""
-note "  security import \"$DIST_P12_PATH\" -k \"$SIGNING_KEYCHAIN_PATH\" -P '<P12_PASS>' -T /usr/bin/codesign -T /usr/bin/security"
-note "  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k '<STRONG_KEYCHAIN_PASS>' \"$SIGNING_KEYCHAIN_PATH\""
+step "Configure passwordless scoped sudoers for '$USER' → '$TSF_SIGNING_USER' (archive/keychain commands only) if not yet configured."
+say "Commands to initialize the '$TSF_SIGNING_USER'-owned Keychain and import the .p12 without GUI prompts:"
+note "  sudo -u \"$TSF_SIGNING_USER\" security create-keychain -p '<STRONG_KEYCHAIN_PASS>' \"$SIGNING_KEYCHAIN_PATH\""
+note "  sudo -u \"$TSF_SIGNING_USER\" chmod 0600 \"$SIGNING_KEYCHAIN_PATH\""
+note "  sudo -u \"$TSF_SIGNING_USER\" security set-keychain-settings \"$SIGNING_KEYCHAIN_PATH\"   # disable autolock"
+note "  sudo -u \"$TSF_SIGNING_USER\" security unlock-keychain -p '<STRONG_KEYCHAIN_PASS>' \"$SIGNING_KEYCHAIN_PATH\""
+note "  sudo -u \"$TSF_SIGNING_USER\" security import \"<staged-p12>\" -k \"$SIGNING_KEYCHAIN_PATH\" -P '<P12_PASS>' -T /usr/bin/codesign -T /usr/bin/security"
+note "  sudo -u \"$TSF_SIGNING_USER\" security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k '<STRONG_KEYCHAIN_PASS>' \"$SIGNING_KEYCHAIN_PATH\""
 
-if confirm "Run isolated signing keychain creation & .p12 import now?"; then
+if confirm "Run '$TSF_SIGNING_USER'-owned isolated signing keychain creation & .p12 import now?"; then
   ask_secret SIGNING_KC_PASS "Enter strong password for $SIGNING_KEYCHAIN_PATH (not saved to .env):"
   ask_secret DIST_P12_PASS "Enter export passphrase for $DIST_P12_PATH (not saved to .env):"
-  if [[ ! -f "$SIGNING_KEYCHAIN_PATH" ]]; then
-    security create-keychain -p "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
+  SIGNER_KC_DIR=$(dirname "$SIGNING_KEYCHAIN_PATH")
+  sudo -u "$TSF_SIGNING_USER" mkdir -p "$SIGNER_KC_DIR"
+  if ! sudo -u "$TSF_SIGNING_USER" test -f "$SIGNING_KEYCHAIN_PATH"; then
+    sudo -u "$TSF_SIGNING_USER" security create-keychain -p "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
   fi
-  chmod 0600 "$SIGNING_KEYCHAIN_PATH"
-  security set-keychain-settings "$SIGNING_KEYCHAIN_PATH"
-  security unlock-keychain -p "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
-  security import "$DIST_P12_PATH" -k "$SIGNING_KEYCHAIN_PATH" -P "$DIST_P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
-  security set-key-partition-list -S "apple-tool:,apple:,codesign:" -s -k "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
+  sudo -u "$TSF_SIGNING_USER" chmod 0600 "$SIGNING_KEYCHAIN_PATH"
+  sudo -u "$TSF_SIGNING_USER" security set-keychain-settings "$SIGNING_KEYCHAIN_PATH"
+  sudo -u "$TSF_SIGNING_USER" security unlock-keychain -p "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
+
+  # Stage a short-lived signer-owned copy of the .p12 for import, then shred/remove immediately.
+  STAGED_P12=$(mktemp "/tmp/tsf-p12-import.XXXXXX.p12")
+  cp "$DIST_P12_PATH" "$STAGED_P12"
+  sudo chown "$TSF_SIGNING_USER" "$STAGED_P12"
+  sudo chmod 0600 "$STAGED_P12"
+  sudo -u "$TSF_SIGNING_USER" security import "$STAGED_P12" -k "$SIGNING_KEYCHAIN_PATH" -P "$DIST_P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
+  sudo rm -f "$STAGED_P12"
+  sudo -u "$TSF_SIGNING_USER" security set-key-partition-list -S "apple-tool:,apple:,codesign:" -s -k "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
   unset SIGNING_KC_PASS DIST_P12_PASS
 
-  PROVISION_DEST="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-  mkdir -p "$PROVISION_DEST"
+  PROVISION_DEST="/Users/$TSF_SIGNING_USER/Library/Developer/Xcode/UserData/Provisioning Profiles"
+  sudo -u "$TSF_SIGNING_USER" mkdir -p "$PROVISION_DEST"
   if [[ -d "$PROFILES_DIR" ]]; then
     for prof in "$PROFILES_DIR"/*.mobileprovision; do
       [[ -f "$prof" ]] || continue
       prof_uuid=$(security cms -D -i "$prof" | plutil -extract UUID raw -o - - 2>/dev/null || true)
       if [[ -n "$prof_uuid" ]]; then
-        cp "$prof" "$PROVISION_DEST/${prof_uuid}.mobileprovision"
+        sudo cp "$prof" "$PROVISION_DEST/${prof_uuid}.mobileprovision"
+        sudo chown "$TSF_SIGNING_USER" "$PROVISION_DEST/${prof_uuid}.mobileprovision"
+        sudo chmod 0644 "$PROVISION_DEST/${prof_uuid}.mobileprovision"
       fi
     done
-    say "Copied provisioning profiles into $PROVISION_DEST"
+    say "Installed signer-owned provisioning profiles into $PROVISION_DEST"
   else
-    SKIPPED+=("Copy *.mobileprovision files into $PROVISION_DEST")
+    SKIPPED+=("Install *.mobileprovision files into $PROVISION_DEST owned by $TSF_SIGNING_USER")
   fi
 else
-  SKIPPED+=("Create isolated signing keychain $SIGNING_KEYCHAIN_PATH and import $DIST_P12_PATH + 4 profiles")
+  SKIPPED+=("Create isolated signing keychain $SIGNING_KEYCHAIN_PATH and import $DIST_P12_PATH + 4 profiles for $TSF_SIGNING_USER")
 fi
 pause "Press Enter once isolated signing Keychain and 4 profiles are in place"
 

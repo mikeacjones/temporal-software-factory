@@ -12,10 +12,11 @@ use temporalio_client::{
     Client, WorkflowListOptions, WorkflowQueryOptions, WorkflowStartOptions,
 };
 use thiserror::Error;
-use tsf_adapters::git_mirror::BareMirrorStore;
+use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::git_mirror::{BareMirrorStore, MirrorSyncRequest};
 use tsf_adapters::keychain::default_state_dir;
 use tsf_adapters::ledger::{ReleaseStagingRecordRow, RunsLedger};
-use tsf_policy::config::{ConfigError, ProjectEntry, ProjectsConfig};
+use tsf_policy::config::{ConfigError, ProjectEntry, ProjectsConfig, RepoConfig};
 use tsf_policy::public_release::SemverReleaseTag;
 use tsf_policy::release_staging::{
     ReleaseStagingState, release_staging_workflow_id, resolve_target_release_version,
@@ -253,7 +254,7 @@ pub async fn dispatch_release_stage(
         ))
     })?;
 
-    let (source_sha, latest_tag, existing_tags) =
+    let (source_sha, base_branch, latest_tag, existing_tags) =
         inspect_primary_mirror(state_dir, &primary.owner, &primary.name)?;
     let version_spec = args.version.as_deref().or(args.bump.as_deref());
     let target_tag = resolve_target_release_version(latest_tag.as_ref(), version_spec)
@@ -272,7 +273,7 @@ pub async fn dispatch_release_stage(
         repo: primary.name.clone(),
         version: target_tag.version().to_string(),
         source_sha: source_sha.clone(),
-        base_branch: "main".into(),
+        base_branch,
         operator_login,
         generation,
         skip_testflight: args.skip_testflight,
@@ -332,7 +333,7 @@ pub async fn dispatch_release_restage(
         ))
     })?;
 
-    let (source_sha, _latest_tag, existing_tags) =
+    let (source_sha, base_branch, _latest_tag, existing_tags) =
         inspect_primary_mirror(state_dir, &primary.owner, &primary.name)?;
     verify_tag_absent(state_dir, &project, &existing_tags, &target_tag)?;
 
@@ -358,7 +359,7 @@ pub async fn dispatch_release_restage(
         repo: primary.name.clone(),
         version: target_tag.version().to_string(),
         source_sha: source_sha.clone(),
-        base_branch: "main".into(),
+        base_branch,
         operator_login,
         generation,
         skip_testflight: args.skip_testflight,
@@ -578,53 +579,149 @@ fn validate_testflight_precondition(
     Ok(())
 }
 
-fn inspect_primary_mirror(
+fn read_mirror_origin_url(mirror_path: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["config", "--get", "remote.origin.url"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!url.is_empty()).then_some(url)
+}
+
+fn sync_mirror_fresh_if_remote(
     state_dir: &Path,
     owner: &str,
     repo: &str,
-) -> Result<(String, Option<SemverReleaseTag>, Vec<SemverReleaseTag>), ReleaseCliError> {
+) -> Result<PathBuf, ReleaseCliError> {
     let mirrors = BareMirrorStore::in_state_dir(state_dir);
     let mirror_path = mirrors
         .repo_mirror_path(owner, repo)
         .map_err(|e| ReleaseCliError::PolicyRefused(e.to_string()))?;
-    if !mirror_path.exists() {
+
+    let remote_url = if mirror_path.exists() {
+        read_mirror_origin_url(&mirror_path)
+    } else if state_dir.join("host.toml").is_file() {
+        Some(format!("https://github.com/{owner}/{repo}.git"))
+    } else {
         return Err(ReleaseCliError::PolicyRefused(format!(
-            "primary bare mirror for '{owner}/{repo}' not found at '{}'; sync mirror first",
+            "bare mirror for '{owner}/{repo}' not found at '{}'; sync mirror first",
             mirror_path.display()
         )));
+    };
+
+    let Some(remote_url) = remote_url else {
+        // Local offline bare mirror without a configured `remote.origin.url` (hermetic tests).
+        return Ok(mirror_path);
+    };
+
+    let auth = crate::project::resolve_onboard_git_auth(state_dir, &remote_url, owner, repo, None);
+    let sync = mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            remote_url,
+            auth,
+            extra_refspecs: vec![
+                "+refs/heads/*:refs/heads/*".into(),
+                "+refs/tags/*:refs/tags/*".into(),
+            ],
+            target_rev: None,
+        })
+        .map_err(|e| {
+            ReleaseCliError::PolicyRefused(format!(
+                "failed to sync bare mirror '{owner}/{repo}' with authoritative remote: {e}"
+            ))
+        })?;
+    Ok(sync.mirror_path)
+}
+
+fn resolve_base_branch(mirrors: &BareMirrorStore, owner: &str, repo: &str) -> String {
+    if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, "HEAD", ".tsf.toml")
+        && let Ok(raw) = String::from_utf8(bytes)
+        && let Ok(cfg) = RepoConfig::from_toml_str(&raw)
+        && !cfg.git.base_branch.trim().is_empty()
+    {
+        return cfg.git.base_branch;
     }
+    "main".to_string()
+}
+
+fn inspect_primary_mirror(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+) -> Result<(String, String, Option<SemverReleaseTag>, Vec<SemverReleaseTag>), ReleaseCliError> {
+    let mirror_path = sync_mirror_fresh_if_remote(state_dir, owner, repo)?;
+    let mirrors = BareMirrorStore::in_state_dir(state_dir);
+    let base_branch = resolve_base_branch(&mirrors, owner, repo);
 
     let head_sha = mirrors
-        .resolve_commit_sha(owner, repo, "refs/heads/main")
+        .resolve_commit_sha(owner, repo, &format!("refs/heads/{base_branch}"))
+        .or_else(|_| mirrors.resolve_commit_sha(owner, repo, "refs/heads/main"))
         .or_else(|_| mirrors.resolve_commit_sha(owner, repo, "HEAD"))
         .map_err(|e| {
             ReleaseCliError::PolicyRefused(format!(
-                "failed to resolve primary main HEAD SHA for '{owner}/{repo}': {e}"
+                "failed to resolve primary '{base_branch}' HEAD SHA for '{owner}/{repo}': {e}"
             ))
         })?;
 
-    let tags = list_semver_tags_in_mirror(&mirror_path);
+    // Fail closed if `runs-ledger.db` records a failing base Check for `head_sha`.
+    let ledger_path = state_dir.join("runs-ledger.db");
+    if ledger_path.exists()
+        && let Ok(Some(tsf_toml_bytes)) = mirrors.read_blob(owner, repo, &head_sha, ".tsf.toml")
+    {
+        let cfg_sha = sha256_hex(&tsf_toml_bytes);
+        let ledger =
+            RunsLedger::open(&ledger_path).map_err(|e| ReleaseCliError::Ledger(e.to_string()))?;
+        let repo_slug = format!("{owner}/{repo}");
+        if let Some(row) = ledger
+            .get_base_check_cache(&repo_slug, &head_sha, &cfg_sha)
+            .map_err(|e| ReleaseCliError::Ledger(e.to_string()))?
+            && !row.passed
+        {
+            let step = row.failing_step.as_deref().unwrap_or("unknown");
+            return Err(ReleaseCliError::PolicyRefused(format!(
+                "base branch '{base_branch}' HEAD {} has a failing cached base Check (step '{step}'); fix base branch before staging a release",
+                &head_sha[..head_sha.len().min(12)]
+            )));
+        }
+    }
+
+    let tags = list_semver_tags_in_mirror(&mirror_path)?;
     let latest_tag = tags.iter().max().cloned();
-    Ok((head_sha, latest_tag, tags))
+    Ok((head_sha, base_branch, latest_tag, tags))
 }
 
-fn list_semver_tags_in_mirror(mirror_path: &Path) -> Vec<SemverReleaseTag> {
-    let Ok(out) = Command::new("git")
+fn list_semver_tags_in_mirror(mirror_path: &Path) -> Result<Vec<SemverReleaseTag>, ReleaseCliError> {
+    let out = Command::new("git")
         .arg("--git-dir")
         .arg(mirror_path)
         .args(["for-each-ref", "--format=%(refname:short)", "refs/tags"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-    else {
-        return Vec::new();
-    };
+        .map_err(|e| {
+            ReleaseCliError::PolicyRefused(format!(
+                "failed to execute git for-each-ref in '{}': {e}",
+                mirror_path.display()
+            ))
+        })?;
     if !out.status.success() {
-        return Vec::new();
+        return Err(ReleaseCliError::PolicyRefused(format!(
+            "git for-each-ref refs/tags failed in '{}': {}",
+            mirror_path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
-    String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(SemverReleaseTag::parse)
-        .collect()
+        .collect())
 }
 
 fn verify_tag_absent(
@@ -641,13 +738,9 @@ fn verify_tag_absent(
         )));
     }
     if let Some(pub_repo) = project.public_release_repo() {
-        let mirrors = BareMirrorStore::in_state_dir(state_dir);
-        if let Ok(pub_path) = mirrors.repo_mirror_path(&pub_repo.owner, &pub_repo.name)
-            && pub_path.exists()
-            && list_semver_tags_in_mirror(&pub_path)
-                .iter()
-                .any(|t| t == target)
-        {
+        let pub_path = sync_mirror_fresh_if_remote(state_dir, &pub_repo.owner, &pub_repo.name)?;
+        let pub_tags = list_semver_tags_in_mirror(&pub_path)?;
+        if pub_tags.iter().any(|t| t == target) {
             return Err(ReleaseCliError::PolicyRefused(format!(
                 "tag '{}' already exists on public_release repository '{}/{}'",
                 target.tag(),
@@ -1068,5 +1161,161 @@ role = "primary"
             .await;
 
         env.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn inspect_primary_mirror_and_verify_tag_absent_sync_fresh_and_fail_closed() {
+        use tsf_adapters::git_mirror::GitAuth;
+        use tsf_adapters::ledger::BaseCheckCacheRow;
+
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let remotes_dir = temp.path().join("remotes");
+        let primary_remote = remotes_dir.join("primary.git");
+        let public_remote = remotes_dir.join("public.git");
+        fs::create_dir_all(&primary_remote).unwrap();
+        fs::create_dir_all(&public_remote).unwrap();
+        git(&primary_remote, &["init", "--bare", "--initial-branch=main"]);
+        git(&public_remote, &["init", "--bare", "--initial-branch=main"]);
+
+        let tsf_toml = "[git]\nbase_branch = \"main\"\n";
+        let work_pri = temp.path().join("work_pri");
+        fs::create_dir_all(&work_pri).unwrap();
+        git(&work_pri, &["init", "--quiet", "--initial-branch=main"]);
+        fs::write(work_pri.join(".tsf.toml"), tsf_toml).unwrap();
+        fs::write(work_pri.join("README.md"), "v1.0.0\n").unwrap();
+        git(&work_pri, &["add", "."]);
+        git(&work_pri, &["commit", "-m", "v1.0.0"]);
+        git(&work_pri, &["tag", "v1.0.0"]);
+        git(&work_pri, &["remote", "add", "origin", primary_remote.to_str().unwrap()]);
+        git(&work_pri, &["push", "origin", "main", "--tags"]);
+
+        let work_pub = temp.path().join("work_pub");
+        fs::create_dir_all(&work_pub).unwrap();
+        git(&work_pub, &["init", "--quiet", "--initial-branch=main"]);
+        fs::write(work_pub.join("README.md"), "public v1.0.0\n").unwrap();
+        git(&work_pub, &["add", "."]);
+        git(&work_pub, &["commit", "-m", "public v1.0.0"]);
+        git(&work_pub, &["tag", "v1.0.0"]);
+        git(&work_pub, &["remote", "add", "origin", public_remote.to_str().unwrap()]);
+        git(&work_pub, &["push", "origin", "main", "--tags"]);
+
+        // Warm both mirrors at v1.0.0.
+        let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+        mirrors
+            .sync_repo(&MirrorSyncRequest {
+                owner: "mikeacjones".into(),
+                repo: "demo-ios".into(),
+                remote_url: primary_remote.to_str().unwrap().into(),
+                auth: GitAuth::None,
+                extra_refspecs: vec!["+refs/tags/*:refs/tags/*".into()],
+                target_rev: None,
+            })
+            .unwrap();
+        mirrors
+            .sync_repo(&MirrorSyncRequest {
+                owner: "mikeacjones".into(),
+                repo: "demo-public".into(),
+                remote_url: public_remote.to_str().unwrap().into(),
+                auth: GitAuth::None,
+                extra_refspecs: vec!["+refs/tags/*:refs/tags/*".into()],
+                target_rev: None,
+            })
+            .unwrap();
+
+        // Advance primary remote AND tag v1.1.0, and tag v1.1.1 on public_release remote!
+        fs::write(work_pri.join("README.md"), "v1.1.0\n").unwrap();
+        git(&work_pri, &["add", "."]);
+        git(&work_pri, &["commit", "-m", "v1.1.0"]);
+        git(&work_pri, &["tag", "v1.1.0"]);
+        fs::write(work_pri.join("README.md"), "v1.1.1-dev\n").unwrap();
+        git(&work_pri, &["add", "."]);
+        git(&work_pri, &["commit", "-m", "next"]);
+        let fresh_sha = git(&work_pri, &["rev-parse", "HEAD"]);
+        git(&work_pri, &["push", "origin", "main", "--tags"]);
+
+        git(&work_pub, &["tag", "v1.1.1"]);
+        git(&work_pub, &["push", "origin", "--tags"]);
+
+        // 1. inspect_primary_mirror fetches fresh commit SHA and fresh v1.1.0 tag!
+        let (resolved_sha, base_branch, latest_tag, tags) =
+            inspect_primary_mirror(&state_dir, "mikeacjones", "demo-ios").unwrap();
+        assert_eq!(resolved_sha, fresh_sha);
+        assert_eq!(base_branch, "main");
+        assert_eq!(latest_tag.as_ref().map(SemverReleaseTag::tag), Some("v1.1.0"));
+
+        let project = ProjectsConfig::from_toml_str(
+            r#"
+version = 1
+
+[[projects]]
+project_id = "demo-ios"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-ios"
+role = "primary"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-public"
+role = "public_release"
+
+[projects.public_sanitization]
+include_paths = ["SpokenShelf/**"]
+public_owned_paths = ["LICENSE", "README.md"]
+forbidden_patterns = ["audiobookshelf-ios", ".tsf.toml"]
+public_pages_urls = []
+ingest_public_issues = false
+"#,
+        )
+        .unwrap()
+        .projects
+        .remove(0);
+
+        // 2. verify_tag_absent syncs public_release mirror fresh and catches existing v1.1.1 tag!
+        let v111 = SemverReleaseTag::parse("v1.1.1").unwrap();
+        let err = verify_tag_absent(&state_dir, &project, &tags, &v111)
+            .expect_err("must catch freshly fetched public_release tag v1.1.1");
+        assert!(err.to_string().contains("already exists on public_release"));
+
+        // 3. list_semver_tags_in_mirror fails closed on a non-git directory!
+        let bogus = temp.path().join("not-a-git-repo");
+        fs::create_dir_all(&bogus).unwrap();
+        assert!(list_semver_tags_in_mirror(&bogus).is_err());
+
+        // 4. Missing public_release mirror fails closed (never silently assumes zero tags)!
+        let pub_mirror = mirrors.repo_mirror_path("mikeacjones", "demo-public").unwrap();
+        fs::remove_dir_all(&pub_mirror).unwrap();
+        let v120 = SemverReleaseTag::parse("v1.2.0").unwrap();
+        let missing_err = verify_tag_absent(&state_dir, &project, &tags, &v120)
+            .expect_err("missing public_release mirror MUST fail closed");
+        assert!(missing_err.to_string().contains("not found"));
+
+        // 5. Failing base_check_cache entry in runs-ledger.db fails closed!
+        let ledger = RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap();
+        ledger
+            .put_base_check_cache(&BaseCheckCacheRow {
+                repo: "mikeacjones/demo-ios".into(),
+                base_sha: fresh_sha,
+                check_config_sha: sha256_hex(tsf_toml.as_bytes()),
+                passed: false,
+                failing_step: Some("xcodebuild-test".into()),
+                failure_sig_hash: Some("cafebabe".into()),
+                run_ulid: "01BASEFAIL".into(),
+                recorded_at_ms: 1_796_920_000_000,
+            })
+            .unwrap();
+        let base_err = inspect_primary_mirror(&state_dir, "mikeacjones", "demo-ios")
+            .expect_err("failing cached base Check MUST fail closed");
+        assert!(base_err.to_string().contains("xcodebuild-test"));
     }
 }

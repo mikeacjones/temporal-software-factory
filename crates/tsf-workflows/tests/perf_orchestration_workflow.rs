@@ -341,6 +341,8 @@ impl ScriptedPerfActivities {
                             summary: "No further material speedup found.".into(),
                             hypothesis: None,
                             changes_made: vec![],
+                            before_value: None,
+                            after_value: None,
                         },
                         None,
                         None,
@@ -868,6 +870,7 @@ fn make_perf_evidence(
         results,
         optimize_enabled,
         eligible_optimize_guards: eligible_guards.into_iter().map(String::from).collect(),
+        optimize_min_gain_rel: Some(0.10),
     }
 }
 
@@ -1284,6 +1287,8 @@ async fn shared_polish_slot_optimize_noop_and_failure_consume_slot_without_simpl
                     summary: "No safe optimization improves query count over head_sha.".into(),
                     hypothesis: None,
                     changes_made: vec![],
+                    before_value: None,
+                    after_value: None,
                 },
                 None,
                 None,
@@ -1557,6 +1562,8 @@ async fn accepted_optimize_commit_reenters_full_verification_hands_off_once_and_
                 summary: "Batch-fetch chapter metadata in a single SQLite query.".into(),
                 hypothesis: Some("Eliminating N+1 loop cuts query count by 40%.".into()),
                 changes_made: vec!["Replaced per-item lookup with single IN (...) query.".into()],
+                before_value: Some(14.0),
+                after_value: Some(8.0),
             },
             Some("/tmp/runs/opt/workspace.bundle".into()),
             Some("head-opt-2".into()),
@@ -1834,6 +1841,229 @@ async fn non_perf_pr_still_runs_simplify_instead_of_optimize() {
                 .await
                 .unwrap();
             let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn optimize_below_min_gain_rel_or_missing_metrics_skips_publish_and_preserves_green_head() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+
+    let contract = make_contract("swift test");
+    let state = Arc::new(Mutex::new(PerfTestState {
+        check_queue: VecDeque::from([
+            // Case 1: Optimize claims 3.6% gain (14.0 -> 13.5) when min_gain_rel = 10% -> must skip publish!
+            ScriptedCheckReply {
+                passed: true,
+                adversarial_enabled: false,
+                perf_evidence: Some(make_perf_evidence(
+                    "base-gain-1",
+                    "head-gain-1",
+                    "perf-cfg-g1",
+                    "harness-g1",
+                    true,
+                    vec!["shelfcore-search-queries"],
+                )),
+            },
+            // Case 2: Optimize omits before_value/after_value -> must skip publish!
+            ScriptedCheckReply {
+                passed: true,
+                adversarial_enabled: false,
+                perf_evidence: Some(make_perf_evidence(
+                    "base-gain-2",
+                    "head-gain-2",
+                    "perf-cfg-g2",
+                    "harness-g2",
+                    true,
+                    vec!["shelfcore-search-queries"],
+                )),
+            },
+        ]),
+        optimize_queue: VecDeque::from([
+            Ok((
+                OptimizeOutcomeProposal {
+                    status: OptimizeStatus::Optimized,
+                    target_guard: "shelfcore-search-queries".into(),
+                    summary: "Tiny micro-tweak below min_gain_rel.".into(),
+                    hypothesis: Some("Minor tweak".into()),
+                    changes_made: vec!["Micro tweak".into()],
+                    before_value: Some(14.0),
+                    after_value: Some(13.5),
+                },
+                Some("/tmp/runs/opt-small/workspace.bundle".into()),
+                Some("head-gain-1-bad".into()),
+            )),
+            Ok((
+                OptimizeOutcomeProposal {
+                    status: OptimizeStatus::Optimized,
+                    target_guard: "shelfcore-search-queries".into(),
+                    summary: "Unmeasured optimization.".into(),
+                    hypothesis: None,
+                    changes_made: vec!["Unverified tweak".into()],
+                    before_value: None,
+                    after_value: None,
+                },
+                Some("/tmp/runs/opt-unmeasured/workspace.bundle".into()),
+                Some("head-gain-2-bad".into()),
+            )),
+        ]),
+        current_contract: Some((contract, "contract-gain-1".into())),
+        next_landed_sha: Some("head-gain-1".into()),
+        pr_base_sha: "base-gain-1".into(),
+        pr_is_draft: true,
+        ..Default::default()
+    }));
+
+    let (mut orch, mut runner, orch_sd, runner_sd) = spawn_workers(
+        &env,
+        ScriptedPerfActivities {
+            state: Arc::clone(&state),
+        },
+    );
+    let client = env.client().clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            // --- Case 1: Gain below min_gain_rel (10%) ---
+            let wf_1 = workitem_issue_workflow_id("mikeacjones", "demo", 1098);
+            let handle_1 = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wf_1, AutonomyMode::HumanMerge),
+                    WorkItemWorkflow::on_trigger,
+                    ready_signal("d-1098-ready", 1098),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_1).build(),
+                )
+                .await
+                .unwrap();
+
+            let mut snap_1 = None;
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle_1
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    snap_1 = Some(snap);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_1 = snap_1.expect("below-threshold Optimize must preserve green head");
+            assert!(!snap_1.halted);
+            assert_eq!(snap_1.active_head_sha.as_deref(), Some("head-gain-1"));
+            {
+                let st = state.lock().unwrap();
+                let opt_publishes = st
+                    .published_implements
+                    .iter()
+                    .filter(|p| p.task_role == Some(AgentTaskRole::Optimize))
+                    .count();
+                assert_eq!(
+                    opt_publishes, 0,
+                    "Optimize below min_gain_rel must NOT overwrite green PR head"
+                );
+            }
+            handle_1
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_1.get_result(Default::default()).await.unwrap();
+
+            // --- Case 2: Missing measured before_value/after_value ---
+            {
+                let mut st = state.lock().unwrap();
+                st.published_implements.clear();
+                st.next_landed_sha = Some("head-gain-2".into());
+                st.pr_base_sha = "base-gain-2".into();
+                st.pr_number = 0;
+                st.pr_is_draft = true;
+            }
+            let wf_2 = workitem_issue_workflow_id("mikeacjones", "demo", 1099);
+            let handle_2 = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wf_2, AutonomyMode::HumanMerge),
+                    WorkItemWorkflow::on_trigger,
+                    ready_signal("d-1099-ready", 1099),
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_2).build(),
+                )
+                .await
+                .unwrap();
+
+            let mut snap_2 = None;
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle_2
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.phase_label == "awaiting_human_review" {
+                    snap_2 = Some(snap);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap_2 = snap_2.expect("unmeasured Optimize must preserve green head");
+            assert!(!snap_2.halted);
+            assert_eq!(snap_2.active_head_sha.as_deref(), Some("head-gain-2"));
+            {
+                let st = state.lock().unwrap();
+                let opt_publishes = st
+                    .published_implements
+                    .iter()
+                    .filter(|p| p.task_role == Some(AgentTaskRole::Optimize))
+                    .count();
+                assert_eq!(
+                    opt_publishes, 0,
+                    "Optimize without measured metrics must NOT overwrite green PR head"
+                );
+            }
+            handle_2
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle_2.get_result(Default::default()).await.unwrap();
+
             coord
                 .signal(
                     CapacityCoordinatorWorkflow::shutdown,

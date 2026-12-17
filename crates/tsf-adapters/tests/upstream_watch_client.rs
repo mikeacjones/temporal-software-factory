@@ -685,3 +685,105 @@ async fn runner_toolchain_probe_and_delimiter_escaped_evidence_fencing() {
     assert!(evidence_md.contains("&lt;!-- tsf-verification-contract"));
     assert!(!evidence_md.contains('\u{0007}'));
 }
+
+#[tokio::test]
+async fn github_cross_origin_link_next_to_allowlisted_provider_is_rejected_without_pat_disclosure() {
+    // 1. Cross-provider `Link: <https://rubygems.org/api/v1/versions/fastlane.json>; rel="next"`
+    //    must be rejected even when `rubygems.org` is in the global `allowed_hosts` allowlist!
+    let gh_state = Arc::new(Mutex::new(MockUpstreamState {
+        github_pages: vec![json!([
+            {
+                "id": 201,
+                "tag_name": "v2.41.0",
+                "name": "v2.41.0",
+                "body": "Release notes",
+                "draft": false,
+                "prerelease": false
+            }
+        ])],
+        github_poisoned_link_next: Some(
+            "https://rubygems.org/api/v1/versions/fastlane.json".into(),
+        ),
+        ..Default::default()
+    }));
+    let (_gh_base, mut endpoints) = start_mock_server(Arc::clone(&gh_state)).await;
+    endpoints.allowed_hosts.insert("rubygems.org".into());
+    endpoints.allowed_hosts.insert("xcodereleases.com".into());
+
+    let client = UpstreamSourceClient::new(None)
+        .unwrap()
+        .with_test_endpoints(endpoints.clone())
+        .with_optional_github_pat(Some(Zeroizing::new("ghp_super_secret_pat".into())));
+
+    let source = UpstreamWatchSource::GithubReleases {
+        repo: "advplyr/audiobookshelf".into(),
+        tag_prefix: Some("v".into()),
+        include_prereleases: false,
+        min_bump: VersionBumpKind::Patch,
+    };
+
+    let err = client
+        .poll(&source, &PollValidators::default(), 1_700_000_000_000)
+        .await
+        .expect_err("cross-provider Link rel=next to rubygems.org must be rejected");
+    assert!(
+        matches!(
+            err,
+            UpstreamSourceError::DisallowedHost { .. } | UpstreamSourceError::DisallowedScheme { .. }
+        ),
+        "expected cross-origin rejection error, got {err:?}"
+    );
+    {
+        let st = gh_state.lock().unwrap();
+        assert_eq!(st.seen_github_auth.len(), 1);
+        assert_eq!(
+            st.seen_github_auth[0].as_deref(),
+            Some("Bearer ghp_super_secret_pat")
+        );
+    }
+
+    // 2. Also prove that a second allowlisted server on the same host (`127.0.0.1`) but a
+    //    DIFFERENT port is rejected as cross-origin and NEVER receives the GitHub PAT.
+    let other_state = Arc::new(Mutex::new(MockUpstreamState {
+        rubygems_payload: json!([{ "number": "2.226.0", "prerelease": false }]),
+        ..Default::default()
+    }));
+    let (other_base, _other_endpoints) = start_mock_server(Arc::clone(&other_state)).await;
+    {
+        let mut st = gh_state.lock().unwrap();
+        st.github_poisoned_link_next =
+            Some(format!("{other_base}/api/v1/versions/fastlane.json"));
+    }
+
+    let err2 = client
+        .poll(&source, &PollValidators::default(), 1_700_000_000_000)
+        .await
+        .expect_err("different-port Link rel=next must be rejected as cross-origin");
+    assert!(
+        matches!(err2, UpstreamSourceError::DisallowedHost { .. }),
+        "expected DisallowedHost for cross-port pagination link, got {err2:?}"
+    );
+    {
+        let other = other_state.lock().unwrap();
+        assert!(
+            other.seen_other_auth.is_empty(),
+            "cross-origin target must NEVER receive a request or GitHub PAT: {:?}",
+            other.seen_other_auth
+        );
+    }
+
+    // 3. Direct production-default validation also rejects cross-provider allowlisted hosts.
+    let prod = UpstreamSourceClient::new(None).unwrap();
+    assert!(
+        prod.validate_github_api_url("https://api.github.com/repos/a/b/releases?page=2")
+            .is_ok()
+    );
+    assert!(matches!(
+        prod.validate_github_api_url("https://rubygems.org/api/v1/versions/fastlane.json"),
+        Err(UpstreamSourceError::DisallowedHost { .. })
+    ));
+    assert!(matches!(
+        prod.validate_github_api_url("https://api.github.com:8443/repos/a/b/releases?page=2"),
+        Err(UpstreamSourceError::DisallowedHost { .. })
+    ));
+}

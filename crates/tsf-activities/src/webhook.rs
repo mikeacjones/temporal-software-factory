@@ -3,8 +3,9 @@
 //! missed-delivery replay pipeline (Spec §1.2, §1.6, §2.1, ADR-0004).
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,8 @@ use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use thiserror::Error;
-use tsf_adapters::git_mirror::BareMirrorStore;
+use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::git_mirror::{BareMirrorStore, GitAuth, MirrorSyncRequest};
 use tsf_adapters::github::{
     GitHubError, HumanSurface, OpsFaultReport, WebhookDeliverySource, parse_rfc3339_utc_secs,
 };
@@ -23,9 +25,11 @@ use tsf_policy::climb::{extract_climb_name_from_pr, parse_climb_pr_marker};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::implement::compute_issue_body_sha256;
+use tsf_policy::public_release::SemverReleaseTag;
 use tsf_policy::readiness::{
     is_human_revert_commit_or_pr, is_retro_branch_or_pr, should_trigger_watermark_retro,
 };
+use tsf_policy::release_staging::{release_staging_workflow_id, resolve_target_release_version};
 use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
     RoutedWebhookDetail, RoutedWebhookDispatch, WebhookDropReason, WebhookRouteDecision,
@@ -35,6 +39,7 @@ use tsf_policy::workitem::{
     BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, SlashCommand, WorkItemKind, parse_slash_command,
 };
 use tsf_workflows::activities::{ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput};
+use tsf_workflows::release_staging::{ReleaseStagingWorkflow, ReleaseStagingWorkflowInput};
 use tsf_workflows::scheduled::{
     ScheduledPostMergeBaseCheckInput, ScheduledRetroInput, ScheduledTaskKind,
     ScheduledTriggerInput, ScheduledTriggerWorkflow,
@@ -138,6 +143,16 @@ pub trait WebhookTriggerClient: Send + Sync {
         &'a self,
         _workflow_id: String,
         _input: ScheduledTriggerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Start an operator-triggered pre-tag `ReleaseStagingWorkflow`
+    /// (`release-stage/<owner>/<primary>/<version>`, Spec §4.2, ADR-0015).
+    fn start_release_staging<'a>(
+        &'a self,
+        _workflow_id: String,
+        _input: ReleaseStagingWorkflowInput,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
@@ -278,6 +293,37 @@ impl WebhookTriggerClient for TemporalTriggerClient {
         input: ScheduledTriggerInput,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         self.start_watermark_retro(workflow_id, input)
+    }
+
+    fn start_release_staging<'a>(
+        &'a self,
+        workflow_id: String,
+        mut input: ReleaseStagingWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            input.timing = self.timing;
+            match self
+                .client
+                .start_workflow(
+                    ReleaseStagingWorkflow::run,
+                    input,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &workflow_id).build(),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("AlreadyExists") || msg.contains("already started") {
+                        Err(format!(
+                            "release staging workflow '{workflow_id}' is already running: {msg}"
+                        ))
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
+        })
     }
 }
 
@@ -733,6 +779,24 @@ impl WebhookProcessor {
                 })
             }
             WebhookRouteDecision::Dispatch(routed) => {
+                if let RoutedWebhookDetail::IssueComment {
+                    issue_number,
+                    slash_command: Some(SlashCommand::StageRelease { version_spec }),
+                    ..
+                } = &routed.detail
+                {
+                    return self
+                        .handle_stage_release_slash_command(
+                            &delivery,
+                            &projects,
+                            &routed,
+                            *issue_number,
+                            version_spec.as_deref(),
+                            newly_claimed_immutable_echo.as_deref(),
+                        )
+                        .await;
+                }
+
                 let enroll_via_signal_with_start = should_signal_with_start(&routed);
                 let workflow_id = routed.workflow_id.clone();
                 let workitem_kind = routed.workitem_kind;
@@ -1398,6 +1462,580 @@ impl WebhookProcessor {
             }
         }
     }
+
+    async fn post_stage_release_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        body: &str,
+    ) {
+        if let Some(gh) = &self.github
+            && let Err(err) = gh.create_issue_comment(owner, repo, issue_number, body).await
+        {
+            tracing::warn!(
+                owner,
+                repo,
+                issue_number,
+                error = %err,
+                "failed to post /tsf stage-release GitHub acknowledgement comment"
+            );
+        }
+    }
+
+    async fn handle_stage_release_slash_command(
+        &self,
+        delivery: &IncomingWebhookDelivery,
+        projects: &ProjectsConfig,
+        routed: &RoutedWebhookDispatch,
+        issue_number: u64,
+        version_spec: Option<&str>,
+        newly_claimed_immutable_echo: Option<&str>,
+    ) -> Result<WebhookProcessOutcome, WebhookProcessError> {
+        if routed.is_companion_source() {
+            let msg =
+                "/tsf stage-release can only be triggered from the primary repository".to_string();
+            self.post_stage_release_comment(
+                &routed.source_owner,
+                &routed.source_repo_name,
+                issue_number,
+                &format!("Refused `/tsf stage-release`: {msg}."),
+            )
+            .await;
+            return Ok(WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+            });
+        }
+
+        let actor = routed.sender.as_deref().unwrap_or("");
+        if self.operator_login.is_empty() || !actor.eq_ignore_ascii_case(&self.operator_login) {
+            return Ok(WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::UnauthorizedSlashCommand {
+                    author: actor.to_string(),
+                },
+            });
+        }
+
+        let Some(project) = projects
+            .projects
+            .iter()
+            .find(|p| p.project_id == routed.project_id && p.enabled)
+        else {
+            let msg = format!(
+                "project '{}' is not enrolled or is disabled in projects.toml",
+                routed.project_id
+            );
+            self.post_stage_release_comment(
+                &routed.owner,
+                &routed.repo,
+                issue_number,
+                &format!("Refused `/tsf stage-release`: {msg}."),
+            )
+            .await;
+            return Ok(WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+            });
+        };
+
+        let Some(primary) = project.primary_repo() else {
+            let msg = format!(
+                "project '{}' has no primary repository configured",
+                project.project_id
+            );
+            self.post_stage_release_comment(
+                &routed.owner,
+                &routed.repo,
+                issue_number,
+                &format!("Refused `/tsf stage-release`: {msg}."),
+            )
+            .await;
+            return Ok(WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+            });
+        };
+
+        // Match `ctl_release.rs` (`validate_testflight_precondition`): fail closed when
+        // `[projects.testflight]` is absent or `enabled = false` (Spec §4.2).
+        if !project.testflight.as_ref().is_some_and(|tf| tf.enabled) {
+            let msg = format!(
+                "project '{}' does not have [projects.testflight].enabled = true",
+                project.project_id
+            );
+            self.post_stage_release_comment(
+                &primary.owner,
+                &primary.name,
+                issue_number,
+                &format!(
+                    "Refused `/tsf stage-release`: {msg}.\n\nRun `scripts/setup-ios-release-staging.sh` to configure TestFlight signing & App Store Connect credentials, or run `tsf ctl release stage {} --skip-testflight` to stage Draft PRs only.",
+                    project.project_id
+                ),
+            )
+            .await;
+            return Ok(WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+            });
+        }
+
+        let Some(state_dir) = self.state_dir.as_deref() else {
+            let msg = "host state_dir is not configured; primary bare mirror unavailable".into();
+            self.post_stage_release_comment(
+                &primary.owner,
+                &primary.name,
+                issue_number,
+                "Refused `/tsf stage-release`: host bare mirror is unavailable (`state_dir` not configured).",
+            )
+            .await;
+            return Ok(WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+            });
+        };
+
+        let mirrors = BareMirrorStore::in_state_dir(state_dir);
+        let mirror_path = match self
+            .sync_release_mirror_fresh(state_dir, &primary.owner, &primary.name)
+            .await
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                self.post_stage_release_comment(
+                    &primary.owner,
+                    &primary.name,
+                    issue_number,
+                    &format!("Refused `/tsf stage-release`: {msg}."),
+                )
+                .await;
+                return Ok(WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                });
+            }
+        };
+
+        let (_, base_branch, _) =
+            self.resolve_repo_workflow_defaults(&primary.owner, &primary.name);
+        let source_sha = match mirrors
+            .resolve_commit_sha(
+                &primary.owner,
+                &primary.name,
+                &format!("refs/heads/{base_branch}"),
+            )
+            .or_else(|_| mirrors.resolve_commit_sha(&primary.owner, &primary.name, "refs/heads/main"))
+            .or_else(|_| mirrors.resolve_commit_sha(&primary.owner, &primary.name, "HEAD"))
+        {
+            Ok(sha) => sha,
+            Err(e) => {
+                let msg = format!(
+                    "failed to resolve primary '{base_branch}' HEAD SHA for '{}/{}': {e}",
+                    primary.owner, primary.name
+                );
+                self.post_stage_release_comment(
+                    &primary.owner,
+                    &primary.name,
+                    issue_number,
+                    &format!("Refused `/tsf stage-release`: {msg}."),
+                )
+                .await;
+                return Ok(WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                });
+            }
+        };
+
+        // When a live GitHub surface exposes `get_branch_sha`, confirm the synced mirror matches
+        // the authoritative remote `base_branch` HEAD (failing closed on drift or API failure).
+        if let Some(github) = &self.github {
+            match github
+                .get_branch_sha(&primary.owner, &primary.name, &base_branch)
+                .await
+            {
+                Ok(Some(remote_sha)) if !remote_sha.eq_ignore_ascii_case(&source_sha) => {
+                    let msg = format!(
+                        "primary mirror '{base_branch}' HEAD ({}) is stale relative to authoritative remote HEAD ({})",
+                        &source_sha[..source_sha.len().min(12)],
+                        &remote_sha[..remote_sha.len().min(12)]
+                    );
+                    self.post_stage_release_comment(
+                        &primary.owner,
+                        &primary.name,
+                        issue_number,
+                        &format!("Refused `/tsf stage-release`: {msg}."),
+                    )
+                    .await;
+                    return Ok(WebhookProcessOutcome::Dropped {
+                        reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                    });
+                }
+                Ok(_) => {}
+                Err(GitHubError::Api { status: 501, .. }) => {}
+                Err(e) => {
+                    let msg = format!(
+                        "failed to verify authoritative '{base_branch}' HEAD on '{}/{}': {e}",
+                        primary.owner, primary.name
+                    );
+                    self.post_stage_release_comment(
+                        &primary.owner,
+                        &primary.name,
+                        issue_number,
+                        &format!("Refused `/tsf stage-release`: {msg}."),
+                    )
+                    .await;
+                    return Ok(WebhookProcessOutcome::Dropped {
+                        reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                    });
+                }
+            }
+        }
+
+        // Fail closed if `runs-ledger.db` records a failing base Check for `source_sha`.
+        if let Ok(Some(tsf_toml_bytes)) =
+            mirrors.read_blob(&primary.owner, &primary.name, &source_sha, ".tsf.toml")
+        {
+            let cfg_sha = sha256_hex(&tsf_toml_bytes);
+            let repo_slug = format!("{}/{}", primary.owner, primary.name);
+            let cached_base = {
+                let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                guard.get_base_check_cache(&repo_slug, &source_sha, &cfg_sha)?
+            };
+            if let Some(row) = cached_base
+                && !row.passed
+            {
+                let step = row.failing_step.as_deref().unwrap_or("unknown");
+                let msg = format!(
+                    "base branch '{base_branch}' HEAD {} has a failing cached base Check (step '{step}'); fix base branch before staging a release",
+                    &source_sha[..source_sha.len().min(12)]
+                );
+                self.post_stage_release_comment(
+                    &primary.owner,
+                    &primary.name,
+                    issue_number,
+                    &format!("Refused `/tsf stage-release`: {msg}."),
+                )
+                .await;
+                return Ok(WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                });
+            }
+        }
+
+        let existing_tags = match list_semver_tags_in_mirror(&mirror_path) {
+            Ok(tags) => tags,
+            Err(msg) => {
+                self.post_stage_release_comment(
+                    &primary.owner,
+                    &primary.name,
+                    issue_number,
+                    &format!("Refused `/tsf stage-release`: {msg}."),
+                )
+                .await;
+                return Ok(WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                });
+            }
+        };
+        let latest_tag = existing_tags.iter().max().cloned();
+        let target_tag = match resolve_target_release_version(latest_tag.as_ref(), version_spec) {
+            Ok(tag) => tag,
+            Err(msg) => {
+                self.post_stage_release_comment(
+                    &primary.owner,
+                    &primary.name,
+                    issue_number,
+                    &format!("Refused `/tsf stage-release`: {msg}."),
+                )
+                .await;
+                return Ok(WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                });
+            }
+        };
+
+        if existing_tags.iter().any(|t| t == &target_tag) {
+            let msg = format!(
+                "tag '{}' already exists on primary repository '{}/{}'",
+                target_tag.tag(),
+                primary.owner,
+                primary.name
+            );
+            self.post_stage_release_comment(
+                &primary.owner,
+                &primary.name,
+                issue_number,
+                &format!("Refused `/tsf stage-release`: {msg}."),
+            )
+            .await;
+            return Ok(WebhookProcessOutcome::Dropped {
+                reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+            });
+        }
+        if let Some(pub_repo) = project.public_release_repo() {
+            let pub_path = match self
+                .sync_release_mirror_fresh(state_dir, &pub_repo.owner, &pub_repo.name)
+                .await
+            {
+                Ok(p) => p,
+                Err(msg) => {
+                    let full_msg = format!(
+                        "failed to verify public_release mirror '{}/{}': {msg}",
+                        pub_repo.owner, pub_repo.name
+                    );
+                    self.post_stage_release_comment(
+                        &primary.owner,
+                        &primary.name,
+                        issue_number,
+                        &format!("Refused `/tsf stage-release`: {full_msg}."),
+                    )
+                    .await;
+                    return Ok(WebhookProcessOutcome::Dropped {
+                        reason: WebhookDropReason::InvalidSlashCommand { message: full_msg },
+                    });
+                }
+            };
+            let pub_tags = match list_semver_tags_in_mirror(&pub_path) {
+                Ok(tags) => tags,
+                Err(msg) => {
+                    let full_msg = format!(
+                        "failed to list tags on public_release mirror '{}/{}': {msg}",
+                        pub_repo.owner, pub_repo.name
+                    );
+                    self.post_stage_release_comment(
+                        &primary.owner,
+                        &primary.name,
+                        issue_number,
+                        &format!("Refused `/tsf stage-release`: {full_msg}."),
+                    )
+                    .await;
+                    return Ok(WebhookProcessOutcome::Dropped {
+                        reason: WebhookDropReason::InvalidSlashCommand { message: full_msg },
+                    });
+                }
+            };
+            if pub_tags.iter().any(|t| t == &target_tag) {
+                let msg = format!(
+                    "tag '{}' already exists on public_release repository '{}/{}'",
+                    target_tag.tag(),
+                    pub_repo.owner,
+                    pub_repo.name
+                );
+                self.post_stage_release_comment(
+                    &primary.owner,
+                    &primary.name,
+                    issue_number,
+                    &format!("Refused `/tsf stage-release`: {msg}."),
+                )
+                .await;
+                return Ok(WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::InvalidSlashCommand { message: msg },
+                });
+            }
+        }
+
+        let generation = {
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            guard
+                .latest_release_staging_record(&project.project_id, target_tag.version())?
+                .map(|r| (r.generation.max(0) as u32).saturating_add(1))
+                .unwrap_or(1)
+        };
+
+        let workflow_id =
+            release_staging_workflow_id(&primary.owner, &primary.name, target_tag.version());
+        let skip_public_pr = project.public_release_repo().is_none();
+        let wf_input = ReleaseStagingWorkflowInput {
+            project_id: project.project_id.clone(),
+            owner: primary.owner.clone(),
+            repo: primary.name.clone(),
+            version: target_tag.version().to_string(),
+            source_sha: source_sha.clone(),
+            base_branch,
+            operator_login: actor.to_string(),
+            generation,
+            skip_testflight: false,
+            skip_public_pr,
+            timing: WorkflowTimingConfig::default(),
+        };
+
+        if let Err(message) = self
+            .trigger_client
+            .start_release_staging(workflow_id.clone(), wf_input)
+            .await
+        {
+            if message.contains("already running")
+                || message.contains("AlreadyExists")
+                || message.contains("already started")
+            {
+                self.post_stage_release_comment(
+                    &primary.owner,
+                    &primary.name,
+                    issue_number,
+                    &format!(
+                        "Release staging workflow `{workflow_id}` is already running for **{}**.",
+                        target_tag.tag()
+                    ),
+                )
+                .await;
+                return Ok(WebhookProcessOutcome::Dropped {
+                    reason: WebhookDropReason::InvalidSlashCommand { message },
+                });
+            }
+            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+            let _ = guard.delete_webhook_delivery(&delivery.delivery_guid);
+            if let Some(echo_guid) = newly_claimed_immutable_echo {
+                let _ = guard.delete_webhook_delivery(echo_guid);
+            }
+            return Err(WebhookProcessError::Dispatch {
+                workflow_id,
+                message,
+            });
+        }
+
+        let short_sha = &source_sha[..source_sha.len().min(12)];
+        self.post_stage_release_comment(
+            &primary.owner,
+            &primary.name,
+            issue_number,
+            &format!(
+                "Started pre-tag release staging for **{}** (gen `{generation}`, sha `{short_sha}`) via workflow `{workflow_id}`.\n\n- TestFlight upload: enabled\n- Public Draft PR: {}\n- Neither Draft PR will be auto-merged and no git tag will be created.",
+                target_tag.tag(),
+                if skip_public_pr {
+                    "skipped (no `public_release` repo configured)"
+                } else {
+                    "enabled"
+                }
+            ),
+        )
+        .await;
+
+        Ok(WebhookProcessOutcome::Dispatched {
+            workflow_id,
+            workitem_kind: WorkItemKind::PublicRelease,
+        })
+    }
+
+    async fn sync_release_mirror_fresh(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+    ) -> Result<PathBuf, String> {
+        let mirrors = BareMirrorStore::in_state_dir(state_dir);
+        let mirror_path = mirrors
+            .repo_mirror_path(owner, repo)
+            .map_err(|e| format!("invalid bare mirror path for '{owner}/{repo}': {e}"))?;
+
+        let remote_url = if mirror_path.exists() {
+            read_mirror_origin_url(&mirror_path)
+        } else if self.github.is_some() {
+            Some(format!("https://github.com/{owner}/{repo}.git"))
+        } else {
+            return Err(format!(
+                "bare mirror for '{owner}/{repo}' not found at '{}'; sync mirror first",
+                mirror_path.display()
+            ));
+        };
+
+        let Some(remote_url) = remote_url else {
+            // Local offline bare mirror without a configured `remote.origin.url` (hermetic tests).
+            return Ok(mirror_path);
+        };
+
+        let is_local = is_local_git_remote(&remote_url);
+        let auth = if is_local {
+            GitAuth::None
+        } else if let Some(github) = &self.github {
+            match github.mint_git_write_token(owner, repo).await {
+                Ok(tok) => GitAuth::HttpsBearerToken(tok),
+                Err(GitHubError::Api { status: 501, .. }) => {
+                    if !mirror_path.exists() {
+                        return Err(format!(
+                            "bare mirror for '{owner}/{repo}' not found at '{}'; sync mirror first",
+                            mirror_path.display()
+                        ));
+                    }
+                    GitAuth::None
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to mint GitHub git credential to sync '{owner}/{repo}': {e}"
+                    ));
+                }
+            }
+        } else {
+            GitAuth::None
+        };
+
+        let state_dir_owned = state_dir.to_path_buf();
+        let owner_owned = owner.to_string();
+        let repo_owned = repo.to_string();
+        let remote_owned = remote_url.clone();
+        let sync_res = tokio::task::spawn_blocking(move || {
+            let store = BareMirrorStore::in_state_dir(&state_dir_owned);
+            store.sync_repo(&MirrorSyncRequest {
+                owner: owner_owned,
+                repo: repo_owned,
+                remote_url: remote_owned,
+                auth,
+                extra_refspecs: vec![
+                    "+refs/heads/*:refs/heads/*".into(),
+                    "+refs/tags/*:refs/tags/*".into(),
+                ],
+                target_rev: None,
+            })
+        })
+        .await
+        .map_err(|e| format!("mirror sync task join failed for '{owner}/{repo}': {e}"))?;
+
+        sync_res
+            .map(|r| r.mirror_path)
+            .map_err(|e| format!("failed to sync bare mirror '{owner}/{repo}': {e}"))
+    }
+}
+
+fn is_local_git_remote(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("file://")
+}
+
+fn read_mirror_origin_url(mirror_path: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["config", "--get", "remote.origin.url"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!url.is_empty()).then_some(url)
+}
+
+fn list_semver_tags_in_mirror(mirror_path: &Path) -> Result<Vec<SemverReleaseTag>, String> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(mirror_path)
+        .args(["for-each-ref", "--format=%(refname:short)", "refs/tags"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to execute git for-each-ref in '{}': {e}",
+                mirror_path.display()
+            )
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "git for-each-ref refs/tags failed in '{}': {}",
+            mirror_path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(SemverReleaseTag::parse)
+        .collect())
 }
 
 /// Polls `GET /app/hook/deliveries` across configured owner GitHub Apps and replays

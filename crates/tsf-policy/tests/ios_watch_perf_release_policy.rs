@@ -593,8 +593,34 @@ fn upstream_assessment_and_optimize_outcome_proposals_validate_strictly() {
         summary: "Batch query".into(),
         hypothesis: None,
         changes_made: vec![],
+        before_value: None,
+        after_value: None,
     });
     assert!(validate_proposal_structure(AgentTaskRole::Optimize, &bad_opt, &staged).is_err());
+
+    let missing_metrics_opt = RunProposal::OptimizeOutcome(OptimizeOutcomeProposal {
+        status: OptimizeStatus::Optimized,
+        target_guard: "shelfcore-sqlite-queries".into(),
+        summary: "Batched N+1 lookup".into(),
+        hypothesis: Some("Eliminate per-row SELECT".into()),
+        changes_made: vec!["ShelfCore/DB/SearchStore.swift: batch fetch".into()],
+        before_value: None,
+        after_value: None,
+    });
+    assert!(
+        validate_proposal_structure(AgentTaskRole::Optimize, &missing_metrics_opt, &staged).is_err()
+    );
+
+    let nan_metrics_opt = RunProposal::OptimizeOutcome(OptimizeOutcomeProposal {
+        status: OptimizeStatus::Optimized,
+        target_guard: "shelfcore-sqlite-queries".into(),
+        summary: "Batched N+1 lookup".into(),
+        hypothesis: None,
+        changes_made: vec!["ShelfCore/DB/SearchStore.swift: batch fetch".into()],
+        before_value: Some(14.0),
+        after_value: Some(f64::NAN),
+    });
+    assert!(validate_proposal_structure(AgentTaskRole::Optimize, &nan_metrics_opt, &staged).is_err());
 
     let good_opt = RunProposal::OptimizeOutcome(OptimizeOutcomeProposal {
         status: OptimizeStatus::Optimized,
@@ -602,6 +628,8 @@ fn upstream_assessment_and_optimize_outcome_proposals_validate_strictly() {
         summary: "Batched N+1 lookup into single SQLite IN query".into(),
         hypothesis: Some("Eliminate per-row SELECT".into()),
         changes_made: vec!["ShelfCore/DB/SearchStore.swift: batch fetch".into()],
+        before_value: Some(14.0),
+        after_value: Some(9.0),
     });
     assert!(validate_proposal_structure(AgentTaskRole::Optimize, &good_opt, &staged).is_ok());
     assert!(good_opt.requires_git_commits());

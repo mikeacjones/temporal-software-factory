@@ -12,7 +12,8 @@ use temporalio_sdk::testing::{
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio::task::LocalSet;
-use tsf_policy::capacity::CapacityBudget;
+use tsf_policy::capacity::{CapacityBudget, DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB, LeasePriority};
+use tsf_policy::id::RunId;
 use tsf_policy::release_staging::{ReleaseStagingState, release_staging_workflow_id};
 use tsf_workflows::activities::{
     ArchiveAndUploadTestFlightInput, ArchiveAndUploadTestFlightOutput, ExecuteAutonomousMergeInput,
@@ -21,7 +22,7 @@ use tsf_workflows::activities::{
     StageReleaseMetadataOutput, StageSpokenShelfDraftPrInput, StageSpokenShelfDraftPrOutput,
     TestFlightProcessingStatus, UpsertTestFlightWhatToTestInput, UpsertTestFlightWhatToTestOutput,
 };
-use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::coordinator::{ActiveLease, CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::release_staging::{
     ReleaseStagingWorkflow, ReleaseStagingWorkflowInput,
 };
@@ -912,6 +913,301 @@ async fn release_staging_workflow_rejects_bot_actor_and_handles_export_complianc
             let _ = h1.await;
         })
         .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn release_staging_workflow_enforces_real_coordinator_admission_queuing_and_fails_closed_without_coordinator()
+{
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    // Part A: When coordinator is NOT running, ReleaseStagingWorkflow MUST fail closed and
+    // NEVER invoke ArchiveAndUploadTestFlight!
+    {
+        let orch_acts = RecordingOrchestratorActivities::default();
+        let trusted_acts = RecordingTrustedReleaseActivities::new(
+            client.clone(),
+            TestFlightScriptMode::HappyPath {
+                build_number: 50,
+                asc_build_id: "asc-50".into(),
+            },
+        );
+
+        let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .detect_nondeterministic_futures(true)
+            .register_workflow::<ReleaseStagingWorkflow>()
+            .unwrap()
+            .register_activities(orch_acts.clone())
+            .build();
+        let trusted_opts = WorkerOptions::new(TRUSTED_MACOS_RELEASE_TASK_QUEUE)
+            .detect_nondeterministic_futures(true)
+            .register_activities(trusted_acts.clone())
+            .build();
+
+        let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+        let mut trusted_worker = Worker::new(&runtime, client.clone(), trusted_opts).unwrap();
+        let orch_sd = orch_worker.shutdown_handle();
+        let trusted_sd = trusted_worker.shutdown_handle();
+
+        let client_cl = client.clone();
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+                let h2 = tokio::task::spawn_local(async move { trusted_worker.run().await });
+
+                let wf_id =
+                    release_staging_workflow_id("mikeacjones", "audiobookshelf-ios", "2.6.0");
+                let handle = client_cl
+                    .start_workflow(
+                        ReleaseStagingWorkflow::run,
+                        ReleaseStagingWorkflowInput {
+                            project_id: "audiobookshelf-ios".into(),
+                            owner: "mikeacjones".into(),
+                            repo: "audiobookshelf-ios".into(),
+                            version: "2.6.0".into(),
+                            source_sha: "1111111111111111111111111111111111111111".into(),
+                            base_branch: "main".into(),
+                            operator_login: "mikeacjones".into(),
+                            generation: 1,
+                            skip_testflight: false,
+                            skip_public_pr: false,
+                            timing: WorkflowTimingConfig::fast_test(),
+                        },
+                        WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &wf_id).build(),
+                    )
+                    .await
+                    .unwrap();
+
+                let out = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    handle.get_result(Default::default()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+
+                assert_eq!(out.state, ReleaseStagingState::Failed);
+                assert!(
+                    out.summary.contains("failed to request trusted_macos_release capacity lease"),
+                    "expected fail-closed coordinator admission error, got: {}",
+                    out.summary
+                );
+                assert_eq!(
+                    trusted_acts.upload_calls.load(Ordering::SeqCst),
+                    0,
+                    "MUST NEVER execute archive/upload when coordinator admission signaling fails"
+                );
+                assert_eq!(orch_acts.public_pr_calls.load(Ordering::SeqCst), 0);
+
+                trusted_sd();
+                orch_sd();
+                let _ = h2.await;
+                let _ = h1.await;
+            })
+            .await;
+    }
+
+    // Part B: When the single `trusted_macos_release` slot is already held on the coordinator,
+    // ReleaseStagingWorkflow MUST queue and wait for real `lease_granted` admission, then release
+    // the lease BEFORE TestFlight polling!
+    {
+        let orch_acts = RecordingOrchestratorActivities::default();
+        let trusted_acts = RecordingTrustedReleaseActivities::new(
+            client.clone(),
+            TestFlightScriptMode::HappyPath {
+                build_number: 51,
+                asc_build_id: "asc-51".into(),
+            },
+        );
+
+        let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+            .detect_nondeterministic_futures(true)
+            .register_workflow::<CapacityCoordinatorWorkflow>()
+            .unwrap()
+            .register_workflow::<ReleaseStagingWorkflow>()
+            .unwrap()
+            .register_activities(orch_acts.clone())
+            .build();
+        let trusted_opts = WorkerOptions::new(TRUSTED_MACOS_RELEASE_TASK_QUEUE)
+            .detect_nondeterministic_futures(true)
+            .register_activities(trusted_acts.clone())
+            .build();
+
+        let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+        let mut trusted_worker = Worker::new(&runtime, client.clone(), trusted_opts).unwrap();
+        let orch_sd = orch_worker.shutdown_handle();
+        let trusted_sd = trusted_worker.shutdown_handle();
+
+        let client_cl = client.clone();
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+                let h2 = tokio::task::spawn_local(async move { trusted_worker.run().await });
+
+                let coord = client_cl
+                    .start_workflow(
+                        CapacityCoordinatorWorkflow::run,
+                        CoordinatorInput {
+                            timing: WorkflowTimingConfig::fast_test(),
+                            budget: CapacityBudget::default(),
+                        },
+                        WorkflowStartOptions::new(
+                            ORCHESTRATOR_TASK_QUEUE,
+                            COORDINATOR_WORKFLOW_ID,
+                        )
+                        .build(),
+                    )
+                    .await
+                    .unwrap();
+
+                // Occupy the single `trusted_macos_release` slot before starting ReleaseStagingWorkflow.
+                let blocker_run_id = RunId::from_parts(1_766_000_000_000, 999);
+                coord
+                    .signal(
+                        CapacityCoordinatorWorkflow::acquire_lease,
+                        ActiveLease {
+                            run_id: blocker_run_id,
+                            pool: "macos-xcode".into(),
+                            workitem_id: Some("other-release-cand".into()),
+                            project_id: "other-ios".into(),
+                            ram_gib: DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB,
+                            cli_slot: None,
+                            priority: LeasePriority::P3,
+                            maintenance_barrier: false,
+                            trusted_macos_release: true,
+                        },
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+
+                let wf_id =
+                    release_staging_workflow_id("mikeacjones", "audiobookshelf-ios", "2.6.1");
+                let handle = client_cl
+                    .start_workflow(
+                        ReleaseStagingWorkflow::run,
+                        ReleaseStagingWorkflowInput {
+                            project_id: "audiobookshelf-ios".into(),
+                            owner: "mikeacjones".into(),
+                            repo: "audiobookshelf-ios".into(),
+                            version: "2.6.1".into(),
+                            source_sha: "2222222222222222222222222222222222222222".into(),
+                            base_branch: "main".into(),
+                            operator_login: "mikeacjones".into(),
+                            generation: 1,
+                            skip_testflight: false,
+                            skip_public_pr: false,
+                            timing: WorkflowTimingConfig::fast_test(),
+                        },
+                        WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, &wf_id).build(),
+                    )
+                    .await
+                    .unwrap();
+
+                // Wait until coordinator shows ReleaseStagingWorkflow queued behind blocker.
+                let mut observed_queued = false;
+                for _ in 0..40 {
+                    let st = coord
+                        .query(
+                            CapacityCoordinatorWorkflow::status,
+                            (),
+                            WorkflowQueryOptions::default(),
+                        )
+                        .await
+                        .unwrap();
+                    if !st.queued_run_ids.is_empty() {
+                        observed_queued = true;
+                        break;
+                    }
+                    #[allow(clippy::disallowed_methods)]
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(
+                    observed_queued,
+                    "ReleaseStagingWorkflow MUST queue on CapacityCoordinatorWorkflow while trusted_macos_release slot is busy"
+                );
+                assert_eq!(
+                    trusted_acts.upload_calls.load(Ordering::SeqCst),
+                    0,
+                    "ArchiveAndUploadTestFlight MUST NOT start before coordinator grants lease"
+                );
+                let wf_snap = handle
+                    .query(
+                        ReleaseStagingWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(wf_snap.phase_label, "awaiting_capacity_lease");
+                assert!(!wf_snap.capacity_lease_held);
+
+                // Release the blocker lease -> coordinator immediately admits ReleaseStagingWorkflow!
+                coord
+                    .signal(
+                        CapacityCoordinatorWorkflow::release_lease,
+                        blocker_run_id,
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+
+                let out = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    handle.get_result(Default::default()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+
+                assert_eq!(out.state, ReleaseStagingState::Staged);
+                assert_eq!(out.build_number, Some(51));
+                assert_eq!(*trusted_acts.lease_held_during_upload.lock().unwrap(), vec![true]);
+                assert_eq!(
+                    *trusted_acts.lease_held_during_poll.lock().unwrap(),
+                    vec![false, false, false]
+                );
+
+                let final_coord = coord
+                    .query(
+                        CapacityCoordinatorWorkflow::status,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(final_coord.active_leases.is_empty());
+                assert!(final_coord.queued_run_ids.is_empty());
+
+                let _ = coord
+                    .signal(
+                        CapacityCoordinatorWorkflow::shutdown,
+                        (),
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await;
+                let _ = coord.get_result(Default::default()).await;
+                trusted_sd();
+                orch_sd();
+                let _ = h2.await;
+                let _ = h1.await;
+            })
+            .await;
+    }
 
     env.shutdown().await.unwrap();
 }

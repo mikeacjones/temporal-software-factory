@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,14 +12,17 @@ use tsf_activities::webhook::{
     WebhookProcessOutcome, WebhookProcessor, WebhookTriggerClient,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor, github_error_to_activity_error};
+use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github::{
-    GitHubError, HookDeliveryDetail, HookDeliveryRequest, HookDeliverySummary, OpsFaultReport,
-    WebhookDeliverySource,
+    GitHubError, HookDeliveryDetail, HookDeliveryRequest, HookDeliverySummary, HumanSurface,
+    OpsFaultReport, OpsIssueSummary, WebhookDeliverySource,
 };
 use tsf_adapters::ledger::{RunsLedger, WebhookDeliveryRow};
 use tsf_policy::config::ProjectsConfig;
 use tsf_policy::fault::FaultCode;
+use tsf_policy::webhook::WebhookDropReason;
 use tsf_workflows::activities::ReplayMissedWebhooksInput;
+use tsf_workflows::release_staging::ReleaseStagingWorkflowInput;
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
 
 fn sample_projects() -> ProjectsConfig {
@@ -972,4 +976,586 @@ async fn non_enrolling_webhooks_on_unlabeled_issues_use_signal_only_while_ready_
             if workflow_id == "workitem/mikeacjones/demo-repo/issue/400"
     ));
     assert_eq!(trigger.started.lock().unwrap().len(), 2);
+}
+
+#[derive(Default)]
+struct RecordingStageReleaseTriggerClient {
+    workitem_starts: Mutex<Vec<WorkItemWorkflowInput>>,
+    workitem_signals: Mutex<Vec<String>>,
+    release_staging_starts: Mutex<Vec<(String, ReleaseStagingWorkflowInput)>>,
+}
+
+impl WebhookTriggerClient for RecordingStageReleaseTriggerClient {
+    fn signal_with_start_workitem<'a>(
+        &'a self,
+        input: WorkItemWorkflowInput,
+        _signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.workitem_starts.lock().unwrap().push(input);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn signal_existing_workitem<'a>(
+        &'a self,
+        workflow_id: String,
+        _signal: WorkItemSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        self.workitem_signals.lock().unwrap().push(workflow_id);
+        Box::pin(async { Ok(true) })
+    }
+
+    fn start_release_staging<'a>(
+        &'a self,
+        workflow_id: String,
+        input: ReleaseStagingWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.release_staging_starts
+            .lock()
+            .unwrap()
+            .push((workflow_id, input));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Default)]
+struct RecordingCommentSurface {
+    comments: Mutex<Vec<(String, String, u64, String)>>,
+}
+
+impl HumanSurface for RecordingCommentSurface {
+    fn list_open_ops_issues<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _label: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<OpsIssueSummary>, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn create_issue<'a>(
+        &'a self,
+        _owner: &'a str,
+        _repo: &'a str,
+        _title: &'a str,
+        _body: &'a str,
+        _labels: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn create_issue_comment<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        issue_number: u64,
+        body: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+        self.comments.lock().unwrap().push((
+            owner.to_string(),
+            repo.to_string(),
+            issue_number,
+            body.to_string(),
+        ));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn seed_primary_mirror_with_tag(
+    state_dir: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    tag: &str,
+) -> String {
+    let mirrors = BareMirrorStore::in_state_dir(state_dir);
+    let mirror_path = mirrors.repo_mirror_path(owner, repo).unwrap();
+    std::fs::create_dir_all(&mirror_path).unwrap();
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "-c",
+                "tag.forceSignAnnotated=false",
+            ])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&mirror_path, &["init", "--bare", "--initial-branch=main"]);
+
+    let work = state_dir.join("seed-work");
+    std::fs::create_dir_all(&work).unwrap();
+    run(&work, &["init", "--initial-branch=main"]);
+    std::fs::write(work.join("README.md"), "demo\n").unwrap();
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-m", "v1"]);
+    run(&work, &["tag", tag]);
+    std::fs::write(work.join("CHANGELOG.md"), "next\n").unwrap();
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-m", "fix: next patch"]);
+    let head_sha = run(&work, &["rev-parse", "HEAD"]);
+    run(&work, &["remote", "add", "origin", mirror_path.to_str().unwrap()]);
+    run(&work, &["push", "origin", "main", "--tags"]);
+    head_sha
+}
+
+fn stage_release_projects(testflight_enabled: bool) -> ProjectsConfig {
+    ProjectsConfig::from_toml_str(&format!(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo-ios"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-repo"
+role = "primary"
+
+[projects.testflight]
+enabled = {testflight_enabled}
+team_id = "TEAM123456"
+asc_app_id = "6500000001"
+bundle_id = "com.example.SpokenShelf"
+scheme = "SpokenShelf"
+internal_group_ids = ["group-internal-qa"]
+build_number_floor = 10
+
+[projects.testflight.profiles]
+"com.example.SpokenShelf" = "SpokenShelf AppStore"
+"#
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn stage_release_slash_command_dispatches_release_staging_and_skips_workitem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let head_sha = seed_primary_mirror_with_tag(tmp.path(), "mikeacjones", "demo-repo", "v2.1.0");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let trigger = Arc::new(RecordingStageReleaseTriggerClient::default());
+    let github = Arc::new(RecordingCommentSurface::default());
+    let now_ms = 1_796_900_000_000i64;
+
+    // 1. Fail closed when [projects.testflight].enabled = false and guide operator cleanly.
+    let disabled_processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::new(StaticProjectsProvider::new(stage_release_projects(false))),
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_state_dir(tmp.path().to_path_buf())
+    .with_github_surface(Arc::clone(&github) as Arc<dyn HumanSurface>);
+
+    let refused = disabled_processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-stage-release-disabled".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 55, "state": "open", "body": "Release tracker", "labels": [] },
+                "comment": { "id": 1001, "body": "/tsf stage-release patch", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused,
+        WebhookProcessOutcome::Dropped {
+            reason: WebhookDropReason::InvalidSlashCommand { .. }
+        }
+    ));
+    assert!(trigger.release_staging_starts.lock().unwrap().is_empty());
+    assert!(trigger.workitem_starts.lock().unwrap().is_empty());
+    assert!(
+        github
+            .comments
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
+            .contains("scripts/setup-ios-release-staging.sh")
+    );
+
+    // 2. Authorized operator with testflight.enabled = true dispatches ReleaseStagingWorkflow
+    //    with resolved version, generation, and source_sha, and NEVER starts a WorkItemWorkflow.
+    let enabled_processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::new(StaticProjectsProvider::new(stage_release_projects(true))),
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_state_dir(tmp.path().to_path_buf())
+    .with_github_surface(Arc::clone(&github) as Arc<dyn HumanSurface>);
+
+    let out = enabled_processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-stage-release-patch".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 55, "state": "open", "body": "Release tracker", "labels": [] },
+                "comment": { "id": 1002, "body": "/tsf stage-release patch", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: now_ms + 1_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        out,
+        WebhookProcessOutcome::Dispatched { ref workflow_id, .. }
+            if workflow_id == "release-stage/mikeacjones/demo-repo/2.1.1"
+    ));
+
+    let starts = trigger.release_staging_starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    let (wf_id, wf_input) = &starts[0];
+    assert_eq!(wf_id, "release-stage/mikeacjones/demo-repo/2.1.1");
+    assert_eq!(wf_input.project_id, "demo-ios");
+    assert_eq!(wf_input.version, "2.1.1");
+    assert_eq!(wf_input.generation, 1);
+    assert_eq!(wf_input.source_sha, head_sha);
+    assert_eq!(wf_input.operator_login, "mikeacjones");
+    assert!(!wf_input.skip_testflight);
+    assert!(wf_input.skip_public_pr);
+
+    assert!(
+        trigger.workitem_starts.lock().unwrap().is_empty(),
+        "/tsf stage-release MUST NOT start a WorkItemWorkflow"
+    );
+    assert!(
+        trigger.workitem_signals.lock().unwrap().is_empty(),
+        "/tsf stage-release MUST NOT signal a WorkItemWorkflow"
+    );
+    assert!(
+        github
+            .comments
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
+            .contains("release-stage/mikeacjones/demo-repo/2.1.1")
+    );
+}
+
+#[tokio::test]
+async fn stage_release_slash_command_drops_unauthorized_author() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _head_sha = seed_primary_mirror_with_tag(tmp.path(), "mikeacjones", "demo-repo", "v2.1.0");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let trigger = Arc::new(RecordingStageReleaseTriggerClient::default());
+    let processor = WebhookProcessor::new(
+        ledger,
+        Arc::new(StaticProjectsProvider::new(stage_release_projects(true))),
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_state_dir(tmp.path().to_path_buf());
+
+    let out = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-stage-release-unauth".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 55, "state": "open", "body": "Release tracker", "labels": [] },
+                "comment": { "id": 1003, "body": "/tsf stage-release patch", "user": { "login": "random-user" } },
+                "sender": { "login": "random-user" }
+            }),
+            received_at_ms: 1_796_900_010_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        WebhookProcessOutcome::Dropped {
+            reason: WebhookDropReason::UnauthorizedSlashCommand {
+                author: "random-user".into()
+            }
+        }
+    );
+    assert!(
+        trigger.release_staging_starts.lock().unwrap().is_empty(),
+        "unauthorized user MUST NEVER dispatch start_release_staging"
+    );
+    assert!(trigger.workitem_starts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stage_release_syncs_stale_mirrors_fresh_and_fails_closed_on_tag_or_base_check_errors() {
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::git_mirror::{GitAuth, MirrorSyncRequest};
+    use tsf_adapters::ledger::BaseCheckCacheRow;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let remotes_dir = tmp.path().join("remotes");
+    let primary_remote = remotes_dir.join("mikeacjones__demo-repo.git");
+    let public_remote = remotes_dir.join("mikeacjones__demo-public.git");
+    std::fs::create_dir_all(&primary_remote).unwrap();
+    std::fs::create_dir_all(&public_remote).unwrap();
+
+    let run = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run(&primary_remote, &["init", "--bare", "--initial-branch=main"]);
+    run(&public_remote, &["init", "--bare", "--initial-branch=main"]);
+
+    let tsf_toml = "[git]\nbase_branch = \"main\"\n";
+    let primary_work = tmp.path().join("primary_work");
+    std::fs::create_dir_all(&primary_work).unwrap();
+    run(&primary_work, &["init", "--initial-branch=main"]);
+    std::fs::write(primary_work.join(".tsf.toml"), tsf_toml).unwrap();
+    std::fs::write(primary_work.join("README.md"), "v2.0.0\n").unwrap();
+    run(&primary_work, &["add", "."]);
+    run(&primary_work, &["commit", "-m", "v2.0.0"]);
+    run(&primary_work, &["tag", "v2.0.0"]);
+    run(&primary_work, &["remote", "add", "origin", primary_remote.to_str().unwrap()]);
+    run(&primary_work, &["push", "origin", "main", "--tags"]);
+
+    let public_work = tmp.path().join("public_work");
+    std::fs::create_dir_all(&public_work).unwrap();
+    run(&public_work, &["init", "--initial-branch=main"]);
+    std::fs::write(public_work.join("README.md"), "public v2.0.0\n").unwrap();
+    run(&public_work, &["add", "."]);
+    run(&public_work, &["commit", "-m", "public v2.0.0"]);
+    run(&public_work, &["tag", "v2.0.0"]);
+    run(&public_work, &["remote", "add", "origin", public_remote.to_str().unwrap()]);
+    run(&public_work, &["push", "origin", "main", "--tags"]);
+
+    // Seed mirrors at v2.0.0 so they have `remote.origin.url` pointing to the local remotes.
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo-repo".into(),
+            remote_url: primary_remote.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/tags/*:refs/tags/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "demo-public".into(),
+            remote_url: public_remote.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec!["+refs/tags/*:refs/tags/*".into()],
+            target_rev: None,
+        })
+        .unwrap();
+
+    // Advance primary remote with a brand-new commit AND tag v2.1.0 AFTER the mirrors were cached!
+    std::fs::write(primary_work.join("README.md"), "v2.1.0\n").unwrap();
+    run(&primary_work, &["add", "."]);
+    run(&primary_work, &["commit", "-m", "v2.1.0"]);
+    run(&primary_work, &["tag", "v2.1.0"]);
+    std::fs::write(primary_work.join("README.md"), "v2.1.1-dev\n").unwrap();
+    run(&primary_work, &["add", "."]);
+    run(&primary_work, &["commit", "-m", "fresh main commit"]);
+    let fresh_sha = run(&primary_work, &["rev-parse", "HEAD"]);
+    run(&primary_work, &["push", "origin", "main", "--tags"]);
+
+    // Also push tag v2.1.1 onto public_release remote so stale public mirror would miss it!
+    run(&public_work, &["tag", "v2.1.1"]);
+    run(&public_work, &["push", "origin", "--tags"]);
+
+    let projects = ProjectsConfig::from_toml_str(
+        r#"
+version = 1
+
+[[projects]]
+project_id = "demo-ios"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-repo"
+role = "primary"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "demo-public"
+role = "public_release"
+
+[projects.public_sanitization]
+include_paths = ["SpokenShelf/**"]
+public_owned_paths = ["LICENSE", "README.md"]
+forbidden_patterns = ["audiobookshelf-ios", ".tsf.toml"]
+public_pages_urls = []
+ingest_public_issues = false
+
+[projects.testflight]
+enabled = true
+team_id = "TEAM123456"
+asc_app_id = "6500000001"
+bundle_id = "com.example.SpokenShelf"
+scheme = "SpokenShelf"
+internal_group_ids = ["group-internal-qa"]
+build_number_floor = 10
+
+[projects.testflight.profiles]
+"com.example.SpokenShelf" = "SpokenShelf AppStore"
+"#,
+    )
+    .unwrap();
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let trigger = Arc::new(RecordingStageReleaseTriggerClient::default());
+    let github = Arc::new(RecordingCommentSurface::default());
+    let processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        Arc::new(StaticProjectsProvider::new(projects)),
+        Arc::clone(&trigger) as Arc<dyn WebhookTriggerClient>,
+    )
+    .with_state_dir(state_dir.clone())
+    .with_github_surface(Arc::clone(&github) as Arc<dyn HumanSurface>);
+
+    // 1. `/tsf stage-release patch` syncs BOTH mirrors fresh -> resolves v2.1.1 (from fresh v2.1.0),
+    //    then REFUSES because freshly synced `public_release` already has tag `v2.1.1`!
+    let refused_pub_tag = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-stage-fresh-pub-collision".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 60, "state": "open", "body": "Release", "labels": [] },
+                "comment": { "id": 2001, "body": "/tsf stage-release patch", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_910_000_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused_pub_tag,
+        WebhookProcessOutcome::Dropped {
+            reason: WebhookDropReason::InvalidSlashCommand { ref message }
+        } if message.contains("v2.1.1") && message.contains("public_release")
+    ));
+    assert!(trigger.release_staging_starts.lock().unwrap().is_empty());
+
+    // 2. `/tsf stage-release minor` (v2.2.0) succeeds and pins `fresh_sha` (NOT stale v2.0.0 sha)!
+    let dispatched = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-stage-fresh-minor".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 60, "state": "open", "body": "Release", "labels": [] },
+                "comment": { "id": 2002, "body": "/tsf stage-release minor", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_910_005_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        dispatched,
+        WebhookProcessOutcome::Dispatched { ref workflow_id, .. }
+            if workflow_id == "release-stage/mikeacjones/demo-repo/2.2.0"
+    ));
+    {
+        let starts = trigger.release_staging_starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].1.source_sha, fresh_sha);
+        assert_eq!(starts[0].1.version, "2.2.0");
+    }
+
+    // 3. Failing cached base Check for `fresh_sha` MUST fail closed!
+    ledger
+        .lock()
+        .unwrap()
+        .put_base_check_cache(&BaseCheckCacheRow {
+            repo: "mikeacjones/demo-repo".into(),
+            base_sha: fresh_sha.clone(),
+            check_config_sha: sha256_hex(tsf_toml.as_bytes()),
+            passed: false,
+            failing_step: Some("swift-test".into()),
+            failure_sig_hash: Some("deadbeef".into()),
+            run_ulid: "01TESTRUN".into(),
+            recorded_at_ms: 1_796_910_006_000,
+        })
+        .unwrap();
+
+    let refused_red_base = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "guid-stage-red-base".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "issue_comment".into(),
+            payload: json!({
+                "action": "created",
+                "repository": { "name": "demo-repo", "owner": { "login": "mikeacjones" } },
+                "issue": { "number": 60, "state": "open", "body": "Release", "labels": [] },
+                "comment": { "id": 2003, "body": "/tsf stage-release major", "user": { "login": "mikeacjones" } },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_796_910_007_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused_red_base,
+        WebhookProcessOutcome::Dropped {
+            reason: WebhookDropReason::InvalidSlashCommand { ref message }
+        } if message.contains("failing cached base Check") && message.contains("swift-test")
+    ));
+    assert_eq!(trigger.release_staging_starts.lock().unwrap().len(), 1);
 }

@@ -569,14 +569,24 @@ impl RunnerCheckRunExecutor {
                         Some(format!("ForbiddenPath: {reason}"))
                     } else if !input.is_base_check
                         && let Some(ref base_sha) = input.base_sha
-                        && let Ok(mirror_dir) = mirrors.repo_mirror_path(&input.owner, &input.repo)
                     {
-                        let changed_paths =
-                            list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha);
-                        let imm = effective_climb_immutable_globs(climb, &[]);
-                        validate_changed_paths(&changed_paths, &imm)
-                            .err()
-                            .map(|errs| errs.join("; "))
+                        match mirrors
+                            .repo_mirror_path(&input.owner, &input.repo)
+                            .map_err(|e| format!("failed to locate bare mirror: {e}"))
+                            .and_then(|mirror_dir| {
+                                list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha)
+                            }) {
+                            Ok(changed_paths) => {
+                                let imm = effective_climb_immutable_globs(climb, &[]);
+                                validate_changed_paths(&changed_paths, &imm)
+                                    .err()
+                                    .map(|errs| errs.join("; "))
+                            }
+                            Err(diff_err) => Some(format!(
+                                "ForbiddenPath: failed to compute changed paths ({base_sha}..{}) for [[climbs]] immutable_globs verification: {diff_err}",
+                                input.head_sha
+                            )),
+                        }
                     } else {
                         None
                     }
@@ -654,9 +664,74 @@ impl RunnerCheckRunExecutor {
             && !effective_perf_guards.is_empty()
             && let Some(ref base_sha) = input.base_sha
         {
-            if let Ok(mirror_dir) = mirrors.repo_mirror_path(&input.owner, &input.repo) {
-                perf_changed_paths =
-                    list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha);
+            match mirrors
+                .repo_mirror_path(&input.owner, &input.repo)
+                .map_err(|e| format!("failed to locate bare mirror: {e}"))
+                .and_then(|mirror_dir| {
+                    list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha)
+                }) {
+                Ok(paths) => perf_changed_paths = paths,
+                Err(diff_err) => {
+                    let finished_at_ms = current_unix_ms();
+                    let msg = format!(
+                        "ForbiddenPath: failed to compute changed paths ({base_sha}..{}) for [[perf_guards]] verification: {diff_err}",
+                        input.head_sha
+                    );
+                    let formatted = prepend_greppable_error_summary(
+                        "perf-guard-immutable",
+                        Some(1),
+                        0,
+                        1,
+                        &msg,
+                    );
+                    let manifest = RunArchiveManifest {
+                        run_id: input.run_id.to_string(),
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        task: "check".into(),
+                        head_sha: Some(input.head_sha.clone()),
+                        base_sha: input.base_sha.clone(),
+                        passed: false,
+                        fault_code: Some(FaultCode::ForbiddenPath.as_str().into()),
+                        duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
+                        started_at_ms,
+                        finished_at_ms,
+                    };
+                    let archive_path = write_check_archive_zst(
+                        &self.cfg.state_dir,
+                        input.run_id,
+                        formatted.as_bytes(),
+                        &manifest,
+                    )
+                    .ok()
+                    .map(|p| p.check_log_zst.display().to_string());
+                    return Ok(ExecuteCheckRunOutput {
+                        run_id: input.run_id,
+                        passed: false,
+                        check_config_sha,
+                        flaky_reruns_allowed: effective_flaky_reruns,
+                        failing_step: Some("perf-guard-immutable".into()),
+                        exit_code: Some(1),
+                        raw_excerpt: formatted,
+                        preflight_failure: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        duration_ms: finished_at_ms.saturating_sub(started_at_ms) as u64,
+                        step_results: Vec::new(),
+                        archive_path,
+                        started_at_ms,
+                        finished_at_ms,
+                        adversarial_enabled,
+                        force_human_merge: force_human_merge
+                            || input.autonomy_mode == AutonomyMode::HumanMerge,
+                        policy_floor_relaxations,
+                        forbidden_path_failure: Some(msg),
+                        climb_measurement: None,
+                        executed_tests: None,
+                        perf_guard_results: Vec::new(),
+                        perf_evidence: None,
+                    });
+                }
             }
             if let Some(ref base_cfg) = base_repo_cfg
                 && !base_cfg.perf_guards.is_empty()
@@ -756,15 +831,26 @@ impl RunnerCheckRunExecutor {
             && public_release_ctx.is_none()
             && let Some(ref base_sha) = input.base_sha
             && !effective_ui_globs.is_empty()
-            && let Ok(mirror_dir) = mirrors.repo_mirror_path(&input.owner, &input.repo)
         {
-            let changed_paths = list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha);
-            if let Err(ui_err) = validate_interactive_ui_checks(
-                &changed_paths,
-                &effective_ui_globs,
-                &effective_checks,
-                input.verification_contract.as_ref(),
-            ) {
+            let ui_err_opt = match mirrors
+                .repo_mirror_path(&input.owner, &input.repo)
+                .map_err(|e| format!("failed to locate bare mirror: {e}"))
+                .and_then(|mirror_dir| {
+                    list_mirror_changed_paths(&mirror_dir, base_sha, &input.head_sha)
+                }) {
+                Ok(changed_paths) => validate_interactive_ui_checks(
+                    &changed_paths,
+                    &effective_ui_globs,
+                    &effective_checks,
+                    input.verification_contract.as_ref(),
+                )
+                .err(),
+                Err(diff_err) => Some(format!(
+                    "failed to compute changed paths ({base_sha}..{}) for ui_globs verification: {diff_err}",
+                    input.head_sha
+                )),
+            };
+            if let Some(ui_err) = ui_err_opt {
                 let finished_at_ms = current_unix_ms();
                 let formatted = prepend_greppable_error_summary(
                     "ui-interactive-contract",
@@ -2218,6 +2304,7 @@ impl RunnerCheckRunExecutor {
                 results: perf_guard_results.clone(),
                 optimize_enabled: effective_perf_optimize.as_ref().is_some_and(|o| o.enabled),
                 eligible_optimize_guards,
+                optimize_min_gain_rel: effective_perf_optimize.as_ref().map(|o| o.min_gain_rel),
             })
         } else {
             None
@@ -2904,32 +2991,46 @@ fn truncate_head_preserving_summary(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-pub(crate) fn list_mirror_changed_paths(
+pub fn list_mirror_changed_paths(
     mirror_dir: &Path,
     base_sha: &str,
     head_sha: &str,
-) -> Vec<String> {
-    if !mirror_dir.exists() || base_sha.is_empty() || head_sha.is_empty() {
-        return Vec::new();
+) -> Result<Vec<String>, String> {
+    if !mirror_dir.exists() {
+        return Err(format!(
+            "bare mirror path '{}' does not exist",
+            mirror_dir.display()
+        ));
     }
-    let Ok(out) = Command::new("git")
+    let base = base_sha.trim();
+    let head = head_sha.trim();
+    if base.is_empty() || head.is_empty() {
+        return Err("base_sha and head_sha must be non-empty".into());
+    }
+    if base.starts_with('-') || head.starts_with('-') {
+        return Err("base_sha and head_sha must not start with '-'".into());
+    }
+    let range = format!("{base}..{head}");
+    let out = Command::new("git")
         .arg("--git-dir")
         .arg(mirror_dir)
-        .args(["diff", "--name-only", &format!("{base_sha}..{head_sha}")])
+        .args(["diff", "--no-renames", "--name-only", "-z", &range, "--"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-    else {
-        return Vec::new();
-    };
+        .map_err(|e| format!("failed to execute git diff for {range}: {e}"))?;
     if !out.status.success() {
-        return Vec::new();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "git diff --no-renames --name-only -z {range} failed (exit {:?}): {stderr}",
+            out.status.code()
+        ));
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .collect())
 }
 
 enum PerfSampleRunOutcome {

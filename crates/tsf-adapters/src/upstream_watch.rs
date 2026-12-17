@@ -531,6 +531,51 @@ impl UpstreamSourceClient {
         Ok(parsed)
     }
 
+    /// Validate `raw_url` strictly against the exact configured GitHub API origin
+    /// (`scheme`, `host`, `port`), preventing cross-provider pagination or PAT disclosure
+    /// to other allowlisted hosts (e.g., `rubygems.org` / `xcodereleases.com`) or ports.
+    pub fn validate_github_api_url(&self, raw_url: &str) -> Result<Url, UpstreamSourceError> {
+        let parsed = self.validate_allowed_url(raw_url)?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(UpstreamSourceError::InvalidUrl {
+                url: raw_url.to_string(),
+                message: "GitHub API URL must not embed userinfo credentials".into(),
+            });
+        }
+        let expected_base = self.validate_allowed_url(&self.endpoints.github_api_base)?;
+        if !parsed.scheme().eq_ignore_ascii_case(expected_base.scheme()) {
+            return Err(UpstreamSourceError::DisallowedScheme {
+                scheme: parsed.scheme().to_string(),
+                url: raw_url.to_string(),
+            });
+        }
+        let actual_origin = url_origin_tuple(&parsed);
+        let expected_origin = url_origin_tuple(&expected_base);
+        if actual_origin.is_none() || actual_origin != expected_origin {
+            return Err(UpstreamSourceError::DisallowedHost {
+                host: format_url_origin_host_port(&parsed),
+                url: raw_url.to_string(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    fn matches_exact_github_api_origin(&self, url: &Url) -> bool {
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        let Ok(expected_base) = self.validate_allowed_url(&self.endpoints.github_api_base) else {
+            return false;
+        };
+        let Some(actual) = url_origin_tuple(url) else {
+            return false;
+        };
+        let Some(expected) = url_origin_tuple(&expected_base) else {
+            return false;
+        };
+        actual == expected
+    }
+
     /// Poll `source` using optional conditional HTTP validators (`If-None-Match` / `If-Modified-Since`).
     pub async fn poll(
         &self,
@@ -582,14 +627,20 @@ impl UpstreamSourceClient {
         validators: Option<&PollValidators>,
         now_ms: i64,
     ) -> Result<BoundedHttpResponse, UpstreamSourceError> {
-        let url = self.validate_allowed_url(raw_url)?;
-        let mut req = self.http.get(url);
+        let url = if attach_github_headers {
+            self.validate_github_api_url(raw_url)?
+        } else {
+            self.validate_allowed_url(raw_url)?
+        };
+        let mut req = self.http.get(url.clone());
 
         if attach_github_headers {
             req = req
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
-            if let Some(pat) = &self.github_pat {
+            if let Some(pat) = &self.github_pat
+                && self.matches_exact_github_api_origin(&url)
+            {
                 req = req.bearer_auth(pat.as_str());
             }
         } else {
@@ -743,7 +794,13 @@ impl UpstreamSourceClient {
             if page_empty {
                 break;
             }
-            next_url = resp.link_next;
+            next_url = match resp.link_next {
+                Some(link) => {
+                    self.validate_github_api_url(&link)?;
+                    Some(link)
+                }
+                None => None,
+            };
         }
 
         let mut releases = Vec::new();
@@ -1521,4 +1578,18 @@ struct RubyGemVersionApi {
     description: Option<String>,
     #[serde(default)]
     platform: Option<String>,
+}
+
+fn url_origin_tuple(url: &Url) -> Option<(String, String, u16)> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((url.scheme().to_ascii_lowercase(), host, port))
+}
+
+fn format_url_origin_host_port(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    }
 }

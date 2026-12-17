@@ -10,7 +10,7 @@ use temporalio_workflow::{
     ActivityExecutionError, ActivityOptions, RetryPolicy, WorkflowContext, WorkflowResult,
 };
 use tsf_policy::capacity::LeasePriority;
-use tsf_policy::config::{AutonomyMode, PerfDirection, PerfGuardMode};
+use tsf_policy::config::{AutonomyMode, PerfDirection, PerfGuardMode, PerfOptimizeConfig};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{
     CheckRunConclusion, FailureBucket, FaultCode, FaultContext, RetryAction, SurfacingMode,
@@ -22,10 +22,10 @@ use tsf_policy::harness::{
 };
 use tsf_policy::implement::{MAX_PROMPT_PACKET_BYTES, QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, CodeChangeProposal, JudgementCallAction, OptimizeStatus,
-    ReviewFinding, RunProposal,
+    AgentTaskRole, ChangeKind, CodeChangeProposal, JudgementCallAction, OptimizeOutcomeProposal,
+    OptimizeStatus, ReviewFinding, RunProposal,
 };
-use tsf_policy::perf_guard::PerfGuardVerdict;
+use tsf_policy::perf_guard::{PerfGuardVerdict, evaluate_perf_optimize_gain};
 use tsf_policy::readiness::{
     AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge, is_retro_branch_or_pr,
 };
@@ -106,6 +106,87 @@ fn select_optimize_target_guards(evidence: &PerfEvidenceSnapshot, head_sha: &str
     targets
 }
 
+/// Verify an `OptimizeOutcomeProposal` against the configured `[perf_optimize].min_gain_rel`
+/// and `base_sha`-anchored `[[perf_guards]]` direction before publishing onto a green PR head
+/// (Spec §3.4). Fails closed when measured values are missing, non-finite, target an ineligible
+/// guard, regress, or fall below `min_gain_rel`.
+fn verify_optimize_proposal_gain(
+    prop: &OptimizeOutcomeProposal,
+    eligible_guards: &[String],
+    evidence: &PerfEvidenceSnapshot,
+) -> Result<String, String> {
+    let target = prop.target_guard.trim();
+    if target.is_empty() || !eligible_guards.iter().any(|g| g == target) {
+        return Err(format!(
+            "perf optimize pass targeted ineligible guard '{}'; preserving green head",
+            target
+        ));
+    }
+    if evidence
+        .results
+        .iter()
+        .any(|r| r.verdict.is_blocking_failure())
+    {
+        return Err(
+            "perf optimize evidence contains a blocking guard regression; preserving green head"
+                .into(),
+        );
+    }
+    let Some(guard_res) = evidence.results.iter().find(|r| r.name.trim() == target) else {
+        return Err(format!(
+            "perf optimize pass missing baseline perf evidence for guard '{target}'; preserving green head"
+        ));
+    };
+    let min_gain_rel = evidence
+        .optimize_min_gain_rel
+        .unwrap_or_else(|| PerfOptimizeConfig::default().min_gain_rel);
+    if !min_gain_rel.is_finite() || min_gain_rel <= 0.0 {
+        return Err(
+            "perf optimize min_gain_rel is invalid (must be finite and > 0.0); preserving green head"
+                .into(),
+        );
+    }
+    let (Some(before), Some(after)) = (prop.before_value, prop.after_value) else {
+        return Err(format!(
+            "perf optimize pass for '{target}' omitted measured before_value/after_value; preserving green head"
+        ));
+    };
+    if !before.is_finite() || !after.is_finite() {
+        return Err(format!(
+            "perf optimize pass for '{target}' reported non-finite before_value/after_value; preserving green head"
+        ));
+    }
+    match evaluate_perf_optimize_gain(guard_res.direction, before, after, min_gain_rel) {
+        Ok(true) => {
+            let improvement = match guard_res.direction {
+                PerfDirection::LowerIsBetter => before - after,
+                PerfDirection::HigherIsBetter => after - before,
+            };
+            let rel_pct = if before.abs() > 0.0 {
+                (improvement / before.abs()) * 100.0
+            } else {
+                100.0
+            };
+            let unit_suffix = if guard_res.unit.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}", guard_res.unit.trim())
+            };
+            Ok(format!(
+                "measured {before:.4}{unit_suffix} -> {after:.4}{unit_suffix} ({rel_pct:+.2}%, threshold >= {:.2}%)",
+                min_gain_rel * 100.0
+            ))
+        }
+        Ok(false) => Err(format!(
+            "perf optimize pass for '{target}' did not meet min_gain_rel >= {:.2}% (before={before:.4}, after={after:.4}); preserving green head",
+            min_gain_rel * 100.0
+        )),
+        Err(err) => Err(format!(
+            "perf optimize gain validation failed for '{target}': {err}; preserving green head"
+        )),
+    }
+}
+
 fn collect_optimize_immutable_globs(contract: Option<&VerificationContract>) -> Vec<String> {
     let mut globs = BTreeSet::new();
     globs.insert(".tsf.toml".to_string());
@@ -166,10 +247,11 @@ or fixtures (`[[perf_guards]].immutable_globs` / `harness_globs`), `.github/work
 memory safety, error handling, or test assertions to chase a benchmark score.\n\
 6. Commit cleanly on top of `{head_sha}` (append-only; do NOT amend or rewrite `{head_sha}`) and \
 leave the working tree clean.\n\
-7. Finish by calling `submit_proposal(OptimizeOutcome {{ status, target_guard, summary, hypothesis, changes_made }})`:\n\
+7. Finish by calling `submit_proposal(OptimizeOutcome {{ status, target_guard, summary, hypothesis, changes_made, before_value, after_value }})`:\n\
    - If you committed a verified, behavior-preserving material improvement ahead of `{head_sha}`, \
 set `status: \"optimized\"`, `target_guard: \"{primary_guard}\"` (or the eligible guard you targeted), \
-provide `hypothesis`, `summary`, and non-empty `changes_made`.\n\
+provide finite measured `before_value` (PR head) and `after_value` (your commit) satisfying `>= [perf_optimize].min_gain_rel`, \
+along with `hypothesis`, `summary`, and non-empty `changes_made`.\n\
    - If no safe, material improvement exists, leave the working tree clean with `0` commits ahead \
 of `{head_sha}` and submit `status: \"noop\"`, `target_guard: \"{primary_guard}\"`, `changes_made: []`, \
 and a concise `summary`."
@@ -1091,15 +1173,22 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                 .bundle_path
                                                 .as_deref()
                                                 .is_some_and(|p| !p.trim().is_empty());
-                                            if !has_bundle {
+                                            let verified_gain = if !has_bundle {
+                                                Err("perf optimize pass returned optimized status without a git bundle; preserving green head".to_string())
+                                            } else {
+                                                verify_optimize_proposal_gain(
+                                                    &prop,
+                                                    &eligible_guards,
+                                                    &evidence,
+                                                )
+                                            };
+                                            if let Err(skip_reason) = verified_gain {
                                                 ctx.state_mut(|s| {
                                                     s.optimized_keys.insert(live_idem_key.clone());
                                                 });
-                                                append_review_note(
-                                                    &mut arbiter_note,
-                                                    "perf optimize pass returned optimized status without a git bundle; preserving green head",
-                                                );
+                                                append_review_note(&mut arbiter_note, &skip_reason);
                                             } else {
+                                                let gain_summary = verified_gain.unwrap();
                                                 let mut summary_md = prop.summary.trim().to_string();
                                                 if let Some(ref hyp) = prop.hypothesis
                                                     && !hyp.trim().is_empty()
@@ -1123,7 +1212,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                                     ),
                                                     summary_md,
                                                     evidence_md: format!(
-                                                        "Post-review Optimize pass targeting `{}` (compared against PR head `{}`).",
+                                                        "Post-review Optimize pass targeting `{}` (compared against PR head `{}`): {gain_summary}.",
                                                         prop.target_guard.trim(),
                                                         short_sha(&context.head_sha)
                                                     ),

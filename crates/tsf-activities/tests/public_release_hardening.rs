@@ -767,6 +767,7 @@ async fn finalize_public_release_fails_closed_on_missing_or_mismatched_merge_and
             tag: "v2.2.0".into(),
             pr_number: pub_out.pr_number,
             merge_commit_sha: None,
+            expected_tree_sha: Some(scan.final_tree_sha.clone()),
             release_notes_md: "Release 2.2.0".into(),
         })
         .await
@@ -785,6 +786,7 @@ async fn finalize_public_release_fails_closed_on_missing_or_mismatched_merge_and
             tag: "v2.2.0".into(),
             pr_number: pub_out.pr_number,
             merge_commit_sha: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into()),
+            expected_tree_sha: Some(scan.final_tree_sha.clone()),
             release_notes_md: "Release 2.2.0".into(),
         })
         .await
@@ -803,11 +805,31 @@ async fn finalize_public_release_fails_closed_on_missing_or_mismatched_merge_and
             tag: "v2.2.0".into(),
             pr_number: pub_out.pr_number,
             merge_commit_sha: Some(original_main_sha),
+            expected_tree_sha: Some(scan.final_tree_sha.clone()),
             release_notes_md: "Release 2.2.0".into(),
         })
         .await
         .expect_err("finalize must reject merge_commit_sha with mismatched public_tree_sha");
     assert!(format!("{err_tree:?}").contains("does not match expected staged public_tree_sha"));
+    assert!(git(&public_remote, &["tag", "-l"]).is_empty());
+
+    // 3b. Missing/empty `expected_tree_sha` MUST fail closed (NEVER skip tree verification!).
+    let err_missing_tree = exec
+        .finalize_public_release(FinalizePublicReleaseInput {
+            workitem_id: "workitem/mikeacjones/audiobookshelf-ios/release/v2.2.0".into(),
+            project_id: "audiobookshelf-ios".into(),
+            public_owner: "mikeacjones".into(),
+            public_repo: "SpokenShelf".into(),
+            public_base_branch: "main".into(),
+            tag: "v2.2.0".into(),
+            pr_number: pub_out.pr_number,
+            merge_commit_sha: Some(pub_out.signed_head_sha.clone()),
+            expected_tree_sha: None,
+            release_notes_md: "Release 2.2.0".into(),
+        })
+        .await
+        .expect_err("finalize must reject missing expected_tree_sha");
+    assert!(format!("{err_missing_tree:?}").contains("missing explicit expected_tree_sha"));
     assert!(git(&public_remote, &["tag", "-l"]).is_empty());
 
     // 4. Merge the exact staged commit into `main` -> finalize succeeds AND passes `--verify-tag`!
@@ -825,6 +847,7 @@ async fn finalize_public_release_fails_closed_on_missing_or_mismatched_merge_and
             tag: "v2.2.0".into(),
             pr_number: pub_out.pr_number,
             merge_commit_sha: Some(pub_out.signed_head_sha.clone()),
+            expected_tree_sha: Some(scan.final_tree_sha.clone()),
             release_notes_md: "Release 2.2.0".into(),
         })
         .await
@@ -841,4 +864,129 @@ async fn finalize_public_release_fails_closed_on_missing_or_mismatched_merge_and
         gh_log_text.contains("release create v2.2.0") && gh_log_text.contains("--verify-tag"),
         "expected gh release create --verify-tag, got:\n{gh_log_text}"
     );
+}
+
+#[tokio::test]
+async fn stage_and_scan_public_release_fails_closed_when_primary_tag_mismatches_staged_candidate_source_sha() {
+    let temp = TempDir::new().unwrap();
+    let (_state_dir, _remotes, primary_remote, _public_remote, _gh_log, ledger, exec) =
+        setup_paired_fixture(&temp, "");
+
+    let primary_work = temp.path().join("work-primary");
+    std::fs::create_dir_all(primary_work.join("SpokenShelf")).unwrap();
+    git(&primary_work, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(primary_work.join("project.yml"), "name: SpokenShelf\n").unwrap();
+    std::fs::write(primary_work.join("SpokenShelf/App.swift"), "struct AppV1 {}\n").unwrap();
+    git(&primary_work, &["add", "."]);
+    git(&primary_work, &["commit", "-m", "QA candidate commit"]);
+    let staged_sha = git(&primary_work, &["rev-parse", "HEAD"]);
+
+    // Advance primary with a DIFFERENT commit and tag THAT commit as `v2.3.0`.
+    std::fs::write(primary_work.join("SpokenShelf/App.swift"), "struct AppV2 {}\n").unwrap();
+    git(&primary_work, &["add", "."]);
+    git(&primary_work, &["commit", "-m", "untested follow-up commit"]);
+    let tagged_sha = git(&primary_work, &["rev-parse", "HEAD"]);
+    assert_ne!(staged_sha, tagged_sha);
+    git(&primary_work, &["tag", "-a", "v2.3.0", "-m", "Release 2.3.0"]);
+    git(
+        &primary_work,
+        &["remote", "add", "origin", primary_remote.to_str().unwrap()],
+    );
+    git(&primary_work, &["push", "origin", "main", "refs/tags/v2.3.0"]);
+
+    let prep = exec
+        .prepare_public_release_tree(PreparePublicReleaseTreeInput {
+            workitem_id: "workitem/mikeacjones/audiobookshelf-ios/release/v2.3.0".into(),
+            project_id: "audiobookshelf-ios".into(),
+            primary_owner: "mikeacjones".into(),
+            primary_repo: "audiobookshelf-ios".into(),
+            tag: "v2.3.0".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(prep.primary_tag_sha, tagged_sha);
+
+    // Record a staged TestFlight candidate pointing at `staged_sha` (!= `tagged_sha`).
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .insert_release_staging_record(&ReleaseStagingRecordRow {
+                candidate_id: "audiobookshelf-ios-2.3.0-g1".into(),
+                project_id: "audiobookshelf-ios".into(),
+                version: "2.3.0".into(),
+                generation: 1,
+                source_sha: staged_sha.clone(),
+                private_pr_number: Some(12),
+                private_pr_head_sha: Some(staged_sha.clone()),
+                public_pr_number: Some(55),
+                public_head_sha: None,
+                public_tree_sha: None,
+                build_number: Some(42),
+                asc_build_id: Some("asc-build-42".into()),
+                state: "staged".into(),
+                updated_at_ms: 1_770_000_000_000,
+            })
+            .unwrap();
+    }
+
+    let mismatch_err = exec
+        .stage_and_scan_public_release(StageAndScanPublicReleaseInput {
+            workitem_id: "workitem/mikeacjones/audiobookshelf-ios/release/v2.3.0".into(),
+            project_id: "audiobookshelf-ios".into(),
+            public_owner: prep.public_owner.clone(),
+            public_repo: prep.public_repo.clone(),
+            public_base_sha: prep.public_base_sha.clone(),
+            tag: "v2.3.0".into(),
+            pre_agent_sha: prep.pre_agent_sha.clone(),
+            agent_run_id: None,
+            agent_bundle_path: None,
+            proposal: None,
+        })
+        .await
+        .expect_err("stage_and_scan_public_release must fail closed on primary tag vs staged source_sha mismatch");
+    let msg = format!("{mismatch_err:?}");
+    assert!(
+        msg.contains(&tagged_sha) && msg.contains(&staged_sha) && msg.contains("audiobookshelf-ios-2.3.0-g1"),
+        "expected diagnostic mismatch error with both SHAs and candidate id, got: {msg}"
+    );
+
+    // Once a newer generation matches `tagged_sha` (or is cancelled), staging succeeds!
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .insert_release_staging_record(&ReleaseStagingRecordRow {
+                candidate_id: "audiobookshelf-ios-2.3.0-g2".into(),
+                project_id: "audiobookshelf-ios".into(),
+                version: "2.3.0".into(),
+                generation: 2,
+                source_sha: tagged_sha.clone(),
+                private_pr_number: Some(13),
+                private_pr_head_sha: Some(tagged_sha.clone()),
+                public_pr_number: Some(56),
+                public_head_sha: None,
+                public_tree_sha: None,
+                build_number: Some(43),
+                asc_build_id: Some("asc-build-43".into()),
+                state: "staged".into(),
+                updated_at_ms: 1_770_000_001_000,
+            })
+            .unwrap();
+    }
+
+    let ok_scan = exec
+        .stage_and_scan_public_release(StageAndScanPublicReleaseInput {
+            workitem_id: "workitem/mikeacjones/audiobookshelf-ios/release/v2.3.0".into(),
+            project_id: "audiobookshelf-ios".into(),
+            public_owner: prep.public_owner.clone(),
+            public_repo: prep.public_repo.clone(),
+            public_base_sha: prep.public_base_sha.clone(),
+            tag: "v2.3.0".into(),
+            pre_agent_sha: prep.pre_agent_sha.clone(),
+            agent_run_id: None,
+            agent_bundle_path: None,
+            proposal: None,
+        })
+        .await
+        .expect("stage_and_scan_public_release must succeed when peeled tag matches staged source_sha");
+    assert!(ok_scan.passed);
 }

@@ -1212,11 +1212,85 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                     input.tag
                 ))))
             })?;
-            let (_, sanitization) = self.load_project_and_sanitization(&input.project_id)?;
+            let (project, sanitization) = self.load_project_and_sanitization(&input.project_id)?;
             let state_dir = self.cfg.state_dir.clone();
+            let ledger = Arc::clone(&self.cfg.ledger);
 
             tokio::task::spawn_blocking(move || {
                 let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+
+                // If a non-cancelled/non-failed staged release candidate exists in `runs-ledger.db`
+                // for `(project_id, version)`, fail closed unless the peeled primary tag commit SHA
+                // matches the TestFlight-QA'd candidate's `source_sha` (Spec §4.1 / §4.5).
+                let staged_candidate = {
+                    let guard = ledger.lock().expect("poisoned RunsLedger mutex");
+                    guard
+                        .latest_release_staging_record(&input.project_id, tag.version())
+                        .map_err(|e| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!(
+                                    "fail-closed stage_and_scan_public_release: failed to query release_staging_records for ({}, {}): {e}",
+                                    input.project_id,
+                                    tag.version()
+                                ),
+                            )))
+                        })?
+                };
+                if let Some(row) = staged_candidate
+                    && !matches!(row.state.as_str(), "cancelled" | "failed")
+                {
+                    let primary_repo = project.primary_repo().ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "fail-closed stage_and_scan_public_release: project '{}' has no primary repository to verify staged candidate '{}'",
+                                input.project_id, row.candidate_id
+                            ),
+                        )))
+                    })?;
+                    let peeled_tag_sha = mirrors
+                        .resolve_commit_sha(
+                            &primary_repo.owner,
+                            &primary_repo.name,
+                            &format!("refs/tags/{}^{{commit}}", tag.tag()),
+                        )
+                        .or_else(|_| {
+                            mirrors.resolve_commit_sha(
+                                &primary_repo.owner,
+                                &primary_repo.name,
+                                tag.tag(),
+                            )
+                        })
+                        .map_err(|e| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!(
+                                    "fail-closed stage_and_scan_public_release: unable to peel primary tag '{}' on {}/{} to verify staged candidate '{}' (source_sha {}): {e}",
+                                    tag.tag(),
+                                    primary_repo.owner,
+                                    primary_repo.name,
+                                    row.candidate_id,
+                                    row.source_sha
+                                ),
+                            )))
+                        })?;
+                    let expected_source_sha = row.source_sha.trim();
+                    if expected_source_sha.is_empty()
+                        || peeled_tag_sha.trim() != expected_source_sha
+                    {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "fail-closed stage_and_scan_public_release: primary tag '{}' peeled to {} on {}/{}, which does not match staged TestFlight candidate '{}' (state='{}', source_sha={})",
+                                tag.tag(),
+                                peeled_tag_sha.trim(),
+                                primary_repo.owner,
+                                primary_repo.name,
+                                row.candidate_id,
+                                row.state,
+                                expected_source_sha
+                            )),
+                        )));
+                    }
+                }
+
                 let public_mirror_path = mirrors
                     .repo_mirror_path(&input.public_owner, &input.public_repo)
                     .map_err(|e| {
@@ -1575,15 +1649,14 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
             let git_host = self.git_host();
 
             let state_dir = self.cfg.state_dir.clone();
-            let project_id = input.project_id.clone();
             let public_owner = input.public_owner.clone();
             let public_repo = input.public_repo.clone();
             let public_base_branch = input.public_base_branch.clone();
             let merge_sha_hint = input.merge_commit_sha.clone();
+            let expected_tree_sha_hint = input.expected_tree_sha.clone();
             let release_notes = input.release_notes_md.clone();
             let tag_clone = tag.clone();
             let git_host_for_blocking = Arc::clone(&git_host);
-            let ledger_for_blocking = Arc::clone(&self.cfg.ledger);
 
             let (tagged_sha, release_url) = tokio::task::spawn_blocking(move || {
                 // Fail-closed: NEVER fall back to `refs/heads/{public_base_branch}` if
@@ -1596,6 +1669,22 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                             format!(
                                 "fail-closed finalize_public_release: missing explicit merge_commit_sha for {} on {public_owner}/{public_repo}; refusing to fall back to {public_base_branch} HEAD",
+                                tag_clone.tag()
+                            ),
+                        )))
+                    })?
+                    .to_string();
+
+                // Fail-closed: ALWAYS require an explicit non-empty `expected_tree_sha`
+                // so tree verification can NEVER be skipped (Spec §4.1).
+                let expected_tree_sha = expected_tree_sha_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "fail-closed finalize_public_release: missing explicit expected_tree_sha for {} on {public_owner}/{public_repo}; refusing to tag without tree verification",
                                 tag_clone.tag()
                             ),
                         )))
@@ -1643,20 +1732,14 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                         )))
                     })?;
 
-                // Verify merged commit's tree matches the recorded `public_tree_sha` (Spec §4.1).
+                // Verify merged commit's tree strictly matches `expected_tree_sha` (Spec §4.1).
                 let merged_tree_sha = run_git_in_bare(
                     &public_mirror_path,
                     &["rev-parse", &format!("{target_sha}^{{tree}}")],
                 )?
                 .trim()
                 .to_string();
-                if let Some(expected_tree_sha) = resolve_expected_public_tree_sha(
-                    &public_mirror_path,
-                    &ledger_for_blocking,
-                    &project_id,
-                    &tag_clone,
-                ) && merged_tree_sha != expected_tree_sha
-                {
+                if merged_tree_sha != expected_tree_sha {
                     return Err(ActivityError::Application(Box::new(
                         ApplicationFailure::non_retryable(format!(
                             "fail-closed finalize_public_release: merged commit {target_sha} tree {merged_tree_sha} does not match expected staged public_tree_sha {expected_tree_sha} for {}",
@@ -2559,56 +2642,6 @@ fn resolve_expected_remote_release_tip(
         && !head_sha.trim().is_empty()
     {
         return Some(head_sha);
-    }
-    None
-}
-
-/// Resolve the expected `public_tree_sha` recorded when staging/publishing `tag`, so
-/// `finalize_public_release` verifies `merge_commit_sha^{tree}` fail-closed (Spec §4.1).
-fn resolve_expected_public_tree_sha(
-    public_mirror_path: &Path,
-    ledger: &Arc<Mutex<RunsLedger>>,
-    project_id: &str,
-    tag: &SemverReleaseTag,
-) -> Option<String> {
-    {
-        let guard = ledger.lock().expect("poisoned RunsLedger mutex");
-        if let Ok(Some(row)) = guard.latest_release_staging_record(project_id, tag.version())
-            && let Some(tree_sha) = row.public_tree_sha
-            && !tree_sha.trim().is_empty()
-        {
-            return Some(tree_sha);
-        }
-        if let Ok(events) = guard.list_events_after(0, 1000) {
-            for ev in events.iter().rev() {
-                if ev.project_id != project_id || ev.block_schema != "release-gate@1" {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev.payload_json)
-                    && val.get("tag").and_then(serde_json::Value::as_str) == Some(tag.tag())
-                    && let Some(tree) = val
-                        .get("public_tree_sha")
-                        .or_else(|| val.get("final_tree_sha"))
-                        .and_then(serde_json::Value::as_str)
-                    && !tree.trim().is_empty()
-                {
-                    return Some(tree.to_string());
-                }
-            }
-        }
-    }
-    if let Ok(out) = run_git_in_bare(
-        public_mirror_path,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("refs/tsf-public-candidate/{}^{{tree}}", tag.tag()),
-        ],
-    ) {
-        let sha = out.trim();
-        if !sha.is_empty() {
-            return Some(sha.to_string());
-        }
     }
     None
 }

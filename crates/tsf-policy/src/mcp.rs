@@ -642,7 +642,7 @@ pub enum OptimizeStatus {
 }
 
 /// Structured outcome submitted by the post-review `AgentTaskRole::Optimize` pass (Spec §3.4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OptimizeOutcomeProposal {
     pub status: OptimizeStatus,
     pub target_guard: String,
@@ -651,7 +651,39 @@ pub struct OptimizeOutcomeProposal {
     pub hypothesis: Option<String>,
     #[serde(default)]
     pub changes_made: Vec<String>,
+    /// Measured PR-head baseline metric value for `target_guard` before optimization (Spec §3.4).
+    #[serde(default)]
+    pub before_value: Option<f64>,
+    /// Measured post-optimization metric value for `target_guard` after optimization (Spec §3.4).
+    #[serde(default)]
+    pub after_value: Option<f64>,
 }
+
+fn opt_f64_canonical_bits(value: Option<f64>) -> Option<u64> {
+    value.map(|v| {
+        if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        }
+    })
+}
+
+impl PartialEq for OptimizeOutcomeProposal {
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.target_guard == other.target_guard
+            && self.summary == other.summary
+            && self.hypothesis == other.hypothesis
+            && self.changes_made == other.changes_made
+            && opt_f64_canonical_bits(self.before_value)
+                == opt_f64_canonical_bits(other.before_value)
+            && opt_f64_canonical_bits(self.after_value)
+                == opt_f64_canonical_bits(other.after_value)
+    }
+}
+
+impl Eq for OptimizeOutcomeProposal {}
 
 /// Action verdict emitted by read-only `AgentTaskRole::UpstreamAssess` (Spec §2.4, ADR-0016).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1421,6 +1453,16 @@ pub fn validate_proposal_structure(
             if prop.summary.trim().is_empty() {
                 errors.push("OptimizeOutcome.summary must not be empty".into());
             }
+            if let Some(before) = prop.before_value
+                && !before.is_finite()
+            {
+                errors.push("OptimizeOutcome.before_value must be finite".into());
+            }
+            if let Some(after) = prop.after_value
+                && !after.is_finite()
+            {
+                errors.push("OptimizeOutcome.after_value must be finite".into());
+            }
             match prop.status {
                 OptimizeStatus::Noop => {
                     if !prop.changes_made.is_empty() {
@@ -1436,6 +1478,12 @@ pub fn validate_proposal_structure(
                     {
                         errors.push(
                             "OptimizeOutcome with status=optimized requires non-empty changes_made"
+                                .into(),
+                        );
+                    }
+                    if prop.before_value.is_none() || prop.after_value.is_none() {
+                        errors.push(
+                            "OptimizeOutcome with status=optimized requires finite before_value and after_value measurements"
                                 .into(),
                         );
                     }
