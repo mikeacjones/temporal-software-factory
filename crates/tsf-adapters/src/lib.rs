@@ -35,6 +35,7 @@ pub mod stage_home;
 pub mod tart_runner;
 pub mod telemetry;
 pub mod time;
+pub mod upstream_watch;
 
 // Re-export policy config error/types seam for downstream adapters.
 pub use tsf_policy::config::ConfigError;

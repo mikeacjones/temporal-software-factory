@@ -18,6 +18,7 @@ pub mod rework;
 pub mod runner_common;
 pub mod scout_retro;
 pub mod telemetry;
+pub mod upstream_watch;
 pub mod wayfinder;
 pub mod webhook;
 

@@ -124,6 +124,18 @@ async fn execute_explore_core(
         }
     });
 
+    // Parked upstream-watch tickets under `tsf:intake` must NOT trigger automatic `Explore`
+    // re-assessment on admission (Spec §2.5, ADR-0016).
+    if mode == ExploreTriggerMode::IntakeTriage
+        && tsf_policy::upstream_watch::has_upstream_watch_marker(&explore_ctx.prompt_packet_md)
+    {
+        ctx.state_mut(|s| {
+            s.last_explored_body_sha256 = Some(explore_ctx.issue_body_sha256.clone());
+            s.phase_label = "parked_upstream_watch_intake".into();
+        });
+        return Ok(ExploreRunOutcome::HaltedOrParked);
+    }
+
     // If a trusted VerificationContract already exists for the current body (e.g. Decompose child
     // or human-authored contract on a `tsf:intake` ticket), lock `(issue_body_sha256, contract_sha256)`
     // without spending a duplicate automatic `Explore` pass (ExplicitExplore still runs on demand).
@@ -303,7 +315,8 @@ async fn execute_explore_core(
                         }
                         ExploreOutcome::NeedsWayfinderSpec => {
                             let route_in_workflow =
-                                ctx.patched("p2-explore-wayfinder-decompose-routing");
+                                ctx.patched("p2-explore-wayfinder-decompose-routing")
+                                    && pub_out.routed_to_wayfinder;
                             ctx.state_mut(|s| {
                                 s.completed_explore_runs =
                                     s.completed_explore_runs.saturating_add(1);
@@ -313,10 +326,10 @@ async fn execute_explore_core(
                                 s.issue_body_sha256 = Some(explore_ctx.issue_body_sha256.clone());
                                 s.has_tsf_ready_label = false;
                                 s.pending_implement = None;
-                                s.awaiting_clarification = false;
                                 s.halted = false;
                                 s.last_fault_code = None;
                                 if route_in_workflow {
+                                    s.awaiting_clarification = false;
                                     s.wayfinder_auto_decompose = true;
                                     s.wayfinder_mode = Some(WayfinderTicketMode::Map);
                                     s.pending_wayfinder = Some(PendingWayfinder {
@@ -324,7 +337,11 @@ async fn execute_explore_core(
                                         mode: WayfinderTicketMode::Map,
                                     });
                                     s.phase_label = "queued_wayfinder".into();
+                                } else if pub_out.applied_needs_human {
+                                    s.awaiting_clarification = true;
+                                    s.phase_label = "parked_intake_needs_human".into();
                                 } else {
+                                    s.awaiting_clarification = false;
                                     s.phase_label = "explore_routed_wayfinder".into();
                                 }
                             });
@@ -332,7 +349,8 @@ async fn execute_explore_core(
                         }
                         ExploreOutcome::NeedsDecompose => {
                             let route_in_workflow =
-                                ctx.patched("p2-explore-wayfinder-decompose-routing");
+                                ctx.patched("p2-explore-wayfinder-decompose-routing")
+                                    && pub_out.routed_to_decompose;
                             ctx.state_mut(|s| {
                                 s.completed_explore_runs =
                                     s.completed_explore_runs.saturating_add(1);
@@ -342,13 +360,17 @@ async fn execute_explore_core(
                                 s.issue_body_sha256 = Some(explore_ctx.issue_body_sha256.clone());
                                 s.has_tsf_ready_label = false;
                                 s.pending_implement = None;
-                                s.awaiting_clarification = false;
                                 s.halted = false;
                                 s.last_fault_code = None;
                                 if route_in_workflow {
+                                    s.awaiting_clarification = false;
                                     s.pending_decompose = Some(issue_number);
                                     s.phase_label = "queued_decompose".into();
+                                } else if pub_out.applied_needs_human {
+                                    s.awaiting_clarification = true;
+                                    s.phase_label = "parked_intake_needs_human".into();
                                 } else {
+                                    s.awaiting_clarification = false;
                                     s.phase_label = "explore_routed_decompose".into();
                                 }
                             });

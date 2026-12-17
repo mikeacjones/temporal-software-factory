@@ -544,11 +544,27 @@ impl WorkItemWorkflow {
                             self.has_tsf_ready_label = true;
                         }
 
+                        let is_bot_origin = sig.by_human == Some(false)
+                            || sig
+                                .sender
+                                .as_deref()
+                                .is_some_and(|s| s.ends_with("[bot]"));
+                        let has_intake_label = sig.has_tsf_intake_label == Some(true)
+                            || sig.label.as_deref() == Some("tsf:intake");
+                        let is_parked_intake = sig
+                            .label
+                            .as_deref()
+                            .is_some_and(|l| l == "needs-human" || l == "tsf:needs-human")
+                            || sig.payload_summary.contains("needs-human")
+                            || sig.payload_summary.contains("tsf-upstream-watch");
+                        let intake_blocks_auto_route = has_intake_label && is_bot_origin;
+
                         let is_ready_trigger = (action == "labeled"
                             && sig.label.as_deref() == Some("tsf:ready"))
                             || (matches!(action, "opened" | "reopened")
                                 && sig.has_tsf_ready_label == Some(true));
                         let is_decompose_trigger = !self.paused
+                            && !intake_blocks_auto_route
                             && ((action == "labeled"
                                 && sig.label.as_deref() == Some("tsf:decompose"))
                                 || (matches!(action, "opened" | "reopened")
@@ -570,11 +586,13 @@ impl WorkItemWorkflow {
                                 || (matches!(action, "opened" | "reopened")
                                     && sig.has_tsf_explore_label == Some(true)));
                         let is_intake_trigger = explore_enabled
+                            && !is_parked_intake
                             && ((action == "labeled"
                                 && sig.label.as_deref() == Some("tsf:intake"))
                                 || (matches!(action, "opened" | "reopened")
                                     && sig.has_tsf_intake_label == Some(true)));
                         let wayfinder_trigger_mode = if self.paused
+                            || intake_blocks_auto_route
                             || is_decompose_trigger
                             || is_ready_trigger
                             || climb_trigger_name.is_some()

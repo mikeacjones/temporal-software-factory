@@ -19,7 +19,7 @@ use temporalio_client::schedules::{
     ListSchedulesOptions, ScheduleError, ScheduleOverlapPolicy,
 };
 use temporalio_client::tonic::{Code, Request};
-use temporalio_client::{Client, NamespacedClient as _};
+use temporalio_client::{Client, NamespacedClient as _, WorkflowStartOptions};
 use temporalio_common::WorkflowDefinition as _;
 use temporalio_common::data_converters::{
     SerializationContextData, WorkflowSerializationContext,
@@ -339,7 +339,7 @@ pub struct ListedScheduleEntry {
     pub recent_actions: usize,
 }
 
-/// Outcome report emitted by `tsf ctl schedule {trigger,pause,resume}`.
+/// Outcome report emitted by `tsf ctl schedule {trigger,reassess,retry,pause,resume}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleMutationReport {
     pub schedule_id: String,
@@ -732,32 +732,76 @@ pub async fn run_ctl_schedule(args: ScheduleArgs) -> Result<(), ScheduleCliError
         ScheduleCommands::Trigger(trig_args) => {
             let schedule_id =
                 resolve_schedule_target(&client, &state_dir, &trig_args.target).await?;
-            client
-                .get_schedule_handle(&schedule_id)
-                .trigger(ScheduleOverlapPolicy::Skip, Default::default())
-                .await
-                .map_err(|e| map_schedule_rpc_error(&schedule_id, e))?;
-            let report = ScheduleMutationReport {
-                schedule_id,
-                action: "triggered".into(),
-                paused: None,
-            };
-            emit_mutation_report(&report, trig_args.json)
+            // Temporal's `trigger_schedule` fires the stored schedule action with `manual_trigger: false`,
+            // which would silently skip when `project.schedules_enabled = false` (dry-run before enabling).
+            // When the project schedule is paused/disabled (`item.paused`), launch a one-shot workflow
+            // with `manual_trigger: true`; otherwise trigger the Temporal Schedule directly so
+            // `describe().info.recent_actions` records the operator trigger.
+            if let Some((item, mut trigger_input)) =
+                load_project_schedule_trigger_input(&state_dir, &schedule_id)?
+                && item.paused
+            {
+                set_manual_trigger(&mut trigger_input, true);
+                let workflow_id = format!("{}-manual-{}", item.workflow_id_prefix, current_unix_ms());
+                start_oneshot_scheduled_workflow(&client, &schedule_id, &workflow_id, trigger_input)
+                    .await?;
+                let report = ScheduleMutationReport {
+                    schedule_id,
+                    action: format!("triggered (workflow_id={workflow_id})"),
+                    paused: None,
+                };
+                emit_mutation_report(&report, trig_args.json)
+            } else {
+                client
+                    .get_schedule_handle(&schedule_id)
+                    .trigger(ScheduleOverlapPolicy::Skip, Default::default())
+                    .await
+                    .map_err(|e| map_schedule_rpc_error(&schedule_id, e))?;
+                let report = ScheduleMutationReport {
+                    schedule_id,
+                    action: "triggered".into(),
+                    paused: None,
+                };
+                emit_mutation_report(&report, trig_args.json)
+            }
         }
         ScheduleCommands::Reassess(reassess_args) => {
             let schedule_id =
                 resolve_schedule_target(&client, &state_dir, &reassess_args.target).await?;
-            Err(ScheduleCliError::PolicyRefused(format!(
-                "tsf ctl schedule reassess '{schedule_id}' (version={:?}) pending live implementation (Ticket #107)",
-                reassess_args.version
-            )))
+            let (item, trigger_input) = build_upstream_watch_oneshot_input(
+                &state_dir,
+                &schedule_id,
+                UpstreamWatchOneshotMode::Reassess {
+                    target_version: reassess_args.version.clone(),
+                },
+            )?;
+            let workflow_id = format!("{}-reassess-{}", item.workflow_id_prefix, current_unix_ms());
+            start_oneshot_scheduled_workflow(&client, &schedule_id, &workflow_id, trigger_input)
+                .await?;
+            let report = ScheduleMutationReport {
+                schedule_id,
+                action: format!("reassess_started (workflow_id={workflow_id})"),
+                paused: None,
+            };
+            emit_mutation_report(&report, reassess_args.json)
         }
         ScheduleCommands::Retry(retry_args) => {
             let schedule_id =
                 resolve_schedule_target(&client, &state_dir, &retry_args.target).await?;
-            Err(ScheduleCliError::PolicyRefused(format!(
-                "tsf ctl schedule retry '{schedule_id}' pending live implementation (Ticket #107)"
-            )))
+            let (item, trigger_input) = build_upstream_watch_oneshot_input(
+                &state_dir,
+                &schedule_id,
+                UpstreamWatchOneshotMode::RetryOnly,
+            )?;
+            let workflow_id = format!("{}-retry-{}", item.workflow_id_prefix, current_unix_ms());
+            start_oneshot_scheduled_workflow(&client, &schedule_id, &workflow_id, trigger_input)
+                .await?;
+            let report = ScheduleMutationReport {
+                schedule_id,
+                action: format!("retry_started (workflow_id={workflow_id})"),
+                paused: None,
+            };
+            emit_mutation_report(&report, retry_args.json)
         }
         ScheduleCommands::Pause(pause_args) => {
             let schedule_id =
@@ -1016,4 +1060,300 @@ fn emit_mutation_report(
         println!("schedule '{}' {}", report.schedule_id, report.action);
     }
     Ok(())
+}
+
+/// Operator one-shot override mode for `upstream_watch` schedules (`Spec §2.6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamWatchOneshotMode {
+    Reassess { target_version: Option<String> },
+    RetryOnly,
+}
+
+/// Set `manual_trigger` across all project `ScheduledTaskKind` variants so `tsf ctl schedule trigger`
+/// bypasses `schedules_enabled = false` during operator dry-runs without altering stored schedule actions.
+pub fn set_manual_trigger(input: &mut ScheduledTriggerInput, manual: bool) {
+    match &mut input.task_kind {
+        ScheduledTaskKind::Scout(s) => s.manual_trigger = manual,
+        ScheduledTaskKind::Explore(e) => e.manual_trigger = manual,
+        ScheduledTaskKind::Retro(r) => r.manual_trigger = manual,
+        ScheduledTaskKind::Ratchet(r) => r.manual_trigger = manual,
+        ScheduledTaskKind::UpstreamWatch(w) => w.manual_trigger = manual,
+        ScheduledTaskKind::HotBackups(_)
+        | ScheduledTaskKind::WebhookReplay(_)
+        | ScheduledTaskKind::ReconcileOrphans(_)
+        | ScheduledTaskKind::PruneCachesAndArchives(_)
+        | ScheduledTaskKind::PostMergeBaseCheck(_) => {}
+    }
+}
+
+/// Load a project schedule's [`DesiredProjectSchedule`] and [`ScheduledTriggerInput`] from
+/// `<state_dir>/projects.toml` and the repository bare mirror's `.tsf.toml`.
+///
+/// Returns `Ok(None)` when `schedule_id` is not a project schedule (`tsf-sched/...`) or when
+/// `projects.toml` / bare mirror metadata is unavailable.
+pub fn load_project_schedule_trigger_input(
+    state_dir: &Path,
+    schedule_id: &str,
+) -> Result<Option<(DesiredProjectSchedule, ScheduledTriggerInput)>, ScheduleCliError> {
+    let Some(parsed) = parse_project_schedule_id(schedule_id) else {
+        return Ok(None);
+    };
+    let projects_path = state_dir.join("projects.toml");
+    if !projects_path.exists() {
+        return Ok(None);
+    }
+    let raw_projects = fs::read_to_string(&projects_path)?;
+    let projects_cfg = ProjectsConfig::from_toml_str(&raw_projects)?;
+    let Some(project) = projects_cfg
+        .projects
+        .iter()
+        .find(|p| p.project_id == parsed.project_id)
+    else {
+        return Ok(None);
+    };
+    let Some(repo) = project.repos.iter().find(|r| {
+        r.name == parsed.repo_name && matches!(r.role, RepoRole::Primary | RepoRole::CompanionWorking)
+    }) else {
+        return Ok(None);
+    };
+
+    let mirror_store = BareMirrorStore::in_state_dir(state_dir);
+    let Some(bytes) = mirror_store
+        .read_blob(&repo.owner, &repo.name, "HEAD", ".tsf.toml")
+        .ok()
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let raw_toml = String::from_utf8(bytes).map_err(|e| {
+        ScheduleCliError::PolicyRefused(format!(
+            "non-UTF-8 .tsf.toml for '{}': {e}",
+            repo.full_name()
+        ))
+    })?;
+    let repo_cfg = RepoConfig::from_toml_str(&raw_toml)?;
+    repo_cfg.validate_against_project(project)?;
+
+    let Some(sched) = repo_cfg
+        .schedules
+        .iter()
+        .find(|s| s.name == parsed.schedule_name)
+    else {
+        return Err(ScheduleCliError::NotFound(schedule_id.to_string()));
+    };
+
+    let desired = DesiredProjectSchedule::from_configs(project, &repo.owner, &repo.name, sched);
+    let trigger_input =
+        build_scheduled_trigger_input(&desired, sched.ticket_policy, sched.watch.clone())?;
+    Ok(Some((desired, trigger_input)))
+}
+
+/// Build a one-shot `ScheduledTriggerInput` for `tsf ctl schedule reassess` or `retry` (Spec §2.6).
+pub fn build_upstream_watch_oneshot_input(
+    state_dir: &Path,
+    schedule_id: &str,
+    mode: UpstreamWatchOneshotMode,
+) -> Result<(DesiredProjectSchedule, ScheduledTriggerInput), ScheduleCliError> {
+    let Some((item, mut trigger_input)) =
+        load_project_schedule_trigger_input(state_dir, schedule_id)?
+    else {
+        return Err(ScheduleCliError::NotFound(schedule_id.to_string()));
+    };
+    match &mut trigger_input.task_kind {
+        ScheduledTaskKind::UpstreamWatch(watch) => {
+            watch.manual_trigger = true;
+            match mode {
+                UpstreamWatchOneshotMode::Reassess { target_version } => {
+                    watch.force_reassess = true;
+                    watch.target_version = target_version;
+                    watch.retry_only = false;
+                }
+                UpstreamWatchOneshotMode::RetryOnly => {
+                    watch.force_reassess = false;
+                    watch.target_version = None;
+                    watch.retry_only = true;
+                }
+            }
+            Ok((item, trigger_input))
+        }
+        _ => Err(ScheduleCliError::PolicyRefused(format!(
+            "schedule '{schedule_id}' is not an `upstream_watch` schedule"
+        ))),
+    }
+}
+
+async fn start_oneshot_scheduled_workflow(
+    client: &Client,
+    schedule_id: &str,
+    workflow_id: &str,
+    trigger_input: ScheduledTriggerInput,
+) -> Result<(), ScheduleCliError> {
+    client
+        .start_workflow(
+            ScheduledTriggerWorkflow::run,
+            trigger_input,
+            WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, workflow_id.to_string()).build(),
+        )
+        .await
+        .map_err(|e| ScheduleCliError::TemporalRpc {
+            schedule_id: schedule_id.to_string(),
+            message: format!("start_workflow('{workflow_id}') failed: {e}"),
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn seed_mirror_with_upstream_watch(state_dir: &Path) {
+        let src_dir = state_dir.join("seed-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&src_dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "TSF")
+                .env("GIT_AUTHOR_EMAIL", "tsf@example.com")
+                .env("GIT_COMMITTER_NAME", "TSF")
+                .env("GIT_COMMITTER_EMAIL", "tsf@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out.stderr);
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(
+            src_dir.join(".tsf.toml"),
+            r#"version = 1
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+[runner]
+pool = "linux-standard"
+timeout_minutes = 20
+[[checks]]
+name = "unit"
+tier = "hermetic"
+cmd = "true"
+[[schedules]]
+name = "abs-releases"
+task = "upstream_watch"
+cron = "0 7 * * *"
+timezone = "America/New_York"
+prompt_file = ".tsf/watches/abs.md"
+pool = "linux-standard"
+ticket_policy = "intake"
+[schedules.watch]
+bootstrap_mode = "record_latest"
+[schedules.watch.source]
+kind = "github_releases"
+repo = "advplyr/audiobookshelf"
+tag_prefix = "v"
+include_prereleases = false
+min_bump = "patch"
+"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let mirrors = BareMirrorStore::in_state_dir(state_dir);
+        mirrors
+            .sync_repo(&MirrorSyncRequest {
+                owner: "mikeacjones".into(),
+                repo: "audiobookshelf-ios".into(),
+                remote_url: format!("file://{}", src_dir.display()),
+                auth: GitAuth::None,
+                extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+                target_rev: None,
+            })
+            .unwrap();
+
+        fs::write(
+            state_dir.join("projects.toml"),
+            r#"version = 1
+[[projects]]
+project_id = "abs-ios"
+enabled = true
+schedules_enabled = false
+scheduled_ticket_policy = "intake"
+explore_auto_ready = false
+max_scheduled_runs_per_day = 5
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+autonomy_mode = "human_merge"
+[[projects.repos]]
+owner = "mikeacjones"
+name = "audiobookshelf-ios"
+role = "primary"
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn manual_trigger_reassess_and_retry_build_distinct_inputs() {
+        let tmp = TempDir::new().unwrap();
+        seed_mirror_with_upstream_watch(tmp.path());
+        let sched_id = project_schedule_id("abs-ios", "audiobookshelf-ios", "abs-releases");
+
+        let (_item, mut trigger_in) =
+            load_project_schedule_trigger_input(tmp.path(), &sched_id)
+                .unwrap()
+                .expect("project schedule found");
+        match &trigger_in.task_kind {
+            ScheduledTaskKind::UpstreamWatch(w) => {
+                assert!(!w.manual_trigger);
+                assert!(!w.force_reassess);
+                assert!(!w.retry_only);
+            }
+            other => panic!("expected UpstreamWatch, got {other:?}"),
+        }
+
+        set_manual_trigger(&mut trigger_in, true);
+        match &trigger_in.task_kind {
+            ScheduledTaskKind::UpstreamWatch(w) => {
+                assert!(w.manual_trigger, "manual trigger must set manual_trigger=true");
+                assert!(!w.force_reassess);
+                assert!(!w.retry_only);
+            }
+            other => panic!("expected UpstreamWatch, got {other:?}"),
+        }
+
+        let (_, reassess_in) = build_upstream_watch_oneshot_input(
+            tmp.path(),
+            &sched_id,
+            UpstreamWatchOneshotMode::Reassess {
+                target_version: Some("2.39.0".into()),
+            },
+        )
+        .unwrap();
+        match &reassess_in.task_kind {
+            ScheduledTaskKind::UpstreamWatch(w) => {
+                assert!(w.manual_trigger);
+                assert!(w.force_reassess);
+                assert_eq!(w.target_version.as_deref(), Some("2.39.0"));
+                assert!(!w.retry_only);
+            }
+            other => panic!("expected UpstreamWatch, got {other:?}"),
+        }
+
+        let (_, retry_in) = build_upstream_watch_oneshot_input(
+            tmp.path(),
+            &sched_id,
+            UpstreamWatchOneshotMode::RetryOnly,
+        )
+        .unwrap();
+        match &retry_in.task_kind {
+            ScheduledTaskKind::UpstreamWatch(w) => {
+                assert!(w.manual_trigger);
+                assert!(!w.force_reassess);
+                assert!(w.target_version.is_none());
+                assert!(w.retry_only);
+            }
+            other => panic!("expected UpstreamWatch, got {other:?}"),
+        }
+    }
 }

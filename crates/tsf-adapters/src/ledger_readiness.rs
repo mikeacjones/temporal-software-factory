@@ -547,7 +547,7 @@ impl RunsLedger {
              FROM runs
              WHERE project_id = ?1
                AND started_at_ms >= ?2
-               AND (task IN ('scout', 'explore', 'retro', 'ratchet') OR workitem_id LIKE 'sched/%')",
+               AND (task IN ('scout', 'explore', 'retro', 'ratchet', 'upstream_assess') OR workitem_id LIKE 'sched/%')",
             params![project_id, since_ms],
             |row| row.get(0),
         )?;
@@ -922,7 +922,7 @@ impl RunsLedger {
             "SELECT COUNT(*)
              FROM ticket_dedupe
              WHERE project_id = ?1
-               AND source_kind IN ('scout', 'public_issue', 'retro')
+               AND source_kind IN ('scout', 'public_issue', 'retro', 'upstream_watch')
                AND LOWER(issue_state) = 'duplicate'",
             params![project_id],
             |r| r.get(0),
@@ -933,7 +933,7 @@ impl RunsLedger {
             "SELECT LOWER(issue_state)
              FROM ticket_dedupe
              WHERE project_id = ?1
-               AND source_kind IN ('scout', 'public_issue', 'retro')
+               AND source_kind IN ('scout', 'public_issue', 'retro', 'upstream_watch')
                AND LOWER(issue_state) != 'open'
              ORDER BY created_at_ms DESC, rowid DESC",
         )?;
