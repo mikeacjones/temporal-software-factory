@@ -34,7 +34,15 @@ The disposable execution environment on which a **Run** executes, leaving no dur
 _Avoid_: server, host, box, compute, sandbox
 
 **Brake**:
-A quality gate—an automated deterministic check **Run**, an adversarial verification **Run**, a monotonic hill-climbing objective gate, a cold automated review **Run**, or human PR review—that enforces **Project**-wide checks and the **Work item**'s **Verification contract** to bound the throughput and quality of automated **Triggers**.
+A quality gate—an automated deterministic check **Run**, a **Performance guard**, an adversarial verification **Run**, a monotonic hill-climbing objective gate, a cold automated review **Run**, or human PR review—that enforces **Project**-wide checks and the **Work item**'s **Verification contract** to bound the throughput and quality of automated **Triggers**.
+
+**Performance guard**:
+A **Project**-configured, base-anchored regression **Brake** that verifies a pull request does not regress key metrics against the target branch without requiring a speedup.
+_Avoid_: benchmark climb, perf ratchet, speedup gate
+
+**Release staging**:
+An explicitly operator-triggered pre-tag **Project** preparation flow that drafts release metadata and a QA test plan, builds and signs an internal beta on the trusted host, and opens a paired sanitized public draft pull request—never merging, tagging, or submitting publicly on its own.
+_Avoid_: auto-release, CD pipeline, release automation
 
 **Evidence blackboard**:
 Bounded, role-gated notes and check-health facts recorded in the **Orchestrator** across **Runs** of a **Project**, hidden from cold automated review and adversarial verification **Brakes**.
@@ -47,8 +55,12 @@ The service where tickets live and the factory's primary human interface, where 
 _Avoid_: issue tracker, ticket manager, project board
 
 **Ticket source**:
-Anything outside the factory that creates tickets in the **Ticket tracker** (for example: a monitor, an error tracker, or a scheduled scan).
+Anything outside the factory that creates tickets in the **Ticket tracker** (for example: an **Upstream watch**, a monitor, an error tracker, or a scheduled scan).
 _Avoid_: data source, trigger source, intake
+
+**Upstream watch**:
+A scheduled host-side **Ticket source** that polls an external dependency or toolchain release feed with zero model tokens and wakes an assessment **Run** only when an eligible new release appears.
+_Avoid_: poller, release scraper, feed monitor
 
 **Git host**:
 The service where branches, pull requests, and code reviews live.
