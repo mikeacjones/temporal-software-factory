@@ -932,6 +932,122 @@ async fn orbstack_live_one_turn_cli_roundtrip_records_discovery_and_submits_code
     let _ = BTreeMap::<String, String>::new();
 }
 
+#[tokio::test]
+async fn orbstack_live_codex_brake_roundtrip_verifies_mcp_hooks_and_strict_schema() {
+    if std::env::var("TSF_LIVE_CODEX_TEST").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping live Codex CLI test (set TSF_LIVE_CODEX_TEST=1 to run against real codex gpt-6.3-astra)"
+        );
+        return;
+    }
+    if !docker_available() {
+        eprintln!("skipping live Codex CLI test: docker unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let origin_dir = tmp.path().join("origin");
+    fs::create_dir_all(&origin_dir).unwrap();
+    let base_sha = init_local_agent_repo(&origin_dir);
+
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let real_home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    let real_state_dir = real_home
+        .join("Library")
+        .join("Application Support")
+        .join("tsf");
+
+    // Stage a refreshless copy into temp state_dir so host refresh_token is never rotated by test!
+    let refreshless =
+        tsf_adapters::codex_auth::synthesize_refreshless_codex_auth_json(&real_state_dir)
+            .expect("host factory codex credentials required for TSF_LIVE_CODEX_TEST=1");
+    let tmp_codex_auth = tsf_adapters::codex_auth::codex_runner_auth_path(&state_dir);
+    fs::create_dir_all(tmp_codex_auth.parent().unwrap()).unwrap();
+    fs::write(&tmp_codex_auth, refreshless.as_bytes()).unwrap();
+
+    let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+    mirrors
+        .sync_repo(&MirrorSyncRequest {
+            owner: "mikeacjones".into(),
+            repo: "live-codex-smoke".into(),
+            remote_url: origin_dir.to_str().unwrap().into(),
+            auth: GitAuth::None,
+            extra_refspecs: vec![],
+            target_rev: None,
+        })
+        .unwrap();
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let mut cfg = RunnerAgentRunConfig::new(
+        state_dir.clone(),
+        cache_dir.clone(),
+        real_home,
+        DockerRunner::new(DockerRunnerConfig::default()),
+        Arc::clone(&ledger),
+    );
+    cfg.verify_egress_guard = false;
+    cfg.sync_mirror_before_checkout = false;
+    cfg.secret_store = Some(Arc::new(InMemorySecretStore::new()));
+    let executor = RunnerAgentRunExecutor::new(cfg);
+
+    let out = executor
+        .run_without_temporal_ctx(
+            ExecuteAgentRunInput {
+                run_id: RunId::from_parts(1_765_400_000_000, 99),
+                workitem_id: Some("workitem/mikeacjones/live-codex-smoke/issue/99".into()),
+                project_id: "live-codex-smoke".into(),
+                owner: "mikeacjones".into(),
+                repo: "live-codex-smoke".into(),
+                role: AgentTaskRole::AdversarialVerify,
+                tier: RoutingTier::CrossFamilyBrake {
+                    coded_by: tsf_policy::harness::ModelFamily::Gemini,
+                    heavy_origin: false,
+                },
+                base_sha: base_sha.clone(),
+                head_sha: Some(base_sha.clone()),
+                system_prompt: "You are a cold adversarial verifier smoke test. Follow instructions strictly and finish in minimal turns.".into(),
+                prompt: "Call the MCP tool `submit_proposal` on server `tsf` with proposal={\"kind\":\"adversarial_probe_result\",\"outcome\":\"survived\",\"probes_run\":[\"smoke-probe\"],\"counterexample_md\":null,\"repro_cmd\":null,\"artifact_ids\":[],\"summary_md\":\"Live Codex smoke test verified.\"}. Then reply with the exact same JSON object.".into(),
+                context_markdown: Some("Smoke test context".into()),
+                pool: RunnerPool::LinuxStandard,
+                timeout_minutes: Some(3),
+                extra_refspecs: vec![],
+                immutable_globs: vec![],
+                max_screenshots: Some(0),
+                agy_in_flight: 0,
+                claude_in_flight: 0,
+                codex_in_flight: 0,
+                granted_cli_slot: Some(tsf_policy::capacity::CliSlotKind::Codex),
+                routing_policy_version: tsf_policy::harness::RoutingPolicyVersion::CodexAstraMediumV1,
+                broker_context: Default::default(),
+                verification_contract: None,
+                contract_sha256: None,
+                autonomy_mode: tsf_policy::config::AutonomyMode::HumanMerge,
+            },
+            None,
+        )
+        .await
+        .expect("live codex execute agent run");
+
+    assert!(out.succeeded, "live Codex run failed: {out:?}");
+    assert_eq!(out.harness, Some(tsf_policy::harness::HarnessKind::Codex));
+    assert_eq!(out.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(
+        out.observed_model_family,
+        Some(tsf_policy::harness::ModelFamily::OpenAi)
+    );
+    assert!(
+        matches!(out.proposal, Some(RunProposal::AdversarialProbeResult(_))),
+        "expected AdversarialProbeResult proposal, got {:?}",
+        out.proposal
+    );
+    assert!(out.usage.total_tokens > 0, "expected non-zero token usage");
+}
+
 #[test]
 fn build_broker_context_data_hydrates_input_slices_prior_attempts_and_archived_check_logs() {
     use tsf_activities::agent::build_broker_context_data;

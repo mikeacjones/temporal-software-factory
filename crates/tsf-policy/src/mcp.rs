@@ -339,13 +339,31 @@ fn allowed_proposal_kinds_for_role(role: AgentTaskRole) -> &'static [&'static st
 
 /// Sanitize a JSON Schema tree in-place to satisfy OpenAI Responses API `strict: true` rules
 /// verified against `codex-cli 0.178.0` (`#92`):
-/// 1. Every object schema with `properties` sets `"additionalProperties": false` and lists every
+/// 1. Unwrap single-element `"allOf": [inner]` wrappers emitted by `schemars` for documented `$ref`s
+///    (OpenAI strict schema rejects `allOf`).
+/// 2. Every object schema with `properties` sets `"additionalProperties": false` and lists every
 ///    property key in `"required"`.
-/// 2. `"oneOf"` is rewritten to `"anyOf"`.
-/// 3. Any object containing `"$ref"` strips sibling keywords (`description`, `default`, `title`, etc.).
+/// 3. `"oneOf"` is rewritten to `"anyOf"`.
+/// 4. Any object containing `"$ref"` strips sibling keywords (`description`, `default`, `title`, etc.).
 fn sanitize_schema_for_openai_strict(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(mut all_of)) = map.remove("allOf") {
+                if all_of.len() == 1 {
+                    *val = all_of.remove(0);
+                    sanitize_schema_for_openai_strict(val);
+                    return;
+                } else if !all_of.is_empty() {
+                    // Merge object sub-schemas when multi-element allOf ever appears.
+                    for sub in all_of {
+                        if let serde_json::Value::Object(sub_map) = sub {
+                            for (k, v) in sub_map {
+                                map.entry(k).or_insert(v);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(ref_val) = map.get("$ref").cloned() {
                 map.clear();
                 map.insert("$ref".to_string(), ref_val);
@@ -379,6 +397,52 @@ fn sanitize_schema_for_openai_strict(val: &mut serde_json::Value) {
             }
         }
         _ => {}
+    }
+}
+
+fn collect_refs(val: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(r)) = map.get("$ref")
+                && let Some(name) = r.strip_prefix("#/definitions/")
+            {
+                out.insert(name.to_string());
+            }
+            for (k, v) in map {
+                if k != "definitions" {
+                    collect_refs(v, out);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_refs(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prune_unreachable_definitions(root: &mut serde_json::Value) {
+    let mut reachable = BTreeSet::new();
+    collect_refs(root, &mut reachable);
+    let mut frontier: Vec<String> = reachable.iter().cloned().collect();
+    while let Some(name) = frontier.pop() {
+        let mut next = BTreeSet::new();
+        if let Some(def_val) = root.get("definitions").and_then(|d| d.get(&name)) {
+            collect_refs(def_val, &mut next);
+        }
+        for n in next {
+            if reachable.insert(n.clone()) {
+                frontier.push(n);
+            }
+        }
+    }
+    if let Some(defs) = root
+        .get_mut("definitions")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        defs.retain(|k, _| reachable.contains(k));
     }
 }
 
@@ -436,6 +500,7 @@ pub fn codex_output_schema_for_role(role: AgentTaskRole) -> Option<String> {
     }
 
     sanitize_schema_for_openai_strict(&mut val);
+    prune_unreachable_definitions(&mut val);
     serde_json::to_string(&val).ok()
 }
 

@@ -706,6 +706,7 @@ fn codex_astra_medium_v1_routing_replaces_claude_and_enforces_slot_rebind() {
         let raw = codex_output_schema_for_role(role).expect("role must have strict schema");
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert!(!raw.contains("\"oneOf\""), "oneOf leaked for {role:?}");
+        assert!(!raw.contains("\"allOf\""), "allOf leaked for {role:?}");
         fn assert_strict(v: &serde_json::Value) {
             match v {
                 serde_json::Value::Object(m) => {

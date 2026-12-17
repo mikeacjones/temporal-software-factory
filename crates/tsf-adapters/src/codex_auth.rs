@@ -205,9 +205,14 @@ pub fn build_refreshless_auth_json_from_str(
     if let Some(owner) = tokens.login_owner_id {
         tok_obj.insert("login_owner_id".into(), Value::String(owner));
     }
+    let last_refresh = parsed
+        .last_refresh
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format_unix_rfc3339(current_epoch_secs()));
     let out = json!({
         "auth_mode": "chatgptAuthTokens",
         "OPENAI_API_KEY": Value::Null,
+        "last_refresh": last_refresh,
         "tokens": Value::Object(tok_obj),
     });
     let serialized = serde_json::to_string_pretty(&out).map_err(|e| {
@@ -861,6 +866,7 @@ mod tests {
         assert!(!out.contains("SECRET-REFRESH-TOKEN"));
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["auth_mode"], "chatgptAuthTokens");
+        assert_eq!(parsed["last_refresh"], "2026-12-14T16:31:56Z");
         assert_eq!(parsed["tokens"]["access_token"], "acc-456");
         assert_eq!(parsed["tokens"]["refresh_token"], "");
         assert_eq!(parsed["tokens"]["account_id"], "acct-789");
