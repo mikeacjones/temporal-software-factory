@@ -11,6 +11,7 @@ use tsf_policy::capacity::LeasePriority;
 use tsf_policy::fault::{
     CheckRunConclusion, FaultCode, FaultContext, SurfacingMode, classify_fault,
 };
+use tsf_policy::perf_guard::compute_perf_fingerprint;
 use tsf_policy::triage::{
     BaseCheckResult, CheckFailureTriageInput, ExitClass, FailureSignatureInput, FlakyRerunOutcome,
     TriageDecision, compute_failure_signature, evaluate_six_gate_triage,
@@ -21,7 +22,8 @@ use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
     CiHealthKind, ClimbBaseScoreSnapshot, ExecuteCheckRunOutput, FetchWorkItemContextInput,
     FinalizeClimbCheckOutcomeInput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
-    OrchestratorActivities, PublishCheckEffectsInput, RecordClimbBaseScoreInput,
+    OrchestratorActivities, PerfEvidenceSnapshot, PublishCheckEffectsInput,
+    RecordClimbBaseScoreInput,
 };
 use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::select::{RaceOutcome, race_biased};
@@ -36,6 +38,108 @@ use super::{
 pub(crate) enum ChildCheckResult {
     Completed(Box<ExecuteCheckRunOutput>),
     Cancelled,
+}
+
+fn normalize_opt_str(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn compute_effective_perf_sha(
+    base_sha: Option<&str>,
+    evidence: Option<&PerfEvidenceSnapshot>,
+) -> Option<String> {
+    let ev = evidence?;
+    if let Some(fp) = normalize_opt_str(ev.perf_fingerprint.as_deref()) {
+        return Some(fp.to_string());
+    }
+    let cfg_sha = ev.perf_config_sha.trim();
+    let harness_sha = ev.harness_tree_sha.trim();
+    if cfg_sha.is_empty() && harness_sha.is_empty() {
+        return None;
+    }
+    let effective_base = normalize_opt_str(base_sha).unwrap_or_else(|| ev.base_sha.trim());
+    Some(compute_perf_fingerprint(
+        effective_base,
+        cfg_sha,
+        harness_sha,
+    ))
+}
+
+fn record_green_check_cache(
+    s: &mut WorkItemWorkflow,
+    head_sha: &str,
+    base_sha: Option<&str>,
+    perf_evidence: Option<PerfEvidenceSnapshot>,
+) {
+    let effective_base = normalize_opt_str(base_sha)
+        .or_else(|| {
+            perf_evidence
+                .as_ref()
+                .and_then(|ev| normalize_opt_str(Some(ev.base_sha.as_str())))
+        })
+        .map(ToOwned::to_owned);
+    let perf_sha = compute_effective_perf_sha(effective_base.as_deref(), perf_evidence.as_ref());
+
+    s.last_green_check_sha = Some(head_sha.to_string());
+    s.last_green_check_contract_sha256 = s.contract_sha256.clone();
+    s.last_green_check_base_sha = effective_base;
+    s.last_green_check_perf_sha = perf_sha;
+    s.last_green_check_toolchain_fp = None;
+    s.last_perf_evidence = perf_evidence;
+}
+
+fn clear_green_check_cache(s: &mut WorkItemWorkflow) {
+    s.last_green_check_sha = None;
+    s.last_green_check_contract_sha256 = None;
+    s.last_green_check_base_sha = None;
+    s.last_green_check_perf_sha = None;
+    s.last_green_check_toolchain_fp = None;
+    s.last_perf_evidence = None;
+}
+
+fn can_skip_green_check_v2(
+    s: &WorkItemWorkflow,
+    head_sha: &str,
+    pending_base_sha: Option<&str>,
+    refreshed_base_sha: Option<&str>,
+) -> bool {
+    if s.last_green_check_sha.as_deref() != Some(head_sha)
+        || s.last_green_check_contract_sha256 != s.contract_sha256
+    {
+        return false;
+    }
+
+    let last_base = normalize_opt_str(s.last_green_check_base_sha.as_deref());
+    let pending_base = normalize_opt_str(pending_base_sha);
+    if last_base != pending_base {
+        return false;
+    }
+    if let Some(refreshed_base) = normalize_opt_str(refreshed_base_sha)
+        && last_base != Some(refreshed_base)
+    {
+        return false;
+    }
+
+    if s.last_green_check_toolchain_fp.is_some() {
+        return false;
+    }
+
+    match &s.last_perf_evidence {
+        None => s.last_green_check_perf_sha.is_none(),
+        Some(ev) => {
+            if !ev.head_sha.trim().is_empty() && ev.head_sha.trim() != head_sha {
+                return false;
+            }
+            if !ev.base_sha.trim().is_empty() && last_base != Some(ev.base_sha.trim()) {
+                return false;
+            }
+            if ev.results.iter().any(|r| r.verdict.is_blocking_failure()) {
+                return false;
+            }
+            let expected_perf_sha = compute_effective_perf_sha(last_base, Some(ev));
+            s.last_green_check_perf_sha == expected_perf_sha
+        }
+    }
 }
 
 /// Bundled parameters for launching a single child `Check` `RunWorkflow` (`run/<ulid>`).
@@ -223,6 +327,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
     // Re-hydrate the latest operator `<!-- tsf-verification-contract ... -->` override from GitHub
     // issue comments when retrying `Check` in a new epoch (e.g. `/tsf retry`, `#78`), guarded
     // behind `p2-check-refresh-contract-on-retry` for ADR-0008 replay determinism.
+    let mut refreshed_base_sha: Option<String> = None;
     let needs_contract_refresh = pending.refresh_verification_contract
         || ctx.state(|s| s.verification_contract.is_none() && s.contract_sha256.is_some());
     if needs_contract_refresh
@@ -247,6 +352,9 @@ pub(crate) async fn run_check_with_six_gate_triage(
             },
         )
         .await?;
+        if let Some(base) = normalize_opt_str(Some(refreshed.base_sha.as_str())) {
+            refreshed_base_sha = Some(base.to_string());
+        }
         ctx.state_mut(|s| {
             if refreshed.verification_contract.is_some() {
                 s.verification_contract = refreshed.verification_contract;
@@ -258,10 +366,12 @@ pub(crate) async fn run_check_with_six_gate_triage(
         });
     }
 
-    // Issue #98: on Brake-only `/tsf retry`, skip re-running `tsf/check` when the exact
-    // `(head_sha, contract_sha256)` pair already passed `tsf/check` cleanly on the primary repo.
+    // Issue #98 / #109 (Spec §3.3): on Brake-only `/tsf retry`, skip re-running `tsf/check`
+    // when the exact `(head_sha, contract_sha256)` pair already passed `tsf/check` cleanly on
+    // the primary repo (`v1`), additionally enforcing `(base_sha, perf_sha, toolchain_fp)`
+    // invariance under `p2-skip-green-check-on-retry-v2` while preserving `v1` replay verbatim.
     let is_companion = pending.is_companion(&input.owner, &input.repo);
-    let skip_redundant_check = pending.refresh_verification_contract
+    let v1_skip_candidate = pending.refresh_verification_contract
         && !is_companion
         && active_climb_name.is_none()
         && ctx.state(|s| {
@@ -269,6 +379,24 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 && s.last_green_check_contract_sha256 == s.contract_sha256
         })
         && ctx.patched("p2-skip-green-check-on-retry-v1");
+    let mut p2_skip_v2_active = false;
+    let skip_redundant_check = if v1_skip_candidate {
+        if ctx.patched("p2-skip-green-check-on-retry-v2") {
+            p2_skip_v2_active = true;
+            ctx.state(|s| {
+                can_skip_green_check_v2(
+                    s,
+                    &pending.head_sha,
+                    pending.base_sha.as_deref(),
+                    refreshed_base_sha.as_deref(),
+                )
+            })
+        } else {
+            true
+        }
+    } else {
+        false
+    };
     if skip_redundant_check {
         ctx.state_mut(|s| {
             s.consecutive_runner_faults = 0;
@@ -280,6 +408,15 @@ pub(crate) async fn run_check_with_six_gate_triage(
         });
         return Ok(());
     }
+
+    let effective_base_sha = if p2_skip_v2_active
+        && let Some(ref r_base) = refreshed_base_sha
+        && normalize_opt_str(pending.base_sha.as_deref()) != Some(r_base.as_str())
+    {
+        Some(r_base.clone())
+    } else {
+        pending.base_sha.clone()
+    };
 
     let mut flaky_rerun_outcome: Option<FlakyRerunOutcome> = None;
     let mut base_check_cache: Option<BaseCheckResult> = None;
@@ -296,7 +433,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     owner: &eff_owner,
                     repo: &eff_repo,
                     target_sha: &pending.head_sha,
-                    base_sha: pending.base_sha.clone(),
+                    base_sha: effective_base_sha.clone(),
                     pr_number: pending.pr_number,
                     is_base_check: false,
                     watch_head_sha: &pending.head_sha,
@@ -331,7 +468,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha.clone(),
-                    base_sha: pending.base_sha.clone(),
+                    base_sha: effective_base_sha.clone(),
                     epoch_id,
                     pool: input.default_pool,
                     check_config_sha: check_out.check_config_sha.clone(),
@@ -369,8 +506,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.last_fault_code = Some(FaultCode::ForbiddenPath);
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                 if !is_companion {
-                    s.last_green_check_sha = None;
-                    s.last_green_check_contract_sha256 = None;
+                    clear_green_check_cache(s);
                 }
             });
             return Ok(());
@@ -405,7 +541,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha.clone(),
-                    base_sha: pending.base_sha.clone(),
+                    base_sha: effective_base_sha.clone(),
                     epoch_id,
                     pool: input.default_pool,
                     check_config_sha: check_out.check_config_sha.clone(),
@@ -448,8 +584,15 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.last_failed_check = None;
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                 if !is_companion {
-                    s.last_green_check_sha = Some(pending.head_sha.clone());
-                    s.last_green_check_contract_sha256 = s.contract_sha256.clone();
+                    record_green_check_cache(
+                        s,
+                        &pending.head_sha,
+                        effective_base_sha.as_deref(),
+                        check_out.perf_evidence.clone(),
+                    );
+                    if p2_skip_v2_active && effective_base_sha.is_some() {
+                        s.last_base_sha = effective_base_sha.clone();
+                    }
                 }
             });
             return Ok(());
@@ -472,7 +615,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     pr_number: pending.pr_number,
                     issue_number: pending.issue_number,
                     head_sha: pending.head_sha.clone(),
-                    base_sha: pending.base_sha.clone(),
+                    base_sha: effective_base_sha.clone(),
                     epoch_id,
                     pool: input.default_pool,
                     check_config_sha: check_out.check_config_sha.clone(),
@@ -504,8 +647,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.last_fault_code = Some(FaultCode::DiskFloorRefused);
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                 if !is_companion {
-                    s.last_green_check_sha = None;
-                    s.last_green_check_contract_sha256 = None;
+                    clear_green_check_cache(s);
                 }
             });
             return Ok(());
@@ -519,19 +661,20 @@ pub(crate) async fn run_check_with_six_gate_triage(
             )
         });
 
-        let effective_base_cache = if pending.base_sha.is_none() && base_check_cache.is_none() {
-            // If no base_sha was supplied by the trigger, treat Gate 5 as passed so we don't spin.
-            Some(BaseCheckResult::Passed)
-        } else {
-            base_check_cache.clone()
-        };
+        let effective_base_cache =
+            if effective_base_sha.is_none() && base_check_cache.is_none() {
+                // If no base_sha was supplied by the trigger, treat Gate 5 as passed so we don't spin.
+                Some(BaseCheckResult::Passed)
+            } else {
+                base_check_cache.clone()
+            };
 
         let triage_input = CheckFailureTriageInput {
             check_step: check_out
                 .failing_step
                 .clone()
                 .unwrap_or_else(|| "check".into()),
-            base_sha: pending.base_sha.clone().unwrap_or_default(),
+            base_sha: effective_base_sha.clone().unwrap_or_default(),
             exit_code: check_out.exit_code,
             raw_output: check_out.raw_excerpt.clone(),
             failing_identifiers: Vec::new(),
@@ -564,7 +707,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         owner: &eff_owner,
                         repo: &eff_repo,
                         target_sha: &pending.head_sha,
-                        base_sha: pending.base_sha.clone(),
+                        base_sha: effective_base_sha.clone(),
                         pr_number: pending.pr_number,
                         is_base_check: false,
                         watch_head_sha: &pending.head_sha,
@@ -619,7 +762,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         pr_number: pending.pr_number,
                         issue_number: pending.issue_number,
                         head_sha: pending.head_sha.clone(),
-                        base_sha: pending.base_sha.clone(),
+                        base_sha: effective_base_sha.clone(),
                         epoch_id,
                         pool: input.default_pool,
                         check_config_sha: check_out.check_config_sha.clone(),
@@ -652,6 +795,10 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 )
                 .await?;
 
+                let passed_perf_evidence = last_flaky_passed_output
+                    .as_ref()
+                    .and_then(|o| o.perf_evidence.clone())
+                    .or_else(|| check_out.perf_evidence.clone());
                 ctx.state_mut(|s| {
                     s.consecutive_runner_faults = 0;
                     s.halted = false;
@@ -660,8 +807,15 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.last_failed_check = None;
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                     if !is_companion {
-                        s.last_green_check_sha = Some(pending.head_sha.clone());
-                        s.last_green_check_contract_sha256 = s.contract_sha256.clone();
+                        record_green_check_cache(
+                            s,
+                            &pending.head_sha,
+                            effective_base_sha.as_deref(),
+                            passed_perf_evidence,
+                        );
+                        if p2_skip_v2_active && effective_base_sha.is_some() {
+                            s.last_base_sha = effective_base_sha.clone();
+                        }
                     }
                 });
                 return Ok(());
@@ -834,7 +988,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         pr_number: pending.pr_number,
                         issue_number: pending.issue_number,
                         head_sha: pending.head_sha.clone(),
-                        base_sha: pending.base_sha.clone(),
+                        base_sha: effective_base_sha.clone(),
                         epoch_id,
                         pool: input.default_pool,
                         check_config_sha: check_out.check_config_sha.clone(),
@@ -871,8 +1025,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.last_fault_code = Some(fault);
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                     if !is_companion {
-                        s.last_green_check_sha = None;
-                        s.last_green_check_contract_sha256 = None;
+                        clear_green_check_cache(s);
                     }
                 });
                 return Ok(());
@@ -910,7 +1063,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                         pr_number: pending.pr_number,
                         issue_number: pending.issue_number,
                         head_sha: pending.head_sha.clone(),
-                        base_sha: pending.base_sha.clone(),
+                        base_sha: effective_base_sha.clone(),
                         epoch_id,
                         pool: input.default_pool,
                         check_config_sha: check_out.check_config_sha.clone(),
@@ -964,8 +1117,7 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.last_failed_check = Some(failed_ctx);
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
                     if !is_companion {
-                        s.last_green_check_sha = None;
-                        s.last_green_check_contract_sha256 = None;
+                        clear_green_check_cache(s);
                     }
                 });
                 return Ok(());

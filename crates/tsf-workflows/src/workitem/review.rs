@@ -2,13 +2,16 @@
 //! human review handoff, and `/tsf skip-review` neutral override for [`WorkItemWorkflow`]
 //! (`#32`, Spec §2.1 #3, §2.3).
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use temporalio_workflow::{
     ActivityExecutionError, ActivityOptions, RetryPolicy, WorkflowContext, WorkflowResult,
 };
 use tsf_policy::capacity::LeasePriority;
-use tsf_policy::config::AutonomyMode;
+use tsf_policy::config::{AutonomyMode, PerfDirection, PerfGuardMode};
+use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{
     CheckRunConclusion, FailureBucket, FaultCode, FaultContext, RetryAction, SurfacingMode,
     classify_fault,
@@ -17,10 +20,12 @@ use tsf_policy::harness::{
     ModelFamily, RoutingPolicyVersion, RoutingTier, UsageStats, preferred_cli_slot,
     preferred_cli_slot_for_policy,
 };
-use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
+use tsf_policy::implement::{MAX_PROMPT_PACKET_BYTES, QuotaPauseDecision, evaluate_quota_pause};
 use tsf_policy::mcp::{
-    AgentTaskRole, ChangeKind, CodeChangeProposal, JudgementCallAction, ReviewFinding, RunProposal,
+    AgentTaskRole, ChangeKind, CodeChangeProposal, JudgementCallAction, OptimizeStatus,
+    ReviewFinding, RunProposal,
 };
+use tsf_policy::perf_guard::PerfGuardVerdict;
 use tsf_policy::readiness::{
     AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge, is_retro_branch_or_pr,
 };
@@ -34,7 +39,7 @@ use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
     ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
     FetchOpenReviewThreadsInput, FetchOpenReviewThreadsOutput, FetchReviewContextInput,
-    FetchReviewContextOutput, ImplementEffectKind, OrchestratorActivities,
+    FetchReviewContextOutput, ImplementEffectKind, OrchestratorActivities, PerfEvidenceSnapshot,
     PublishImplementEffectsInput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
     ReviewEffectKind, ReworkTriggerSpec,
 };
@@ -47,7 +52,212 @@ use super::{
     MAX_SIMPLIFY_PASSES_PER_EPOCH, PendingAutonomousMerge, PendingCheck, PendingLifecycleEffect,
     PendingReview, PendingSkipReview, WorkItemWorkflow, WorkItemWorkflowInput,
     allocate_deterministic_run_id, deterministic_workflow_time_ms, scoped_review_idempotency_key,
+    short_sha,
 };
+
+enum PostReviewPolishChoice {
+    Simplify,
+    Optimize {
+        primary_guard: String,
+        eligible_guards: Vec<String>,
+        evidence: Box<PerfEvidenceSnapshot>,
+    },
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn append_review_note(slot: &mut Option<String>, note: &str) {
+    *slot = Some(match slot.take() {
+        Some(existing) => format!("{existing}; {note}"),
+        None => note.to_string(),
+    });
+}
+
+fn select_optimize_target_guards(evidence: &PerfEvidenceSnapshot, head_sha: &str) -> Vec<String> {
+    if !evidence.optimize_enabled {
+        return Vec::new();
+    }
+    if !evidence.head_sha.trim().is_empty() && evidence.head_sha.trim() != head_sha {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    for raw in &evidence.eligible_optimize_guards {
+        let name = raw.trim();
+        if !name.is_empty() && seen.insert(name.to_string()) {
+            targets.push(name.to_string());
+        }
+    }
+    for res in &evidence.results {
+        let name = res.name.trim();
+        if res.optimize_eligible && !name.is_empty() && seen.insert(name.to_string()) {
+            targets.push(name.to_string());
+        }
+    }
+    targets
+}
+
+fn collect_optimize_immutable_globs(contract: Option<&VerificationContract>) -> Vec<String> {
+    let mut globs = BTreeSet::new();
+    globs.insert(".tsf.toml".to_string());
+    if let Some(c) = contract {
+        for g in &c.must_not_modify_globs {
+            let trimmed = g.trim();
+            if !trimmed.is_empty() {
+                globs.insert(trimmed.to_string());
+            }
+        }
+    }
+    globs.into_iter().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_optimize_prompt(
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    base_sha: &str,
+    head_sha: &str,
+    pr_title: &str,
+    context_markdown: &str,
+    evidence: &PerfEvidenceSnapshot,
+    primary_guard: &str,
+    eligible_guards: &[String],
+    immutable_globs: &[String],
+) -> (String, String) {
+    let guards_list = eligible_guards.join(", ");
+    let immutable_list = if immutable_globs.is_empty() {
+        ".tsf.toml".to_string()
+    } else {
+        immutable_globs.join(", ")
+    };
+
+    let system_prompt = format!(
+        "You are executing the stateless post-review performance Optimize pass for \
+{owner}/{repo} PR #{pr_number} (`{base_sha}`...`{head_sha}`), targeting eligible `[[perf_guards]]` \
+({guards_list}; primary target: `{primary_guard}`).\n\n\
+Before making any optimization decisions, read and apply the staged engineering skills \
+(`codebase-design`, `tdd`, `domain-modeling`) along with repository standards (`AGENTS.md`, \
+`GLOSSARY.md`, `docs/adr/`, `.tsf.toml`).\n\n\
+Workflow & non-negotiable safety rules:\n\
+1. Inspect the PR diff with `git diff --merge-base {base_sha} {head_sha}` and inspect the \
+performance guard evidence below.\n\
+2. Compare candidate performance strictly against PR `head_sha` (`{head_sha}`), NOT `base_sha`, \
+so you never regress a PR that is already faster than `main`. Achieve a measurable, material \
+improvement (`>= [perf_optimize].min_gain_rel`) on the target guard with ZERO regressions on \
+any other `[[perf_guards]]`.\n\
+3. Keep edits focused, clean, and bounded within `[perf_optimize].max_diff_lines` (you may add \
+lines when justified by a cache, index, or algorithmic improvement; Simplify's net-deletion rule \
+does NOT apply here).\n\
+4. NEVER modify protected `immutable_globs` ({immutable_list}), `.tsf.toml`, benchmark harnesses \
+or fixtures (`[[perf_guards]].immutable_globs` / `harness_globs`), `.github/workflows/**`, or \
+`.agents/**`.\n\
+5. NEVER weaken concurrency safety, Swift 6 actor isolation, `@Sendable` boundaries, \
+`@unchecked Sendable` escapes, `@Observable` invalidation correctness, task cancellation checks, \
+memory safety, error handling, or test assertions to chase a benchmark score.\n\
+6. Commit cleanly on top of `{head_sha}` (append-only; do NOT amend or rewrite `{head_sha}`) and \
+leave the working tree clean.\n\
+7. Finish by calling `submit_proposal(OptimizeOutcome {{ status, target_guard, summary, hypothesis, changes_made }})`:\n\
+   - If you committed a verified, behavior-preserving material improvement ahead of `{head_sha}`, \
+set `status: \"optimized\"`, `target_guard: \"{primary_guard}\"` (or the eligible guard you targeted), \
+provide `hypothesis`, `summary`, and non-empty `changes_made`.\n\
+   - If no safe, material improvement exists, leave the working tree clean with `0` commits ahead \
+of `{head_sha}` and submit `status: \"noop\"`, `target_guard: \"{primary_guard}\"`, `changes_made: []`, \
+and a concise `summary`."
+    );
+
+    let mut user_prompt = String::new();
+    let _ = writeln!(
+        &mut user_prompt,
+        "# Post-Review Performance Optimize Pass — `{owner}/{repo}` PR #{pr_number}: {}\n",
+        pr_title.trim()
+    );
+    let _ = writeln!(
+        &mut user_prompt,
+        "- **Base**: `{base_sha}`\n\
+         - **PR Head (Comparison Baseline)**: `{head_sha}`\n\
+         - **Diff Command**: `git diff --merge-base {base_sha} {head_sha}`\n\
+         - **Primary Target Guard**: `{primary_guard}`\n\
+         - **Eligible Guards**: `{guards_list}`\n\
+         - **Protected Immutable Globs**: `{immutable_list}`\n"
+    );
+
+    user_prompt.push_str("## Clean-Room `[[perf_guards]]` Evidence Snapshot\n\n");
+    if !evidence.perf_config_sha.trim().is_empty() {
+        let _ = writeln!(
+            &mut user_prompt,
+            "- **Perf Config SHA**: `{}`",
+            evidence.perf_config_sha.trim()
+        );
+    }
+    if !evidence.harness_tree_sha.trim().is_empty() {
+        let _ = writeln!(
+            &mut user_prompt,
+            "- **Harness Tree SHA**: `{}`",
+            evidence.harness_tree_sha.trim()
+        );
+    }
+    if let Some(ref fp) = evidence.perf_fingerprint
+        && !fp.trim().is_empty()
+    {
+        let _ = writeln!(&mut user_prompt, "- **Perf Fingerprint**: `{}`", fp.trim());
+    }
+    if evidence.results.is_empty() {
+        user_prompt.push_str("- _(No individual guard metric rows recorded; inspect `.tsf.toml` `[[perf_guards]]` and run the target guard locally against PR head.)_\n\n");
+    } else {
+        user_prompt.push_str("\n| Guard | Mode | Direction | Verdict | Base Median | PR Head Median | Delta | Rel Delta | Tolerance | Unit | Paired | Eligible |\n");
+        user_prompt.push_str("|---|---|---|---|---:|---:|---:|---:|---:|---|---|---|\n");
+        for r in &evidence.results {
+            let mode = match r.mode {
+                PerfGuardMode::Blocking => "blocking",
+                PerfGuardMode::Advisory => "advisory",
+            };
+            let dir = match r.direction {
+                PerfDirection::LowerIsBetter => "lower_is_better",
+                PerfDirection::HigherIsBetter => "higher_is_better",
+            };
+            let verdict = match r.verdict {
+                PerfGuardVerdict::Pass => "pass",
+                PerfGuardVerdict::AdvisoryRegression => "advisory_regression",
+                PerfGuardVerdict::BlockingRegression => "blocking_regression",
+            };
+            let _ = writeln!(
+                &mut user_prompt,
+                "| `{}` | `{mode}` | `{dir}` | `{verdict}` | {:.4} | {:.4} | {:+.4} | {:+.2}% | {:.4} | `{}` | {} | {} |",
+                r.name,
+                r.baseline_median,
+                r.candidate_median,
+                r.delta,
+                r.rel_delta * 100.0,
+                r.tolerance,
+                r.unit,
+                r.paired,
+                r.optimize_eligible,
+            );
+        }
+        user_prompt.push('\n');
+    }
+
+    user_prompt.push_str("## Review Context Packet\n\n");
+    let remaining = MAX_PROMPT_PACKET_BYTES.saturating_sub(user_prompt.len());
+    if context_markdown.len() <= remaining {
+        user_prompt.push_str(context_markdown);
+    } else if remaining > 32 {
+        user_prompt.push_str(truncate_utf8_bytes(context_markdown, remaining - 24));
+        user_prompt.push_str("\n...[truncated]\n");
+    }
+
+    (system_prompt, user_prompt)
+}
 
 /// Compute the quiet-hours-aware review stall deadline (`8` waking hours skipping
 /// `22:00..08:00 America/New_York` in production; sub-hour wall-clock scaling in `fast_test`).
@@ -314,34 +524,82 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     is_paused,
                     mut force_human_merge,
                     already_simplified,
+                    already_optimized,
                     simplify_passes,
+                    polish_attempted_this_epoch,
                     arbiter_reworks_in_epoch,
                     is_climb,
+                    last_perf_evidence,
                 ) = ctx.state(|s| {
                     (
                         s.paused,
                         s.force_human_merge,
                         s.simplified_keys.contains(&live_idem_key),
+                        s.optimized_keys.contains(&live_idem_key),
                         s.simplify_passes_this_epoch,
+                        s.polish_attempted_this_epoch,
                         s.arbiter_reworks_in_epoch,
                         s.active_climb_name.is_some(),
+                        s.last_perf_evidence.clone(),
                     )
                 });
                 let is_retro = is_retro_branch_or_pr(Some(&context.head_branch), None);
                 let p2_arbiter = ctx.patched("p2-judgement-call-arbiter");
                 let p2_simplify = ctx.patched("p2-post-review-simplify-loop");
-                let can_simplify_now = p2_simplify
-                    && is_clean
-                    && input.kind.is_ticket_workitem()
-                    && !is_paused
-                    && !is_companion
-                    && !is_retro
-                    && !is_climb
-                    && input.enable_implement_execution
-                    && input.enable_rework_execution
-                    && !context.head_branch.is_empty()
-                    && !already_simplified
-                    && simplify_passes < MAX_SIMPLIFY_PASSES_PER_EPOCH;
+                let p2_optimize = ctx.patched("p2-per-pr-perf-optimize-v1");
+                let polish_choice = if p2_optimize {
+                    let polish_slot_available = is_clean
+                        && input.kind.is_ticket_workitem()
+                        && !is_paused
+                        && !is_companion
+                        && !is_retro
+                        && !is_climb
+                        && input.enable_implement_execution
+                        && input.enable_rework_execution
+                        && !context.head_branch.is_empty()
+                        && !polish_attempted_this_epoch
+                        && !already_simplified
+                        && !already_optimized
+                        && simplify_passes < MAX_SIMPLIFY_PASSES_PER_EPOCH;
+                    if polish_slot_available {
+                        if let Some(ev) = last_perf_evidence {
+                            let eligible_guards =
+                                select_optimize_target_guards(&ev, &context.head_sha);
+                            if let Some(primary_guard) = eligible_guards.first().cloned() {
+                                Some(PostReviewPolishChoice::Optimize {
+                                    primary_guard,
+                                    eligible_guards,
+                                    evidence: Box::new(ev),
+                                })
+                            } else if p2_simplify {
+                                Some(PostReviewPolishChoice::Simplify)
+                            } else {
+                                None
+                            }
+                        } else if p2_simplify {
+                            Some(PostReviewPolishChoice::Simplify)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let can_simplify_now = p2_simplify
+                        && is_clean
+                        && input.kind.is_ticket_workitem()
+                        && !is_paused
+                        && !is_companion
+                        && !is_retro
+                        && !is_climb
+                        && input.enable_implement_execution
+                        && input.enable_rework_execution
+                        && !context.head_branch.is_empty()
+                        && !already_simplified
+                        && simplify_passes < MAX_SIMPLIFY_PASSES_PER_EPOCH;
+                    can_simplify_now.then_some(PostReviewPolishChoice::Simplify)
+                };
+                let can_polish_now = polish_choice.is_some();
                 let defer_handoff_for_arbiter = p2_arbiter
                     && is_clean
                     && input.kind.is_ticket_workitem()
@@ -354,7 +612,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     && is_clean
                     && !is_paused
                     && !defer_handoff_for_arbiter
-                    && !can_simplify_now;
+                    && !can_polish_now;
 
                 let pub_out = publish_review_effects(
                     ctx,
@@ -714,286 +972,678 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     }
                 }
 
-                // Post-review Simplify pass (#86): fresh stateless `RoutingTier::Standard`
-                // (Neon High) pass looking for strictly net-less-code simplifications before
-                // undrafting/handing off or auto-merging.
-                let is_paused_before_simplify = ctx.state(|s| s.paused);
-                if can_simplify_now
+                // Single shared post-review polish slot per epoch (#86, #109, Spec §3.4):
+                // runs `AgentTaskRole::Optimize` OR `AgentTaskRole::Simplify` (never both),
+                // consuming `polish_attempted_this_epoch` BEFORE dispatching the child RunWorkflow
+                // so a Noop or degraded polish run never loops or triggers a second polish pass.
+                let is_paused_before_polish = ctx.state(|s| s.paused);
+                if let Some(choice) = polish_choice
                     && arbiter_rework_findings.is_none()
                     && !arbiter_escalated_human
-                    && !is_paused_before_simplify
+                    && !is_paused_before_polish
                 {
                     ctx.state_mut(|s| {
-                        s.phase_label = "simplifying_diff".into();
+                        if p2_optimize {
+                            s.polish_attempted_this_epoch = true;
+                        }
+                        s.phase_label = match &choice {
+                            PostReviewPolishChoice::Optimize { .. } => "optimizing_perf".into(),
+                            PostReviewPolishChoice::Simplify => "simplifying_diff".into(),
+                        };
                         s.stall_deadline_ms = None;
                     });
 
-                    let (simplify_system_prompt, simplify_user_prompt) = build_simplify_prompt(
-                        &eff_owner,
-                        &eff_repo,
-                        context.pr_number,
-                        &context.base_sha,
-                        &context.head_sha,
-                        &context.pr_title,
-                        &context.prompt_packet_md,
-                    );
-                    let simplify_tier = RoutingTier::Standard;
-                    let simplify_extra_refspecs = vec![
-                        format!(
-                            "+refs/pull/{}/head:refs/pull/{}/head",
-                            context.pr_number, context.pr_number
-                        ),
-                        format!(
-                            "+refs/heads/{}:refs/heads/{}",
-                            context.head_branch, context.head_branch
-                        ),
-                    ];
-                    let simplify_task = RunAgentTaskInput {
-                        owner: eff_owner.clone(),
-                        repo: eff_repo.clone(),
-                        role: AgentTaskRole::Simplify,
-                        tier: simplify_tier,
-                        base_sha: context.base_sha.clone(),
-                        head_sha: Some(context.head_sha.clone()),
-                        system_prompt: simplify_system_prompt,
-                        prompt: simplify_user_prompt.clone(),
-                        context_markdown: Some(simplify_user_prompt),
-                        pool: input.default_pool,
-                        timeout_minutes: None,
-                        extra_refspecs: simplify_extra_refspecs,
-                        immutable_globs: Vec::new(),
-                        max_screenshots: None,
-                        agy_in_flight: 0,
-                        claude_in_flight: 0,
-                        cli_slot: Some(preferred_cli_slot(simplify_tier)),
-                        broker_context: Box::new(context.broker_context.clone()),
-                        priority: LeasePriority::P2,
-                        max_project_workitems: input.max_project_workitems,
-                        verification_contract: None,
-                        contract_sha256: None,
-                        autonomy_mode: input.autonomy_mode,
-                    };
+                    match choice {
+                        PostReviewPolishChoice::Optimize {
+                            primary_guard,
+                            eligible_guards,
+                            evidence,
+                        } => {
+                            let optimize_immutable_globs = collect_optimize_immutable_globs(
+                                context.verification_contract.as_ref(),
+                            );
+                            let (optimize_system_prompt, optimize_user_prompt) =
+                                build_optimize_prompt(
+                                    &eff_owner,
+                                    &eff_repo,
+                                    context.pr_number,
+                                    &context.base_sha,
+                                    &context.head_sha,
+                                    &context.pr_title,
+                                    &context.prompt_packet_md,
+                                    &evidence,
+                                    &primary_guard,
+                                    &eligible_guards,
+                                    &optimize_immutable_globs,
+                                );
+                            let optimize_tier = RoutingTier::Standard;
+                            let optimize_extra_refspecs = vec![
+                                format!(
+                                    "+refs/pull/{}/head:refs/pull/{}/head",
+                                    context.pr_number, context.pr_number
+                                ),
+                                format!(
+                                    "+refs/heads/{}:refs/heads/{}",
+                                    context.head_branch, context.head_branch
+                                ),
+                            ];
+                            let optimize_task = RunAgentTaskInput {
+                                owner: eff_owner.clone(),
+                                repo: eff_repo.clone(),
+                                role: AgentTaskRole::Optimize,
+                                tier: optimize_tier,
+                                base_sha: context.base_sha.clone(),
+                                head_sha: Some(context.head_sha.clone()),
+                                system_prompt: optimize_system_prompt,
+                                prompt: optimize_user_prompt.clone(),
+                                context_markdown: Some(optimize_user_prompt),
+                                pool: input.default_pool,
+                                timeout_minutes: None,
+                                extra_refspecs: optimize_extra_refspecs,
+                                immutable_globs: optimize_immutable_globs.clone(),
+                                max_screenshots: None,
+                                agy_in_flight: 0,
+                                claude_in_flight: 0,
+                                cli_slot: Some(preferred_cli_slot_for_policy(
+                                    optimize_tier,
+                                    routing_policy,
+                                )),
+                                broker_context: Box::new(context.broker_context.clone()),
+                                priority: LeasePriority::P2,
+                                max_project_workitems: input.max_project_workitems,
+                                verification_contract: None,
+                                contract_sha256: None,
+                                autonomy_mode: input.autonomy_mode,
+                            };
 
-                    match execute_child_agent_run(
-                        ctx,
-                        input,
-                        simplify_task,
-                        ActiveChildRun::Review {
-                            owner: &eff_owner,
-                            repo: &eff_repo,
-                            head_sha: &context.head_sha,
-                        },
-                        "Simplify superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
-                    )
-                    .await
-                    {
-                        Ok(ChildAgentResult::Cancelled) => return Ok(()),
-                        Ok(ChildAgentResult::Completed(simplify_out))
-                            if simplify_out.succeeded =>
-                        {
-                            match simplify_out.proposal.clone() {
-                                Some(RunProposal::SimplifyOutcome(prop)) if !prop.changed => {
-                                    ctx.state_mut(|s| {
-                                        s.simplified_keys.insert(live_idem_key.clone());
-                                        s.completed_simplify_runs =
-                                            s.completed_simplify_runs.saturating_add(1);
-                                    });
-                                    let note = "simplify pass found no net-less-code changes";
-                                    arbiter_note = Some(match arbiter_note.take() {
-                                        Some(existing) => format!("{existing}; {note}"),
-                                        None => note.into(),
-                                    });
-                                }
-                                Some(RunProposal::SimplifyOutcome(prop)) if prop.changed => {
-                                    let mut summary_md = prop.summary.trim().to_string();
-                                    if !prop.changes_made.is_empty() {
-                                        summary_md.push_str("\n\nChanges:\n");
-                                        for item in &prop.changes_made {
-                                            summary_md.push_str("- ");
-                                            summary_md.push_str(item.trim());
-                                            summary_md.push('\n');
-                                        }
-                                    }
-                                    let synth_proposal = CodeChangeProposal {
-                                        pr_title: format!("Simplify PR #{}", context.pr_number),
-                                        summary_md,
-                                        evidence_md: "Post-review Simplify pass (strictly net less code).".into(),
-                                        merge_danger_md: "Low risk: behavior-preserving simplification re-entering full Check/Adversarial/Review verification.".into(),
-                                        change_kind: ChangeKind::Refactor,
-                                        review_replies: Vec::new(),
-                                    };
-                                    let issue_opt = pending
-                                        .issue_number
-                                        .or_else(|| ctx.state(|s| s.resolve_issue_number(None)));
-                                    let effective_issue_number =
-                                        issue_opt.unwrap_or(context.pr_number);
-
-                                    match try_publish_implement_effects(
-                                        ctx,
-                                        PublishImplementEffectsInput {
-                                            run_id: simplify_out.run_id,
-                                            workitem_id: input.workitem_id.clone(),
-                                            project_id: input.project_id.clone(),
-                                            owner: eff_owner.clone(),
-                                            repo: eff_repo.clone(),
-                                            issue_number: effective_issue_number,
-                                            epoch_id,
-                                            pool: input.default_pool,
-                                            task_role: Some(AgentTaskRole::Simplify),
-                                            harness: simplify_out.harness,
-                                            model: simplify_out.model.clone(),
-                                            duration_ms: simplify_out.duration_ms,
-                                            started_at_ms: simplify_out.started_at_ms,
-                                            finished_at_ms: simplify_out.finished_at_ms,
-                                            usage: simplify_out.usage.clone(),
-                                            effect: ImplementEffectKind::CodeChange {
-                                                proposal: Box::new(synth_proposal),
-                                                base_branch: context.base_branch.clone(),
-                                                base_sha: context.base_sha.clone(),
-                                                branch_name: context.head_branch.clone(),
-                                                expected_remote_tip: Some(context.head_sha.clone()),
-                                                bundle_path: simplify_out.bundle_path.clone(),
-                                                proposal_path: simplify_out.proposal_path.clone(),
-                                                staged_artifact_ids: Vec::new(),
-                                                immutable_globs: Vec::new(),
-                                                task_role: Some(AgentTaskRole::Simplify),
-                                                pr_number_hint: Some(context.pr_number),
-                                                allow_force_with_lease_rebase: false,
-                                                verification_contract: None,
-                                                contract_sha256: None,
-                                                autonomy_mode: input.autonomy_mode,
-                                            },
-                                        },
-                                    )
-                                    .await
-                                    {
-                                        Ok(pub_out)
-                                            if pub_out.published_pr
-                                                && pub_out.head_sha.is_some() =>
+                            match execute_child_agent_run(
+                                ctx,
+                                input,
+                                optimize_task,
+                                ActiveChildRun::Review {
+                                    owner: &eff_owner,
+                                    repo: &eff_repo,
+                                    head_sha: &context.head_sha,
+                                },
+                                "Optimize superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
+                            )
+                            .await
+                            {
+                                Ok(ChildAgentResult::Cancelled) => return Ok(()),
+                                Ok(ChildAgentResult::Completed(opt_out)) if opt_out.succeeded => {
+                                    match opt_out.proposal.clone() {
+                                        Some(RunProposal::OptimizeOutcome(prop))
+                                            if prop.status == OptimizeStatus::Noop =>
                                         {
-                                            let new_head_sha =
-                                                pub_out.head_sha.clone().unwrap_or_default();
-                                            let new_base_sha = pub_out
-                                                .base_sha
-                                                .clone()
-                                                .unwrap_or_else(|| context.base_sha.clone());
-                                            let pr_num =
-                                                pub_out.pr_number.unwrap_or(context.pr_number);
-                                            let coding_family = infer_coding_model_family(
-                                                simplify_out.harness,
-                                                simplify_out.model.as_deref(),
+                                            ctx.state_mut(|s| {
+                                                s.optimized_keys.insert(live_idem_key.clone());
+                                            });
+                                            let note = format!(
+                                                "perf optimize pass ({}) found no material improvement",
+                                                prop.target_guard
                                             );
-                                            ctx.state_mut(|s| {
-                                                s.consecutive_runner_faults = 0;
-                                                s.reviewed_keys.insert(live_idem_key.clone());
-                                                s.simplified_keys.insert(live_idem_key);
-                                                s.completed_review_runs =
-                                                    s.completed_review_runs.saturating_add(1);
-                                                s.completed_simplify_runs =
-                                                    s.completed_simplify_runs.saturating_add(1);
-                                                s.simplify_passes_this_epoch =
-                                                    s.simplify_passes_this_epoch.saturating_add(1);
-                                                s.last_review_conclusion = Some(conclusion);
-                                                s.last_review_blocking_count = 0;
-                                                s.last_review_findings.clear();
-                                                if force_human_merge {
-                                                    s.force_human_merge = true;
-                                                }
-                                                s.force_human_merge |= pub_out.force_human_merge;
-                                                s.active_head_sha = Some(new_head_sha.clone());
-                                                s.last_auto_checked_sha =
-                                                    Some(new_head_sha.clone());
-                                                s.last_base_sha = Some(new_base_sha.clone());
-                                                s.last_pr_number = Some(pr_num);
-                                                s.last_coding_family = Some(coding_family);
-                                                s.halted = false;
-                                                s.last_fault_code = None;
-                                                if s.paused {
-                                                    s.phase_label = "paused_by_operator".into();
-                                                    s.stall_deadline_ms = None;
-                                                } else {
-                                                    s.phase_label = "queued_check".into();
-                                                    s.stall_deadline_ms = None;
-                                                    s.pending_check = Some(PendingCheck {
-                                                        head_sha: new_head_sha,
-                                                        base_sha: Some(new_base_sha),
-                                                        pr_number: Some(pr_num),
-                                                        issue_number: issue_opt,
-                                                        target_owner: None,
-                                                        target_repo: None,
-                                                        refresh_verification_contract: false,
-                                                    });
-                                                }
-                                            });
-                                            return Ok(());
+                                            append_review_note(&mut arbiter_note, &note);
                                         }
-                                        Ok(pub_out)
-                                            if pub_out
-                                                .observed_remote_head_sha
-                                                .as_deref()
-                                                .is_some_and(|r| r != context.head_sha) =>
+                                        Some(RunProposal::OptimizeOutcome(prop))
+                                            if prop.status == OptimizeStatus::Optimized =>
                                         {
-                                            let remote_sha = pub_out
-                                                .observed_remote_head_sha
-                                                .clone()
-                                                .unwrap_or_default();
-                                            let new_base_sha = pub_out
-                                                .base_sha
-                                                .clone()
-                                                .unwrap_or_else(|| context.base_sha.clone());
-                                            let pr_num =
-                                                pub_out.pr_number.unwrap_or(context.pr_number);
-                                            ctx.state_mut(|s| {
-                                                s.reviewed_keys.insert(live_idem_key);
-                                                s.completed_review_runs =
-                                                    s.completed_review_runs.saturating_add(1);
-                                                s.reset_epoch_with_effects(true);
-                                                s.active_head_sha = Some(remote_sha.clone());
-                                                s.last_auto_checked_sha = Some(remote_sha.clone());
-                                                s.last_base_sha = Some(new_base_sha.clone());
-                                                s.last_pr_number = Some(pr_num);
-                                                s.pending_review = None;
-                                                s.pending_rework = None;
-                                                s.pending_check = Some(PendingCheck {
-                                                    head_sha: remote_sha,
-                                                    base_sha: Some(new_base_sha),
-                                                    pr_number: Some(pr_num),
-                                                    issue_number: issue_opt,
-                                                    target_owner: None,
-                                                    target_repo: None,
-                                                    refresh_verification_contract: false,
+                                            let has_bundle = opt_out
+                                                .bundle_path
+                                                .as_deref()
+                                                .is_some_and(|p| !p.trim().is_empty());
+                                            if !has_bundle {
+                                                ctx.state_mut(|s| {
+                                                    s.optimized_keys.insert(live_idem_key.clone());
                                                 });
-                                            });
-                                            return Ok(());
+                                                append_review_note(
+                                                    &mut arbiter_note,
+                                                    "perf optimize pass returned optimized status without a git bundle; preserving green head",
+                                                );
+                                            } else {
+                                                let mut summary_md = prop.summary.trim().to_string();
+                                                if let Some(ref hyp) = prop.hypothesis
+                                                    && !hyp.trim().is_empty()
+                                                {
+                                                    summary_md.push_str("\n\nHypothesis: ");
+                                                    summary_md.push_str(hyp.trim());
+                                                }
+                                                if !prop.changes_made.is_empty() {
+                                                    summary_md.push_str("\n\nChanges:\n");
+                                                    for item in &prop.changes_made {
+                                                        summary_md.push_str("- ");
+                                                        summary_md.push_str(item.trim());
+                                                        summary_md.push('\n');
+                                                    }
+                                                }
+                                                let synth_proposal = CodeChangeProposal {
+                                                    pr_title: format!(
+                                                        "Optimize PR #{} ({})",
+                                                        context.pr_number,
+                                                        prop.target_guard.trim()
+                                                    ),
+                                                    summary_md,
+                                                    evidence_md: format!(
+                                                        "Post-review Optimize pass targeting `{}` (compared against PR head `{}`).",
+                                                        prop.target_guard.trim(),
+                                                        short_sha(&context.head_sha)
+                                                    ),
+                                                    merge_danger_md: "Targeted post-review performance optimization re-entering full Check (including [[perf_guards]]), AdversarialVerify, and AutomatedReview verification.".into(),
+                                                    change_kind: ChangeKind::Refactor,
+                                                    review_replies: Vec::new(),
+                                                };
+                                                let issue_opt = pending.issue_number.or_else(|| {
+                                                    ctx.state(|s| s.resolve_issue_number(None))
+                                                });
+                                                let effective_issue_number =
+                                                    issue_opt.unwrap_or(context.pr_number);
+
+                                                match try_publish_implement_effects(
+                                                    ctx,
+                                                    PublishImplementEffectsInput {
+                                                        run_id: opt_out.run_id,
+                                                        workitem_id: input.workitem_id.clone(),
+                                                        project_id: input.project_id.clone(),
+                                                        owner: eff_owner.clone(),
+                                                        repo: eff_repo.clone(),
+                                                        issue_number: effective_issue_number,
+                                                        epoch_id,
+                                                        pool: input.default_pool,
+                                                        task_role: Some(AgentTaskRole::Optimize),
+                                                        harness: opt_out.harness,
+                                                        model: opt_out.model.clone(),
+                                                        duration_ms: opt_out.duration_ms,
+                                                        started_at_ms: opt_out.started_at_ms,
+                                                        finished_at_ms: opt_out.finished_at_ms,
+                                                        usage: opt_out.usage.clone(),
+                                                        effect: ImplementEffectKind::CodeChange {
+                                                            proposal: Box::new(synth_proposal),
+                                                            base_branch: context.base_branch.clone(),
+                                                            base_sha: context.base_sha.clone(),
+                                                            branch_name: context.head_branch.clone(),
+                                                            expected_remote_tip: Some(
+                                                                context.head_sha.clone(),
+                                                            ),
+                                                            bundle_path: opt_out.bundle_path.clone(),
+                                                            proposal_path: opt_out
+                                                                .proposal_path
+                                                                .clone(),
+                                                            staged_artifact_ids: Vec::new(),
+                                                            immutable_globs: optimize_immutable_globs,
+                                                            task_role: Some(AgentTaskRole::Optimize),
+                                                            pr_number_hint: Some(context.pr_number),
+                                                            allow_force_with_lease_rebase: false,
+                                                            verification_contract: None,
+                                                            contract_sha256: None,
+                                                            autonomy_mode: input.autonomy_mode,
+                                                        },
+                                                    },
+                                                )
+                                                .await
+                                                {
+                                                    Ok(pub_out)
+                                                        if pub_out.published_pr
+                                                            && pub_out.head_sha.is_some() =>
+                                                    {
+                                                        let new_head_sha = pub_out
+                                                            .head_sha
+                                                            .clone()
+                                                            .unwrap_or_default();
+                                                        let new_base_sha = pub_out
+                                                            .base_sha
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                context.base_sha.clone()
+                                                            });
+                                                        let pr_num = pub_out
+                                                            .pr_number
+                                                            .unwrap_or(context.pr_number);
+                                                        let coding_family =
+                                                            infer_coding_model_family(
+                                                                opt_out.harness,
+                                                                opt_out.model.as_deref(),
+                                                            );
+                                                        ctx.state_mut(|s| {
+                                                            s.consecutive_runner_faults = 0;
+                                                            s.reviewed_keys
+                                                                .insert(live_idem_key.clone());
+                                                            s.optimized_keys.insert(live_idem_key);
+                                                            s.completed_review_runs = s
+                                                                .completed_review_runs
+                                                                .saturating_add(1);
+                                                            s.last_review_conclusion =
+                                                                Some(conclusion);
+                                                            s.last_review_blocking_count = 0;
+                                                            s.last_review_findings.clear();
+                                                            if force_human_merge {
+                                                                s.force_human_merge = true;
+                                                            }
+                                                            s.force_human_merge |=
+                                                                pub_out.force_human_merge;
+                                                            s.active_head_sha =
+                                                                Some(new_head_sha.clone());
+                                                            s.last_auto_checked_sha =
+                                                                Some(new_head_sha.clone());
+                                                            s.last_base_sha =
+                                                                Some(new_base_sha.clone());
+                                                            s.last_pr_number = Some(pr_num);
+                                                            s.last_coding_family =
+                                                                Some(coding_family);
+                                                            s.last_perf_evidence = None;
+                                                            s.halted = false;
+                                                            s.last_fault_code = None;
+                                                            if s.paused {
+                                                                s.phase_label =
+                                                                    "paused_by_operator".into();
+                                                                s.stall_deadline_ms = None;
+                                                            } else {
+                                                                s.phase_label =
+                                                                    "queued_check".into();
+                                                                s.stall_deadline_ms = None;
+                                                                s.pending_check =
+                                                                    Some(PendingCheck {
+                                                                        head_sha: new_head_sha,
+                                                                        base_sha: Some(
+                                                                            new_base_sha,
+                                                                        ),
+                                                                        pr_number: Some(pr_num),
+                                                                        issue_number: issue_opt,
+                                                                        target_owner: None,
+                                                                        target_repo: None,
+                                                                        refresh_verification_contract:
+                                                                            false,
+                                                                    });
+                                                            }
+                                                        });
+                                                        return Ok(());
+                                                    }
+                                                    Ok(pub_out)
+                                                        if pub_out
+                                                            .observed_remote_head_sha
+                                                            .as_deref()
+                                                            .is_some_and(|r| {
+                                                                r != context.head_sha
+                                                            }) =>
+                                                    {
+                                                        let remote_sha = pub_out
+                                                            .observed_remote_head_sha
+                                                            .clone()
+                                                            .unwrap_or_default();
+                                                        let new_base_sha = pub_out
+                                                            .base_sha
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                context.base_sha.clone()
+                                                            });
+                                                        let pr_num = pub_out
+                                                            .pr_number
+                                                            .unwrap_or(context.pr_number);
+                                                        ctx.state_mut(|s| {
+                                                            s.reviewed_keys.insert(live_idem_key);
+                                                            s.completed_review_runs = s
+                                                                .completed_review_runs
+                                                                .saturating_add(1);
+                                                            s.reset_epoch_with_effects(true);
+                                                            s.active_head_sha =
+                                                                Some(remote_sha.clone());
+                                                            s.last_auto_checked_sha =
+                                                                Some(remote_sha.clone());
+                                                            s.last_base_sha =
+                                                                Some(new_base_sha.clone());
+                                                            s.last_pr_number = Some(pr_num);
+                                                            s.pending_review = None;
+                                                            s.pending_rework = None;
+                                                            s.pending_check = Some(PendingCheck {
+                                                                head_sha: remote_sha,
+                                                                base_sha: Some(new_base_sha),
+                                                                pr_number: Some(pr_num),
+                                                                issue_number: issue_opt,
+                                                                target_owner: None,
+                                                                target_repo: None,
+                                                                refresh_verification_contract:
+                                                                    false,
+                                                            });
+                                                        });
+                                                        return Ok(());
+                                                    }
+                                                    Ok(_) | Err(_) => {
+                                                        // Graceful degradation (Spec §3.4 #5):
+                                                        // never halt an already-clean PR!
+                                                        ctx.state_mut(|s| {
+                                                            s.optimized_keys
+                                                                .insert(live_idem_key.clone());
+                                                        });
+                                                        append_review_note(
+                                                            &mut arbiter_note,
+                                                            "perf optimize publish degraded; preserving green head",
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         }
-                                        Ok(_) | Err(_) => {
-                                            // Graceful degradation: never halt an already-clean PR!
-                                            force_human_merge = true;
-                                            let note = "simplify publish degraded; awaiting human review";
-                                            arbiter_note = Some(match arbiter_note.take() {
-                                                Some(existing) => format!("{existing}; {note}"),
-                                                None => note.into(),
+                                        _ => {
+                                            ctx.state_mut(|s| {
+                                                s.optimized_keys.insert(live_idem_key.clone());
                                             });
+                                            append_review_note(
+                                                &mut arbiter_note,
+                                                "perf optimize pass returned invalid proposal; preserving green head",
+                                            );
                                         }
                                     }
                                 }
-                                _ => {
-                                    force_human_merge = true;
-                                    let note = "simplify pass returned invalid proposal; degraded gracefully to human review";
-                                    arbiter_note = Some(match arbiter_note.take() {
-                                        Some(existing) => format!("{existing}; {note}"),
-                                        None => note.into(),
+                                Ok(ChildAgentResult::Completed(_)) | Err(_) => {
+                                    // Graceful degradation (Spec §3.4 #5): never halt an already-clean PR!
+                                    ctx.state_mut(|s| {
+                                        s.optimized_keys.insert(live_idem_key.clone());
                                     });
+                                    append_review_note(
+                                        &mut arbiter_note,
+                                        "perf optimize pass failed; preserving green head",
+                                    );
                                 }
                             }
                         }
-                        Ok(ChildAgentResult::Completed(_)) | Err(_) => {
-                            force_human_merge = true;
-                            let note = "simplify pass failed; degraded gracefully to human review";
-                            arbiter_note = Some(match arbiter_note.take() {
-                                Some(existing) => format!("{existing}; {note}"),
-                                None => note.into(),
-                            });
+
+                        PostReviewPolishChoice::Simplify => {
+                            let (simplify_system_prompt, simplify_user_prompt) =
+                                build_simplify_prompt(
+                                    &eff_owner,
+                                    &eff_repo,
+                                    context.pr_number,
+                                    &context.base_sha,
+                                    &context.head_sha,
+                                    &context.pr_title,
+                                    &context.prompt_packet_md,
+                                );
+                            let simplify_tier = RoutingTier::Standard;
+                            let simplify_extra_refspecs = vec![
+                                format!(
+                                    "+refs/pull/{}/head:refs/pull/{}/head",
+                                    context.pr_number, context.pr_number
+                                ),
+                                format!(
+                                    "+refs/heads/{}:refs/heads/{}",
+                                    context.head_branch, context.head_branch
+                                ),
+                            ];
+                            let simplify_task = RunAgentTaskInput {
+                                owner: eff_owner.clone(),
+                                repo: eff_repo.clone(),
+                                role: AgentTaskRole::Simplify,
+                                tier: simplify_tier,
+                                base_sha: context.base_sha.clone(),
+                                head_sha: Some(context.head_sha.clone()),
+                                system_prompt: simplify_system_prompt,
+                                prompt: simplify_user_prompt.clone(),
+                                context_markdown: Some(simplify_user_prompt),
+                                pool: input.default_pool,
+                                timeout_minutes: None,
+                                extra_refspecs: simplify_extra_refspecs,
+                                immutable_globs: Vec::new(),
+                                max_screenshots: None,
+                                agy_in_flight: 0,
+                                claude_in_flight: 0,
+                                cli_slot: Some(preferred_cli_slot(simplify_tier)),
+                                broker_context: Box::new(context.broker_context.clone()),
+                                priority: LeasePriority::P2,
+                                max_project_workitems: input.max_project_workitems,
+                                verification_contract: None,
+                                contract_sha256: None,
+                                autonomy_mode: input.autonomy_mode,
+                            };
+
+                            match execute_child_agent_run(
+                                ctx,
+                                input,
+                                simplify_task,
+                                ActiveChildRun::Review {
+                                    owner: &eff_owner,
+                                    repo: &eff_repo,
+                                    head_sha: &context.head_sha,
+                                },
+                                "Simplify superseded by newer head_sha, /tsf skip-review, /tsf pause, or workitem closed",
+                            )
+                            .await
+                            {
+                                Ok(ChildAgentResult::Cancelled) => return Ok(()),
+                                Ok(ChildAgentResult::Completed(simplify_out))
+                                    if simplify_out.succeeded =>
+                                {
+                                    match simplify_out.proposal.clone() {
+                                        Some(RunProposal::SimplifyOutcome(prop))
+                                            if !prop.changed =>
+                                        {
+                                            ctx.state_mut(|s| {
+                                                s.simplified_keys.insert(live_idem_key.clone());
+                                                s.completed_simplify_runs =
+                                                    s.completed_simplify_runs.saturating_add(1);
+                                            });
+                                            append_review_note(
+                                                &mut arbiter_note,
+                                                "simplify pass found no net-less-code changes",
+                                            );
+                                        }
+                                        Some(RunProposal::SimplifyOutcome(prop))
+                                            if prop.changed =>
+                                        {
+                                            let mut summary_md = prop.summary.trim().to_string();
+                                            if !prop.changes_made.is_empty() {
+                                                summary_md.push_str("\n\nChanges:\n");
+                                                for item in &prop.changes_made {
+                                                    summary_md.push_str("- ");
+                                                    summary_md.push_str(item.trim());
+                                                    summary_md.push('\n');
+                                                }
+                                            }
+                                            let synth_proposal = CodeChangeProposal {
+                                                pr_title: format!(
+                                                    "Simplify PR #{}",
+                                                    context.pr_number
+                                                ),
+                                                summary_md,
+                                                evidence_md: "Post-review Simplify pass (strictly net less code).".into(),
+                                                merge_danger_md: "Low risk: behavior-preserving simplification re-entering full Check/Adversarial/Review verification.".into(),
+                                                change_kind: ChangeKind::Refactor,
+                                                review_replies: Vec::new(),
+                                            };
+                                            let issue_opt = pending.issue_number.or_else(|| {
+                                                ctx.state(|s| s.resolve_issue_number(None))
+                                            });
+                                            let effective_issue_number =
+                                                issue_opt.unwrap_or(context.pr_number);
+
+                                            match try_publish_implement_effects(
+                                                ctx,
+                                                PublishImplementEffectsInput {
+                                                    run_id: simplify_out.run_id,
+                                                    workitem_id: input.workitem_id.clone(),
+                                                    project_id: input.project_id.clone(),
+                                                    owner: eff_owner.clone(),
+                                                    repo: eff_repo.clone(),
+                                                    issue_number: effective_issue_number,
+                                                    epoch_id,
+                                                    pool: input.default_pool,
+                                                    task_role: Some(AgentTaskRole::Simplify),
+                                                    harness: simplify_out.harness,
+                                                    model: simplify_out.model.clone(),
+                                                    duration_ms: simplify_out.duration_ms,
+                                                    started_at_ms: simplify_out.started_at_ms,
+                                                    finished_at_ms: simplify_out.finished_at_ms,
+                                                    usage: simplify_out.usage.clone(),
+                                                    effect: ImplementEffectKind::CodeChange {
+                                                        proposal: Box::new(synth_proposal),
+                                                        base_branch: context.base_branch.clone(),
+                                                        base_sha: context.base_sha.clone(),
+                                                        branch_name: context.head_branch.clone(),
+                                                        expected_remote_tip: Some(
+                                                            context.head_sha.clone(),
+                                                        ),
+                                                        bundle_path: simplify_out
+                                                            .bundle_path
+                                                            .clone(),
+                                                        proposal_path: simplify_out
+                                                            .proposal_path
+                                                            .clone(),
+                                                        staged_artifact_ids: Vec::new(),
+                                                        immutable_globs: Vec::new(),
+                                                        task_role: Some(AgentTaskRole::Simplify),
+                                                        pr_number_hint: Some(context.pr_number),
+                                                        allow_force_with_lease_rebase: false,
+                                                        verification_contract: None,
+                                                        contract_sha256: None,
+                                                        autonomy_mode: input.autonomy_mode,
+                                                    },
+                                                },
+                                            )
+                                            .await
+                                            {
+                                                Ok(pub_out)
+                                                    if pub_out.published_pr
+                                                        && pub_out.head_sha.is_some() =>
+                                                {
+                                                    let new_head_sha = pub_out
+                                                        .head_sha
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                    let new_base_sha = pub_out
+                                                        .base_sha
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            context.base_sha.clone()
+                                                        });
+                                                    let pr_num = pub_out
+                                                        .pr_number
+                                                        .unwrap_or(context.pr_number);
+                                                    let coding_family = infer_coding_model_family(
+                                                        simplify_out.harness,
+                                                        simplify_out.model.as_deref(),
+                                                    );
+                                                    ctx.state_mut(|s| {
+                                                        s.consecutive_runner_faults = 0;
+                                                        s.reviewed_keys
+                                                            .insert(live_idem_key.clone());
+                                                        s.simplified_keys.insert(live_idem_key);
+                                                        s.completed_review_runs = s
+                                                            .completed_review_runs
+                                                            .saturating_add(1);
+                                                        s.completed_simplify_runs = s
+                                                            .completed_simplify_runs
+                                                            .saturating_add(1);
+                                                        s.simplify_passes_this_epoch = s
+                                                            .simplify_passes_this_epoch
+                                                            .saturating_add(1);
+                                                        s.last_review_conclusion = Some(conclusion);
+                                                        s.last_review_blocking_count = 0;
+                                                        s.last_review_findings.clear();
+                                                        if force_human_merge {
+                                                            s.force_human_merge = true;
+                                                        }
+                                                        s.force_human_merge |=
+                                                            pub_out.force_human_merge;
+                                                        s.active_head_sha =
+                                                            Some(new_head_sha.clone());
+                                                        s.last_auto_checked_sha =
+                                                            Some(new_head_sha.clone());
+                                                        s.last_base_sha =
+                                                            Some(new_base_sha.clone());
+                                                        s.last_pr_number = Some(pr_num);
+                                                        s.last_coding_family = Some(coding_family);
+                                                        s.halted = false;
+                                                        s.last_fault_code = None;
+                                                        if s.paused {
+                                                            s.phase_label =
+                                                                "paused_by_operator".into();
+                                                            s.stall_deadline_ms = None;
+                                                        } else {
+                                                            s.phase_label = "queued_check".into();
+                                                            s.stall_deadline_ms = None;
+                                                            s.pending_check = Some(PendingCheck {
+                                                                head_sha: new_head_sha,
+                                                                base_sha: Some(new_base_sha),
+                                                                pr_number: Some(pr_num),
+                                                                issue_number: issue_opt,
+                                                                target_owner: None,
+                                                                target_repo: None,
+                                                                refresh_verification_contract:
+                                                                    false,
+                                                            });
+                                                        }
+                                                    });
+                                                    return Ok(());
+                                                }
+                                                Ok(pub_out)
+                                                    if pub_out
+                                                        .observed_remote_head_sha
+                                                        .as_deref()
+                                                        .is_some_and(|r| r != context.head_sha) =>
+                                                {
+                                                    let remote_sha = pub_out
+                                                        .observed_remote_head_sha
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                    let new_base_sha = pub_out
+                                                        .base_sha
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            context.base_sha.clone()
+                                                        });
+                                                    let pr_num = pub_out
+                                                        .pr_number
+                                                        .unwrap_or(context.pr_number);
+                                                    ctx.state_mut(|s| {
+                                                        s.reviewed_keys.insert(live_idem_key);
+                                                        s.completed_review_runs = s
+                                                            .completed_review_runs
+                                                            .saturating_add(1);
+                                                        s.reset_epoch_with_effects(true);
+                                                        s.active_head_sha =
+                                                            Some(remote_sha.clone());
+                                                        s.last_auto_checked_sha =
+                                                            Some(remote_sha.clone());
+                                                        s.last_base_sha =
+                                                            Some(new_base_sha.clone());
+                                                        s.last_pr_number = Some(pr_num);
+                                                        s.pending_review = None;
+                                                        s.pending_rework = None;
+                                                        s.pending_check = Some(PendingCheck {
+                                                            head_sha: remote_sha,
+                                                            base_sha: Some(new_base_sha),
+                                                            pr_number: Some(pr_num),
+                                                            issue_number: issue_opt,
+                                                            target_owner: None,
+                                                            target_repo: None,
+                                                            refresh_verification_contract: false,
+                                                        });
+                                                    });
+                                                    return Ok(());
+                                                }
+                                                Ok(_) | Err(_) => {
+                                                    // Graceful degradation: never halt an already-clean PR!
+                                                    force_human_merge = true;
+                                                    append_review_note(
+                                                        &mut arbiter_note,
+                                                        "simplify publish degraded; awaiting human review",
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            force_human_merge = true;
+                                            append_review_note(
+                                                &mut arbiter_note,
+                                                "simplify pass returned invalid proposal; degraded gracefully to human review",
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(ChildAgentResult::Completed(_)) | Err(_) => {
+                                    force_human_merge = true;
+                                    append_review_note(
+                                        &mut arbiter_note,
+                                        "simplify pass failed; degraded gracefully to human review",
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1007,7 +1657,10 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     && !is_paused_now
                     && arbiter_rework_findings.is_none();
 
-                if (p2_arbiter || p2_simplify) && handoff_to_human_review && !already_handed_off {
+                if (p2_arbiter || p2_simplify || p2_optimize)
+                    && handoff_to_human_review
+                    && !already_handed_off
+                {
                     let handoff_run_id = allocate_deterministic_run_id(ctx);
                     let _ = publish_review_effects(
                         ctx,
