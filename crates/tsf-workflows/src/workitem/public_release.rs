@@ -425,6 +425,334 @@ async fn execute_public_docs_stage(
     }
 }
 
+/// Result of Step 1 (sanitized extraction -> docs update -> leak scan -> clean-room Check ->
+/// CAS-pushed PR), cleanly separated from tag-driven Step 2 (`finalize_public_release_step2`).
+struct StagedPublicReleasePr {
+    prep: PreparePublicReleaseTreeOutput,
+    pr_number: u64,
+    pr_body: String,
+    final_tree_sha: String,
+    signed_head_sha: String,
+}
+
+enum StageStep1Outcome {
+    Staged(Box<StagedPublicReleasePr>),
+    Terminated(Box<WorkItemWorkflowSnapshot>),
+}
+
+/// Step 1 staging helper: Layer-1 extraction + `asset_copies` -> scoped `PublicRelease` docs
+/// update -> Layer-2 leak scan -> clean-room public `Check` -> CAS `--force-with-lease` push
+/// and PR publication. Never merges the PR and never pushes any git tag.
+async fn stage_public_release_step1(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    tag: &SemverReleaseTag,
+    orch_opts: &ActivityOptions,
+) -> WorkflowResult<StageStep1Outcome> {
+    // Step 1A: Extract `include_paths` + Layer-1 `asset_copies` from `git archive <vX.Y.Z>`
+    //          of `primary` while preserving `public_owned_paths` from `public_release`.
+    let prep = match ctx
+        .execute_activity(
+            OrchestratorActivities::prepare_public_release_tree,
+            PreparePublicReleaseTreeInput {
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                primary_owner: input.owner.clone(),
+                primary_repo: input.repo.clone(),
+                tag: tag.tag().to_string(),
+            },
+            orch_opts.clone(),
+        )
+        .await
+    {
+        Ok(prep) => prep,
+        Err(err) => {
+            let detail = err.to_string();
+            let fault = if detail.contains(FaultCode::ForbiddenPath.as_str()) {
+                FaultCode::ForbiddenPath
+            } else {
+                FaultCode::LeakScanRefused
+            };
+            let snap = halt_public_release(
+                ctx,
+                input,
+                fault,
+                format!("Public Release `{}` tree preparation halted", tag.tag()),
+                detail,
+                None,
+            )
+            .await?;
+            return Ok(StageStep1Outcome::Terminated(Box::new(snap)));
+        }
+    };
+
+    // Step 1B: Scoped doc-update agent Run strictly restricted to `public_owned_paths`.
+    let (agent_run_id, agent_bundle_path, proposal) =
+        match execute_public_docs_stage(ctx, input, &prep).await? {
+            Ok(ok) => ok,
+            Err((fault, detail, run_id)) => {
+                if ctx.state(|s| s.closed) {
+                    ctx.state_mut(|s| s.phase_label = "cancelled".into());
+                    return Ok(StageStep1Outcome::Terminated(Box::new(
+                        ctx.state(|s| s.snapshot_state(WorkItemKind::PublicRelease)),
+                    )));
+                }
+                let snap = halt_public_release(
+                    ctx,
+                    input,
+                    fault,
+                    format!("Public Release `{}` doc-update halted", tag.tag()),
+                    detail,
+                    run_id,
+                )
+                .await?;
+                return Ok(StageStep1Outcome::Terminated(Box::new(snap)));
+            }
+        };
+
+    // Step 1C: Host `public_owned_paths` guard + fail-closed post-`asset_copies` Layer-2
+    //          `forbidden_patterns` leak scan.
+    ctx.state_mut(|s| {
+        s.phase_label = "scanning_public_release_leaks".into();
+    });
+    let scan_out = ctx
+        .execute_activity(
+            OrchestratorActivities::stage_and_scan_public_release,
+            StageAndScanPublicReleaseInput {
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                public_owner: prep.public_owner.clone(),
+                public_repo: prep.public_repo.clone(),
+                public_base_sha: prep.public_base_sha.clone(),
+                tag: tag.tag().to_string(),
+                pre_agent_sha: prep.pre_agent_sha.clone(),
+                agent_run_id,
+                agent_bundle_path,
+                proposal,
+            },
+            orch_opts.clone(),
+        )
+        .await?;
+
+    if !scan_out.passed {
+        let fault = scan_out.fault_code.unwrap_or(FaultCode::LeakScanRefused);
+        let detail = scan_out
+            .fault_detail
+            .unwrap_or_else(|| format!("Public release leak scan refused ({})", fault.as_str()));
+        let snap = halt_public_release(
+            ctx,
+            input,
+            fault,
+            format!("Public Release `{}` refused by {}", tag.tag(), fault.as_str()),
+            detail,
+            agent_run_id,
+        )
+        .await?;
+        return Ok(StageStep1Outcome::Terminated(Box::new(snap)));
+    }
+
+    // Step 1D: Clean-room build/test verification (`Check`) on the sanitized public tree
+    //          (zero `tsf/check` GitHub Check Run ever posted on `public_release`).
+    let checks_enabled = input.enable_check_execution || input.coordinator_workflow_id.is_some();
+    if checks_enabled {
+        loop {
+            ctx.state_mut(|s| {
+                s.phase_label = "running_public_clean_room_check".into();
+            });
+            let check_out = match run_public_clean_room_check_child(
+                ctx,
+                input,
+                &prep,
+                &scan_out.candidate_check_sha,
+            )
+            .await?
+            {
+                ReleaseChildOutcome::Completed(out) => *out,
+                ReleaseChildOutcome::Cancelled => {
+                    ctx.state_mut(|s| s.phase_label = "cancelled".into());
+                    return Ok(StageStep1Outcome::Terminated(Box::new(
+                        ctx.state(|s| s.snapshot_state(WorkItemKind::PublicRelease)),
+                    )));
+                }
+            };
+
+            if check_out.passed {
+                ctx.state_mut(|s| {
+                    s.consecutive_runner_faults = 0;
+                    s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                    s.last_check_conclusion = Some(CheckRunConclusion::Success);
+                });
+                break;
+            }
+
+            if let Some(rf) = check_out.runner_failure {
+                let fault = rf.fault_code();
+                let prev = ctx.state(|s| s.consecutive_runner_faults);
+                let policy = classify_fault(
+                    fault,
+                    &FaultContext {
+                        consecutive_runner_faults: prev,
+                        persistent_transient_duration_ms: 0,
+                        quota_wait_duration_ms: None,
+                        autonomy_mode: input.autonomy_mode,
+                    },
+                );
+                if policy.bucket == FailureBucket::RunnerFault
+                    && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
+                {
+                    ctx.state_mut(|s| {
+                        s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
+                    });
+                    continue;
+                }
+                let snap = halt_public_release(
+                    ctx,
+                    input,
+                    fault,
+                    format!("Public Release `{}` clean-room Check runner fault", tag.tag()),
+                    check_out.raw_excerpt,
+                    Some(check_out.run_id),
+                )
+                .await?;
+                return Ok(StageStep1Outcome::Terminated(Box::new(snap)));
+            }
+
+            let fault = if check_out.preflight_failure.is_some() {
+                FaultCode::CiRefused
+            } else if check_out.disk_floor_refused.is_some() {
+                FaultCode::DiskFloorRefused
+            } else {
+                FaultCode::CheckFailed
+            };
+            ctx.state_mut(|s| {
+                s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                s.last_check_conclusion = Some(CheckRunConclusion::Failure);
+            });
+            let snap = halt_public_release(
+                ctx,
+                input,
+                fault,
+                format!("Public Release `{}` clean-room Check failed", tag.tag()),
+                check_out.raw_excerpt,
+                Some(check_out.run_id),
+            )
+            .await?;
+            return Ok(StageStep1Outcome::Terminated(Box::new(snap)));
+        }
+    }
+
+    // Step 1E: Author ONE disconnected `mikeacjones`-SSH-signed commit, push `release/<vX.Y.Z>`
+    //          via CAS `--force-with-lease`, open `Release X.Y.Z` PR via host `gh`, and emit
+    //          actionable `release-gate@1`.
+    ctx.state_mut(|s| {
+        s.phase_label = "publishing_public_release_pr".into();
+    });
+    let final_tree_sha = scan_out.final_tree_sha;
+    let pub_out = ctx
+        .execute_activity(
+            OrchestratorActivities::publish_public_release_pr,
+            PublishPublicReleasePrInput {
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                primary_owner: input.owner.clone(),
+                primary_repo: input.repo.clone(),
+                primary_tag_sha: prep.primary_tag_sha.clone(),
+                public_owner: prep.public_owner.clone(),
+                public_repo: prep.public_repo.clone(),
+                public_base_branch: prep.public_base_branch.clone(),
+                public_base_sha: prep.public_base_sha.clone(),
+                tag: tag.tag().to_string(),
+                final_tree_sha: final_tree_sha.clone(),
+                pr_title: scan_out.pr_title,
+                pr_body: scan_out.pr_body.clone(),
+                run_id: agent_run_id,
+            },
+            orch_opts.clone(),
+        )
+        .await?;
+
+    ctx.state_mut(|s| {
+        s.active_head_sha = Some(pub_out.signed_head_sha.clone());
+        s.last_pr_number = Some(pub_out.pr_number);
+        s.branch_name = Some(pub_out.branch_name.clone());
+        s.phase_label = "awaiting_release_merge".into();
+    });
+
+    Ok(StageStep1Outcome::Staged(Box::new(StagedPublicReleasePr {
+        prep,
+        pr_number: pub_out.pr_number,
+        pr_body: scan_out.pr_body,
+        final_tree_sha,
+        signed_head_sha: pub_out.signed_head_sha,
+    })))
+}
+
+/// Tag-driven Step 2 finalization: requires an explicit `merge_commit_sha` from the human-merged
+/// public PR (fail-closed, never falling back to public `main` HEAD), pushes immutable tag
+/// `vX.Y.Z`, invokes `gh release create --verify-tag`, and verifies HTTP `200` on `public_pages_urls`.
+async fn finalize_public_release_step2(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    tag: &SemverReleaseTag,
+    staged: StagedPublicReleasePr,
+    merge_commit_sha: Option<String>,
+    orch_opts: ActivityOptions,
+) -> WorkflowResult<WorkItemWorkflowSnapshot> {
+    let Some(verified_merge_sha) = merge_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return halt_public_release(
+            ctx,
+            input,
+            FaultCode::SchemaProposalInvalid,
+            format!(
+                "Public Release `{}` finalization refused: missing merge_commit_sha",
+                tag.tag()
+            ),
+            format!(
+                "Fail-closed: merged PR #{} (staged head {}, tree {}) did not include an explicit merge_commit_sha; refusing fallback to {} HEAD",
+                staged.pr_number,
+                staged.signed_head_sha,
+                staged.final_tree_sha,
+                staged.prep.public_base_branch
+            ),
+            None,
+        )
+        .await;
+    };
+
+    ctx.state_mut(|s| {
+        s.phase_label = "finalizing_public_release".into();
+    });
+    let finalize_out = ctx
+        .execute_activity(
+            OrchestratorActivities::finalize_public_release,
+            FinalizePublicReleaseInput {
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                public_owner: staged.prep.public_owner,
+                public_repo: staged.prep.public_repo,
+                public_base_branch: staged.prep.public_base_branch,
+                tag: tag.tag().to_string(),
+                pr_number: staged.pr_number,
+                merge_commit_sha: Some(verified_merge_sha),
+                release_notes_md: staged.pr_body,
+            },
+            orch_opts,
+        )
+        .await?;
+
+    ctx.state_mut(|s| {
+        s.active_head_sha = Some(finalize_out.tagged_sha);
+        s.closed = true;
+        s.phase_label = "completed".into();
+    });
+    Ok(ctx.state(|s| s.snapshot_state(WorkItemKind::PublicRelease)))
+}
+
 async fn run_public_release_pipeline(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: WorkItemWorkflowInput,
@@ -471,205 +799,14 @@ async fn run_public_release_pipeline(
         s.branch_name = Some(tag.release_branch_name());
     });
 
-    // Step 1A: Extract `include_paths` from `git archive <vX.Y.Z>` of `primary` while preserving
-    //          `public_owned_paths` from `public_release`.
     let orch_opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(180))
         .task_queue(ORCHESTRATOR_TASK_QUEUE)
         .build();
-    let prep = ctx
-        .execute_activity(
-            OrchestratorActivities::prepare_public_release_tree,
-            PreparePublicReleaseTreeInput {
-                workitem_id: input.workitem_id.clone(),
-                project_id: input.project_id.clone(),
-                primary_owner: input.owner.clone(),
-                primary_repo: input.repo.clone(),
-                tag: tag.tag().to_string(),
-            },
-            orch_opts.clone(),
-        )
-        .await?;
 
-    // Step 1B: Scoped doc-update agent Run strictly restricted to `public_owned_paths`.
-    let (agent_run_id, agent_bundle_path, proposal) =
-        match execute_public_docs_stage(ctx, &input, &prep).await? {
-            Ok(ok) => ok,
-            Err((fault, detail, run_id)) => {
-                if ctx.state(|s| s.closed) {
-                    ctx.state_mut(|s| s.phase_label = "cancelled".into());
-                    return Ok(ctx.state(|s| s.snapshot_state(WorkItemKind::PublicRelease)));
-                }
-                return halt_public_release(
-                    ctx,
-                    &input,
-                    fault,
-                    format!("Public Release `{}` doc-update halted", tag.tag()),
-                    detail,
-                    run_id,
-                )
-                .await;
-            }
-        };
-
-    // Step 1C: Host `public_owned_paths` guard + fail-closed `forbidden_patterns` leak scan.
-    ctx.state_mut(|s| {
-        s.phase_label = "scanning_public_release_leaks".into();
-    });
-    let scan_out = ctx
-        .execute_activity(
-            OrchestratorActivities::stage_and_scan_public_release,
-            StageAndScanPublicReleaseInput {
-                workitem_id: input.workitem_id.clone(),
-                project_id: input.project_id.clone(),
-                public_owner: prep.public_owner.clone(),
-                public_repo: prep.public_repo.clone(),
-                public_base_sha: prep.public_base_sha.clone(),
-                tag: tag.tag().to_string(),
-                pre_agent_sha: prep.pre_agent_sha.clone(),
-                agent_run_id,
-                agent_bundle_path,
-                proposal,
-            },
-            orch_opts.clone(),
-        )
-        .await?;
-
-    if !scan_out.passed {
-        let fault = scan_out.fault_code.unwrap_or(FaultCode::LeakScanRefused);
-        let detail = scan_out
-            .fault_detail
-            .unwrap_or_else(|| format!("Public release leak scan refused ({})", fault.as_str()));
-        return halt_public_release(
-            ctx,
-            &input,
-            fault,
-            format!("Public Release `{}` refused by {}", tag.tag(), fault.as_str()),
-            detail,
-            agent_run_id,
-        )
-        .await;
-    }
-
-    // Step 1D: Clean-room build/test verification (`Check`) on the sanitized public tree
-    //          (zero `tsf/check` GitHub Check Run ever posted on `public_release`).
-    let checks_enabled = input.enable_check_execution || input.coordinator_workflow_id.is_some();
-    if checks_enabled {
-        loop {
-            ctx.state_mut(|s| {
-                s.phase_label = "running_public_clean_room_check".into();
-            });
-            let check_out = match run_public_clean_room_check_child(
-                ctx,
-                &input,
-                &prep,
-                &scan_out.candidate_check_sha,
-            )
-            .await?
-            {
-                ReleaseChildOutcome::Completed(out) => *out,
-                ReleaseChildOutcome::Cancelled => {
-                    ctx.state_mut(|s| s.phase_label = "cancelled".into());
-                    return Ok(ctx.state(|s| s.snapshot_state(WorkItemKind::PublicRelease)));
-                }
-            };
-
-            if check_out.passed {
-                ctx.state_mut(|s| {
-                    s.consecutive_runner_faults = 0;
-                    s.completed_check_runs = s.completed_check_runs.saturating_add(1);
-                    s.last_check_conclusion = Some(CheckRunConclusion::Success);
-                });
-                break;
-            }
-
-            if let Some(rf) = check_out.runner_failure {
-                let fault = rf.fault_code();
-                let prev = ctx.state(|s| s.consecutive_runner_faults);
-                let policy = classify_fault(
-                    fault,
-                    &FaultContext {
-                        consecutive_runner_faults: prev,
-                        persistent_transient_duration_ms: 0,
-                        quota_wait_duration_ms: None,
-                        autonomy_mode: input.autonomy_mode,
-                    },
-                );
-                if policy.bucket == FailureBucket::RunnerFault
-                    && matches!(policy.retry_action, RetryAction::FreshRunnerRetryOnce)
-                {
-                    ctx.state_mut(|s| {
-                        s.consecutive_runner_faults = s.consecutive_runner_faults.saturating_add(1);
-                    });
-                    continue;
-                }
-                return halt_public_release(
-                    ctx,
-                    &input,
-                    fault,
-                    format!("Public Release `{}` clean-room Check runner fault", tag.tag()),
-                    check_out.raw_excerpt,
-                    Some(check_out.run_id),
-                )
-                .await;
-            }
-
-            let fault = if check_out.preflight_failure.is_some() {
-                FaultCode::CiRefused
-            } else if check_out.disk_floor_refused.is_some() {
-                FaultCode::DiskFloorRefused
-            } else {
-                FaultCode::CheckFailed
-            };
-            ctx.state_mut(|s| {
-                s.completed_check_runs = s.completed_check_runs.saturating_add(1);
-                s.last_check_conclusion = Some(CheckRunConclusion::Failure);
-            });
-            return halt_public_release(
-                ctx,
-                &input,
-                fault,
-                format!("Public Release `{}` clean-room Check failed", tag.tag()),
-                check_out.raw_excerpt,
-                Some(check_out.run_id),
-            )
-            .await;
-        }
-    }
-
-    // Step 1E: Author ONE disconnected `mikeacjones`-SSH-signed commit, push `release/<vX.Y.Z>`,
-    //          open `Release X.Y.Z` PR via host `gh`, and emit actionable `release-gate@1`.
-    ctx.state_mut(|s| {
-        s.phase_label = "publishing_public_release_pr".into();
-    });
-    let pub_out = ctx
-        .execute_activity(
-            OrchestratorActivities::publish_public_release_pr,
-            PublishPublicReleasePrInput {
-                workitem_id: input.workitem_id.clone(),
-                project_id: input.project_id.clone(),
-                primary_owner: input.owner.clone(),
-                primary_repo: input.repo.clone(),
-                primary_tag_sha: prep.primary_tag_sha.clone(),
-                public_owner: prep.public_owner.clone(),
-                public_repo: prep.public_repo.clone(),
-                public_base_branch: prep.public_base_branch.clone(),
-                public_base_sha: prep.public_base_sha.clone(),
-                tag: tag.tag().to_string(),
-                final_tree_sha: scan_out.final_tree_sha,
-                pr_title: scan_out.pr_title,
-                pr_body: scan_out.pr_body.clone(),
-                run_id: agent_run_id,
-            },
-            orch_opts.clone(),
-        )
-        .await?;
-
-    ctx.state_mut(|s| {
-        s.active_head_sha = Some(pub_out.signed_head_sha.clone());
-        s.last_pr_number = Some(pub_out.pr_number);
-        s.branch_name = Some(pub_out.branch_name.clone());
-        s.phase_label = "awaiting_release_merge".into();
-    });
+    let staged = match stage_public_release_step1(ctx, &input, &tag, &orch_opts).await? {
+        StageStep1Outcome::Staged(s) => *s,
+        StageStep1Outcome::Terminated(snap) => return Ok(*snap),
+    };
 
     // Human Merge Gate (`0` Runner RAM, `0` CLI slots held while waiting for `mikeacjones` to merge).
     let merge_commit_sha = loop {
@@ -710,33 +847,5 @@ async fn run_public_release_pipeline(
         }
     };
 
-    // Step 2: Push immutable tag `vX.Y.Z`, invoke `gh release create vX.Y.Z`, and assert HTTP `200`
-    //         across every configured `public_pages_urls` endpoint.
-    ctx.state_mut(|s| {
-        s.phase_label = "finalizing_public_release".into();
-    });
-    let finalize_out = ctx
-        .execute_activity(
-            OrchestratorActivities::finalize_public_release,
-            FinalizePublicReleaseInput {
-                workitem_id: input.workitem_id.clone(),
-                project_id: input.project_id.clone(),
-                public_owner: prep.public_owner,
-                public_repo: prep.public_repo,
-                public_base_branch: prep.public_base_branch,
-                tag: tag.tag().to_string(),
-                pr_number: pub_out.pr_number,
-                merge_commit_sha,
-                release_notes_md: scan_out.pr_body,
-            },
-            orch_opts,
-        )
-        .await?;
-
-    ctx.state_mut(|s| {
-        s.active_head_sha = Some(finalize_out.tagged_sha);
-        s.closed = true;
-        s.phase_label = "completed".into();
-    });
-    Ok(ctx.state(|s| s.snapshot_state(WorkItemKind::PublicRelease)))
+    finalize_public_release_step2(ctx, &input, &tag, staged, merge_commit_sha, orch_opts).await
 }

@@ -23,7 +23,7 @@ use tsf_adapters::ledger::{EventInsert, RunsLedger, TicketDedupeRow};
 use tsf_adapters::signing::{CommitMetadata, SshCommitSigner};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
 use tsf_policy::config::{
-    ProjectEntry, ProjectsConfig, PublicSanitizationConfig, RepoConfig, RunnerPool,
+    ProjectEntry, ProjectsConfig, PublicAssetCopy, PublicSanitizationConfig, RepoConfig, RunnerPool,
 };
 use tsf_policy::fault::FaultCode;
 use tsf_policy::public_release::{
@@ -38,7 +38,7 @@ use tsf_workflows::activities::{
     FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
     IngestPublicIssueOutput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
     PublishPublicReleasePrInput, PublishPublicReleasePrOutput, StageAndScanPublicReleaseInput,
-    StageAndScanPublicReleaseOutput,
+    StageAndScanPublicReleaseOutput, StageSpokenShelfDraftPrInput, StageSpokenShelfDraftPrOutput,
 };
 
 use crate::github_error_to_activity_error;
@@ -60,6 +60,20 @@ pub trait PublicReleaseGitHost: Send + Sync {
         title: &str,
         body: &str,
     ) -> Result<(u64, String), String>;
+
+    /// Open (or idempotently locate an existing open) pre-tag `--draft` `Release X.Y.Z` Pull Request
+    /// on `public_release` authored as `mikeacjones` via host `gh` CLI (Spec §4.2, ADR-0015).
+    fn ensure_draft_release_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        base_branch: &str,
+        head_branch: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(u64, String), String> {
+        self.ensure_release_pull_request(owner, repo, base_branch, head_branch, title, body)
+    }
 
     /// Create (or idempotently locate) GitHub Release `<tag>` on `public_release` via host `gh` CLI.
     fn ensure_github_release(
@@ -93,26 +107,9 @@ impl GhCliPublicReleaseGitHost {
         };
         Self { gh_bin: resolved }
     }
-}
 
-impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
-    fn operator_git_token(&self) -> Result<Option<String>, String> {
-        let out = Command::new(&self.gh_bin)
-            .args(["auth", "token"])
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            .map_err(|e| format!("failed to spawn '{} auth token': {e}", self.gh_bin.display()))?;
-        if !out.status.success() {
-            return Err(format!(
-                "gh auth token failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok((!tok.is_empty()).then_some(tok))
-    }
-
-    fn ensure_release_pull_request(
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_release_pr_inner(
         &self,
         owner: &str,
         repo: &str,
@@ -120,6 +117,7 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
         head_branch: &str,
         title: &str,
         body: &str,
+        draft: bool,
     ) -> Result<(u64, String), String> {
         let full_repo = format!("{owner}/{repo}");
         // 1. Idempotently check if an open PR already exists for `head_branch`.
@@ -151,22 +149,26 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
             return Ok((num, url));
         }
 
-        // 2. Create the PR as `mikeacjones` via host `gh pr create`.
+        // 2. Create the PR as `mikeacjones` via host `gh pr create` (with `--draft` for pre-tag staging).
+        let mut args = vec![
+            "pr",
+            "create",
+            "--repo",
+            &full_repo,
+            "--base",
+            base_branch,
+            "--head",
+            head_branch,
+            "--title",
+            title,
+            "--body",
+            body,
+        ];
+        if draft {
+            args.push("--draft");
+        }
         let create_out = Command::new(&self.gh_bin)
-            .args([
-                "pr",
-                "create",
-                "--repo",
-                &full_repo,
-                "--base",
-                base_branch,
-                "--head",
-                head_branch,
-                "--title",
-                title,
-                "--body",
-                body,
-            ])
+            .args(&args)
             .env("GH_PROMPT_DISABLED", "1")
             .output()
             .map_err(|e| format!("failed to spawn gh pr create: {e}"))?;
@@ -194,6 +196,48 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
             },
         ))
     }
+}
+
+impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
+    fn operator_git_token(&self) -> Result<Option<String>, String> {
+        let out = Command::new(&self.gh_bin)
+            .args(["auth", "token"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .output()
+            .map_err(|e| format!("failed to spawn '{} auth token': {e}", self.gh_bin.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "gh auth token failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!tok.is_empty()).then_some(tok))
+    }
+
+    fn ensure_release_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        base_branch: &str,
+        head_branch: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(u64, String), String> {
+        self.ensure_release_pr_inner(owner, repo, base_branch, head_branch, title, body, false)
+    }
+
+    fn ensure_draft_release_pull_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        base_branch: &str,
+        head_branch: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(u64, String), String> {
+        self.ensure_release_pr_inner(owner, repo, base_branch, head_branch, title, body, true)
+    }
 
     fn ensure_github_release(
         &self,
@@ -217,6 +261,7 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
             return Ok(format!("https://github.com/{full_repo}/releases/tag/{tag}"));
         }
 
+        // Fail-closed `--verify-tag` guarantees GitHub never implicitly creates a tag on arbitrary `main` HEAD (Spec §4.1).
         let create_out = Command::new(&self.gh_bin)
             .args([
                 "release",
@@ -224,6 +269,7 @@ impl PublicReleaseGitHost for GhCliPublicReleaseGitHost {
                 tag,
                 "--repo",
                 &full_repo,
+                "--verify-tag",
                 "--title",
                 tag,
                 "--notes",
@@ -439,6 +485,299 @@ impl LivePublicReleaseExecutor {
                 .build(),
             ))),
         }
+    }
+
+    /// Pre-tag sanitized `SpokenShelf` Draft PR staging helper shared with `ReleaseStagingWorkflow`
+    /// (Spec §4.1, §4.2, ADR-0015).
+    ///
+    /// Extracts directly from a pinned pre-tag `source_sha` (no `vX.Y.Z` tag required), applies
+    /// Layer-1 `include_paths` + `public_owned_paths` + declarative `asset_copies` (with symlink
+    /// escape rejection & optional PNG metadata stripping), runs the Layer-2 `forbidden_patterns`
+    /// leak scan AFTER `asset_copies`, signs ONE disconnected `mikeacjones` commit, pushes
+    /// `release/vX.Y.Z` with CAS `--force-with-lease=<ref>:<expected-sha>`, and opens a `--draft`
+    /// Pull Request. Never auto-merges, never pushes a tag, and never calls `finalize_public_release`.
+    pub async fn stage_pre_tag_public_draft_pr(
+        &self,
+        input: StageSpokenShelfDraftPrInput,
+    ) -> Result<StageSpokenShelfDraftPrOutput, ActivityError> {
+        let raw_tag = if input.version.trim().starts_with('v') {
+            input.version.trim().to_string()
+        } else {
+            format!("v{}", input.version.trim())
+        };
+        let tag = SemverReleaseTag::parse(&raw_tag).ok_or_else(|| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "invalid SemVer version '{}' for pre-tag public staging",
+                input.version
+            ))))
+        })?;
+        let (project, sanitization) = self.load_project_and_sanitization(&input.project_id)?;
+        let pub_repo_entry = project.public_release_repo().unwrap().clone();
+        let signer = self.load_signer()?;
+
+        let (primary_url, primary_is_local) =
+            self.resolve_remote_url(&input.primary_owner, &input.primary_repo);
+        let primary_auth = if primary_is_local {
+            GitAuth::None
+        } else {
+            match self
+                .cfg
+                .github
+                .mint_git_write_token(&input.primary_owner, &input.primary_repo)
+                .await
+            {
+                Ok(tok) => GitAuth::https_bearer_token(tok.as_str()),
+                Err(_) => GitAuth::None,
+            }
+        };
+
+        let (public_url, public_is_local) =
+            self.resolve_remote_url(&pub_repo_entry.owner, &pub_repo_entry.name);
+        let public_auth = self.resolve_zero_bot_public_git_auth(public_is_local)?;
+        let git_host = self.git_host();
+
+        let state_dir = self.cfg.state_dir.clone();
+        let committer_name = self.cfg.committer_name.clone();
+        let committer_email = self.cfg.committer_email.clone();
+        let ledger = Arc::clone(&self.cfg.ledger);
+        let public_owner = pub_repo_entry.owner.clone();
+        let public_repo = pub_repo_entry.name.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mirrors = BareMirrorStore::in_state_dir(&state_dir);
+
+            // 1. Sync `primary` mirror at pinned pre-tag `source_sha` (zero tag requirement).
+            mirrors
+                .sync_repo(&MirrorSyncRequest {
+                    owner: input.primary_owner.clone(),
+                    repo: input.primary_repo.clone(),
+                    remote_url: primary_url,
+                    auth: primary_auth,
+                    extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+                    target_rev: Some(input.source_sha.clone()),
+                })
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "failed to sync primary mirror {}/{} for source_sha '{}': {e}",
+                        input.primary_owner, input.primary_repo, input.source_sha
+                    ))))
+                })?;
+
+            let verified_source_sha = mirrors
+                .resolve_commit_sha(&input.primary_owner, &input.primary_repo, &input.source_sha)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "source_sha '{}' not found on primary: {e}",
+                        input.source_sha
+                    ))))
+                })?;
+
+            let primary_mirror_path = mirrors
+                .repo_mirror_path(&input.primary_owner, &input.primary_repo)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        e.to_string(),
+                    )))
+                })?;
+
+            // 2. Sync `public_release` mirror and read current `main`.
+            let public_mirror_path = mirrors
+                .repo_mirror_path(&public_owner, &public_repo)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        e.to_string(),
+                    )))
+                })?;
+            let _ = mirrors.sync_repo(&MirrorSyncRequest {
+                owner: public_owner.clone(),
+                repo: public_repo.clone(),
+                remote_url: public_url.clone(),
+                auth: public_auth.clone(),
+                extra_refspecs: vec!["+refs/heads/*:refs/heads/*".into()],
+                target_rev: None,
+            });
+            if !public_mirror_path.exists() {
+                ensure_empty_bare_mirror(&public_mirror_path, &public_url)?;
+            }
+
+            let public_base_branch = "main".to_string();
+            let public_base_sha = mirrors
+                .resolve_commit_sha(
+                    &public_owner,
+                    &public_repo,
+                    &format!("refs/heads/{public_base_branch}"),
+                )
+                .ok();
+            let (existing_public_files, public_exec_paths) = match &public_base_sha {
+                Some(sha) => read_git_tree_files(&public_mirror_path, sha)?,
+                None => (BTreeMap::new(), BTreeSet::new()),
+            };
+
+            // 3. Layer-1 extraction + symlink escape rejection + declarative `asset_copies` (PNG strip).
+            let (merged_files, exec_paths) = build_sanitized_layer1_tree(
+                &primary_mirror_path,
+                &verified_source_sha,
+                &existing_public_files,
+                &public_exec_paths,
+                &sanitization,
+            )?;
+
+            // 4. Layer-2 fail-closed `forbidden_patterns` scan AFTER `asset_copies`.
+            let pr_title = tag.release_pr_title();
+            let pr_body = render_public_release_pr_body(&tag, None);
+            let commit_message = format!("{pr_title}\n");
+            if let Err(refusal) = scan_public_release_for_leaks(
+                &PublicLeakScanInput {
+                    staged_files: merged_files.clone(),
+                    commit_messages: vec![commit_message.clone()],
+                    pr_title: pr_title.clone(),
+                    pr_body: pr_body.clone(),
+                },
+                &sanitization.forbidden_patterns,
+            ) {
+                let detail = refusal
+                    .findings
+                    .iter()
+                    .map(|f| f.detail.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!(
+                        "pre-tag Layer-2 leak scan refused: {detail}"
+                    ))
+                    .type_name(FaultCode::LeakScanRefused.as_str().to_string())
+                    .non_retryable(true)
+                    .build(),
+                )));
+            }
+
+            // 5. Write tree & author ONE disconnected SSH-signed commit.
+            let public_tree_sha =
+                write_files_as_git_tree(&public_mirror_path, &merged_files, &exec_paths)?;
+            let now_secs = current_unix_secs() as i64;
+            let parents: Vec<String> = public_base_sha.iter().cloned().collect();
+            let signed_head_sha = signer
+                .write_signed_commit(
+                    &public_mirror_path,
+                    &CommitMetadata {
+                        tree: public_tree_sha.clone(),
+                        parents,
+                        author_name: committer_name.clone(),
+                        author_email: committer_email.clone(),
+                        author_timestamp_secs: now_secs,
+                        author_tz: "+0000".into(),
+                        committer_name,
+                        committer_email,
+                        committer_timestamp_secs: now_secs,
+                        committer_tz: "+0000".into(),
+                        message: commit_message,
+                    },
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "failed to SSH-sign pre-tag public release commit: {e}"
+                    ))))
+                })?;
+
+            // 6. CAS `--force-with-lease=<ref>:<expected-sha>` push (never clobbers human edits).
+            let branch_name = tag.release_branch_name();
+            let target_ref = format!("refs/heads/{branch_name}");
+            let expected_remote_sha = resolve_expected_remote_release_tip(
+                &public_mirror_path,
+                &ledger,
+                &input.project_id,
+                &tag,
+            );
+            update_git_ref(&public_mirror_path, &target_ref, &signed_head_sha)?;
+            update_git_ref(
+                &public_mirror_path,
+                &format!("refs/tsf-public-candidate/{}", tag.tag()),
+                &signed_head_sha,
+            )?;
+            push_ref_cas_zero_bot(
+                &public_mirror_path,
+                &public_url,
+                &public_auth,
+                public_is_local,
+                &signed_head_sha,
+                &target_ref,
+                expected_remote_sha.as_deref(),
+            )?;
+            update_git_ref(
+                &public_mirror_path,
+                &format!("refs/tsf-public-published/{}", tag.tag()),
+                &signed_head_sha,
+            )?;
+
+            // 7. Open paired sanitized `--draft` PR (never auto-merged, zero tags pushed).
+            let (public_pr_number, public_pr_url) = git_host
+                .ensure_draft_release_pull_request(
+                    &public_owner,
+                    &public_repo,
+                    &public_base_branch,
+                    &branch_name,
+                    &pr_title,
+                    &pr_body,
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(
+                        ApplicationFailure::builder(e)
+                            .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                            .build(),
+                    ))
+                })?;
+
+            {
+                let guard = ledger.lock().expect("poisoned RunsLedger mutex");
+                let _ = guard.append_event(&EventInsert {
+                    project_id: input.project_id.clone(),
+                    channel_path: format!("{}/prs", input.project_id),
+                    thread_id: input.candidate_id.clone(),
+                    workitem_id: Some(input.candidate_id.clone()),
+                    run_ulid: Some(input.run_id.to_string()),
+                    block_schema: "release-gate@1".into(),
+                    actionable: true,
+                    prompt_rev: None,
+                    issue_body_sha256: None,
+                    payload_json: json!({
+                        "candidate_id": input.candidate_id,
+                        "tag": tag.tag(),
+                        "version": tag.version(),
+                        "public_repo": format!("{public_owner}/{public_repo}"),
+                        "pr_number": public_pr_number,
+                        "pr_url": public_pr_url,
+                        "head_sha": signed_head_sha,
+                        "public_tree_sha": public_tree_sha,
+                        "branch": branch_name,
+                        "draft": true,
+                        "stage": "staged_draft_pr",
+                    })
+                    .to_string(),
+                    created_at_ms: current_unix_ms(),
+                });
+            }
+
+            Ok(StageSpokenShelfDraftPrOutput {
+                candidate_id: input.candidate_id,
+                public_owner: public_owner.clone(),
+                public_repo: public_repo.clone(),
+                public_pr_number,
+                public_pr_url,
+                public_head_sha: signed_head_sha,
+                public_tree_sha,
+                branch_name,
+                summary: format!(
+                    "Staged sanitized Draft PR #{public_pr_number} on {public_owner}/{public_repo} for {}",
+                    tag.tag()
+                ),
+            })
+        })
+        .await
+        .map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "stage_pre_tag_public_draft_pr task panicked: {e}"
+            ))))
+        })?
     }
 }
 
@@ -754,17 +1093,14 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                     .map(|c| c.runner.timeout_minutes.min(max_project_timeout))
                     .unwrap_or(max_project_timeout);
 
-                // 2. Extract `git archive --format=tar <vX.Y.Z>` of `primary`.
+                // 2. Sync `public_release` bare mirror with zero-bot auth and read `main`.
                 let primary_mirror_path =
                     mirrors.repo_mirror_path(&primary_owner, &primary_repo).map_err(|e| {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                             e.to_string(),
                         )))
                     })?;
-                let (primary_archive_files, primary_exec_paths) =
-                    extract_git_archive_files(&primary_mirror_path, tag.tag())?;
 
-                // 3. Sync `public_release` bare mirror with zero-bot auth and read `main`.
                 let public_mirror_path =
                     mirrors.repo_mirror_path(&public_owner, &public_repo).map_err(|e| {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
@@ -797,17 +1133,16 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                     None => (BTreeMap::new(), BTreeSet::new()),
                 };
 
-                // 4. Layer-1 whitelist merge (`include_paths` from primary + `public_owned_paths` preserved).
-                let merged_files = merge_public_release_tree(
-                    &primary_archive_files,
+                // 3. Layer-1 whitelist merge (`include_paths` from primary + `public_owned_paths`
+                //    preserved) + declarative `asset_copies` (with symlink escape rejection &
+                //    optional PNG metadata stripping).
+                let (merged_files, exec_paths) = build_sanitized_layer1_tree(
+                    &primary_mirror_path,
+                    tag.tag(),
                     &existing_public_files,
-                    &sanitization.include_paths,
-                    &sanitization.public_owned_paths,
-                );
-                let mut exec_paths = primary_exec_paths;
-                for p in public_exec_paths {
-                    exec_paths.insert(p);
-                }
+                    &public_exec_paths,
+                    &sanitization,
+                )?;
 
                 let extracted_paths: Vec<String> = merged_files.keys().cloned().collect();
                 let pre_agent_tree =
@@ -1130,13 +1465,26 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
 
                 let branch_name = tag.release_branch_name();
                 let target_ref = format!("refs/heads/{branch_name}");
+                let expected_remote_sha = resolve_expected_remote_release_tip(
+                    &public_mirror_path,
+                    &ledger,
+                    &input.project_id,
+                    &tag,
+                );
                 update_git_ref(&public_mirror_path, &target_ref, &signed_head_sha)?;
-                push_ref_zero_bot(
+                push_ref_cas_zero_bot(
                     &public_mirror_path,
                     &public_url,
                     &public_auth,
                     is_local,
-                    &format!("+{signed_head_sha}:{target_ref}"),
+                    &signed_head_sha,
+                    &target_ref,
+                    expected_remote_sha.as_deref(),
+                )?;
+                update_git_ref(
+                    &public_mirror_path,
+                    &format!("refs/tsf-public-published/{}", tag.tag()),
+                    &signed_head_sha,
                 )?;
 
                 let (pr_number, pr_url) = git_host
@@ -1176,6 +1524,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                                 "pr_number": pr_number,
                                 "pr_url": pr_url,
                                 "head_sha": signed_head_sha,
+                                "public_tree_sha": input.final_tree_sha,
                                 "branch": branch_name,
                                 "stage": "awaiting_human_merge",
                             })
@@ -1226,6 +1575,7 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
             let git_host = self.git_host();
 
             let state_dir = self.cfg.state_dir.clone();
+            let project_id = input.project_id.clone();
             let public_owner = input.public_owner.clone();
             let public_repo = input.public_repo.clone();
             let public_base_branch = input.public_base_branch.clone();
@@ -1233,8 +1583,25 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
             let release_notes = input.release_notes_md.clone();
             let tag_clone = tag.clone();
             let git_host_for_blocking = Arc::clone(&git_host);
+            let ledger_for_blocking = Arc::clone(&self.cfg.ledger);
 
             let (tagged_sha, release_url) = tokio::task::spawn_blocking(move || {
+                // Fail-closed: NEVER fall back to `refs/heads/{public_base_branch}` if
+                // `merge_commit_sha` is missing, empty, or fails to resolve (Spec §4.1).
+                let raw_merge_sha = merge_sha_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "fail-closed finalize_public_release: missing explicit merge_commit_sha for {} on {public_owner}/{public_repo}; refusing to fall back to {public_base_branch} HEAD",
+                                tag_clone.tag()
+                            ),
+                        )))
+                    })?
+                    .to_string();
+
                 let mirrors = BareMirrorStore::in_state_dir(&state_dir);
                 mirrors
                     .sync_repo(&MirrorSyncRequest {
@@ -1266,42 +1633,59 @@ impl PublicReleaseExecutor for LivePublicReleaseExecutor {
                         )))
                     })?;
 
-                let target_sha = match merge_sha_hint {
-                    Some(sha)
-                        if mirrors
-                            .resolve_commit_sha(&public_owner, &public_repo, &sha)
-                            .is_ok() =>
-                    {
-                        sha
-                    }
-                    _ => mirrors
-                        .resolve_commit_sha(
-                            &public_owner,
-                            &public_repo,
-                            &format!("refs/heads/{public_base_branch}"),
-                        )
-                        .map_err(|e| {
-                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
-                                format!(
-                                    "failed to resolve merged commit on {public_owner}/{public_repo}: {e}"
-                                ),
-                            )))
-                        })?,
-                };
+                let target_sha = mirrors
+                    .resolve_commit_sha(&public_owner, &public_repo, &raw_merge_sha)
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "fail-closed finalize_public_release: merge_commit_sha '{raw_merge_sha}' could not be resolved on {public_owner}/{public_repo} (refusing fallback to {public_base_branch} HEAD): {e}"
+                            ),
+                        )))
+                    })?;
 
-                // Idempotently push immutable tag `refs/tags/<vX.Y.Z>` under `tsf-immutable-tags`.
+                // Verify merged commit's tree matches the recorded `public_tree_sha` (Spec §4.1).
+                let merged_tree_sha = run_git_in_bare(
+                    &public_mirror_path,
+                    &["rev-parse", &format!("{target_sha}^{{tree}}")],
+                )?
+                .trim()
+                .to_string();
+                if let Some(expected_tree_sha) = resolve_expected_public_tree_sha(
+                    &public_mirror_path,
+                    &ledger_for_blocking,
+                    &project_id,
+                    &tag_clone,
+                ) && merged_tree_sha != expected_tree_sha
+                {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "fail-closed finalize_public_release: merged commit {target_sha} tree {merged_tree_sha} does not match expected staged public_tree_sha {expected_tree_sha} for {}",
+                            tag_clone.tag()
+                        )),
+                    )));
+                }
+
+                // Idempotently push immutable tag `refs/tags/<vX.Y.Z>` under `tsf-immutable-tags`,
+                // failing closed if the remote tag already points to a different commit.
                 let tag_ref = format!("refs/tags/{}", tag_clone.tag());
-                let already_tagged =
-                    ls_remote_tag_sha(&public_mirror_path, &public_url, &public_auth, is_local, &tag_ref)
-                        .is_some_and(|existing| existing == target_sha);
-                if !already_tagged {
-                    push_ref_zero_bot(
-                        &public_mirror_path,
-                        &public_url,
-                        &public_auth,
-                        is_local,
-                        &format!("{target_sha}:{tag_ref}"),
-                    )?;
+                match ls_remote_ref_sha(&public_mirror_path, &public_url, &public_auth, is_local, &tag_ref) {
+                    Some(existing) if existing == target_sha => {}
+                    Some(existing) => {
+                        return Err(ActivityError::Application(Box::new(
+                            ApplicationFailure::non_retryable(format!(
+                                "fail-closed finalize_public_release: remote tag {tag_ref} already points to {existing}, expected {target_sha}"
+                            )),
+                        )));
+                    }
+                    None => {
+                        push_ref_zero_bot(
+                            &public_mirror_path,
+                            &public_url,
+                            &public_auth,
+                            is_local,
+                            &format!("{target_sha}:{tag_ref}"),
+                        )?;
+                    }
                 }
 
                 let release_url = git_host_for_blocking
@@ -1455,11 +1839,347 @@ impl Drop for ScopedTempDir {
 
 type ExtractedTreeFiles = (BTreeMap<String, Vec<u8>>, BTreeSet<String>);
 
-/// Run `git archive --format=tar <tag>` on `primary`'s bare mirror into an ephemeral directory and
-/// collect `(files, executable_paths)`.
-fn extract_git_archive_files(
+fn forbidden_path_error(msg: impl Into<String>) -> ActivityError {
+    ActivityError::Application(Box::new(
+        ApplicationFailure::builder(msg.into())
+            .type_name(FaultCode::ForbiddenPath.as_str().to_string())
+            .non_retryable(true)
+            .build(),
+    ))
+}
+
+/// Strip ancillary metadata chunks (`tEXt`, `zTXt`, `iTXt`, `eXIf`, `tIME`, etc.) from a PNG
+/// image while preserving critical chunks (`IHDR`, `PLTE`, `IDAT`, `IEND`) and essential
+/// rendering chunks (`tRNS`, `sRGB`, `gAMA`, `cHRM`, `pHYs`). Returns the input unchanged if it
+/// is not a valid PNG (Spec §4.1).
+pub fn strip_png_ancillary_metadata(bytes: &[u8]) -> Vec<u8> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < PNG_SIG.len() || bytes[..8] != PNG_SIG {
+        return bytes.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&PNG_SIG);
+
+    let mut pos = 8usize;
+    let mut saw_iend = false;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let Some(chunk_end) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            return bytes.to_vec();
+        };
+        if chunk_end > bytes.len() {
+            return bytes.to_vec();
+        }
+
+        let is_critical = (chunk_type[0] & 0x20) == 0;
+        let is_safe_rendering = matches!(
+            chunk_type,
+            b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"pHYs"
+        );
+        if is_critical || is_safe_rendering {
+            out.extend_from_slice(&bytes[pos..chunk_end]);
+        }
+        pos = chunk_end;
+        if chunk_type == b"IEND" {
+            saw_iend = true;
+            break;
+        }
+    }
+
+    if saw_iend {
+        out
+    } else {
+        bytes.to_vec()
+    }
+}
+
+/// Normalize a path lexically (resolving `.` and `..`) without hitting the filesystem so even
+/// dangling escaping symlinks are rejected fail-closed.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// Reject any symlink whose target is absolute or resolves outside `canon_root` (`PolicyStop:ForbiddenPath`).
+fn verify_symlink_within_root(canon_root: &Path, symlink_path: &Path) -> Result<(), ActivityError> {
+    let target = fs::read_link(symlink_path).map_err(|e| {
+        forbidden_path_error(format!(
+            "ForbiddenPath: failed to inspect symlink '{}': {e}",
+            symlink_path.display()
+        ))
+    })?;
+    if target.is_absolute() {
+        return Err(forbidden_path_error(format!(
+            "ForbiddenPath: symlink '{}' targets absolute path '{}' outside extraction root",
+            symlink_path.display(),
+            target.display()
+        )));
+    }
+    let parent = symlink_path.parent().unwrap_or(canon_root);
+    let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let lexical = normalize_lexical_path(&canon_parent.join(&target));
+    if !lexical.starts_with(canon_root) {
+        return Err(forbidden_path_error(format!(
+            "ForbiddenPath: symlink '{}' escapes extraction root via '{}'",
+            symlink_path.display(),
+            target.display()
+        )));
+    }
+    if let Ok(resolved) = fs::canonicalize(symlink_path)
+        && !resolved.starts_with(canon_root)
+    {
+        return Err(forbidden_path_error(format!(
+            "ForbiddenPath: canonical symlink '{}' resolves to '{}' outside extraction root",
+            symlink_path.display(),
+            resolved.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_relative_posix_path(raw: &str, label: &str) -> Result<String, ActivityError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('~')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(forbidden_path_error(format!(
+            "ForbiddenPath: invalid {label} path '{raw}' in asset_copies"
+        )));
+    }
+    if trimmed
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(forbidden_path_error(format!(
+            "ForbiddenPath: {label} path '{raw}' contains unsafe path segments"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Execute declarative Layer-1 `asset_copies` (`src -> dst`) from `extract_root` into `merged_files`,
+/// rejecting any symlinks or path escapes via canonicalize/prefix checks (`PolicyStop:ForbiddenPath`)
+/// and stripping PNG ancillary metadata when `strip_png_metadata == true` (Spec §4.1).
+pub fn apply_layer1_asset_copies(
+    extract_root: &Path,
+    asset_copies: &[PublicAssetCopy],
+    merged_files: &mut BTreeMap<String, Vec<u8>>,
+    exec_paths: &mut BTreeSet<String>,
+) -> Result<(), ActivityError> {
+    if asset_copies.is_empty() {
+        return Ok(());
+    }
+    let canon_root = fs::canonicalize(extract_root).map_err(|e| {
+        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+            "failed to canonicalize extraction root '{}': {e}",
+            extract_root.display()
+        ))))
+    })?;
+
+    for copy in asset_copies {
+        let src_rel = validate_safe_relative_posix_path(&copy.src, "asset_copies.src")?;
+        let dst_rel = validate_safe_relative_posix_path(&copy.dst, "asset_copies.dst")?;
+
+        // Walk every component of `src_rel` via `symlink_metadata` so intermediate or leaf
+        // symlinks (including dangling symlinks or symlinks to private files like `.tsf.toml`)
+        // are rejected fail-closed before reading any bytes.
+        let mut cursor = canon_root.clone();
+        let mut missing = false;
+        for seg in src_rel.split('/') {
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(forbidden_path_error(format!(
+                            "ForbiddenPath: asset_copies source '{}' traverses symlink '{}'",
+                            copy.src,
+                            cursor.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing = true;
+                    break;
+                }
+                Err(e) => {
+                    return Err(ActivityError::Application(Box::new(
+                        ApplicationFailure::non_retryable(format!(
+                            "failed to stat asset_copies source '{}': {e}",
+                            cursor.display()
+                        )),
+                    )));
+                }
+            }
+        }
+        if missing {
+            continue;
+        }
+
+        let canon_src = fs::canonicalize(&cursor).map_err(|e| {
+            forbidden_path_error(format!(
+                "ForbiddenPath: failed to canonicalize asset_copies source '{}': {e}",
+                copy.src
+            ))
+        })?;
+        if !canon_src.starts_with(&canon_root) {
+            return Err(forbidden_path_error(format!(
+                "ForbiddenPath: asset_copies source '{}' resolves outside extraction root",
+                copy.src
+            )));
+        }
+
+        let meta = fs::symlink_metadata(&canon_src).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e.to_string())))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(forbidden_path_error(format!(
+                "ForbiddenPath: asset_copies source '{}' must not be a symlink",
+                copy.src
+            )));
+        }
+
+        if meta.is_file() {
+            let mut bytes = fs::read(&canon_src).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                    e.to_string(),
+                )))
+            })?;
+            if copy.strip_png_metadata && dst_rel.to_ascii_lowercase().ends_with(".png") {
+                bytes = strip_png_ancillary_metadata(&bytes);
+            }
+            if (meta.permissions().mode() & 0o111) != 0 {
+                exec_paths.insert(dst_rel.clone());
+            } else {
+                exec_paths.remove(&dst_rel);
+            }
+            merged_files.insert(dst_rel, bytes);
+        } else if meta.is_dir() {
+            copy_asset_dir_recursive(
+                &canon_root,
+                &canon_src,
+                &canon_src,
+                &dst_rel,
+                copy.strip_png_metadata,
+                merged_files,
+                exec_paths,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_asset_dir_recursive(
+    canon_root: &Path,
+    canon_src_root: &Path,
+    cur_dir: &Path,
+    dst_prefix: &str,
+    strip_png_metadata: bool,
+    merged_files: &mut BTreeMap<String, Vec<u8>>,
+    exec_paths: &mut BTreeSet<String>,
+) -> Result<(), ActivityError> {
+    let entries = fs::read_dir(cur_dir).map_err(|e| {
+        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e.to_string())))
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e.to_string())))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e.to_string())))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(forbidden_path_error(format!(
+                "ForbiddenPath: symlink '{}' rejected inside asset_copies directory",
+                path.display()
+            )));
+        }
+        let canon_entry = fs::canonicalize(&path).map_err(|e| {
+            forbidden_path_error(format!(
+                "ForbiddenPath: failed to canonicalize asset '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if !canon_entry.starts_with(canon_src_root) || !canon_entry.starts_with(canon_root) {
+            return Err(forbidden_path_error(format!(
+                "ForbiddenPath: asset '{}' escapes allowed extraction root",
+                path.display()
+            )));
+        }
+
+        if meta.is_dir() {
+            copy_asset_dir_recursive(
+                canon_root,
+                canon_src_root,
+                &canon_entry,
+                dst_prefix,
+                strip_png_metadata,
+                merged_files,
+                exec_paths,
+            )?;
+        } else if meta.is_file() {
+            let rel = canon_entry
+                .strip_prefix(canon_src_root)
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        e.to_string(),
+                    )))
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let dst_path = format!("{dst_prefix}/{rel}");
+            let mut bytes = fs::read(&canon_entry).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                    e.to_string(),
+                )))
+            })?;
+            if strip_png_metadata && dst_path.to_ascii_lowercase().ends_with(".png") {
+                bytes = strip_png_ancillary_metadata(&bytes);
+            }
+            if (meta.permissions().mode() & 0o111) != 0 {
+                exec_paths.insert(dst_path.clone());
+            } else {
+                exec_paths.remove(&dst_path);
+            }
+            merged_files.insert(dst_path, bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Extract `git archive --format=tar <rev>` from `primary` bare mirror, reject any escaping
+/// symlinks, perform Layer-1 `include_paths` + `public_owned_paths` merge, and apply declarative
+/// Layer-1 `asset_copies` (with symlink rejection & PNG metadata stripping).
+fn build_sanitized_layer1_tree(
     primary_mirror_path: &Path,
-    tag: &str,
+    rev: &str,
+    existing_public_files: &BTreeMap<String, Vec<u8>>,
+    public_exec_paths: &BTreeSet<String>,
+    sanitization: &PublicSanitizationConfig,
 ) -> Result<ExtractedTreeFiles, ActivityError> {
     let temp = ScopedTempDir::new("pub-archive")?;
     let tar_file = temp.path().join("archive.tar");
@@ -1475,7 +2195,7 @@ fn extract_git_archive_files(
             "--format=tar",
             "-o",
             tar_file.to_str().unwrap_or_default(),
-            tag,
+            rev,
         ],
     )?;
 
@@ -1501,13 +2221,42 @@ fn extract_git_archive_files(
         )));
     }
 
-    let mut files = BTreeMap::new();
-    let mut exec_paths = BTreeSet::new();
-    collect_dir_files_recursive(&extract_dir, &extract_dir, &mut files, &mut exec_paths)?;
-    Ok((files, exec_paths))
+    let canon_root = fs::canonicalize(&extract_dir).map_err(|e| {
+        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e.to_string())))
+    })?;
+    let mut primary_archive_files = BTreeMap::new();
+    let mut primary_exec_paths = BTreeSet::new();
+    collect_dir_files_recursive(
+        &canon_root,
+        &extract_dir,
+        &extract_dir,
+        &mut primary_archive_files,
+        &mut primary_exec_paths,
+    )?;
+
+    let mut merged_files = merge_public_release_tree(
+        &primary_archive_files,
+        existing_public_files,
+        &sanitization.include_paths,
+        &sanitization.public_owned_paths,
+    );
+    let mut exec_paths = primary_exec_paths;
+    for p in public_exec_paths {
+        exec_paths.insert(p.clone());
+    }
+
+    apply_layer1_asset_copies(
+        &extract_dir,
+        &sanitization.asset_copies,
+        &mut merged_files,
+        &mut exec_paths,
+    )?;
+
+    Ok((merged_files, exec_paths))
 }
 
 fn collect_dir_files_recursive(
+    canon_root: &Path,
     root: &Path,
     cur: &Path,
     files: &mut BTreeMap<String, Vec<u8>>,
@@ -1525,10 +2274,12 @@ fn collect_dir_files_recursive(
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(e.to_string())))
         })?;
         if meta.file_type().is_symlink() {
+            // Reject any symlink escaping the extraction root fail-closed (`PolicyStop:ForbiddenPath`).
+            verify_symlink_within_root(canon_root, &path)?;
             continue;
         }
         if meta.is_dir() {
-            collect_dir_files_recursive(root, &path, files, exec_paths)?;
+            collect_dir_files_recursive(canon_root, root, &path, files, exec_paths)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
@@ -1781,6 +2532,139 @@ fn configure_zero_bot_git_auth(cmd: &mut Command, auth: &GitAuth, is_local: bool
     }
 }
 
+/// Resolve the last TSF-published tip SHA for `release/vX.Y.Z` so CAS `--force-with-lease`
+/// refuses to clobber human commits pushed to the remote branch (`None` asserts ref non-existence).
+fn resolve_expected_remote_release_tip(
+    public_mirror_path: &Path,
+    ledger: &Arc<Mutex<RunsLedger>>,
+    project_id: &str,
+    tag: &SemverReleaseTag,
+) -> Option<String> {
+    if let Ok(out) = run_git_in_bare(
+        public_mirror_path,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/tsf-public-published/{}", tag.tag()),
+        ],
+    ) {
+        let sha = out.trim();
+        if !sha.is_empty() {
+            return Some(sha.to_string());
+        }
+    }
+    let guard = ledger.lock().expect("poisoned RunsLedger mutex");
+    if let Ok(Some(row)) = guard.latest_release_staging_record(project_id, tag.version())
+        && let Some(head_sha) = row.public_head_sha
+        && !head_sha.trim().is_empty()
+    {
+        return Some(head_sha);
+    }
+    None
+}
+
+/// Resolve the expected `public_tree_sha` recorded when staging/publishing `tag`, so
+/// `finalize_public_release` verifies `merge_commit_sha^{tree}` fail-closed (Spec §4.1).
+fn resolve_expected_public_tree_sha(
+    public_mirror_path: &Path,
+    ledger: &Arc<Mutex<RunsLedger>>,
+    project_id: &str,
+    tag: &SemverReleaseTag,
+) -> Option<String> {
+    {
+        let guard = ledger.lock().expect("poisoned RunsLedger mutex");
+        if let Ok(Some(row)) = guard.latest_release_staging_record(project_id, tag.version())
+            && let Some(tree_sha) = row.public_tree_sha
+            && !tree_sha.trim().is_empty()
+        {
+            return Some(tree_sha);
+        }
+        if let Ok(events) = guard.list_events_after(0, 1000) {
+            for ev in events.iter().rev() {
+                if ev.project_id != project_id || ev.block_schema != "release-gate@1" {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev.payload_json)
+                    && val.get("tag").and_then(serde_json::Value::as_str) == Some(tag.tag())
+                    && let Some(tree) = val
+                        .get("public_tree_sha")
+                        .or_else(|| val.get("final_tree_sha"))
+                        .and_then(serde_json::Value::as_str)
+                    && !tree.trim().is_empty()
+                {
+                    return Some(tree.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(out) = run_git_in_bare(
+        public_mirror_path,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/tsf-public-candidate/{}^{{tree}}", tag.tag()),
+        ],
+    ) {
+        let sha = out.trim();
+        if !sha.is_empty() {
+            return Some(sha.to_string());
+        }
+    }
+    None
+}
+
+/// Push `local_sha` to `target_ref` using atomic CAS `--force-with-lease=<target_ref>:<expected>`
+/// (expecting ref non-existence when `expected_remote_sha` is `None`), refusing to overwrite
+/// diverged human commits on `release/vX.Y.Z` (Spec §4.1).
+fn push_ref_cas_zero_bot(
+    mirror_path: &Path,
+    remote_url: &str,
+    auth: &GitAuth,
+    is_local: bool,
+    local_sha: &str,
+    target_ref: &str,
+    expected_remote_sha: Option<&str>,
+) -> Result<(), ActivityError> {
+    let expected = expected_remote_sha.unwrap_or("");
+    let lease_arg = format!("--force-with-lease={target_ref}:{expected}");
+    let refspec = format!("{local_sha}:{target_ref}");
+
+    let mut cmd = Command::new("git");
+    configure_zero_bot_git_auth(&mut cmd, auth, is_local);
+    cmd.arg("--git-dir")
+        .arg(mirror_path)
+        .args(["push", "--quiet", &lease_arg, remote_url, &refspec]);
+    let out = cmd.output().map_err(|e| {
+        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+            "failed to spawn CAS git push: {e}"
+        ))))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let lower = stderr.to_ascii_lowercase();
+        let is_cas_conflict = lower.contains("stale info")
+            || lower.contains("rejected")
+            || lower.contains("non-fast-forward")
+            || lower.contains("fetch first")
+            || lower.contains("already exists")
+            || lower.contains("failed to push some refs");
+        if is_cas_conflict {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "CAS push rejected ({lease_arg}): remote branch '{target_ref}' diverged from expected tip '{}'; refusing to overwrite human edits: {stderr}",
+                    if expected.is_empty() { "<absent>" } else { expected }
+                )),
+            )));
+        }
+        return Err(ActivityError::Application(Box::new(
+            ApplicationFailure::builder(format!("git push {lease_arg} {refspec} failed: {stderr}"))
+                .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                .build(),
+        )));
+    }
+    Ok(())
+}
+
 fn push_ref_zero_bot(
     mirror_path: &Path,
     remote_url: &str,
@@ -1811,18 +2695,18 @@ fn push_ref_zero_bot(
     Ok(())
 }
 
-fn ls_remote_tag_sha(
+fn ls_remote_ref_sha(
     mirror_path: &Path,
     remote_url: &str,
     auth: &GitAuth,
     is_local: bool,
-    tag_ref: &str,
+    ref_name: &str,
 ) -> Option<String> {
     let mut cmd = Command::new("git");
     configure_zero_bot_git_auth(&mut cmd, auth, is_local);
     cmd.arg("--git-dir")
         .arg(mirror_path)
-        .args(["ls-remote", "--refs", remote_url, tag_ref]);
+        .args(["ls-remote", "--refs", remote_url, ref_name]);
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
