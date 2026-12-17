@@ -484,6 +484,7 @@ mod main_v1_workitem_fixture {
                 wayfinder_auto_decompose: false,
                 simplify_passes_this_epoch: 0,
                 completed_simplify_runs: 0,
+                arbiter_reworks_in_epoch: 0,
             })
         }
 

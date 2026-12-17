@@ -175,6 +175,17 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
     .unwrap();
     fs::set_permissions(&fake_tart_ok, fs::Permissions::from_mode(0o755)).unwrap();
 
+    // Stage factory codex credentials (0600) so codex_credentials host check passes (#100).
+    let codex_auth_dir = state_dir.join("auth").join("codex-runner");
+    fs::create_dir_all(&codex_auth_dir).unwrap();
+    let codex_auth_file = codex_auth_dir.join("auth.json");
+    fs::write(
+        &codex_auth_file,
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig","refresh_token":"rt-test","id_token":"id-test","account_id":"acct-test"}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex_auth_file, fs::Permissions::from_mode(0o600)).unwrap();
+
     let doctor_out = Command::new(tsf_bin())
         .args([
             "doctor",
@@ -209,6 +220,7 @@ fn auth_bootstrap_init_keychain_import_github_app_shreds_pem_and_captures_creden
     assert_eq!(status_of("keychain_read"), "pass");
     assert_eq!(status_of("free_ssd_floor"), "pass");
     assert_eq!(status_of("agy_credentials"), "pass");
+    assert_eq!(status_of("codex_credentials"), "pass");
     assert_eq!(status_of("gh_auth_status"), "pass");
     assert_eq!(status_of("temporal_db_wal"), "pass");
     assert_eq!(status_of("temporal_grpc_endpoint"), "pass");

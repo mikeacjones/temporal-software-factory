@@ -1653,7 +1653,44 @@ impl ImplementEffectsPublisher for LiveImplementEffectsPublisher {
                             .trim()
                             .trim_start_matches("comment-")
                             .trim_start_matches("thread-");
-                        if let Ok(comment_id) = raw_tid.parse::<u64>() {
+                        if raw_tid.starts_with("PRRT_") {
+                            // GraphQL PR review thread ID (e.g. from JudgementCallArbiter rework, #99):
+                            // reply directly in-thread and resolve it so subsequent arbiter passes
+                            // never re-read already-addressed threads.
+                            if self
+                                .cfg
+                                .github
+                                .reply_pull_request_review_thread(
+                                    &display_repo.owner,
+                                    &display_repo.repo,
+                                    raw_tid,
+                                    body,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .resolve_pull_request_review_thread(
+                                        &display_repo.owner,
+                                        &display_repo.repo,
+                                        raw_tid,
+                                    )
+                                    .await;
+                            } else {
+                                let _ = self
+                                    .cfg
+                                    .github
+                                    .create_comment(
+                                        &display_repo.owner,
+                                        &display_repo.repo,
+                                        display_repo.pr.number,
+                                        &format!("Re `{}`: {body}", reply.thread_id),
+                                    )
+                                    .await;
+                            }
+                        } else if let Ok(comment_id) = raw_tid.parse::<u64>() {
                             if self
                                 .cfg
                                 .github

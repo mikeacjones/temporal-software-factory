@@ -86,6 +86,9 @@ pub const MAX_CONFLICT_REWORK_PER_EPOCH: u8 = 1;
 /// Maximum post-review `Simplify` passes that produce new commits in a single epoch (`#86`).
 pub const MAX_SIMPLIFY_PASSES_PER_EPOCH: u8 = 1;
 
+/// Maximum `JudgementCallArbiter`-triggered polish reworks permitted in a single epoch (`#99`).
+pub const MAX_ARBITER_REWORKS_PER_EPOCH: u8 = 1;
+
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +381,12 @@ pub struct WorkItemCarryOverState {
     pub simplified_keys: BTreeSet<String>,
     #[serde(default)]
     pub completed_simplify_runs: u64,
+    #[serde(default)]
+    pub arbiter_reworks_in_epoch: u8,
+    #[serde(default)]
+    pub last_green_check_sha: Option<String>,
+    #[serde(default)]
+    pub last_green_check_contract_sha256: Option<String>,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -583,6 +592,8 @@ pub struct WorkItemWorkflowSnapshot {
     pub simplify_passes_this_epoch: u8,
     #[serde(default)]
     pub completed_simplify_runs: u64,
+    #[serde(default)]
+    pub arbiter_reworks_in_epoch: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +959,10 @@ pub struct WorkItemWorkflow {
     pub(crate) simplify_passes_this_epoch: u8,
     pub(crate) simplified_keys: BTreeSet<String>,
     pub(crate) completed_simplify_runs: u64,
+    // Judgement-call arbiter polish-rework cap (#99) and green-check skip cache (#98)
+    pub(crate) arbiter_reworks_in_epoch: u8,
+    pub(crate) last_green_check_sha: Option<String>,
+    pub(crate) last_green_check_contract_sha256: Option<String>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -1079,6 +1094,9 @@ impl WorkItemWorkflow {
         self.simplify_passes_this_epoch = carried.simplify_passes_this_epoch;
         self.simplified_keys = carried.simplified_keys;
         self.completed_simplify_runs = carried.completed_simplify_runs;
+        self.arbiter_reworks_in_epoch = carried.arbiter_reworks_in_epoch;
+        self.last_green_check_sha = carried.last_green_check_sha;
+        self.last_green_check_contract_sha256 = carried.last_green_check_contract_sha256;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -1185,6 +1203,9 @@ impl WorkItemWorkflow {
             simplify_passes_this_epoch: self.simplify_passes_this_epoch,
             simplified_keys: self.simplified_keys.clone(),
             completed_simplify_runs: self.completed_simplify_runs,
+            arbiter_reworks_in_epoch: self.arbiter_reworks_in_epoch,
+            last_green_check_sha: self.last_green_check_sha.clone(),
+            last_green_check_contract_sha256: self.last_green_check_contract_sha256.clone(),
         }
     }
 
@@ -1265,6 +1286,7 @@ impl WorkItemWorkflow {
             wayfinder_auto_decompose: self.wayfinder_auto_decompose,
             simplify_passes_this_epoch: self.simplify_passes_this_epoch,
             completed_simplify_runs: self.completed_simplify_runs,
+            arbiter_reworks_in_epoch: self.arbiter_reworks_in_epoch,
         }
     }
 }

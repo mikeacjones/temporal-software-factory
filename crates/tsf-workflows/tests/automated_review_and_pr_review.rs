@@ -2814,3 +2814,229 @@ async fn post_review_simplify_enforces_epoch_cap_and_degrades_gracefully_on_fail
 
     env.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn issue_99_judgement_call_arbiter_reworks_capped_at_1_per_epoch() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let state = Arc::new(Mutex::new(ReviewWorkflowTestState {
+        coding_queue: VecDeque::from([
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-99-1".into(),
+            },
+            ScriptedCodingReply {
+                harness: HarnessKind::Agy,
+                model: "gemini-4-neon-high".into(),
+                landed_sha: "sha-99-2".into(),
+            },
+        ]),
+        review_queue: VecDeque::from([
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/lib.rs".into(),
+                    start_line: 10,
+                    end_line: 10,
+                    message: "Polish #1.".into(),
+                    suggestion: None,
+                }],
+            },
+            ReviewVerdictProposal {
+                blocking: vec![],
+                judgement_calls: vec![ReviewFinding {
+                    repo: "demo".into(),
+                    path: "src/lib.rs".into(),
+                    start_line: 20,
+                    end_line: 20,
+                    message: "Polish #2.".into(),
+                    suggestion: None,
+                }],
+            },
+        ]),
+        open_threads_queue: VecDeque::from([
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![OpenReviewThread {
+                    thread_id: "PRRT_99_1".into(),
+                    path: "src/lib.rs".into(),
+                    line: Some(10),
+                    author_login: "tsf-factory".into(),
+                    body: "**[Judgement call]** Polish #1.".into(),
+                    is_resolved: false,
+                }],
+                superseded_blocking_threads: vec![],
+            },
+            FetchOpenReviewThreadsOutput {
+                judgement_call_threads: vec![OpenReviewThread {
+                    thread_id: "PRRT_99_2".into(),
+                    path: "src/lib.rs".into(),
+                    line: Some(20),
+                    author_login: "tsf-factory".into(),
+                    body: "**[Judgement call]** Polish #2.".into(),
+                    is_resolved: false,
+                }],
+                superseded_blocking_threads: vec![],
+            },
+        ]),
+        arbiter_queue: VecDeque::from([
+            Ok(JudgementCallDispositionsProposal {
+                summary: "Triggering first polish rework.".into(),
+                dispositions: vec![JudgementCallDisposition {
+                    thread_id: "PRRT_99_1".into(),
+                    action: JudgementCallAction::Rework,
+                    reply: "Worth fixing polish #1.".into(),
+                    rework_instruction: Some("Apply polish #1.".into()),
+                }],
+            }),
+            Ok(JudgementCallDispositionsProposal {
+                summary: "Trying second polish rework in same epoch (must be capped!).".into(),
+                dispositions: vec![JudgementCallDisposition {
+                    thread_id: "PRRT_99_2".into(),
+                    action: JudgementCallAction::Rework,
+                    reply: "Polish #2.".into(),
+                    rework_instruction: Some("Apply polish #2.".into()),
+                }],
+            }),
+        ]),
+        pr_is_draft: true,
+        pr_base_sha: "base-990".into(),
+        ..Default::default()
+    }));
+
+    let activities = ScriptedReviewWorkflowActivities {
+        state: state.clone(),
+    };
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_workflow::<WorkItemWorkflow>()
+        .unwrap()
+        .register_activities(activities.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(activities)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 990);
+            let mut wf_input = make_workitem_input(
+                wf_id.clone(),
+                WorkItemKind::Delivery,
+                WorkflowTimingConfig::fast_test(),
+            );
+            wf_input.enable_rework_execution = true;
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    wf_input,
+                    WorkItemWorkflow::on_trigger,
+                    WorkItemSignal {
+                        delivery_id: "d-ready-990".into(),
+                        event_type: "issues".into(),
+                        action: Some("labeled".into()),
+                        sender: Some("mikeacjones".into()),
+                        payload_summary: "tsf:ready".into(),
+                        pr_number: None,
+                        issue_number: Some(990),
+                        label: Some("tsf:ready".into()),
+                        has_tsf_ready_label: Some(true),
+                        by_human: Some(true),
+                        ..Default::default()
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..120 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.completed_review_runs >= 2 && snap.phase_label == "awaiting_human_review" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let snap: WorkItemWorkflowSnapshot = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(snap.phase_label, "awaiting_human_review");
+            assert_eq!(
+                snap.completed_rework_runs, 1,
+                "second JudgementCallArbiter Rework in same epoch must be capped at 1"
+            );
+            assert_eq!(snap.arbiter_reworks_in_epoch, 1);
+            assert_eq!(snap.completed_review_runs, 2);
+
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.applied_dispositions.len(), 2);
+                assert_eq!(
+                    st.applied_dispositions[0].dispositions[0].action,
+                    JudgementCallAction::Rework
+                );
+                assert_eq!(
+                    st.applied_dispositions[1].dispositions[0].action,
+                    JudgementCallAction::Accept,
+                    "capped second arbiter disposition must downgrade Rework -> Accept so thread resolves"
+                );
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+
+            runner_shutdown();
+            orch_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}

@@ -7,7 +7,8 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tsf_adapters::host_checks::{
-    CheckStatus, GIB_BYTES, check_agy_credentials, check_free_ssd_floor, check_gh_auth_status,
+    CheckStatus, GIB_BYTES, check_agy_credentials, check_codex_credentials, check_free_ssd_floor,
+    check_gh_auth_status,
     check_keychain_read, check_softnet_suid, check_temporal_endpoint, check_temporal_sqlite_wal,
     evaluate_softnet_permissions, evaluate_ssd_floor, free_bytes_at,
 };
@@ -95,6 +96,25 @@ fn gh_auth_status_and_agy_credentials_checks() {
     fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&scope, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(check_agy_credentials(dir.path()).status, CheckStatus::Pass);
+
+    // codex credentials missing -> Fail (#100)
+    assert_eq!(check_codex_credentials(dir.path()).status, CheckStatus::Fail);
+
+    // codex credentials wrong mode (0644) -> Fail
+    let codex_dir = dir.path().join("auth").join("codex-runner");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_auth = codex_dir.join("auth.json");
+    fs::write(
+        &codex_auth,
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig","refresh_token":"rt-test","id_token":"id-test","account_id":"acct-test"}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex_auth, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(check_codex_credentials(dir.path()).status, CheckStatus::Fail);
+
+    // codex credentials valid 0600 -> Pass
+    fs::set_permissions(&codex_auth, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(check_codex_credentials(dir.path()).status, CheckStatus::Pass);
 }
 
 #[cfg(target_os = "macos")]

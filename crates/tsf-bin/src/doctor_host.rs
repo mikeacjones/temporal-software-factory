@@ -11,10 +11,10 @@ use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, DEFAULT_TART_BIN,
-    DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials, check_free_ssd_floor,
-    check_gh_auth_status, check_github_app_health, check_keychain_read, check_softnet_suid,
-    check_swag_webhook_reachability, check_tart_base_image, check_temporal_endpoint,
-    check_temporal_sqlite_wal,
+    DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials, check_codex_credentials,
+    check_codex_quota_live, check_free_ssd_floor, check_gh_auth_status, check_github_app_health,
+    check_keychain_read, check_softnet_suid, check_swag_webhook_reachability,
+    check_tart_base_image, check_temporal_endpoint, check_temporal_sqlite_wal,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
@@ -157,6 +157,7 @@ pub async fn collect_host_checks(
         check_tart_base_image(&tart_bin, tart_base_image),
         check_free_ssd_floor(ssd_probe_path, ssd_floor_gib),
         check_agy_credentials(&state_dir),
+        check_codex_credentials(&state_dir),
         check_gh_auth_status(&gh_bin),
         check_temporal_sqlite_wal(&state_dir.join("temporal.db")),
         check_temporal_endpoint(&temporal_addr, Duration::from_secs(5)).await,
@@ -264,6 +265,7 @@ pub async fn collect_host_checks(
             }
         }
 
+        results.push(check_codex_quota_live(&state_dir).await);
         results.push(
             check_swag_webhook_reachability(&args.swag_webhook_url, Duration::from_secs(10)).await,
         );

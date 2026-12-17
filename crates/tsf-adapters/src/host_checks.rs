@@ -397,6 +397,114 @@ pub fn check_agy_credentials(state_dir: &Path) -> HostCheckResult {
     }
 }
 
+/// Verify factory-owned `codex` runner credentials exist under `<state_dir>/auth/codex-runner/auth.json`
+/// at `0600` with valid non-empty access and refresh tokens (`#100`). Never logs token values.
+pub fn check_codex_credentials(state_dir: &Path) -> HostCheckResult {
+    let auth_path = crate::codex_auth::codex_runner_auth_path(state_dir);
+    let meta = match fs::metadata(&auth_path) {
+        Ok(m) => m,
+        Err(_) => {
+            return HostCheckResult {
+                name: "codex_credentials".into(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "missing factory codex credential file '{}' (run `tsf auth bootstrap --login-codex`)",
+                    auth_path.display()
+                ),
+            };
+        }
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return HostCheckResult {
+            name: "codex_credentials".into(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "factory codex credential '{}' mode is {:04o}; expected 0600",
+                auth_path.display(),
+                mode
+            ),
+        };
+    }
+
+    match crate::codex_auth::inspect_codex_auth_summary(state_dir) {
+        Ok(summary) => {
+            if !summary.has_access_token || !summary.has_refresh_token {
+                return HostCheckResult {
+                    name: "codex_credentials".into(),
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "factory codex credentials in '{}' missing access_token or refresh_token (run `tsf auth bootstrap --login-codex`)",
+                        auth_path.display()
+                    ),
+                };
+            }
+            let now_secs = crate::time::current_unix_secs();
+            let expiry_note = match summary.access_token_exp_secs {
+                Some(exp) if exp > now_secs => {
+                    let hours = (exp - now_secs) / 3600;
+                    format!("access_token valid (~{hours}h remaining)")
+                }
+                Some(_) => "access_token expired (will auto-refresh via refresh_token)".into(),
+                None => "access_token present".into(),
+            };
+            let mode_str = summary.auth_mode.as_deref().unwrap_or("unknown");
+            HostCheckResult {
+                name: "codex_credentials".into(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "factory codex credentials present (0600, mode={mode_str}, {expiry_note}) in '{}'",
+                    crate::codex_auth::codex_runner_auth_dir(state_dir).display()
+                ),
+            }
+        }
+        Err(err) => HostCheckResult {
+            name: "codex_credentials".into(),
+            status: CheckStatus::Fail,
+            detail: format!("invalid factory codex credentials: {err}"),
+        },
+    }
+}
+
+/// Live probe of factory Codex ChatGPT quota endpoint (`/backend-api/wham/usage`, `#100`).
+pub async fn check_codex_quota_live(state_dir: &Path) -> HostCheckResult {
+    let Ok(ledger) = crate::ledger::RunsLedger::open_in_memory() else {
+        return HostCheckResult {
+            name: "codex_quota_live".into(),
+            status: CheckStatus::Fail,
+            detail: "failed to open in-memory ledger for codex quota probe".into(),
+        };
+    };
+    let ledger = std::sync::Arc::new(std::sync::Mutex::new(ledger));
+    let now_ms = crate::time::current_unix_secs().saturating_mul(1_000);
+    match crate::codex_auth::preflight_codex_quota(state_dir, None, &ledger, now_ms).await {
+        Ok(Some(snapshot)) => {
+            let pct = snapshot
+                .remaining_fraction
+                .map(|f| format!("{:.0}%", f * 100.0))
+                .unwrap_or_else(|| "unknown".into());
+            HostCheckResult {
+                name: "codex_quota_live".into(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "codex:chatgpt quota readable ({pct} remaining, resets_at_ms={:?})",
+                    snapshot.resets_at_ms
+                ),
+            }
+        }
+        Ok(None) => HostCheckResult {
+            name: "codex_quota_live".into(),
+            status: CheckStatus::Fail,
+            detail: "codex /backend-api/wham/usage probe returned no quota snapshot".into(),
+        },
+        Err(err) => HostCheckResult {
+            name: "codex_quota_live".into(),
+            status: CheckStatus::Fail,
+            detail: format!("codex /backend-api/wham/usage probe failed: {err}"),
+        },
+    }
+}
+
 /// Probe live SWAG HTTPS reachability against `webhook_url` (Spec §3.1, §3.2 Stage 3/8):
 /// 1. `GET <origin>/` must return HTTP `404` (non-webhook paths rejected).
 /// 2. Unsigned `POST <webhook_url>` must return HTTP `401` (SWAG forwards POST to `:7335`,

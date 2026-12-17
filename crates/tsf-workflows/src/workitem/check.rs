@@ -258,6 +258,29 @@ pub(crate) async fn run_check_with_six_gate_triage(
         });
     }
 
+    // Issue #98: on Brake-only `/tsf retry`, skip re-running `tsf/check` when the exact
+    // `(head_sha, contract_sha256)` pair already passed `tsf/check` cleanly on the primary repo.
+    let is_companion = pending.is_companion(&input.owner, &input.repo);
+    let skip_redundant_check = pending.refresh_verification_contract
+        && !is_companion
+        && active_climb_name.is_none()
+        && ctx.state(|s| {
+            s.last_green_check_sha.as_deref() == Some(pending.head_sha.as_str())
+                && s.last_green_check_contract_sha256 == s.contract_sha256
+        })
+        && ctx.patched("p2-skip-green-check-on-retry-v1");
+    if skip_redundant_check {
+        ctx.state_mut(|s| {
+            s.consecutive_runner_faults = 0;
+            s.halted = false;
+            s.phase_label = "idle".into();
+            s.last_check_conclusion = Some(CheckRunConclusion::Success);
+            s.last_fault_code = None;
+            s.last_failed_check = None;
+        });
+        return Ok(());
+    }
+
     let mut flaky_rerun_outcome: Option<FlakyRerunOutcome> = None;
     let mut base_check_cache: Option<BaseCheckResult> = None;
     let mut current_output: Option<ExecuteCheckRunOutput> = None;
@@ -345,6 +368,10 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
                 s.last_fault_code = Some(FaultCode::ForbiddenPath);
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                if !is_companion {
+                    s.last_green_check_sha = None;
+                    s.last_green_check_contract_sha256 = None;
+                }
             });
             return Ok(());
         }
@@ -420,6 +447,10 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.last_fault_code = None;
                 s.last_failed_check = None;
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                if !is_companion {
+                    s.last_green_check_sha = Some(pending.head_sha.clone());
+                    s.last_green_check_contract_sha256 = s.contract_sha256.clone();
+                }
             });
             return Ok(());
         }
@@ -472,6 +503,10 @@ pub(crate) async fn run_check_with_six_gate_triage(
                 s.last_check_conclusion = Some(CheckRunConclusion::ActionRequired);
                 s.last_fault_code = Some(FaultCode::DiskFloorRefused);
                 s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                if !is_companion {
+                    s.last_green_check_sha = None;
+                    s.last_green_check_contract_sha256 = None;
+                }
             });
             return Ok(());
         }
@@ -624,6 +659,10 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.last_fault_code = None;
                     s.last_failed_check = None;
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                    if !is_companion {
+                        s.last_green_check_sha = Some(pending.head_sha.clone());
+                        s.last_green_check_contract_sha256 = s.contract_sha256.clone();
+                    }
                 });
                 return Ok(());
             }
@@ -831,6 +870,10 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.last_check_conclusion = Some(conclusion);
                     s.last_fault_code = Some(fault);
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                    if !is_companion {
+                        s.last_green_check_sha = None;
+                        s.last_green_check_contract_sha256 = None;
+                    }
                 });
                 return Ok(());
             }
@@ -920,6 +963,10 @@ pub(crate) async fn run_check_with_six_gate_triage(
                     s.last_fault_code = Some(fault);
                     s.last_failed_check = Some(failed_ctx);
                     s.completed_check_runs = s.completed_check_runs.saturating_add(1);
+                    if !is_companion {
+                        s.last_green_check_sha = None;
+                        s.last_green_check_contract_sha256 = None;
+                    }
                 });
                 return Ok(());
             }

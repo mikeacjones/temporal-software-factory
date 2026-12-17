@@ -70,6 +70,7 @@ struct RegressionTestState {
     published_implement_effects: Vec<PublishImplementEffectsInput>,
     published_review_effects: Vec<PublishReviewEffectsInput>,
     block_review_until_cancelled: bool,
+    fail_next_review_auth: bool,
     review_started: Arc<AtomicBool>,
     review_cancelled: Arc<AtomicUsize>,
     pr_head_sha: String,
@@ -213,6 +214,36 @@ impl ScriptedRegressionActivities {
                             }
                         }
                     }
+                }
+                if self.state.lock().unwrap().fail_next_review_auth {
+                    self.state.lock().unwrap().fail_next_review_auth = false;
+                    return Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: false,
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("gpt-6.3-astra".into()),
+                        observed_model_family: Some(tsf_policy::harness::ModelFamily::OpenAi),
+                        rebind_cli_slot: None,
+                        proposal: None,
+                        failure_bucket: Some(tsf_policy::fault::FailureBucket::PolicyStop),
+                        fault_code: Some(FaultCode::AuthFailed),
+                        error_detail: Some("simulated codex auth failure".into()),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        staged_artifact_ids: vec![],
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        discoveries_recorded: 0,
+                        num_turns: 0,
+                        duration_ms: 10,
+                        started_at_ms: 2_000,
+                        finished_at_ms: 2_010,
+                        usage: UsageStats::default(),
+                    });
                 }
                 Ok(ExecuteAgentRunOutput {
                     run_id: input.run_id,
@@ -1375,6 +1406,157 @@ async fn issue_79_publish_implement_effects_non_retryable_and_bounded_retries_ha
                 state.lock().unwrap().publish_code_change_attempts,
                 5,
                 "publish_implement_effects must cap retries at maximum_attempts = 5"
+            );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .unwrap();
+            let _ = handle.get_result(Default::default()).await.unwrap();
+            coord
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _ = coord.get_result(Default::default()).await;
+            orch_sd();
+            runner_sd();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn issue_98_brake_retry_skips_redundant_check_when_sha_and_contract_unchanged() {
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start local Temporal server");
+
+    let contract = make_contract("zig build test");
+    let state = Arc::new(Mutex::new(RegressionTestState {
+        implement_proposals: VecDeque::from([RunProposal::CodeChange(CodeChangeProposal {
+            pr_title: "fix: issue 98".into(),
+            summary_md: "Fix.".into(),
+            evidence_md: "Tested.".into(),
+            merge_danger_md: "Low.".into(),
+            change_kind: ChangeKind::Bugfix,
+            review_replies: vec![],
+        })]),
+        check_outcomes: VecDeque::from([(true, None)]),
+        current_contract: Some((contract, "sha-contract-v1".into())),
+        fail_next_review_auth: true,
+        ..Default::default()
+    }));
+
+    let (mut orch_w, mut runner_w, orch_sd, runner_sd) = spawn_workers(
+        &env,
+        ScriptedRegressionActivities {
+            state: Arc::clone(&state),
+        },
+    );
+    let client = env.client().clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_w.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_w.run().await });
+
+            let coord = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        timing: WorkflowTimingConfig::fast_test(),
+                        budget: CapacityBudget::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 980);
+            let mut ready = make_signal("d-98-ready", "issues", "labeled", Some(980), None);
+            ready.label = Some("tsf:ready".into());
+            ready.has_tsf_ready_label = Some(true);
+
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    delivery_input(&wf_id),
+                    WorkItemWorkflow::on_trigger,
+                    ready,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+
+            // Wait until AutomatedReview halts with AuthFailed after tsf/check passed once.
+            let mut halted = false;
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.halted && snap.last_fault_code == Some(FaultCode::AuthFailed) {
+                    halted = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(halted, "AutomatedReview must halt with AuthFailed");
+            assert_eq!(
+                state.lock().unwrap().observed_check_contracts.len(),
+                1,
+                "initial tsf/check must have executed once"
+            );
+
+            // Operator posts `/tsf retry` with unchanged head_sha and unchanged contract.
+            let mut retry = make_signal("d-98-retry", "issue_comment", "created", Some(980), None);
+            retry.comment_body = Some("/tsf retry".into());
+            handle
+                .signal(
+                    WorkItemWorkflow::on_trigger,
+                    retry,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut resumed: Option<WorkItemWorkflowSnapshot> = None;
+            for _ in 0..100 {
+                let snap: WorkItemWorkflowSnapshot = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .unwrap();
+                if snap.epoch_id == 2
+                    && !snap.halted
+                    && snap.last_review_conclusion == Some(CheckRunConclusion::Success)
+                    && snap.phase_label == "awaiting_human_review"
+                {
+                    resumed = Some(snap);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let resumed = resumed.expect("retry must resume straight to AutomatedReview and pass");
+            assert_eq!(resumed.completed_check_runs, 1);
+            assert_eq!(
+                state.lock().unwrap().observed_check_contracts.len(),
+                1,
+                "Brake-only /tsf retry on unchanged green (head_sha, contract_sha256) must NOT re-run tsf/check"
             );
 
             handle

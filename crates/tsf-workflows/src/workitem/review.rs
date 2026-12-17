@@ -18,7 +18,9 @@ use tsf_policy::harness::{
     preferred_cli_slot_for_policy,
 };
 use tsf_policy::implement::{QuotaPauseDecision, evaluate_quota_pause};
-use tsf_policy::mcp::{AgentTaskRole, ChangeKind, CodeChangeProposal, ReviewFinding, RunProposal};
+use tsf_policy::mcp::{
+    AgentTaskRole, ChangeKind, CodeChangeProposal, JudgementCallAction, ReviewFinding, RunProposal,
+};
 use tsf_policy::readiness::{
     AutonomousMergeEligibilityInput, is_eligible_for_autonomous_squash_merge, is_retro_branch_or_pr,
 };
@@ -41,10 +43,10 @@ use crate::run::RunAgentTaskInput;
 use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
 use super::implement::try_publish_implement_effects;
 use super::{
-    CompanionWorkItemState, MAX_REWORK_ATTEMPTS_PER_EPOCH, MAX_SIMPLIFY_PASSES_PER_EPOCH,
-    PendingAutonomousMerge, PendingCheck, PendingLifecycleEffect, PendingReview,
-    PendingSkipReview, WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
-    deterministic_workflow_time_ms, scoped_review_idempotency_key,
+    CompanionWorkItemState, MAX_ARBITER_REWORKS_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
+    MAX_SIMPLIFY_PASSES_PER_EPOCH, PendingAutonomousMerge, PendingCheck, PendingLifecycleEffect,
+    PendingReview, PendingSkipReview, WorkItemWorkflow, WorkItemWorkflowInput,
+    allocate_deterministic_run_id, deterministic_workflow_time_ms, scoped_review_idempotency_key,
 };
 
 /// Compute the quiet-hours-aware review stall deadline (`8` waking hours skipping
@@ -313,6 +315,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     mut force_human_merge,
                     already_simplified,
                     simplify_passes,
+                    arbiter_reworks_in_epoch,
                     is_climb,
                 ) = ctx.state(|s| {
                     (
@@ -320,6 +323,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                         s.force_human_merge,
                         s.simplified_keys.contains(&live_idem_key),
                         s.simplify_passes_this_epoch,
+                        s.arbiter_reworks_in_epoch,
                         s.active_climb_name.is_some(),
                     )
                 });
@@ -537,7 +541,40 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                             ),
                                         };
                                         match validated {
-                                            Ok((prop, summary)) => {
+                                            Ok((mut prop, mut summary)) => {
+                                                // Issue #99: cap JudgementCallArbiter polish reworks
+                                                // at 1 per epoch so low-severity sequential polish
+                                                // threads don't loop full 35m check cycles.
+                                                if matches!(
+                                                    summary.overall,
+                                                    JudgementCallOverallDisposition::NeedsRework(_)
+                                                ) && arbiter_reworks_in_epoch
+                                                    >= MAX_ARBITER_REWORKS_PER_EPOCH
+                                                    && ctx.patched("p2-cap-arbiter-reworks-v1")
+                                                {
+                                                    for disp in &mut prop.dispositions {
+                                                        if disp.action == JudgementCallAction::Rework {
+                                                            disp.action = JudgementCallAction::Accept;
+                                                            disp.rework_instruction = None;
+                                                            let trimmed = disp.reply.trim();
+                                                            disp.reply = if trimmed.is_empty() {
+                                                                "Epoch arbiter polish-rework cap (1/1) already reached — accepting as-is and resolving.".into()
+                                                            } else {
+                                                                format!(
+                                                                    "{trimmed} (Epoch arbiter polish-rework cap 1/1 already reached — accepting as-is and resolving.)"
+                                                                )
+                                                            };
+                                                        }
+                                                    }
+                                                    if let Ok(recomputed) =
+                                                        evaluate_judgement_call_dispositions(
+                                                            &threads_out.judgement_call_threads,
+                                                            &prop,
+                                                        )
+                                                    {
+                                                        summary = recomputed;
+                                                    }
+                                                }
                                                 match try_apply_judgement_call_dispositions(
                                                     ctx,
                                                     ApplyJudgementCallDispositionsInput {
@@ -1026,6 +1063,7 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                     }
 
                     if let Some(rework_findings) = arbiter_rework_findings {
+                        s.arbiter_reworks_in_epoch = s.arbiter_reworks_in_epoch.saturating_add(1);
                         s.last_review_findings = rework_findings.clone();
                         s.phase_label = "review_changes_requested".into();
                         s.last_fault_code = Some(FaultCode::ReviewChangesRequested);
