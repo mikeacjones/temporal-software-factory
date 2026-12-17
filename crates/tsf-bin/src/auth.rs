@@ -10,6 +10,10 @@ use std::process::Command;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use thiserror::Error;
+use tsf_adapters::app_store_connect::{
+    ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, StoredAscKey, asc_keychain_account,
+    mint_asc_jwt,
+};
 use tsf_adapters::keychain::{
     FactoryKeychain, KeychainError, default_state_dir, random_hex,
 };
@@ -213,12 +217,28 @@ pub struct AuthBootstrapArgs {
     pub issuer_id: Option<String>,
 
     /// Path to downloaded App Store Connect `.p8` ECDSA P-256 private key file.
-    #[arg(long)]
+    #[arg(long, alias = "asc-key-file")]
     pub p8_path: Option<PathBuf>,
 
-    /// Securely overwrite with zeros and delete `--p8-path` after Keychain import.
+    /// Read App Store Connect `.p8` ECDSA P-256 private key PEM from stdin.
     #[arg(long)]
+    pub asc_key_stdin: bool,
+
+    /// Securely overwrite with zeros and delete `--p8-path` / `--asc-key-file` after Keychain import.
+    #[arg(long, alias = "delete-asc-key")]
     pub shred_source: bool,
+
+    /// Optional numeric App Store Connect App ID to verify via `GET /v1/apps/{id}` during `--import-asc-key`.
+    #[arg(long)]
+    pub asc_app_id: Option<String>,
+
+    /// Skip live App Store Connect `GET /v1/apps/{id}` probe during `--import-asc-key`.
+    #[arg(long)]
+    pub skip_asc_probe: bool,
+
+    /// Optional App Store Connect API base URL override (primarily for tests).
+    #[arg(long, hide = true)]
+    pub asc_api_base_url: Option<String>,
 
     /// Write `[profile.factory]` to `~/.config/temporalio/temporal.toml`.
     #[arg(long)]
@@ -280,6 +300,12 @@ pub struct BootstrapReport {
     pub agy_probe_ok: bool,
     pub codex_credentials_provisioned: bool,
     pub codex_probe_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asc_key_project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asc_key_account: Option<String>,
+    pub asc_key_deleted: bool,
+    pub asc_probe_ok: bool,
     pub runs_ledger_initialized: bool,
     pub temporal_profile_written: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -542,26 +568,118 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         let project = args
             .project
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| AuthError::MissingArgument("--project is required with --import-asc-key".into()))?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.chars().any(char::is_whitespace))
+            .ok_or_else(|| {
+                AuthError::MissingArgument(
+                    "valid --project is required with --import-asc-key".into(),
+                )
+            })?;
         let key_id = args
             .key_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| AuthError::MissingArgument("--key-id is required with --import-asc-key".into()))?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AuthError::MissingArgument("--key-id is required with --import-asc-key".into())
+            })?;
         let issuer_id = args
             .issuer_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| AuthError::MissingArgument("--issuer-id is required with --import-asc-key".into()))?;
-        let p8_path = args.p8_path.as_deref().ok_or_else(|| {
-            AuthError::MissingArgument("--p8-path is required with --import-asc-key".into())
-        })?;
-        return Err(AuthError::AscKeyBootstrapFailed(format!(
-            "live ASC key verification & import for project '{project}' (key_id='{key_id}', issuer_id='{issuer_id}', p8='{}', shred={}) pending Ticket #111",
-            p8_path.display(),
-            args.shred_source
-        )));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AuthError::MissingArgument("--issuer-id is required with --import-asc-key".into())
+            })?;
+
+        let pem_raw: Zeroizing<String> = if let Some(p8_path) = args.p8_path.as_deref() {
+            let bytes = Zeroizing::new(fs::read(p8_path)?);
+            let text = String::from_utf8(bytes.to_vec()).map_err(|_| {
+                AuthError::AscKeyBootstrapFailed(
+                    "App Store Connect .p8 file is not valid UTF-8 PEM".into(),
+                )
+            })?;
+            Zeroizing::new(text)
+        } else if args.asc_key_stdin {
+            let mut buf = Zeroizing::new(String::new());
+            std::io::stdin().read_to_string(&mut buf)?;
+            if buf.trim().is_empty() {
+                return Err(AuthError::MissingArgument(
+                    "empty stdin provided for --asc-key-stdin".into(),
+                ));
+            }
+            buf
+        } else {
+            return Err(AuthError::MissingArgument(
+                "--p8-path / --asc-key-file or --asc-key-stdin is required with --import-asc-key"
+                    .into(),
+            ));
+        };
+
+        // Strictly validate ES256 PKCS#8 private key parse & verify ES256 JWT minting in memory
+        // without ever logging private key bytes or the minted JWT.
+        let stored_key = StoredAscKey::new(key_id, issuer_id, pem_raw)
+            .map_err(|e| AuthError::AscKeyBootstrapFailed(e.to_string()))?;
+        let now_secs = tsf_adapters::time::current_unix_secs();
+        let _probe_jwt = mint_asc_jwt(
+            &stored_key.key_id,
+            &stored_key.issuer_id,
+            stored_key.private_key_pem.as_bytes(),
+            now_secs,
+            ASC_JWT_DEFAULT_TTL_SECS,
+        )
+        .map_err(|e| AuthError::AscKeyBootstrapFailed(e.to_string()))?;
+
+        // Resolve optional numeric asc_app_id from CLI flag or projects.toml for live verification.
+        let configured_app_id = args
+            .asc_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| resolve_project_asc_app_id(&state_dir, project));
+
+        if !args.skip_asc_probe
+            && let Some(asc_app_id) = configured_app_id.as_deref()
+        {
+            let mut client = AppStoreConnectClient::from_stored_key(stored_key.clone())
+                .map_err(|e| AuthError::AscKeyBootstrapFailed(e.to_string()))?;
+            if let Some(base_url) = args
+                .asc_api_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                client = client.with_api_base_url(base_url);
+            }
+            client
+                .verify_app_access(asc_app_id, now_secs)
+                .await
+                .map_err(|e| {
+                    AuthError::AscKeyBootstrapFailed(format!(
+                        "live App Store Connect verification for asc_app_id '{asc_app_id}' failed: {e}"
+                    ))
+                })?;
+            report.asc_probe_ok = true;
+        }
+
+        let payload = stored_key
+            .to_keychain_bytes()
+            .map_err(|e| AuthError::AscKeyBootstrapFailed(e.to_string()))?;
+        let account = asc_keychain_account(project);
+
+        kc.init()?;
+        kc.set_generic_password(&account, payload.as_slice(), &[bin_path.as_path()])?;
+
+        if args.shred_source
+            && let Some(p8_path) = args.p8_path.as_deref()
+        {
+            shred_and_remove_file(p8_path)?;
+            report.asc_key_deleted = true;
+        }
+
+        report.asc_key_project = Some(project.to_string());
+        report.asc_key_account = Some(account);
     }
 
     if args.json {
@@ -602,6 +720,14 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         }
         if report.temporal_reconciled {
             println!("temporal_reconciled=true");
+        }
+        if let Some(project) = &report.asc_key_project {
+            println!(
+                "asc_key_imported={project} account={} asc_key_deleted={} asc_probe_ok={}",
+                report.asc_key_account.as_deref().unwrap_or(""),
+                report.asc_key_deleted,
+                report.asc_probe_ok
+            );
         }
     }
 
@@ -929,4 +1055,17 @@ fn ensure_projects_config(state_dir: &Path) -> Result<(), AuthError> {
     f.write_all(rendered.as_bytes())?;
     f.sync_all()?;
     Ok(())
+}
+
+fn resolve_project_asc_app_id(state_dir: &Path, project_id: &str) -> Option<String> {
+    let path = state_dir.join("projects.toml");
+    let raw = fs::read_to_string(path).ok()?;
+    let cfg = ProjectsConfig::from_toml_str(&raw).ok()?;
+    cfg.projects
+        .iter()
+        .find(|p| p.project_id == project_id)
+        .and_then(|p| p.testflight.as_ref())
+        .map(|tf| tf.asc_app_id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }

@@ -10,13 +10,14 @@ use std::time::Duration;
 use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, DEFAULT_TART_BIN,
-    DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials, check_codex_credentials,
-    check_codex_quota_live, check_free_ssd_floor, check_gh_auth_status, check_github_app_health,
-    check_keychain_read, check_softnet_suid, check_swag_webhook_reachability,
+    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SECURITY_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB,
+    DEFAULT_TART_BIN, DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials,
+    check_codex_credentials, check_codex_quota_live, check_free_ssd_floor, check_gh_auth_status,
+    check_github_app_health, check_keychain_read, check_release_staging_asc_live,
+    check_release_staging_readiness, check_softnet_suid, check_swag_webhook_reachability,
     check_tart_base_image, check_temporal_endpoint, check_temporal_sqlite_wal,
 };
-use tsf_adapters::keychain::{FactoryKeychain, KeychainError, default_state_dir};
+use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::time::current_unix_secs;
 use tsf_policy::config::{ConfigError, HostConfig, ProjectsConfig};
@@ -151,6 +152,11 @@ pub async fn collect_host_checks(
         temporal_profile,
     );
 
+    let now_secs = current_unix_secs();
+    let security_bin = std::env::var_os("TSF_SECURITY_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SECURITY_BIN));
+
     let mut results = vec![
         check_keychain_read(&kc, ssh_account),
         check_softnet_suid(&softnet_path),
@@ -163,8 +169,14 @@ pub async fn collect_host_checks(
         check_temporal_endpoint(&temporal_addr, Duration::from_secs(5)).await,
     ];
 
+    results.extend(check_release_staging_readiness(
+        &kc,
+        projects_cfg.as_ref(),
+        &security_bin,
+        now_secs,
+    ));
+
     if args.verify_live {
-        let now_secs = current_unix_secs();
         let active_owners = collect_active_github_owners(host_cfg.as_ref(), projects_cfg.as_ref());
 
         if active_owners.is_empty() {
@@ -178,7 +190,7 @@ pub async fn collect_host_checks(
             });
         } else {
             let client_res = host_cfg.as_ref().map(|cfg| {
-                let store = Arc::new(kc.clone());
+                let store: Arc<dyn SecretStore> = Arc::new(kc.clone());
                 GitHubAppClient::new(cfg.github.apps.clone(), store).map(|mut client| {
                     if let Some(base_url) = &args.github_api_base_url {
                         client = client.with_api_base_url(base_url.clone());
@@ -269,6 +281,27 @@ pub async fn collect_host_checks(
         results.push(
             check_swag_webhook_reachability(&args.swag_webhook_url, Duration::from_secs(10)).await,
         );
+
+        if let Some(projects) = &projects_cfg {
+            let asc_base = std::env::var("TSF_ASC_API_BASE_URL").ok();
+            let store: Arc<dyn SecretStore> = Arc::new(kc.clone());
+            for project in projects.projects.iter().filter(|p| p.enabled) {
+                if let Some(tf) = &project.testflight
+                    && tf.enabled
+                {
+                    results.push(
+                        check_release_staging_asc_live(
+                            Arc::clone(&store),
+                            &project.project_id,
+                            tf,
+                            asc_base.as_deref(),
+                            now_secs,
+                        )
+                        .await,
+                    );
+                }
+            }
+        }
     }
 
     Ok(results)

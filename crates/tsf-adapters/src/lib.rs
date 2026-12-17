@@ -2,6 +2,7 @@
 //!
 //! Physically excludes `temporalio-sdk` and `temporalio-workflow` (ADR-0010).
 
+pub mod app_store_connect;
 pub mod archive_inspect;
 pub mod backup;
 pub mod codex_auth;

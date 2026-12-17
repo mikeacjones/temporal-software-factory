@@ -8,18 +8,25 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
+use tsf_policy::config::{ProjectTestFlightConfig, ProjectsConfig};
 
+use crate::app_store_connect::{
+    ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, asc_keychain_account,
+    load_asc_key_from_store, mint_asc_jwt,
+};
 use crate::github::GitHubAppClient;
-use crate::keychain::FactoryKeychain;
+use crate::keychain::{FactoryKeychain, SecretStore};
 
 pub const DEFAULT_SOFTNET_PATH: &str = "/opt/homebrew/opt/softnet/bin/softnet";
 pub const DEFAULT_TART_BIN: &str = "/opt/homebrew/bin/tart";
 pub const DEFAULT_GH_BIN: &str = "/opt/homebrew/bin/gh";
+pub const DEFAULT_SECURITY_BIN: &str = "/usr/bin/security";
 pub const DEFAULT_SSD_FLOOR_GIB: u64 = 80;
 pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "https://tsf-hooks.example.com/webhooks/github";
 pub const DEFAULT_TEMPORAL_ADDR: &str = "127.0.0.1:7333";
@@ -730,4 +737,333 @@ pub async fn probe_http_get_200_urls(
         verified.push(url.to_string());
     }
     Ok(verified)
+}
+
+/// Pure evaluation of `security find-identity -v -p codesigning` output checking that at least
+/// one valid identity matches `expected_identity` (e.g. `Apple Distribution`) and `expected_team_id`.
+pub fn evaluate_codesign_identity_output(
+    stdout: &str,
+    expected_identity: &str,
+    expected_team_id: &str,
+) -> Result<usize, String> {
+    let id_needle = expected_identity.trim();
+    let team_needle = expected_team_id.trim();
+    if id_needle.is_empty() {
+        return Err("configured signing_identity is empty".into());
+    }
+
+    let mut matches = 0usize;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(first_quote) = trimmed.find('"') else {
+            continue;
+        };
+        let Some(last_quote) = trimmed.rfind('"') else {
+            continue;
+        };
+        if last_quote <= first_quote {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.contains("CSSMERR_TP_CERT_EXPIRED")
+            || upper.contains("CSSMERR_TP_CERT_REVOKED")
+            || upper.contains("(REVOKED)")
+            || upper.contains("(EXPIRED)")
+        {
+            continue;
+        }
+        let subject = &trimmed[first_quote + 1..last_quote];
+        let id_ok = subject.contains(id_needle);
+        let team_ok = team_needle.is_empty() || subject.contains(team_needle);
+        if id_ok && team_ok {
+            matches += 1;
+        }
+    }
+
+    if matches > 0 {
+        Ok(matches)
+    } else {
+        Err(format!(
+            "no valid unexpired codesigning identity matching '{id_needle}' (team '{team_needle}') found"
+        ))
+    }
+}
+
+/// Verify the App Store Connect `.p8` ES256 key for `project_id` is readable from `store`,
+/// parses cleanly as an ECDSA P-256 private key, and mints a short-lived ES256 JWT in memory.
+/// Never logs key bytes or minted JWTs.
+pub fn check_release_staging_asc_key(
+    store: &dyn SecretStore,
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    now_secs: u64,
+) -> HostCheckResult {
+    let name = format!("release_staging_asc_key:{project_id}");
+    let account = tf
+        .asc_key_keychain_account
+        .clone()
+        .unwrap_or_else(|| asc_keychain_account(project_id));
+
+    let key = match load_asc_key_from_store(
+        store,
+        &account,
+        tf.asc_key_id.as_deref(),
+        tf.asc_issuer_id.as_deref(),
+    ) {
+        Ok(k) => k,
+        Err(err) => {
+            return HostCheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "ASC key account '{account}' unavailable or invalid ({err}); run `tsf auth bootstrap --import-asc-key --project {project_id} ...`"
+                ),
+            };
+        }
+    };
+
+    match mint_asc_jwt(
+        &key.key_id,
+        &key.issuer_id,
+        key.private_key_pem.as_bytes(),
+        now_secs,
+        ASC_JWT_DEFAULT_TTL_SECS,
+    ) {
+        Ok(_jwt) => HostCheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "ASC ES256 key '{account}' (kid='{}') verified in factory Keychain",
+                key.key_id
+            ),
+        },
+        Err(err) => HostCheckResult {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!("ASC ES256 JWT mint probe failed for '{account}': {err}"),
+        },
+    }
+}
+
+/// Verify isolated host signing keychain, distribution codesigning identity, and manual
+/// provisioning profile configuration for `project_id` (Spec §4.3, §4.6, ADR-0015).
+pub fn check_release_staging_signing(
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    security_bin: &Path,
+) -> HostCheckResult {
+    let name = format!("release_staging_signing:{project_id}");
+
+    if tf.profiles.is_empty() {
+        return HostCheckResult {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "project '{project_id}' testflight.profiles is empty; manual signing requires explicit target profiles"
+            ),
+        };
+    }
+
+    let mut args: Vec<String> = vec![
+        "find-identity".into(),
+        "-v".into(),
+        "-p".into(),
+        "codesigning".into(),
+    ];
+
+    if let Some(kc_path) = tf
+        .signing_keychain_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if kc_path.ends_with("login.keychain-db") || kc_path.ends_with("login.keychain") {
+            return HostCheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "refusing operator login Keychain '{kc_path}'; signing_keychain_path must be an isolated signing Keychain (ADR-0015)"
+                ),
+            };
+        }
+        if !Path::new(kc_path).exists() {
+            return HostCheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "isolated signing Keychain '{kc_path}' does not exist (run scripts/setup-ios-release-staging.sh)"
+                ),
+            };
+        }
+        args.push(kc_path.to_string());
+    }
+
+    let output = match Command::new(security_bin).args(&args).output() {
+        Ok(o) => o,
+        Err(err) => {
+            return HostCheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "failed to execute '{}' find-identity: {err}",
+                    security_bin.display()
+                ),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return HostCheckResult {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "'{}' find-identity exited {}: {stderr}",
+                security_bin.display(),
+                output.status
+            ),
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match evaluate_codesign_identity_output(&stdout, &tf.signing_identity, &tf.team_id) {
+        Ok(count) => HostCheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "found {count} valid '{}' signing identity(ies) for team '{}' with {} configured profile(s)",
+                tf.signing_identity,
+                tf.team_id,
+                tf.profiles.len()
+            ),
+        },
+        Err(reason) => HostCheckResult {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{reason} (signing_user='{}', profiles={})",
+                tf.signing_user,
+                tf.profiles.len()
+            ),
+        },
+    }
+}
+
+/// Evaluate trusted Apple release-staging readiness across enrolled projects (`tsf doctor`).
+///
+/// - When no enabled project sets `[projects.testflight].enabled = true`, returns a single
+///   informative `CheckStatus::Skip` result so non-iOS or unconfigured hosts pass cleanly.
+/// - When one or more enabled projects enable `testflight`, verifies each project's ASC ES256
+///   Keychain credential and isolated signing keychain/distribution identity (`Pass`/`Fail`).
+pub fn check_release_staging_readiness(
+    store: &dyn SecretStore,
+    projects: Option<&ProjectsConfig>,
+    security_bin: &Path,
+    now_secs: u64,
+) -> Vec<HostCheckResult> {
+    let enabled_projects: Vec<_> = projects
+        .map(|cfg| {
+            cfg.projects
+                .iter()
+                .filter(|p| p.enabled && p.testflight.as_ref().is_some_and(|tf| tf.enabled))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if enabled_projects.is_empty() {
+        return vec![HostCheckResult {
+            name: "release_staging_readiness".into(),
+            status: CheckStatus::Skip,
+            detail: "no enabled projects have [projects.testflight].enabled = true".into(),
+        }];
+    }
+
+    let mut out = Vec::with_capacity(enabled_projects.len() * 2);
+    for project in enabled_projects {
+        if let Some(tf) = &project.testflight {
+            out.push(check_release_staging_asc_key(
+                store,
+                &project.project_id,
+                tf,
+                now_secs,
+            ));
+            out.push(check_release_staging_signing(
+                &project.project_id,
+                tf,
+                security_bin,
+            ));
+        }
+    }
+    out
+}
+
+/// Live App Store Connect verification for `tsf doctor --verify-live`: checks `GET /v1/apps/{id}`
+/// and confirms every configured `internal_group_id` has `isInternalGroup == true` (ADR-0015).
+pub async fn check_release_staging_asc_live(
+    store: Arc<dyn SecretStore>,
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    api_base_url: Option<&str>,
+    now_secs: u64,
+) -> HostCheckResult {
+    let name = format!("release_staging_asc_live:{project_id}");
+    let account = tf
+        .asc_key_keychain_account
+        .clone()
+        .unwrap_or_else(|| asc_keychain_account(project_id));
+
+    let client = match AppStoreConnectClient::from_secret_store(
+        store,
+        account,
+        tf.asc_key_id.clone(),
+        tf.asc_issuer_id.clone(),
+    ) {
+        Ok(c) => match api_base_url {
+            Some(url) => c.with_api_base_url(url),
+            None => c,
+        },
+        Err(err) => {
+            return HostCheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!("failed to construct AppStoreConnectClient: {err}"),
+            };
+        }
+    };
+
+    let app = match client.verify_app_access(&tf.asc_app_id, now_secs).await {
+        Ok(a) => a,
+        Err(err) => {
+            return HostCheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!("ASC /v1/apps/{} verification failed: {err}", tf.asc_app_id),
+            };
+        }
+    };
+
+    for group_id in &tf.internal_group_ids {
+        if let Err(err) = client
+            .verify_internal_beta_group(group_id, Some(&tf.asc_app_id), now_secs)
+            .await
+        {
+            return HostCheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!("ASC internal beta group '{group_id}' check failed: {err}"),
+            };
+        }
+    }
+
+    HostCheckResult {
+        name,
+        status: CheckStatus::Pass,
+        detail: format!(
+            "ASC app '{}' (id={}, bundle='{}') and {} internal beta group(s) verified",
+            app.name,
+            app.id,
+            app.bundle_id,
+            tf.internal_group_ids.len()
+        ),
+    }
 }

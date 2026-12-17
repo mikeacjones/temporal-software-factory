@@ -239,3 +239,156 @@ fn tart_base_image_check_verifies_tsf_macos_xcode_27_2_presence() {
         CheckStatus::Fail
     );
 }
+
+#[test]
+fn release_staging_readiness_skips_when_disabled_and_verifies_asc_key_and_signing_when_enabled() {
+    use std::collections::BTreeMap;
+    use std::process::Command;
+    use tsf_adapters::app_store_connect::{StoredAscKey, asc_keychain_account};
+    use tsf_adapters::host_checks::{
+        check_release_staging_readiness, evaluate_codesign_identity_output,
+    };
+    use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
+    use tsf_policy::config::{
+        AppleSigningMode, AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectTestFlightConfig,
+        ProjectsConfig, ReleaseStagingTrigger, RepoRole, ScheduledTicketPolicy,
+    };
+    use zeroize::Zeroizing;
+
+    let store = InMemorySecretStore::new();
+    let dir = TempDir::new().unwrap();
+
+    // 1. Pure codesign identity evaluation
+    let good_identities = r#"  1) AABBCCDDEEFF00112233445566778899AABBCCDD "Apple Distribution: Michael Jones (TEAM123456)"
+     1 valid identities found
+"#;
+    assert_eq!(
+        evaluate_codesign_identity_output(good_identities, "Apple Distribution", "TEAM123456"),
+        Ok(1)
+    );
+    let expired_identities = r#"  1) AABBCCDDEEFF00112233445566778899AABBCCDD "Apple Distribution: Michael Jones (TEAM123456)" (CSSMERR_TP_CERT_EXPIRED)
+"#;
+    assert!(
+        evaluate_codesign_identity_output(expired_identities, "Apple Distribution", "TEAM123456")
+            .is_err()
+    );
+
+    // 2. No projects / disabled testflight -> Skip
+    let fake_sec_ok = dir.path().join("security-ok");
+    fs::write(
+        &fake_sec_ok,
+        "#!/bin/sh\necho '  1) AABB \"Apple Distribution: Michael Jones (TEAM123456)\"'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_sec_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let skipped = check_release_staging_readiness(&store, None, &fake_sec_ok, 1_750_000_000);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].status, CheckStatus::Skip);
+
+    // 3. Enabled testflight project -> Fail when ASC key missing or login.keychain-db used
+    let isolated_kc = dir.path().join("tsf-release-signing.keychain-db");
+    fs::write(&isolated_kc, b"fake-kc").unwrap();
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert("SpokenShelf".into(), "SpokenShelf AppStore".into());
+    let mut tf = ProjectTestFlightConfig {
+        enabled: true,
+        trigger: ReleaseStagingTrigger::Explicit,
+        signing_user: "tsf-signer".into(),
+        team_id: "TEAM123456".into(),
+        asc_app_id: "6500000001".into(),
+        bundle_id: "com.example.SpokenShelf".into(),
+        scheme: "SpokenShelf".into(),
+        signing_mode: AppleSigningMode::Manual,
+        internal_only: false,
+        internal_group_ids: vec!["group-1".into()],
+        processing_timeout_minutes: 45,
+        build_number_floor: 1,
+        profiles,
+        asc_key_id: Some("ABC1234DEF".into()),
+        asc_issuer_id: Some("11111111-2222-3333-4444-555555555555".into()),
+        asc_key_keychain_account: None,
+        signing_identity: "Apple Distribution".into(),
+        signing_keychain_path: Some("/Users/mike/Library/Keychains/login.keychain-db".into()),
+        export_method: "app-store-connect".into(),
+    };
+    let make_cfg = |tf: ProjectTestFlightConfig| ProjectsConfig {
+        version: 1,
+        projects: vec![ProjectEntry {
+            project_id: "audiobookshelf-ios".into(),
+            enabled: true,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            max_timeout_minutes: 60,
+            max_concurrent_workitems: 2,
+            explore_auto_ready: false,
+            schedules_enabled: false,
+            max_scheduled_runs_per_day: 4,
+            scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+            repos: vec![ProjectRepoEntry {
+                owner: "mikeacjones".into(),
+                name: "audiobookshelf-ios".into(),
+                role: RepoRole::Primary,
+            }],
+            public_sanitization: None,
+            testflight: Some(tf),
+        }],
+    };
+
+    let fail_checks = check_release_staging_readiness(
+        &store,
+        Some(&make_cfg(tf.clone())),
+        &fake_sec_ok,
+        1_750_000_000,
+    );
+    assert_eq!(fail_checks.len(), 2);
+    assert_eq!(fail_checks[0].name, "release_staging_asc_key:audiobookshelf-ios");
+    assert_eq!(fail_checks[0].status, CheckStatus::Fail);
+    assert_eq!(fail_checks[1].name, "release_staging_signing:audiobookshelf-ios");
+    assert_eq!(fail_checks[1].status, CheckStatus::Fail);
+    assert!(fail_checks[1].detail.contains("login.keychain-db"));
+
+    // 4. Provision valid ES256 .p8 key in store + isolated signing keychain -> both Pass!
+    let ec_path = dir.path().join("ec.pem");
+    let p8_path = dir.path().join("asc.p8");
+    assert!(
+        Command::new("/usr/bin/openssl")
+            .args(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ec_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/openssl")
+            .args(["pkcs8", "-topk8", "-nocrypt", "-in", ec_path.to_str().unwrap(), "-out", p8_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p8_pem = Zeroizing::new(fs::read_to_string(&p8_path).unwrap());
+    let stored = StoredAscKey::new(
+        "ABC1234DEF",
+        "11111111-2222-3333-4444-555555555555",
+        p8_pem,
+    )
+    .unwrap();
+    store
+        .set_secret(
+            &asc_keychain_account("audiobookshelf-ios"),
+            stored.to_keychain_bytes().unwrap().as_slice(),
+        )
+        .unwrap();
+
+    tf.signing_keychain_path = Some(isolated_kc.display().to_string());
+    let pass_checks = check_release_staging_readiness(
+        &store,
+        Some(&make_cfg(tf)),
+        &fake_sec_ok,
+        1_750_000_000,
+    );
+    assert_eq!(pass_checks.len(), 2);
+    assert_eq!(pass_checks[0].status, CheckStatus::Pass, "detail: {}", pass_checks[0].detail);
+    assert_eq!(pass_checks[1].status, CheckStatus::Pass, "detail: {}", pass_checks[1].detail);
+    // Ensure key bytes never appear in doctor detail.
+    assert!(!pass_checks[0].detail.contains("BEGIN PRIVATE KEY"));
+}

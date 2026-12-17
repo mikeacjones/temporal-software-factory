@@ -440,3 +440,334 @@ fn auth_bootstrap_init_ledger_creates_0600_wal_runs_ledger_db() {
         .unwrap();
     assert_eq!(mode.to_ascii_lowercase(), "wal");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn auth_bootstrap_import_asc_key_validates_es256_shreds_source_and_passes_doctor_check() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use tsf_adapters::app_store_connect::{AscError, asc_keychain_account, load_asc_key_from_store};
+    use tsf_adapters::keychain::{FactoryKeychain, KeychainError};
+
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+
+    // 1. Initialize factory keychain
+    let init = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--init-keychain",
+            "--skip-codesign",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init-keychain failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 2. Generate valid ECDSA P-256 PKCS#8 .p8 key
+    let ec_path = dir.path().join("ec.pem");
+    let p8_path = dir.path().join("AuthKey_ABC1234DEF.p8");
+    assert!(
+        Command::new("/usr/bin/openssl")
+            .args([
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+                ec_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/openssl")
+            .args([
+                "pkcs8",
+                "-topk8",
+                "-nocrypt",
+                "-in",
+                ec_path.to_str().unwrap(),
+                "-out",
+                p8_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p8_text = fs::read_to_string(&p8_path).unwrap();
+
+    // 3. Reject invalid/corrupt PEM cleanly without leaking content
+    let bad_p8 = dir.path().join("bad.p8");
+    fs::write(&bad_p8, "NOT-A-VALID-KEY-SECRET-MARKER-9999").unwrap();
+    let bad_out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--import-asc-key",
+            "--project",
+            "audiobookshelf-ios",
+            "--key-id",
+            "ABC1234DEF",
+            "--issuer-id",
+            "11111111-2222-3333-4444-555555555555",
+            "--asc-key-file",
+            bad_p8.to_str().unwrap(),
+            "--skip-asc-probe",
+            "--skip-codesign",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bad_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_out.stdout),
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(!bad_combined.contains("NOT-A-VALID-KEY-SECRET-MARKER-9999"));
+
+    // 4. Import valid .p8 via --asc-key-file + --delete-asc-key (shreds file!)
+    let import_out = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--import-asc-key",
+            "--project",
+            "audiobookshelf-ios",
+            "--key-id",
+            "ABC1234DEF",
+            "--issuer-id",
+            "11111111-2222-3333-4444-555555555555",
+            "--asc-key-file",
+            p8_path.to_str().unwrap(),
+            "--delete-asc-key",
+            "--skip-asc-probe",
+            "--skip-codesign",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        import_out.status.success(),
+        "import-asc-key failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&import_out.stdout),
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    assert!(!p8_path.exists(), "--delete-asc-key MUST shred and remove .p8 file");
+
+    let stdout_str = String::from_utf8_lossy(&import_out.stdout);
+    let stderr_str = String::from_utf8_lossy(&import_out.stderr);
+    assert!(!stdout_str.contains("BEGIN PRIVATE KEY"));
+    assert!(!stderr_str.contains("BEGIN PRIVATE KEY"));
+    assert!(!stdout_str.contains("eyJ"));
+    assert!(!stderr_str.contains("eyJ"));
+
+    let report: Value = serde_json::from_str(&stdout_str).unwrap();
+    assert_eq!(report["asc_key_project"], "audiobookshelf-ios");
+    assert_eq!(report["asc_key_account"], "tsf-asc-key-audiobookshelf-ios");
+    assert_eq!(report["asc_key_deleted"], true);
+
+    // Verify Keychain ACL isolation: an unrelated binary (this test runner) cannot read the secret
+    // stamped for `tsf` (`-25293`), while `tsf doctor` below reads it headlessly with UI disabled.
+    let kc = FactoryKeychain::in_dir(&state_dir);
+    let foreign_read = load_asc_key_from_store(
+        &kc,
+        &asc_keychain_account("audiobookshelf-ios"),
+        None,
+        None,
+    );
+    assert!(
+        matches!(
+            foreign_read,
+            Err(AscError::SecretStore(KeychainError::AuthFailed { .. }))
+        ),
+        "unrelated binary must be denied Keychain read (-25293), got: {foreign_read:?}"
+    );
+
+    // 5. Verify --asc-key-stdin also works cleanly
+    let mut child = Command::new(tsf_bin())
+        .args([
+            "auth",
+            "bootstrap",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--import-asc-key",
+            "--project",
+            "stdin-ios-proj",
+            "--key-id",
+            "STDINKEY99",
+            "--issuer-id",
+            "22222222-3333-4444-5555-666666666666",
+            "--asc-key-stdin",
+            "--skip-asc-probe",
+            "--skip-codesign",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(p8_text.as_bytes())
+        .unwrap();
+    let stdin_out = child.wait_with_output().unwrap();
+    assert!(
+        stdin_out.status.success(),
+        "stdin import failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_report: Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
+    assert_eq!(stdin_report["asc_key_project"], "stdin-ios-proj");
+    assert_eq!(stdin_report["asc_key_account"], "tsf-asc-key-stdin-ios-proj");
+    assert_eq!(stdin_report["asc_key_deleted"], false);
+
+    // 6. Wire enabled [projects.testflight] in projects.toml for both imported projects
+    //    (file + stdin) and confirm `tsf doctor` reads both headlessly and PASSes!
+    let signing_kc = dir.path().join("tsf-release-signing.keychain-db");
+    fs::write(&signing_kc, b"fake-signing-kc").unwrap();
+    let fake_security = dir.path().join("fake-security");
+    fs::write(
+        &fake_security,
+        "#!/bin/sh\necho '  1) AABBCCDDEEFF \"Apple Distribution: Michael Jones (TEAM123456)\"'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_security, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let projects_toml = format!(
+        r#"version = 1
+
+[[projects]]
+project_id = "audiobookshelf-ios"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "audiobookshelf-ios"
+role = "primary"
+
+[projects.testflight]
+enabled = true
+trigger = "explicit"
+signing_user = "tsf-signer"
+signing_keychain_path = "{kc}"
+team_id = "TEAM123456"
+asc_app_id = "6500000001"
+bundle_id = "com.example.SpokenShelf"
+scheme = "SpokenShelf"
+signing_mode = "manual"
+internal_only = false
+internal_group_ids = ["group-internal-qa"]
+processing_timeout_minutes = 45
+build_number_floor = 1
+
+[projects.testflight.profiles]
+SpokenShelf = "SpokenShelf AppStore"
+
+[[projects]]
+project_id = "stdin-ios-proj"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "stdin-ios-proj"
+role = "primary"
+
+[projects.testflight]
+enabled = true
+trigger = "explicit"
+signing_user = "tsf-signer"
+signing_keychain_path = "{kc}"
+team_id = "TEAM123456"
+asc_app_id = "6500000002"
+bundle_id = "com.example.StdinApp"
+scheme = "StdinApp"
+signing_mode = "manual"
+internal_only = false
+internal_group_ids = ["group-internal-qa"]
+processing_timeout_minutes = 45
+build_number_floor = 1
+
+[projects.testflight.profiles]
+StdinApp = "StdinApp AppStore"
+"#,
+        kc = signing_kc.display()
+    );
+    fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
+
+    let fake_softnet = dir.path().join("softnet-nonroot");
+    fs::write(&fake_softnet, b"fake").unwrap();
+    let fake_gh = dir.path().join("gh-ok");
+    fs::write(&fake_gh, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_tart = dir.path().join("tart-ok");
+    fs::write(&fake_tart, "#!/bin/sh\necho 'tsf-macos-xcode-27.2'\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_tart, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let doc_out = Command::new(tsf_bin())
+        .args([
+            "doctor",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--softnet-path",
+            fake_softnet.to_str().unwrap(),
+            "--tart-bin",
+            fake_tart.to_str().unwrap(),
+            "--gh-bin",
+            fake_gh.to_str().unwrap(),
+            "--ssd-floor-gib",
+            "1",
+            "--json",
+        ])
+        .env("TSF_SECURITY_BIN", fake_security.to_str().unwrap())
+        .output()
+        .unwrap();
+
+    let checks: Vec<Value> = serde_json::from_slice(&doc_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "doctor JSON array parse failed: {e}; stdout={} stderr={}",
+            String::from_utf8_lossy(&doc_out.stdout),
+            String::from_utf8_lossy(&doc_out.stderr)
+        )
+    });
+    let status_of = |name: &str| {
+        checks
+            .iter()
+            .find(|c| c["name"] == name)
+            .and_then(|c| c["status"].as_str())
+            .unwrap_or("missing")
+    };
+    assert_eq!(status_of("release_staging_asc_key:audiobookshelf-ios"), "pass");
+    assert_eq!(status_of("release_staging_signing:audiobookshelf-ios"), "pass");
+    assert_eq!(status_of("release_staging_asc_key:stdin-ios-proj"), "pass");
+    assert_eq!(status_of("release_staging_signing:stdin-ios-proj"), "pass");
+}
