@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_workflow::{ActivityOptions, ChildWorkflowOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::capacity::LeasePriority;
-use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy};
+use tsf_policy::config::{AutonomyMode, RunnerPool, ScheduledTicketPolicy, UpstreamWatchConfig};
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
 use tsf_policy::id::RunId;
 
@@ -20,6 +20,7 @@ use crate::run::{RunCheckTaskInput, RunTaskKind, RunWorkflow, RunWorkflowInput};
 use crate::workitem::{
     climb::execute_scheduled_ratchet, explore::execute_scheduled_explore,
     retro::execute_scheduled_retro, scout::execute_scheduled_scout,
+    upstream_watch::execute_scheduled_upstream_watch,
 };
 use crate::{COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -103,6 +104,28 @@ pub struct ScheduledPostMergeBaseCheckInput {
     pub autonomy_mode: AutonomyMode,
 }
 
+/// Payload for a scheduled or manually-triggered `UpstreamWatch` Run (`task = "upstream_watch"`,
+/// Spec §2, ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledUpstreamWatchInput {
+    pub owner: String,
+    pub repo: String,
+    pub prompt_file: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub ticket_policy: Option<ScheduledTicketPolicy>,
+    pub watch: UpstreamWatchConfig,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    #[serde(default)]
+    pub force_reassess: bool,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub retry_only: bool,
+}
+
 /// Maintenance or project task triggered by a Temporal Schedule (or `1-in-10` `Retro` watermark).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -116,6 +139,7 @@ pub enum ScheduledTaskKind {
     Retro(ScheduledRetroInput),
     Ratchet(ScheduledRatchetInput),
     PostMergeBaseCheck(ScheduledPostMergeBaseCheckInput),
+    UpstreamWatch(ScheduledUpstreamWatchInput),
 }
 
 /// Input payload configured on Temporal Schedule actions targeting `ScheduledTriggerWorkflow`.
@@ -196,6 +220,9 @@ impl ScheduledTriggerWorkflow {
             }
             ScheduledTaskKind::PostMergeBaseCheck(base_chk) => {
                 return execute_post_merge_base_check(ctx, run_id, now_ms, &input, base_chk).await;
+            }
+            ScheduledTaskKind::UpstreamWatch(watch) => {
+                return execute_scheduled_upstream_watch(ctx, run_id, now_ms, &input, watch).await;
             }
         };
 

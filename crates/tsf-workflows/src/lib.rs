@@ -5,6 +5,7 @@
 
 pub mod activities;
 pub mod coordinator;
+pub mod release_staging;
 pub mod run;
 pub mod scheduled;
 pub(crate) mod select;
@@ -18,6 +19,9 @@ pub const ORCHESTRATOR_TASK_QUEUE: &str = "orchestrator";
 pub const RUNNER_LINUX_TASK_QUEUE: &str = "runner-linux";
 /// Task Queue for unversioned activity-only Tart macOS Runner workers.
 pub const RUNNER_MACOS_TASK_QUEUE: &str = "runner-macos";
+/// Dedicated host Task Queue for trusted Apple signing & TestFlight staging (ADR-0015).
+pub const TRUSTED_MACOS_RELEASE_TASK_QUEUE: &str =
+    tsf_policy::release_staging::TRUSTED_MACOS_RELEASE_TASK_QUEUE;
 /// Worker Deployment Versioning deployment name shared across `tsf worker` queues.
 pub const TSF_DEPLOYMENT_NAME: &str = "tsf";
 /// Singleton Capacity Coordinator Workflow ID.
@@ -43,6 +47,9 @@ pub const TSF_SEARCH_ATTRIBUTES: &[&str] = &[
 ];
 
 pub use coordinator::CapacityCoordinatorWorkflow;
+pub use release_staging::{
+    ReleaseStagingWorkflow, ReleaseStagingWorkflowInput, ReleaseStagingWorkflowOutput,
+};
 pub use run::RunWorkflow;
 pub use scheduled::ScheduledTriggerWorkflow;
 pub use timing::WorkflowTimingConfig;

@@ -572,6 +572,7 @@ async fn prune_caches_schedule_waits_for_zero_active_linux_leases_barrier_prunes
                         cli_slot: None,
                         priority: LeasePriority::P3,
                         maintenance_barrier: false,
+                        trusted_macos_release: false,
                     },
                     WorkflowSignalOptions::default(),
                 )

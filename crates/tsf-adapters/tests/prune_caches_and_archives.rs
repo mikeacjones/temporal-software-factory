@@ -287,6 +287,7 @@ async fn prune_caches_and_archives_enforces_cache_ceiling_7d_30d_archive_tiers_s
                 role: RepoRole::Primary,
             }],
             public_sanitization: None,
+            testflight: None,
         }],
     };
     fs::write(

@@ -179,28 +179,38 @@ pub fn evaluate_explore_disposition(input: &ExploreDispositionInput<'_>) -> Expl
                 event_actionable: !proceed_to_implement,
             }
         }
-        ExploreOutcome::NeedsWayfinderSpec => ExploreDispositionPlan {
-            stamped_contract: None,
-            promote_intake_to_ready: false,
-            proceed_to_implement: false,
-            route_to_wayfinder: true,
-            route_to_decompose: false,
-            apply_needs_human: false,
-            auto_close_ticket: false,
-            park_with_fault: None,
-            event_actionable: false,
-        },
-        ExploreOutcome::NeedsDecompose => ExploreDispositionPlan {
-            stamped_contract: None,
-            promote_intake_to_ready: false,
-            proceed_to_implement: false,
-            route_to_wayfinder: false,
-            route_to_decompose: true,
-            apply_needs_human: false,
-            auto_close_ticket: false,
-            park_with_fault: None,
-            event_actionable: false,
-        },
+        ExploreOutcome::NeedsWayfinderSpec => {
+            let can_auto_route = input.has_tsf_ready_label
+                || input.explore_auto_ready
+                || !input.has_tsf_intake_label;
+            ExploreDispositionPlan {
+                stamped_contract: None,
+                promote_intake_to_ready: false,
+                proceed_to_implement: false,
+                route_to_wayfinder: can_auto_route,
+                route_to_decompose: false,
+                apply_needs_human: !can_auto_route,
+                auto_close_ticket: false,
+                park_with_fault: None,
+                event_actionable: !can_auto_route,
+            }
+        }
+        ExploreOutcome::NeedsDecompose => {
+            let can_auto_route = input.has_tsf_ready_label
+                || input.explore_auto_ready
+                || !input.has_tsf_intake_label;
+            ExploreDispositionPlan {
+                stamped_contract: None,
+                promote_intake_to_ready: false,
+                proceed_to_implement: false,
+                route_to_wayfinder: false,
+                route_to_decompose: can_auto_route,
+                apply_needs_human: !can_auto_route,
+                auto_close_ticket: false,
+                park_with_fault: None,
+                event_actionable: !can_auto_route,
+            }
+        }
         ExploreOutcome::NeedsClarification | ExploreOutcome::RecommendClose => {
             ExploreDispositionPlan {
                 stamped_contract: None,

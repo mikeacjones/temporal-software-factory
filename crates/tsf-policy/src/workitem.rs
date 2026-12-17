@@ -183,6 +183,7 @@ pub enum SlashCommand {
     Decompose,
     ApprovePlan,
     Pause,
+    StageRelease { version_spec: Option<String> },
 }
 
 /// Errors produced when parsing a comment body for a `/tsf` slash command.
@@ -194,6 +195,12 @@ pub enum SlashCommandParseError {
     UnknownCommand(String),
     #[error("/tsf {command} requires a non-empty reason")]
     MissingReason { command: &'static str },
+    #[error("/tsf {command} invalid argument '{value}': {detail}")]
+    InvalidArgument {
+        command: &'static str,
+        value: String,
+        detail: &'static str,
+    },
 }
 
 /// Parse the first `/tsf <subcommand> [args...]` line from a comment body.
@@ -247,8 +254,39 @@ pub fn parse_slash_command(comment_body: &str) -> Result<SlashCommand, SlashComm
         "decompose" => Ok(SlashCommand::Decompose),
         "approve-plan" => Ok(SlashCommand::ApprovePlan),
         "pause" => Ok(SlashCommand::Pause),
+        "stage-release" => {
+            if tail.is_empty() {
+                Ok(SlashCommand::StageRelease { version_spec: None })
+            } else {
+                let mut tokens = tail.split_whitespace();
+                let spec = tokens.next().unwrap_or("");
+                if tokens.next().is_some() || !is_valid_stage_release_spec(spec) {
+                    Err(SlashCommandParseError::InvalidArgument {
+                        command: "stage-release",
+                        value: tail.to_string(),
+                        detail: "expected 'patch', 'minor', 'major', or strict SemVer 'X.Y.Z'",
+                    })
+                } else {
+                    Ok(SlashCommand::StageRelease {
+                        version_spec: Some(spec.to_string()),
+                    })
+                }
+            }
+        }
         other => Err(SlashCommandParseError::UnknownCommand(other.to_string())),
     }
+}
+
+fn is_valid_stage_release_spec(spec: &str) -> bool {
+    if matches!(spec, "patch" | "minor" | "major") {
+        return true;
+    }
+    let candidate = if spec.starts_with('v') {
+        spec.to_string()
+    } else {
+        format!("v{spec}")
+    };
+    crate::public_release::SemverReleaseTag::parse(&candidate).is_some()
 }
 
 /// Lifecycle kind of a tracked Work item (Spec §1.2, §2.1).
@@ -1537,6 +1575,10 @@ impl WorkItemState {
                 effects.push(WorkItemEffect::UpdatePinnedComment {
                     message: "Work item paused by operator (/tsf pause)".into(),
                 });
+            }
+            SlashCommand::StageRelease { .. } => {
+                // `/tsf stage-release` is dispatched by webhook ingress directly to
+                // `ReleaseStagingWorkflow` (`release-stage/<owner>/<primary>/<version>`).
             }
         }
     }

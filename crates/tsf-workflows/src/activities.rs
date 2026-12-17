@@ -12,7 +12,10 @@ use tsf_policy::adversarial::{
     Stage2UiRuntimeToolGrant,
 };
 use tsf_policy::capacity::CliSlotKind;
-use tsf_policy::config::{AutonomyMode, ClimbDirection, RunnerPool, ScheduledTicketPolicy};
+use tsf_policy::config::{
+    AutonomyMode, ClimbDirection, PerfDirection, PerfGuardMode, RunnerPool, ScheduledTicketPolicy,
+    UpstreamWatchConfig,
+};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::explore::ExploreTriggerMode;
@@ -25,6 +28,7 @@ use tsf_policy::mcp::{
     ExploreProposal,
     ReviewFinding, ReviewVerdictProposal, RunProposal, WayfinderTurnProposal,
 };
+use tsf_policy::perf_guard::PerfGuardVerdict;
 use tsf_policy::public_release::PublicIssueDedupeDecision;
 use tsf_policy::readiness::RecurringRetroClass;
 use tsf_policy::triage::{BaseCheckResult, PreflightFailure, RunnerFailureKind};
@@ -118,6 +122,53 @@ pub struct ClimbCheckMeasurement {
     pub unit: String,
 }
 
+/// Result of evaluating one declarative `[[perf_guards]]` regression check inside clean-room `Check`
+/// (Spec §3.1, ADR-0013 amendment).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerfGuardResult {
+    pub name: String,
+    pub direction: PerfDirection,
+    pub mode: PerfGuardMode,
+    pub baseline_median: f64,
+    pub candidate_median: f64,
+    pub delta: f64,
+    pub rel_delta: f64,
+    pub tolerance: f64,
+    #[serde(default)]
+    pub unit: String,
+    pub verdict: PerfGuardVerdict,
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default)]
+    pub baseline_samples: Vec<f64>,
+    #[serde(default)]
+    pub candidate_samples: Vec<f64>,
+    #[serde(default)]
+    pub optimize_eligible: bool,
+}
+
+/// Replay-safe summary of `[[perf_guards]]` evidence carried across `WorkItemWorkflow` check and
+/// post-review polish decisions (Spec §3.3, §3.4).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerfEvidenceSnapshot {
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub perf_config_sha: String,
+    #[serde(default)]
+    pub harness_tree_sha: String,
+    #[serde(default)]
+    pub perf_fingerprint: Option<String>,
+    #[serde(default)]
+    pub results: Vec<PerfGuardResult>,
+    #[serde(default)]
+    pub optimize_enabled: bool,
+    #[serde(default)]
+    pub eligible_optimize_guards: Vec<String>,
+}
+
 /// Structured output returned by `RunnerActivities::execute_check_run` for all expected
 /// policy, preflight, runner, and check outcomes (ADR-0003).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +213,10 @@ pub struct ExecuteCheckRunOutput {
     pub climb_measurement: Option<ClimbCheckMeasurement>,
     #[serde(default)]
     pub executed_tests: Option<u64>,
+    #[serde(default)]
+    pub perf_guard_results: Vec<PerfGuardResult>,
+    #[serde(default)]
+    pub perf_evidence: Option<PerfEvidenceSnapshot>,
 }
 
 /// Input to `RunnerActivities::reap_and_classify_orphan_run` when a Runner activity fails/times out.
@@ -1381,6 +1436,85 @@ impl OrchestratorActivities {
     pub fn fetch_scheduled_explore_target(
         input: FetchScheduledExploreTargetInput,
     ) -> FetchScheduledExploreTargetOutput {
+        unimplemented!()
+    }
+
+    // --- Track 1: Upstream Release Watchers (Spec §2, ADR-0016) ---
+    /// Zero-token host activity polling external release feeds via fixed-allowlist
+    /// `UpstreamSourceClient`, atomically updating cursor + outbox and draining pending/assessed rows.
+    #[activity(name = "poll_upstream_watch")]
+    pub fn poll_upstream_watch(input: PollUpstreamWatchInput) -> PollUpstreamWatchOutput {
+        unimplemented!()
+    }
+
+    /// Zero-token host activity reserving 1 daily scheduled-run slot, verifying frozen evidence,
+    /// resolving `base_sha`, and building the read-only `UpstreamAssess` prompt packet.
+    #[activity(name = "fetch_upstream_assess_context")]
+    pub fn fetch_upstream_assess_context(
+        input: FetchUpstreamAssessContextInput,
+    ) -> FetchUpstreamAssessContextOutput {
+        unimplemented!()
+    }
+
+    /// Persist `runs` + `runs_fts` accounting and validated `verdict_json` (`status = 'assessed'`)
+    /// BEFORE any GitHub write (Spec §2.5).
+    #[activity(name = "persist_upstream_assessment")]
+    pub fn persist_upstream_assessment(
+        input: PersistUpstreamAssessmentInput,
+    ) -> PersistUpstreamAssessmentOutput {
+        unimplemented!()
+    }
+
+    /// Retry-safe GitHub publication of a persisted upstream assessment with marker reconciliation,
+    /// cross-version open-issue deduplication, and policy-clamped label routing (Spec §2.5).
+    #[activity(name = "publish_upstream_assessment")]
+    pub fn publish_upstream_assessment(
+        input: PublishUpstreamAssessmentInput,
+    ) -> PublishUpstreamAssessmentOutput {
+        unimplemented!()
+    }
+
+    // --- Track 3: Trusted Host-Side iOS Release Staging & SpokenShelf Draft PR (Spec §4, ADR-0015) ---
+    /// Prepare private Fastlane metadata + diff-driven Manual QA Test Plan Draft PR via disposable
+    /// Runner (`AgentTaskRole::ReleasePrep`, zero Apple certs).
+    #[activity(name = "stage_release_metadata")]
+    pub fn stage_release_metadata(input: StageReleaseMetadataInput) -> StageReleaseMetadataOutput {
+        unimplemented!()
+    }
+
+    /// Trusted host-side (`trusted-macos-release` queue) clean archive, manual signing verification,
+    /// and TestFlight beta upload (`testFlightInternalTestingOnly = false`, zero App Store submission).
+    #[activity(name = "archive_and_upload_testflight")]
+    pub fn archive_and_upload_testflight(
+        input: ArchiveAndUploadTestFlightInput,
+    ) -> ArchiveAndUploadTestFlightOutput {
+        unimplemented!()
+    }
+
+    /// Single non-blocking App Store Connect build processing status poll executed between bounded
+    /// Temporal timers after the `trusted_macos_release` capacity lease has been released (Spec §4.4).
+    #[activity(name = "poll_testflight_processing")]
+    pub fn poll_testflight_processing(
+        input: PollTestFlightProcessingInput,
+    ) -> PollTestFlightProcessingOutput {
+        unimplemented!()
+    }
+
+    /// Upsert `en-US` `betaBuildLocalizations` `"What to Test"` and attach the `VALID` TestFlight
+    /// build strictly to verified internal beta groups (`isInternalGroup == true` allowlist).
+    #[activity(name = "upsert_testflight_what_to_test")]
+    pub fn upsert_testflight_what_to_test(
+        input: UpsertTestFlightWhatToTestInput,
+    ) -> UpsertTestFlightWhatToTestOutput {
+        unimplemented!()
+    }
+
+    /// Stage paired sanitized pre-tag `SpokenShelf` Draft PR (`--draft`, CAS `--force-with-lease`,
+    /// Layer-1 `asset_copies` + symlink rejection, post-copy Layer-2 leak scan, clean-room `Check`).
+    #[activity(name = "stage_spokenshelf_draft_pr")]
+    pub fn stage_spokenshelf_draft_pr(
+        input: StageSpokenShelfDraftPrInput,
+    ) -> StageSpokenShelfDraftPrOutput {
         unimplemented!()
     }
 }
@@ -2805,4 +2939,304 @@ pub struct FetchScheduledExploreTargetOutput {
     pub operator_login: String,
     #[serde(default)]
     pub context: Option<FetchExploreContextOutput>,
+}
+
+// --- Track 1: Upstream Release Watchers DTOs (Spec §2, ADR-0016) ---
+
+/// Input to zero-token host activity `OrchestratorActivities::poll_upstream_watch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollUpstreamWatchInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub watch: UpstreamWatchConfig,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    #[serde(default)]
+    pub force_reassess: bool,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub retry_only: bool,
+    pub now_ms: i64,
+}
+
+/// Discriminated outcome returned by `OrchestratorActivities::poll_upstream_watch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PollUpstreamWatchOutcome {
+    NoChange {
+        reason: String,
+    },
+    AssessPending {
+        assessment_id: String,
+        observed_version: String,
+    },
+    PublishPending {
+        assessment_id: String,
+        observed_version: String,
+    },
+}
+
+/// Output from `OrchestratorActivities::poll_upstream_watch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollUpstreamWatchOutput {
+    pub outcome: PollUpstreamWatchOutcome,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub rate_limited_until_ms: Option<i64>,
+}
+
+/// Input to zero-token host activity `OrchestratorActivities::fetch_upstream_assess_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchUpstreamAssessContextInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub assessment_id: String,
+    pub prompt_file: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub schedule_ticket_policy: Option<ScheduledTicketPolicy>,
+    #[serde(default)]
+    pub manual_trigger: bool,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::fetch_upstream_assess_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchUpstreamAssessContextOutput {
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    #[serde(default)]
+    pub timeout_minutes: u32,
+    #[serde(default)]
+    pub max_project_workitems: u32,
+    #[serde(default)]
+    pub effective_ticket_policy: Option<ScheduledTicketPolicy>,
+    #[serde(default)]
+    pub explore_auto_ready: bool,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub prompt_packet_md: String,
+    #[serde(default)]
+    pub broker_context: BrokerContextSnapshot,
+}
+
+/// Input to `OrchestratorActivities::persist_upstream_assessment` (Step 4, Spec §2.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistUpstreamAssessmentInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub assessment_id: String,
+    pub base_sha: String,
+    #[serde(default = "default_linux_standard")]
+    pub pool: RunnerPool,
+    pub agent_outcome: Box<ExecuteAgentRunOutput>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::persist_upstream_assessment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistUpstreamAssessmentOutput {
+    pub assessment_id: String,
+    pub persisted: bool,
+    pub retryable: bool,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    pub summary: String,
+}
+
+/// Input to retry-safe `OrchestratorActivities::publish_upstream_assessment` (Step 5, Spec §2.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishUpstreamAssessmentInput {
+    pub run_id: RunId,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub assessment_id: String,
+    #[serde(default)]
+    pub schedule_ticket_policy: Option<ScheduledTicketPolicy>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::publish_upstream_assessment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishUpstreamAssessmentOutput {
+    pub assessment_id: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub created_issue_number: Option<u64>,
+    #[serde(default)]
+    pub supplemented_issue_number: Option<u64>,
+    #[serde(default)]
+    pub suppressed: bool,
+    pub summary: String,
+}
+
+// --- Track 3: Trusted Host-Side iOS Release Staging & SpokenShelf Draft PR DTOs (Spec §4, ADR-0015) ---
+
+/// Input to `OrchestratorActivities::stage_release_metadata`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReleaseMetadataInput {
+    pub run_id: RunId,
+    pub candidate_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub version: String,
+    pub source_sha: String,
+    pub base_branch: String,
+    #[serde(default)]
+    pub previous_tag: Option<String>,
+    pub operator_login: String,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::stage_release_metadata`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReleaseMetadataOutput {
+    pub candidate_id: String,
+    pub skipped_empty_diff: bool,
+    #[serde(default)]
+    pub private_pr_number: Option<u64>,
+    #[serde(default)]
+    pub private_pr_url: Option<String>,
+    #[serde(default)]
+    pub private_pr_head_sha: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub qa_test_plan_md: String,
+    #[serde(default)]
+    pub what_to_test_en_us: String,
+    pub summary: String,
+}
+
+/// Input to trusted host-side `OrchestratorActivities::archive_and_upload_testflight`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveAndUploadTestFlightInput {
+    pub run_id: RunId,
+    pub candidate_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub version: String,
+    pub source_sha: String,
+    #[serde(default)]
+    pub resume_build_number: Option<u64>,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::archive_and_upload_testflight`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveAndUploadTestFlightOutput {
+    pub candidate_id: String,
+    pub build_number: u64,
+    #[serde(default)]
+    pub asc_build_id: Option<String>,
+    pub upload_outcome_unknown: bool,
+    pub succeeded: bool,
+    #[serde(default)]
+    pub fault_code: Option<FaultCode>,
+    pub summary: String,
+}
+
+/// Input to `OrchestratorActivities::poll_testflight_processing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollTestFlightProcessingInput {
+    pub candidate_id: String,
+    pub project_id: String,
+    pub version: String,
+    pub build_number: u64,
+    #[serde(default)]
+    pub asc_build_id: Option<String>,
+    pub now_ms: i64,
+}
+
+/// App Store Connect build `processingState` observed during Temporal-timer polling (Spec §4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestFlightProcessingStatus {
+    NotFound,
+    Processing,
+    Valid,
+    Failed,
+    Invalid,
+}
+
+/// Output from `OrchestratorActivities::poll_testflight_processing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollTestFlightProcessingOutput {
+    pub status: TestFlightProcessingStatus,
+    #[serde(default)]
+    pub asc_build_id: Option<String>,
+    pub detail: String,
+}
+
+/// Input to `OrchestratorActivities::upsert_testflight_what_to_test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertTestFlightWhatToTestInput {
+    pub candidate_id: String,
+    pub project_id: String,
+    pub version: String,
+    pub build_number: u64,
+    pub asc_build_id: String,
+    pub what_to_test_en_us: String,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::upsert_testflight_what_to_test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertTestFlightWhatToTestOutput {
+    pub asc_build_id: String,
+    pub localization_updated: bool,
+    #[serde(default)]
+    pub attached_internal_groups: Vec<String>,
+    pub summary: String,
+}
+
+/// Input to `OrchestratorActivities::stage_spokenshelf_draft_pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageSpokenShelfDraftPrInput {
+    pub run_id: RunId,
+    pub candidate_id: String,
+    pub project_id: String,
+    pub primary_owner: String,
+    pub primary_repo: String,
+    pub version: String,
+    pub source_sha: String,
+    pub operator_login: String,
+    pub now_ms: i64,
+}
+
+/// Output from `OrchestratorActivities::stage_spokenshelf_draft_pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageSpokenShelfDraftPrOutput {
+    pub candidate_id: String,
+    pub public_owner: String,
+    pub public_repo: String,
+    pub public_pr_number: u64,
+    pub public_pr_url: String,
+    pub public_head_sha: String,
+    pub public_tree_sha: String,
+    pub branch_name: String,
+    pub summary: String,
 }

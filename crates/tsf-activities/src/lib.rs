@@ -39,36 +39,42 @@ use tsf_policy::harness::UsageStats;
 use tsf_policy::mcp::ChangeKind;
 use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
-    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ClimbBaseScoreSnapshot,
-    ExecuteAdversarialStage1Input, ExecuteAdversarialStage1Output, ExecuteAgentRunInput,
-    ExecuteAgentRunOutput, ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput,
-    ExecuteCheckRunInput, ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
+    ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
+    ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ArchiveAndUploadTestFlightInput,
+    ArchiveAndUploadTestFlightOutput, ClimbBaseScoreSnapshot, ExecuteAdversarialStage1Input,
+    ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
+    ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput, ExecuteCheckRunInput,
+    ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
     FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
     FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchExploreContextInput,
     FetchExploreContextOutput, FetchOpenReviewThreadsInput, FetchOpenReviewThreadsOutput,
-    FetchRetroContextInput, FetchRetroContextOutput,
-    FetchReviewContextInput, FetchReviewContextOutput, FetchReworkContextInput,
-    ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
-    FetchReworkContextOutput, FetchScheduledExploreTargetInput, FetchScheduledExploreTargetOutput,
-    FetchScoutContextInput, FetchScoutContextOutput, FetchWayfinderContextInput, FetchWayfinderContextOutput,
-    FetchWorkItemContextInput, FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput,
-    FinalizeClimbCheckOutcomeOutput, FinalizePublicReleaseInput, FinalizePublicReleaseOutput,
-    IngestPublicIssueInput, IngestPublicIssueOutput, LookupBaseCheckCacheInput,
-    LookupClimbBaseScoreInput, PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput,
-    ProvisionRepositoryInput, ProvisionRepositoryOutput, PruneCachesAndArchivesInput,
-    PruneCachesAndArchivesOutput, PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput,
-    PublishCheckEffectsInput, PublishCheckEffectsOutput, PublishClimbEffectsInput,
-    PublishClimbEffectsOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
-    PublishExploreEffectsInput, PublishExploreEffectsOutput,
-    PublishImplementEffectsInput, PublishImplementEffectsOutput, PublishPublicReleasePrInput,
-    PublishPublicReleasePrOutput, PublishRetroEffectsInput, PublishRetroEffectsOutput,
-    PublishReviewEffectsInput, PublishReviewEffectsOutput, PublishRunEffectsInput,
-    PublishRunEffectsOutput, PublishScoutEffectsInput, PublishScoutEffectsOutput,
+    FetchRetroContextInput, FetchRetroContextOutput, FetchReviewContextInput,
+    FetchReviewContextOutput, FetchReworkContextInput, FetchReworkContextOutput,
+    FetchScheduledExploreTargetInput, FetchScheduledExploreTargetOutput, FetchScoutContextInput,
+    FetchScoutContextOutput, FetchUpstreamAssessContextInput, FetchUpstreamAssessContextOutput,
+    FetchWayfinderContextInput, FetchWayfinderContextOutput, FetchWorkItemContextInput,
+    FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput, FinalizeClimbCheckOutcomeOutput,
+    FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
+    IngestPublicIssueOutput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
+    PersistUpstreamAssessmentInput, PersistUpstreamAssessmentOutput, PollTestFlightProcessingInput,
+    PollTestFlightProcessingOutput, PollUpstreamWatchInput, PollUpstreamWatchOutput,
+    PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput, ProvisionRepositoryInput,
+    ProvisionRepositoryOutput, PruneCachesAndArchivesInput, PruneCachesAndArchivesOutput,
+    PublishAdversarialEffectsInput, PublishAdversarialEffectsOutput, PublishCheckEffectsInput,
+    PublishCheckEffectsOutput, PublishClimbEffectsInput, PublishClimbEffectsOutput,
+    PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput, PublishExploreEffectsInput,
+    PublishExploreEffectsOutput, PublishImplementEffectsInput, PublishImplementEffectsOutput,
+    PublishPublicReleasePrInput, PublishPublicReleasePrOutput, PublishRetroEffectsInput,
+    PublishRetroEffectsOutput, PublishReviewEffectsInput, PublishReviewEffectsOutput,
+    PublishRunEffectsInput, PublishRunEffectsOutput, PublishScoutEffectsInput,
+    PublishScoutEffectsOutput, PublishUpstreamAssessmentInput, PublishUpstreamAssessmentOutput,
     PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput, ReapOrphanRunInput,
     ReapOrphanRunOutput, ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput,
-    RecordClimbBaseScoreInput, ReplayMissedWebhooksInput,
-    ReplayMissedWebhooksOutput, ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput,
-    StageAndScanPublicReleaseInput, StageAndScanPublicReleaseOutput,
+    RecordClimbBaseScoreInput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
+    ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
+    StageAndScanPublicReleaseOutput, StageReleaseMetadataInput, StageReleaseMetadataOutput,
+    StageSpokenShelfDraftPrInput, StageSpokenShelfDraftPrOutput, UpsertTestFlightWhatToTestInput,
+    UpsertTestFlightWhatToTestOutput,
 };
 
 use crate::adversarial::{
@@ -318,6 +324,8 @@ impl RunnerActivitiesImpl {
                 forbidden_path_failure: None,
                 climb_measurement: None,
                 executed_tests: None,
+                perf_guard_results: Vec::new(),
+                perf_evidence: None,
             })
         };
 
@@ -465,6 +473,95 @@ impl RunnerActivitiesImpl {
     }
 }
 
+/// Injectable execution seam for Track 1 Upstream Release Watcher host activities (Spec §2, ADR-0016).
+pub trait UpstreamWatchExecutor: Send + Sync {
+    fn poll_upstream_watch<'a>(
+        &'a self,
+        input: PollUpstreamWatchInput,
+    ) -> Pin<Box<dyn Future<Output = Result<PollUpstreamWatchOutput, ActivityError>> + Send + 'a>>;
+
+    fn fetch_upstream_assess_context<'a>(
+        &'a self,
+        input: FetchUpstreamAssessContextInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<FetchUpstreamAssessContextOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    fn persist_upstream_assessment<'a>(
+        &'a self,
+        input: PersistUpstreamAssessmentInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<PersistUpstreamAssessmentOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    fn publish_upstream_assessment<'a>(
+        &'a self,
+        input: PublishUpstreamAssessmentInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<PublishUpstreamAssessmentOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
+/// Injectable execution seam for Track 3 Trusted Host-Side iOS Release Staging & SpokenShelf Draft PR
+/// activities (Spec §4, ADR-0015).
+pub trait ReleaseStagingExecutor: Send + Sync {
+    fn stage_release_metadata<'a>(
+        &'a self,
+        input: StageReleaseMetadataInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<StageReleaseMetadataOutput, ActivityError>> + Send + 'a>,
+    >;
+
+    fn archive_and_upload_testflight<'a>(
+        &'a self,
+        ctx: ActivityContext,
+        input: ArchiveAndUploadTestFlightInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<ArchiveAndUploadTestFlightOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    fn poll_testflight_processing<'a>(
+        &'a self,
+        input: PollTestFlightProcessingInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<PollTestFlightProcessingOutput, ActivityError>> + Send + 'a>,
+    >;
+
+    fn upsert_testflight_what_to_test<'a>(
+        &'a self,
+        input: UpsertTestFlightWhatToTestInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<UpsertTestFlightWhatToTestOutput, ActivityError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    fn stage_spokenshelf_draft_pr<'a>(
+        &'a self,
+        input: StageSpokenShelfDraftPrInput,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<StageSpokenShelfDraftPrOutput, ActivityError>> + Send + 'a>,
+    >;
+}
+
 /// Optional observer invoked whenever `OrchestratorActivitiesImpl::publish_run_effects` executes.
 pub type PublishObserver = Arc<dyn Fn(&PublishRunEffectsInput) + Send + Sync>;
 
@@ -489,6 +586,8 @@ pub struct OrchestratorActivitiesImpl {
     adversarial_stage2_context_fetcher: Option<Arc<dyn AdversarialStage2ContextFetcher>>,
     autonomous_merge_executor: Option<Arc<dyn AutonomousMergeExecutor>>,
     climb_executor: Option<Arc<dyn ClimbExecutor>>,
+    upstream_watch_executor: Option<Arc<dyn UpstreamWatchExecutor>>,
+    release_staging_executor: Option<Arc<dyn ReleaseStagingExecutor>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -614,6 +713,22 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_climb_executor(mut self, executor: Arc<dyn ClimbExecutor>) -> Self {
         self.climb_executor = Some(executor);
+        self
+    }
+
+    pub fn with_upstream_watch_executor(
+        mut self,
+        executor: Arc<dyn UpstreamWatchExecutor>,
+    ) -> Self {
+        self.upstream_watch_executor = Some(executor);
+        self
+    }
+
+    pub fn with_release_staging_executor(
+        mut self,
+        executor: Arc<dyn ReleaseStagingExecutor>,
+    ) -> Self {
+        self.release_staging_executor = Some(executor);
         self
     }
 }
@@ -1219,6 +1334,215 @@ impl OrchestratorActivitiesImpl {
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
                 "ExploreContextFetcher not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PollUpstreamWatch)]
+    pub async fn poll_upstream_watch(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PollUpstreamWatchInput,
+    ) -> Result<PollUpstreamWatchOutput, ActivityError> {
+        if let Some(exec) = &self.upstream_watch_executor {
+            return exec.poll_upstream_watch(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "UpstreamWatchExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::FetchUpstreamAssessContext)]
+    pub async fn fetch_upstream_assess_context(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: FetchUpstreamAssessContextInput,
+    ) -> Result<FetchUpstreamAssessContextOutput, ActivityError> {
+        if let Some(exec) = &self.upstream_watch_executor {
+            return exec.fetch_upstream_assess_context(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "UpstreamWatchExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PersistUpstreamAssessment)]
+    pub async fn persist_upstream_assessment(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PersistUpstreamAssessmentInput,
+    ) -> Result<PersistUpstreamAssessmentOutput, ActivityError> {
+        if let Some(exec) = &self.upstream_watch_executor {
+            return exec.persist_upstream_assessment(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "UpstreamWatchExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PublishUpstreamAssessment)]
+    pub async fn publish_upstream_assessment(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PublishUpstreamAssessmentInput,
+    ) -> Result<PublishUpstreamAssessmentOutput, ActivityError> {
+        if let Some(exec) = &self.upstream_watch_executor {
+            return exec.publish_upstream_assessment(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "UpstreamWatchExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::StageReleaseMetadata)]
+    pub async fn stage_release_metadata(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: StageReleaseMetadataInput,
+    ) -> Result<StageReleaseMetadataOutput, ActivityError> {
+        if let Some(exec) = &self.release_staging_executor {
+            return exec.stage_release_metadata(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ReleaseStagingExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ArchiveAndUploadTestflight)]
+    pub async fn archive_and_upload_testflight(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ArchiveAndUploadTestFlightInput,
+    ) -> Result<ArchiveAndUploadTestFlightOutput, ActivityError> {
+        if let Some(exec) = &self.release_staging_executor {
+            return exec.archive_and_upload_testflight(ctx, input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ReleaseStagingExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PollTestflightProcessing)]
+    pub async fn poll_testflight_processing(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PollTestFlightProcessingInput,
+    ) -> Result<PollTestFlightProcessingOutput, ActivityError> {
+        if let Some(exec) = &self.release_staging_executor {
+            return exec.poll_testflight_processing(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ReleaseStagingExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::UpsertTestflightWhatToTest)]
+    pub async fn upsert_testflight_what_to_test(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: UpsertTestFlightWhatToTestInput,
+    ) -> Result<UpsertTestFlightWhatToTestOutput, ActivityError> {
+        if let Some(exec) = &self.release_staging_executor {
+            return exec.upsert_testflight_what_to_test(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ReleaseStagingExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::StageSpokenshelfDraftPr)]
+    pub async fn stage_spokenshelf_draft_pr(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: StageSpokenShelfDraftPrInput,
+    ) -> Result<StageSpokenShelfDraftPrOutput, ActivityError> {
+        if let Some(exec) = &self.release_staging_executor {
+            return exec.stage_spokenshelf_draft_pr(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "ReleaseStagingExecutor not configured on this worker",
+            ),
+        )))
+    }
+}
+
+/// Dedicated activity handler registered strictly on the host `trusted-macos-release` Task Queue
+/// (Trust Boundary 3, ADR-0015).
+#[derive(Default, Clone)]
+pub struct TrustedReleaseActivitiesImpl {
+    executor: Option<Arc<dyn ReleaseStagingExecutor>>,
+}
+
+impl TrustedReleaseActivitiesImpl {
+    pub fn with_executor(mut self, executor: Arc<dyn ReleaseStagingExecutor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+}
+
+#[activities]
+impl TrustedReleaseActivitiesImpl {
+    #[activity(definition = tsf_workflows::activities::ArchiveAndUploadTestflight)]
+    pub async fn archive_and_upload_testflight(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ArchiveAndUploadTestFlightInput,
+    ) -> Result<ArchiveAndUploadTestFlightOutput, ActivityError> {
+        if let Some(exec) = &self.executor {
+            return exec.archive_and_upload_testflight(ctx, input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "TrustedReleaseActivitiesImpl ReleaseStagingExecutor not configured",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::PollTestflightProcessing)]
+    pub async fn poll_testflight_processing(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: PollTestFlightProcessingInput,
+    ) -> Result<PollTestFlightProcessingOutput, ActivityError> {
+        if let Some(exec) = &self.executor {
+            return exec.poll_testflight_processing(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "TrustedReleaseActivitiesImpl ReleaseStagingExecutor not configured",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::UpsertTestflightWhatToTest)]
+    pub async fn upsert_testflight_what_to_test(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: UpsertTestFlightWhatToTestInput,
+    ) -> Result<UpsertTestFlightWhatToTestOutput, ActivityError> {
+        if let Some(exec) = &self.executor {
+            return exec.upsert_testflight_what_to_test(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "TrustedReleaseActivitiesImpl ReleaseStagingExecutor not configured",
             ),
         )))
     }

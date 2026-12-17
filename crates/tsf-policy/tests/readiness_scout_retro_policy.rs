@@ -221,6 +221,7 @@ fn schedule_id_and_reconciliation_plan_compute_create_update_delete_and_pause_st
             role: RepoRole::Primary,
         }],
         public_sanitization: None,
+        testflight: None,
     };
 
     let sched_a = ScheduleConfig {
@@ -233,6 +234,7 @@ fn schedule_id_and_reconciliation_plan_compute_create_update_delete_and_pause_st
         pool: RunnerPool::LinuxStandard,
         ticket_policy: Some(ScheduledTicketPolicy::AutoReady), // Must clamp downward to Intake!
         allow_noop: true,
+        watch: None,
     };
     let sched_b = ScheduleConfig {
         name: "monthly-retro".into(),
@@ -244,6 +246,7 @@ fn schedule_id_and_reconciliation_plan_compute_create_update_delete_and_pause_st
         pool: RunnerPool::LinuxHeavy,
         ticket_policy: None,
         allow_noop: true,
+        watch: None,
     };
 
     let desired = vec![

@@ -47,6 +47,7 @@ use tsf_policy::readiness::{
 use tsf_workflows::scheduled::{
     ScheduledExploreInput, ScheduledRatchetInput, ScheduledRetroInput, ScheduledScoutInput,
     ScheduledTaskKind, ScheduledTriggerInput, ScheduledTriggerWorkflow,
+    ScheduledUpstreamWatchInput,
 };
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -119,6 +120,12 @@ pub enum ScheduleCommands {
     /// Immediately trigger one execution of a Temporal Schedule (`tsf-sched/...` or `<project> <name>`).
     Trigger(ScheduleTriggerArgs),
 
+    /// Force a one-shot reassessment of an `upstream_watch` schedule against the current or specified release version.
+    Reassess(ScheduleReassessArgs),
+
+    /// Drain/resume any `retryable` or unpublished `assessed` upstream watch row without re-polling upstream.
+    Retry(ScheduleRetryArgs),
+
     /// Pause a Temporal Schedule (`tsf-sched/...` or `<project> <name>`).
     Pause(SchedulePauseArgs),
 
@@ -143,6 +150,34 @@ pub struct ScheduleListArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ScheduleTriggerArgs {
+    /// Schedule identifier: `<schedule_id>` (`tsf-sched/<project>/<repo>/<name>`),
+    /// `<project> <name>`, or `<project> <repo> <name>`.
+    #[arg(required = true, num_args = 1..=3)]
+    pub target: Vec<String>,
+
+    /// Emit structured JSON instead of human-readable status.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ScheduleReassessArgs {
+    /// Schedule identifier: `<schedule_id>` (`tsf-sched/<project>/<repo>/<name>`),
+    /// `<project> <name>`, or `<project> <repo> <name>`.
+    #[arg(required = true, num_args = 1..=3)]
+    pub target: Vec<String>,
+
+    /// Optional explicit upstream version/tag to reassess (defaults to latest recorded release).
+    #[arg(long)]
+    pub version: Option<String>,
+
+    /// Emit structured JSON instead of human-readable status.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ScheduleRetryArgs {
     /// Schedule identifier: `<schedule_id>` (`tsf-sched/<project>/<repo>/<name>`),
     /// `<project> <name>`, or `<project> <repo> <name>`.
     #[arg(required = true, num_args = 1..=3)]
@@ -336,6 +371,8 @@ pub async fn reconcile_project_schedules(
     let mut desired: Vec<DesiredProjectSchedule> = Vec::new();
     let mut ticket_policy_overrides: BTreeMap<String, Option<ScheduledTicketPolicy>> =
         BTreeMap::new();
+    let mut all_watch_configs: BTreeMap<String, tsf_policy::config::UpstreamWatchConfig> =
+        BTreeMap::new();
     let skipped_unsupported: Vec<String> = Vec::new();
     let mut missing_mirror_projects: Vec<(String, String)> = Vec::new();
 
@@ -374,6 +411,8 @@ pub async fn reconcile_project_schedules(
             let repo_cfg = RepoConfig::from_toml_str(&raw_toml)?;
             repo_cfg.validate_against_project(project)?;
 
+            let mut watch_configs: BTreeMap<String, tsf_policy::config::UpstreamWatchConfig> =
+                BTreeMap::new();
             for sched in &repo_cfg.schedules {
                 let d =
                     DesiredProjectSchedule::from_configs(project, &repo.owner, &repo.name, sched);
@@ -385,8 +424,17 @@ pub async fn reconcile_project_schedules(
                         ticket_policy_overrides.insert(d.schedule_id.clone(), sched.ticket_policy);
                         desired.push(d);
                     }
+                    ScheduleTask::UpstreamWatch => {
+                        if let Some(watch_cfg) = sched.watch.clone() {
+                            ticket_policy_overrides
+                                .insert(d.schedule_id.clone(), sched.ticket_policy);
+                            watch_configs.insert(d.schedule_id.clone(), watch_cfg);
+                            desired.push(d);
+                        }
+                    }
                 }
             }
+            all_watch_configs.extend(watch_configs);
         }
     }
 
@@ -449,7 +497,8 @@ pub async fn reconcile_project_schedules(
             .get(&item.schedule_id)
             .copied()
             .flatten();
-        let trigger_input = build_scheduled_trigger_input(&item, raw_override)?;
+        let watch_cfg = all_watch_configs.get(&item.schedule_id).cloned();
+        let trigger_input = build_scheduled_trigger_input(&item, raw_override, watch_cfg)?;
         let proto_sched = build_atomic_schedule_proto(client, &item, &trigger_input).await?;
         let mut svc_client = client.clone();
 
@@ -503,6 +552,7 @@ pub async fn reconcile_project_schedules(
 fn build_scheduled_trigger_input(
     item: &DesiredProjectSchedule,
     schedule_ticket_policy_override: Option<ScheduledTicketPolicy>,
+    watch_cfg: Option<tsf_policy::config::UpstreamWatchConfig>,
 ) -> Result<ScheduledTriggerInput, ScheduleCliError> {
     let task_kind = match item.task {
         ScheduleTask::Scout => ScheduledTaskKind::Scout(ScheduledScoutInput {
@@ -542,6 +592,26 @@ fn build_scheduled_trigger_input(
             pool: Some(item.pool),
             manual_trigger: false,
         }),
+        ScheduleTask::UpstreamWatch => {
+            let watch = watch_cfg.ok_or_else(|| {
+                ScheduleCliError::PolicyRefused(format!(
+                    "upstream_watch schedule '{}' missing [schedules.watch] configuration",
+                    item.schedule_id
+                ))
+            })?;
+            ScheduledTaskKind::UpstreamWatch(ScheduledUpstreamWatchInput {
+                owner: item.owner.clone(),
+                repo: item.repo_name.clone(),
+                prompt_file: item.prompt_file.clone(),
+                pool: item.pool,
+                ticket_policy: schedule_ticket_policy_override,
+                watch,
+                manual_trigger: false,
+                force_reassess: false,
+                target_version: None,
+                retry_only: false,
+            })
+        }
     };
 
     Ok(ScheduledTriggerInput {
@@ -673,6 +743,21 @@ pub async fn run_ctl_schedule(args: ScheduleArgs) -> Result<(), ScheduleCliError
                 paused: None,
             };
             emit_mutation_report(&report, trig_args.json)
+        }
+        ScheduleCommands::Reassess(reassess_args) => {
+            let schedule_id =
+                resolve_schedule_target(&client, &state_dir, &reassess_args.target).await?;
+            Err(ScheduleCliError::PolicyRefused(format!(
+                "tsf ctl schedule reassess '{schedule_id}' (version={:?}) pending live implementation (Ticket #107)",
+                reassess_args.version
+            )))
+        }
+        ScheduleCommands::Retry(retry_args) => {
+            let schedule_id =
+                resolve_schedule_target(&client, &state_dir, &retry_args.target).await?;
+            Err(ScheduleCliError::PolicyRefused(format!(
+                "tsf ctl schedule retry '{schedule_id}' pending live implementation (Ticket #107)"
+            )))
         }
         ScheduleCommands::Pause(pause_args) => {
             let schedule_id =

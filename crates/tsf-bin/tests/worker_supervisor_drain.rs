@@ -168,6 +168,7 @@ async fn stage_a_drain_preserves_inflight_activity_completes_publish_and_release
         coordinator_budget: CapacityBudget::default(),
         enable_runner_macos: true,
         macos_runner_activities: None,
+        trusted_release_activities: None,
         reconcile_egress_guard_on_startup: false,
         reconcile_orphans_on_startup: true,
         reconcile_hot_backups_schedule: true,
@@ -382,6 +383,7 @@ async fn stage_a_drain_deadline_expiry_disambiguates_drain_stalled_and_runner_re
         coordinator_budget: CapacityBudget::default(),
         enable_runner_macos: false,
         macos_runner_activities: None,
+        trusted_release_activities: None,
         reconcile_egress_guard_on_startup: false,
         reconcile_orphans_on_startup: false,
         reconcile_hot_backups_schedule: false,
@@ -558,6 +560,8 @@ impl tsf_activities::check::CheckRunExecutor for HeartbeatingCheckExecutor {
                 forbidden_path_failure: None,
                 climb_measurement: None,
                 executed_tests: None,
+                perf_guard_results: Vec::new(),
+                perf_evidence: None,
             })
         })
     }
@@ -605,6 +609,7 @@ async fn superseded_sha_cancels_inflight_check_during_stage_a_drain_under_1s() {
         coordinator_budget: CapacityBudget::default(),
         enable_runner_macos: false,
         macos_runner_activities: None,
+        trusted_release_activities: None,
         reconcile_egress_guard_on_startup: false,
         reconcile_orphans_on_startup: false,
         reconcile_hot_backups_schedule: false,

@@ -75,6 +75,8 @@ impl StubActivities {
             forbidden_path_failure: None,
             climb_measurement: None,
             executed_tests: None,
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
         })
     }
 
@@ -251,6 +253,7 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         cli_slot: None,
                         priority: tsf_policy::capacity::LeasePriority::P3,
                         maintenance_barrier: false,
+                        trusted_macos_release: false,
                     },
                     WorkflowSignalOptions::default(),
                 )

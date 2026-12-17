@@ -41,6 +41,7 @@ use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
 use crate::build_id::current_build_id;
 use crate::ctl_deploy::{DeployArgs, DeployError, DrainArgs, run_ctl_deploy, run_ctl_drain};
+use crate::ctl_release::{ReleaseArgs, ReleaseCliError, run_ctl_release};
 use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
 use crate::history::{ExportHistoryError, export_workflow_history};
 use crate::ingress::{IngressArgs, IngressError, run_ingress_daemon};
@@ -97,6 +98,9 @@ pub enum CliError {
 
     #[error("{0}")]
     Schedule(#[from] ScheduleCliError),
+
+    #[error("{0}")]
+    Release(#[from] ReleaseCliError),
 
     #[error("{0}")]
     Console(#[from] ConsoleCliError),
@@ -208,8 +212,11 @@ pub enum CtlCommands {
     /// Onboard, list, pause, resume, and check readiness of enrolled Projects (`onboard`, `list`, `pause`, `resume`, `readiness`).
     Project(ProjectArgs),
 
-    /// Inspect, trigger, pause, and resume Temporal Schedules (`list`, `trigger`, `pause`, `resume`).
+    /// Inspect, trigger, reassess, retry, pause, and resume Temporal Schedules (`list`, `trigger`, `reassess`, `retry`, `pause`, `resume`).
     Schedule(ScheduleArgs),
+
+    /// Explicitly stage, inspect, or restage pre-tag iOS / `SpokenShelf` releases (`stage`, `status`, `restage`).
+    Release(ReleaseArgs),
 
     /// Build, codesign on a fresh Mach-O inode, verify golden + live replay, rename, and kickstart `tsf worker`.
     Deploy(DeployArgs),
@@ -882,6 +889,7 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
         CtlCommands::Runs(args) => Ok(run_ctl_runs(args)?),
         CtlCommands::Project(args) => Ok(run_ctl_project(args).await?),
         CtlCommands::Schedule(args) => Ok(run_ctl_schedule(args).await?),
+        CtlCommands::Release(args) => Ok(run_ctl_release(args).await?),
         CtlCommands::Deploy(args) => {
             let report = run_ctl_deploy(args)?;
             println!(

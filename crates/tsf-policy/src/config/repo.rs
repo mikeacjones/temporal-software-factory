@@ -30,6 +30,10 @@ pub struct RepoConfig {
     #[serde(default)]
     pub climbs: Vec<ClimbConfig>,
     #[serde(default)]
+    pub perf_guards: Vec<PerfGuardConfig>,
+    #[serde(default)]
+    pub perf_optimize: Option<PerfOptimizeConfig>,
+    #[serde(default)]
     pub schedules: Vec<ScheduleConfig>,
 }
 
@@ -308,11 +312,159 @@ pub struct ClimbConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum PerfDirection {
+    LowerIsBetter,
+    HigherIsBetter,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PerfGuardMode {
+    #[default]
+    Blocking,
+    Advisory,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PerfGuardConfig {
+    pub name: String,
+    #[serde(default = "default_perf_guard_tier")]
+    pub tier: CheckTier,
+    pub cmd: String,
+    pub direction: PerfDirection,
+    #[serde(default)]
+    pub mode: PerfGuardMode,
+    #[serde(default, alias = "abs_tol")]
+    pub max_regression_abs: f64,
+    #[serde(default, alias = "rel_tol")]
+    pub max_regression_rel: f64,
+    #[serde(default = "default_perf_samples")]
+    pub samples: u8,
+    #[serde(default)]
+    pub warmup_samples: u8,
+    #[serde(default)]
+    pub paired: Option<bool>,
+    #[serde(default)]
+    pub warn_ratio: Option<f64>,
+    #[serde(default)]
+    pub trigger_globs: Vec<String>,
+    #[serde(default)]
+    pub immutable_globs: Vec<String>,
+    #[serde(default)]
+    pub harness_globs: Vec<String>,
+}
+
+impl PerfGuardConfig {
+    /// Whether this guard runs interleaved `(base_sha, head_sha)` paired samples on the same Runner.
+    pub fn is_paired(&self) -> bool {
+        self.paired.unwrap_or(self.samples > 1)
+    }
+
+    /// Whether this guard is advisory-only (records delta without failing `Check`).
+    pub const fn is_advisory(&self) -> bool {
+        matches!(self.mode, PerfGuardMode::Advisory)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PerfOptimizeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub guards: Vec<String>,
+    #[serde(default = "default_perf_min_gain_rel")]
+    pub min_gain_rel: f64,
+    #[serde(default = "default_perf_max_diff_lines")]
+    pub max_diff_lines: u32,
+}
+
+impl Default for PerfOptimizeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            guards: Vec::new(),
+            min_gain_rel: default_perf_min_gain_rel(),
+            max_diff_lines: default_perf_max_diff_lines(),
+        }
+    }
+}
+
+/// Minimum SemVer bump level that triggers an upstream watch assessment (Spec §2.1).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionBumpKind {
+    #[default]
+    Patch,
+    Minor,
+    Major,
+}
+
+/// First-run cursor bootstrap behavior for `task = "upstream_watch"` schedules (Spec §2.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchBootstrapMode {
+    #[default]
+    #[serde(alias = "record_only")]
+    RecordLatest,
+    AssessLatest,
+}
+
+/// Fixed-allowlist external release feed source for `task = "upstream_watch"` (Spec §2.1, ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpstreamWatchSource {
+    GithubReleases {
+        repo: String,
+        #[serde(default)]
+        tag_prefix: Option<String>,
+        #[serde(default)]
+        include_prereleases: bool,
+        #[serde(default)]
+        min_bump: VersionBumpKind,
+    },
+    XcodeReleases {
+        #[serde(default)]
+        include_betas: bool,
+        #[serde(default)]
+        min_bump: VersionBumpKind,
+    },
+    Rubygems {
+        gem: String,
+        #[serde(default)]
+        include_prereleases: bool,
+        #[serde(default)]
+        min_bump: VersionBumpKind,
+    },
+    RunnerToolchain {
+        #[serde(default)]
+        pool: RunnerPool,
+    },
+}
+
+/// Alias matching Spec §2.1 terminology (`UpstreamSourceConfig`).
+pub type UpstreamSourceConfig = UpstreamWatchSource;
+
+/// Upstream release watcher settings attached to `[[schedules]]` when `task = "upstream_watch"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamWatchConfig {
+    #[serde(default)]
+    pub bootstrap_mode: WatchBootstrapMode,
+    pub source: UpstreamWatchSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum ScheduleTask {
     Scout,
     Explore,
     Ratchet,
     Retro,
+    UpstreamWatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -330,6 +482,8 @@ pub struct ScheduleConfig {
     pub ticket_policy: Option<ScheduledTicketPolicy>,
     #[serde(default = "default_true")]
     pub allow_noop: bool,
+    #[serde(default)]
+    pub watch: Option<UpstreamWatchConfig>,
 }
 
 fn default_true() -> bool {
@@ -346,6 +500,22 @@ fn default_flaky_reruns() -> u8 {
 
 fn default_climb_samples() -> u8 {
     1
+}
+
+fn default_perf_guard_tier() -> CheckTier {
+    CheckTier::Host
+}
+
+fn default_perf_samples() -> u8 {
+    1
+}
+
+fn default_perf_min_gain_rel() -> f64 {
+    0.10
+}
+
+fn default_perf_max_diff_lines() -> u32 {
+    250
 }
 
 impl RepoConfig {
@@ -452,6 +622,98 @@ impl RepoConfig {
             }
         }
 
+        let mut perf_guard_names = BTreeSet::new();
+        for guard in &self.perf_guards {
+            if guard.name.trim().is_empty() || guard.cmd.trim().is_empty() {
+                return Err(ConfigError::validation(
+                    "each [[perf_guards]] entry requires non-empty name and cmd",
+                ));
+            }
+            if !perf_guard_names.insert(guard.name.as_str()) {
+                return Err(ConfigError::validation(format!(
+                    "duplicate [[perf_guards]] name '{}'",
+                    guard.name
+                )));
+            }
+            if !matches!(guard.tier, CheckTier::Hermetic | CheckTier::Host) {
+                return Err(ConfigError::validation(format!(
+                    "perf_guard '{}' tier must be 'hermetic' or 'host' (evaluated before simulator checks)",
+                    guard.name
+                )));
+            }
+            if !guard.max_regression_abs.is_finite() || guard.max_regression_abs < 0.0 {
+                return Err(ConfigError::validation(format!(
+                    "perf_guard '{}' max_regression_abs must be finite and >= 0.0",
+                    guard.name
+                )));
+            }
+            if !guard.max_regression_rel.is_finite() || guard.max_regression_rel < 0.0 {
+                return Err(ConfigError::validation(format!(
+                    "perf_guard '{}' max_regression_rel must be finite and >= 0.0",
+                    guard.name
+                )));
+            }
+            if !(1..=5).contains(&guard.samples) {
+                return Err(ConfigError::validation(format!(
+                    "perf_guard '{}' samples={} must be within 1..=5",
+                    guard.name, guard.samples
+                )));
+            }
+            if guard.warmup_samples > 3 {
+                return Err(ConfigError::validation(format!(
+                    "perf_guard '{}' warmup_samples={} must be within 0..=3",
+                    guard.name, guard.warmup_samples
+                )));
+            }
+            if let Some(ratio) = guard.warn_ratio
+                && (!ratio.is_finite() || !(0.0..=1.0).contains(&ratio))
+            {
+                return Err(ConfigError::validation(format!(
+                    "perf_guard '{}' warn_ratio must be finite and within 0.0..=1.0",
+                    guard.name
+                )));
+            }
+            for (field, globs) in [
+                ("trigger_globs", &guard.trigger_globs),
+                ("immutable_globs", &guard.immutable_globs),
+                ("harness_globs", &guard.harness_globs),
+            ] {
+                for g in globs {
+                    crate::mcp::validate_glob_pattern(g).map_err(|reason| {
+                        ConfigError::validation(format!(
+                            "perf_guard '{}' {field} invalid glob '{g}': {reason}",
+                            guard.name
+                        ))
+                    })?;
+                }
+            }
+        }
+
+        if let Some(opt) = &self.perf_optimize {
+            if !opt.min_gain_rel.is_finite() || opt.min_gain_rel <= 0.0 {
+                return Err(ConfigError::validation(
+                    "perf_optimize.min_gain_rel must be finite and > 0.0",
+                ));
+            }
+            if opt.max_diff_lines == 0 {
+                return Err(ConfigError::validation(
+                    "perf_optimize.max_diff_lines must be >= 1",
+                ));
+            }
+            if opt.enabled && opt.guards.is_empty() {
+                return Err(ConfigError::validation(
+                    "perf_optimize.enabled = true requires at least one guard in perf_optimize.guards",
+                ));
+            }
+            for guard_name in &opt.guards {
+                if !perf_guard_names.contains(guard_name.as_str()) {
+                    return Err(ConfigError::validation(format!(
+                        "perf_optimize.guards references undefined [[perf_guards]] '{guard_name}'"
+                    )));
+                }
+            }
+        }
+
         let mut schedule_names = BTreeSet::new();
         for sched in &self.schedules {
             if sched.name.trim().is_empty()
@@ -483,6 +745,26 @@ impl RepoConfig {
                     )));
                 }
             }
+            if sched.task == ScheduleTask::UpstreamWatch {
+                if !sched.climb.trim().is_empty() {
+                    return Err(ConfigError::validation(format!(
+                        "schedule '{}' with task = \"upstream_watch\" must not specify climb",
+                        sched.name
+                    )));
+                }
+                let Some(watch) = &sched.watch else {
+                    return Err(ConfigError::validation(format!(
+                        "schedule '{}' with task = \"upstream_watch\" requires [schedules.watch]",
+                        sched.name
+                    )));
+                };
+                validate_upstream_watch_config(&sched.name, watch)?;
+            } else if sched.watch.is_some() {
+                return Err(ConfigError::validation(format!(
+                    "schedule '{}' with task != \"upstream_watch\" must not specify [schedules.watch]",
+                    sched.name
+                )));
+            }
         }
 
         Ok(())
@@ -511,6 +793,56 @@ impl RepoConfig {
             None => project_policy,
         }
     }
+}
+
+fn validate_upstream_watch_config(
+    schedule_name: &str,
+    watch: &UpstreamWatchConfig,
+) -> Result<(), ConfigError> {
+    match &watch.source {
+        UpstreamWatchSource::GithubReleases {
+            repo, tag_prefix, ..
+        } => {
+            if repo.contains("://") {
+                return Err(ConfigError::validation(format!(
+                    "schedule '{schedule_name}' watch.source.repo must be '<owner>/<repo>', never a URL"
+                )));
+            }
+            super::ProjectRepoEntry::parse_slug(repo, super::RepoRole::Primary).map_err(|_| {
+                ConfigError::validation(format!(
+                    "schedule '{schedule_name}' watch.source.repo '{repo}' must be a valid '<owner>/<repo>' slug"
+                ))
+            })?;
+            if let Some(prefix) = tag_prefix
+                && prefix
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+            {
+                return Err(ConfigError::validation(format!(
+                    "schedule '{schedule_name}' watch.source.tag_prefix '{prefix}' contains forbidden characters"
+                )));
+            }
+        }
+        UpstreamWatchSource::Rubygems { gem, .. } => {
+            let trimmed = gem.trim();
+            let valid = !trimmed.is_empty()
+                && trimmed == gem
+                && trimmed != "."
+                && trimmed != ".."
+                && !trimmed.contains("..")
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !valid {
+                return Err(ConfigError::validation(format!(
+                    "schedule '{schedule_name}' watch.source.gem '{gem}' must match ^[A-Za-z0-9._-]+$"
+                )));
+            }
+        }
+        UpstreamWatchSource::XcodeReleases { .. } | UpstreamWatchSource::RunnerToolchain { .. } => {
+        }
+    }
+    Ok(())
 }
 
 /// Generate the JSON Schema for `.tsf.toml` v1 (`tsf ctl schema`).

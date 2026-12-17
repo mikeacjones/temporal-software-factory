@@ -27,6 +27,7 @@ fn req(
         max_project_workitems: 2,
         priority,
         maintenance_barrier: false,
+        trusted_macos_release: false,
     }
 }
 

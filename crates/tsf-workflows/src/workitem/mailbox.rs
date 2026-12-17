@@ -165,6 +165,7 @@ impl WorkItemWorkflow {
         self.rework_attempts_in_epoch = 0;
         self.conflict_rework_attempts_in_epoch = 0;
         self.simplify_passes_this_epoch = 0;
+        self.polish_attempted_this_epoch = false;
         self.arbiter_reworks_in_epoch = 0;
         self.consecutive_runner_faults = 0;
         self.seen_signatures_in_epoch.clear();

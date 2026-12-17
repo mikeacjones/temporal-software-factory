@@ -2,9 +2,11 @@ use std::time::Instant;
 
 use tsf_adapters::ledger::{
     BaseCheckCacheRow, CiHealthRow, ClimbScoreCacheRow, DiscoveryRow, EventInsert,
-    ExecutedTestCountCacheRow, MAX_RUN_FTS_BYTES, ProjectRollupRow, QuotaSnapshotRow, RunFtsEntry,
-    RunListFilter, RunRecord, RunSearchFilter, RunsLedger, ScoutCursorRow, TicketDedupeRow,
-    UiInboxStateRow, WebhookDeliveryRow,
+    ExecutedTestCountCacheRow, LEDGER_SCHEMA_VERSION, MAX_RUN_FTS_BYTES, ProjectRollupRow,
+    QuotaSnapshotRow, ReleaseStagingRecordRow, RunFtsEntry, RunListFilter, RunRecord,
+    RunSearchFilter, RunsLedger, ScoutCursorRow, TicketDedupeRow, UiInboxStateRow,
+    UpstreamProviderRateLimitRow, UpstreamWatchAssessmentRow, UpstreamWatchCursorRow,
+    WebhookDeliveryRow,
 };
 
 fn sample_run(ulid: &str, project: &str, task: &str, started_at_ms: i64) -> RunRecord {
@@ -474,4 +476,283 @@ fn executed_test_count_cache_supports_put_get_overwrite_and_key_isolation() {
     assert_eq!(updated.executed_tests, 45);
     assert_eq!(updated.run_ulid, "01JFA000000000000000000102");
     assert_eq!(updated.recorded_at_ms, 2000);
+}
+
+#[test]
+fn schema_v2_migrations_create_all_six_tables_idempotently_and_bump_user_version() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("runs-ledger-v2.db");
+
+    let ledger = RunsLedger::open(&db_path).expect("open v2 ledger");
+    assert_eq!(ledger.schema_version().expect("version"), LEDGER_SCHEMA_VERSION);
+    assert_eq!(LEDGER_SCHEMA_VERSION, 2);
+
+    let tables = ledger.list_tables().expect("list_tables");
+    for required in [
+        "upstream_watch_cursors",
+        "upstream_watch_assessments",
+        "upstream_provider_rate_limits",
+        "scheduled_run_reservations",
+        "release_staging_builds",
+        "release_staging_records",
+    ] {
+        assert!(
+            tables.iter().any(|t| t == required),
+            "missing schema v2 table '{required}' in {tables:?}"
+        );
+    }
+    drop(ledger);
+
+    // Reopening existing DB must remain idempotent at user_version = 2.
+    let reopened = RunsLedger::open(&db_path).expect("reopen v2 ledger");
+    assert_eq!(reopened.schema_version().expect("version"), 2);
+}
+
+#[test]
+fn schema_v2_upstream_watch_cursors_assessments_rate_limits_and_budget_reservations_work() {
+    let ledger = RunsLedger::open_in_memory().expect("open in-memory ledger");
+
+    let cursor = UpstreamWatchCursorRow {
+        project_id: "audiobookshelf-ios".into(),
+        repo: "mikeacjones/audiobookshelf-ios".into(),
+        schedule_name: "abs-server".into(),
+        source_fingerprint: "fp-aaa".into(),
+        baseline_release_id: Some("rel-100".into()),
+        last_seen_version: Some("v2.39.0".into()),
+        last_assessed_version: Some("v2.38.0".into()),
+        etag: Some("\"etag-1\"".into()),
+        last_modified: None,
+        last_checked_at_ms: Some(1_000),
+        last_success_at_ms: Some(1_000),
+        consecutive_errors: 0,
+        backoff_until_ms: None,
+        updated_at_ms: 1_000,
+    };
+    let pending_asm = UpstreamWatchAssessmentRow {
+        assessment_id: "asm-pending".into(),
+        project_id: "audiobookshelf-ios".into(),
+        repo: "mikeacjones/audiobookshelf-ios".into(),
+        schedule_name: "abs-server".into(),
+        source_fingerprint: "fp-aaa".into(),
+        release_identity: "v2.39.0".into(),
+        observed_version: "v2.39.0".into(),
+        covered_releases_json: r#"["v2.39.0"]"#.into(),
+        evidence_sha256: "ev-sha-1".into(),
+        evidence_path: Some("/tmp/ev1.md".into()),
+        base_sha: None,
+        status: "pending".into(),
+        run_ulid: None,
+        verdict_json: None,
+        issue_number: None,
+        attempts: 0,
+        updated_at_ms: 1_000,
+    };
+
+    assert!(
+        ledger
+            .record_upstream_observation_tx(&cursor, Some(&pending_asm))
+            .expect("record observation tx")
+    );
+    let stored_cursor = ledger
+        .get_upstream_watch_cursor("audiobookshelf-ios", "mikeacjones/audiobookshelf-ios", "abs-server")
+        .expect("get cursor")
+        .expect("cursor exists");
+    assert_eq!(stored_cursor.etag.as_deref(), Some("\"etag-1\""));
+
+    // Insert a second already-assessed row and verify drain prioritizes 'assessed' ahead of 'pending'.
+    let assessed_asm = UpstreamWatchAssessmentRow {
+        assessment_id: "asm-assessed".into(),
+        release_identity: "v2.38.5".into(),
+        observed_version: "v2.38.5".into(),
+        status: "assessed".into(),
+        verdict_json: Some(r#"{"action":"noop","summary":"No API delta"}"#.into()),
+        updated_at_ms: 2_000,
+        ..pending_asm.clone()
+    };
+    assert!(
+        ledger
+            .record_upstream_observation_tx(&cursor, Some(&assessed_asm))
+            .expect("record assessed row")
+    );
+    let next = ledger
+        .find_drainable_upstream_assessment(
+            "audiobookshelf-ios",
+            "mikeacjones/audiobookshelf-ios",
+            "abs-server",
+        )
+        .expect("find drainable")
+        .expect("row found");
+    assert_eq!(next.assessment_id, "asm-assessed");
+
+    // Completing assessment atomically advances cursor.last_assessed_version.
+    assert!(
+        ledger
+            .complete_upstream_assessment_tx("asm-assessed", Some(412), "v2.38.5", 3_000)
+            .expect("complete tx")
+    );
+    let updated_cursor = ledger
+        .get_upstream_watch_cursor("audiobookshelf-ios", "mikeacjones/audiobookshelf-ios", "abs-server")
+        .expect("get cursor")
+        .unwrap();
+    assert_eq!(updated_cursor.last_assessed_version.as_deref(), Some("v2.38.5"));
+    let next_after = ledger
+        .find_drainable_upstream_assessment(
+            "audiobookshelf-ios",
+            "mikeacjones/audiobookshelf-ios",
+            "abs-server",
+        )
+        .expect("find next drainable")
+        .expect("pending row remains");
+    assert_eq!(next_after.assessment_id, "asm-pending");
+
+    // Provider rate-limit backoff active before expiry, clear after expiry.
+    ledger
+        .upsert_upstream_provider_rate_limit(&UpstreamProviderRateLimitRow {
+            provider: "github".into(),
+            auth_scope: "anonymous".into(),
+            blocked_until_ms: 50_000,
+            last_status: Some(403),
+            reason: Some("X-RateLimit-Remaining: 0".into()),
+            updated_at_ms: 10_000,
+        })
+        .expect("upsert rate limit");
+    assert!(
+        ledger
+            .get_active_upstream_provider_rate_limit("github", "anonymous", 49_999)
+            .expect("query active")
+            .is_some()
+    );
+    assert!(
+        ledger
+            .get_active_upstream_provider_rate_limit("github", "anonymous", 50_000)
+            .expect("query expired")
+            .is_none()
+    );
+
+    // Atomic daily scheduled-run budget reservation (idempotent by run_id, enforces max_per_day).
+    assert!(
+        ledger
+            .reserve_scheduled_run_slot("run-1", "audiobookshelf-ios", "abs-server", "2026-12-17", 2, 1_000)
+            .expect("reserve 1")
+    );
+    // Idempotent retry for run-1 does not double-count.
+    assert!(
+        ledger
+            .reserve_scheduled_run_slot("run-1", "audiobookshelf-ios", "abs-server", "2026-12-17", 2, 1_001)
+            .expect("reserve 1 retry")
+    );
+    assert_eq!(
+        ledger
+            .count_scheduled_run_reservations("audiobookshelf-ios", "2026-12-17")
+            .expect("count"),
+        1
+    );
+    assert!(
+        ledger
+            .reserve_scheduled_run_slot("run-2", "audiobookshelf-ios", "xcode-sdk", "2026-12-17", 2, 1_002)
+            .expect("reserve 2")
+    );
+    assert!(
+        !ledger
+            .reserve_scheduled_run_slot("run-3", "audiobookshelf-ios", "fastlane", "2026-12-17", 2, 1_003)
+            .expect("reserve 3 rejected at cap")
+    );
+    // Next UTC day has fresh quota.
+    assert!(
+        ledger
+            .reserve_scheduled_run_slot("run-4", "audiobookshelf-ios", "fastlane", "2026-12-18", 2, 2_000)
+            .expect("reserve next day")
+    );
+}
+
+#[test]
+fn schema_v2_release_staging_build_allocator_and_records_work() {
+    let ledger = RunsLedger::open_in_memory().expect("open in-memory ledger");
+
+    // max(watermark=0, asc_max=10, floor=1) + 1 = 11
+    let b1 = ledger
+        .allocate_release_build_number(
+            "audiobookshelf-ios",
+            "6740001234",
+            "1.4.0",
+            "sha-aaa",
+            "cand-1",
+            Some(10),
+            1,
+            10_000,
+        )
+        .expect("allocate first build");
+    assert_eq!(b1.build_number, 11);
+    assert_eq!(b1.state, "allocated");
+
+    // Next allocation advances watermark monotonically even if asc_max lags behind.
+    let b2 = ledger
+        .allocate_release_build_number(
+            "audiobookshelf-ios",
+            "6740001234",
+            "1.4.0",
+            "sha-bbb",
+            "cand-2",
+            Some(10),
+            1,
+            11_000,
+        )
+        .expect("allocate second build");
+    assert_eq!(b2.build_number, 12);
+
+    assert!(
+        ledger
+            .update_release_staging_build_state(
+                "audiobookshelf-ios",
+                "6740001234",
+                "1.4.0",
+                12,
+                "valid",
+                Some("asc-build-999"),
+                12_000,
+            )
+            .expect("update build state")
+    );
+    let loaded_b2 = ledger
+        .latest_release_staging_build_for_candidate("cand-2")
+        .expect("latest build")
+        .expect("exists");
+    assert_eq!(loaded_b2.state, "valid");
+    assert_eq!(loaded_b2.asc_build_id.as_deref(), Some("asc-build-999"));
+
+    // Release staging records insert / get / latest / update.
+    let rec = ReleaseStagingRecordRow {
+        candidate_id: "cand-1".into(),
+        project_id: "audiobookshelf-ios".into(),
+        version: "1.4.0".into(),
+        generation: 1,
+        source_sha: "sha-aaa".into(),
+        private_pr_number: Some(201),
+        private_pr_head_sha: Some("sha-priv".into()),
+        public_pr_number: Some(15),
+        public_head_sha: Some("sha-pub".into()),
+        public_tree_sha: Some("tree-pub".into()),
+        build_number: Some(11),
+        asc_build_id: None,
+        state: "staging".into(),
+        updated_at_ms: 10_000,
+    };
+    ledger
+        .insert_release_staging_record(&rec)
+        .expect("insert record");
+    let mut updated_rec = rec.clone();
+    updated_rec.state = "staged".into();
+    updated_rec.asc_build_id = Some("asc-build-888".into());
+    updated_rec.updated_at_ms = 13_000;
+    assert!(
+        ledger
+            .update_release_staging_record(&updated_rec)
+            .expect("update record")
+    );
+    let fetched = ledger
+        .latest_release_staging_record("audiobookshelf-ios", "1.4.0")
+        .expect("latest record")
+        .expect("exists");
+    assert_eq!(fetched.state, "staged");
+    assert_eq!(fetched.asc_build_id.as_deref(), Some("asc-build-888"));
 }

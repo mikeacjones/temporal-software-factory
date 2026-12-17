@@ -365,5 +365,6 @@ pub fn build_inception_project_entry(owner: InceptionOwner, slug: &str) -> Proje
             role: RepoRole::Primary,
         }],
         public_sanitization: None,
+        testflight: None,
     }
 }

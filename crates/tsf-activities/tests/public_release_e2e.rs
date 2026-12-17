@@ -806,6 +806,8 @@ async fn public_release_two_step_pipeline_extracts_whitelist_enforces_public_own
                     forbidden_path_failure: None,
                     climb_measurement: None,
                     executed_tests: None,
+                    perf_guard_results: Vec::new(),
+                    perf_evidence: None,
                 })
             })
         }

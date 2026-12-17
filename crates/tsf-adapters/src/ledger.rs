@@ -13,7 +13,7 @@ use thiserror::Error;
 pub const MAX_RUN_FTS_BYTES: usize = 64 * 1024;
 
 /// Current SQLite schema version recorded via `PRAGMA user_version`.
-pub const LEDGER_SCHEMA_VERSION: i32 = 1;
+pub const LEDGER_SCHEMA_VERSION: i32 = 2;
 
 /// Errors returned by [`RunsLedger`] operations.
 #[derive(Debug, Error)]
@@ -288,6 +288,102 @@ pub struct ProjectRollupRow {
     pub rolling_outcomes_json: String,
 }
 
+/// One row of `upstream_watch_cursors` (Schema v2, Spec §2.2, ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamWatchCursorRow {
+    pub project_id: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub source_fingerprint: String,
+    pub baseline_release_id: Option<String>,
+    pub last_seen_version: Option<String>,
+    pub last_assessed_version: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub last_checked_at_ms: Option<i64>,
+    pub last_success_at_ms: Option<i64>,
+    pub consecutive_errors: i64,
+    pub backoff_until_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+/// One row of `upstream_watch_assessments` (Schema v2, Spec §2.2, ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamWatchAssessmentRow {
+    pub assessment_id: String,
+    pub project_id: String,
+    pub repo: String,
+    pub schedule_name: String,
+    pub source_fingerprint: String,
+    pub release_identity: String,
+    pub observed_version: String,
+    pub covered_releases_json: String,
+    pub evidence_sha256: String,
+    pub evidence_path: Option<String>,
+    pub base_sha: Option<String>,
+    pub status: String,
+    pub run_ulid: Option<String>,
+    pub verdict_json: Option<String>,
+    pub issue_number: Option<i64>,
+    pub attempts: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One row of `upstream_provider_rate_limits` (Schema v2, Spec §2.2, ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamProviderRateLimitRow {
+    pub provider: String,
+    pub auth_scope: String,
+    pub blocked_until_ms: i64,
+    pub last_status: Option<i64>,
+    pub reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// One row of `scheduled_run_reservations` (Schema v2, Spec §2.2, ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledRunReservationRow {
+    pub run_id: String,
+    pub project_id: String,
+    pub schedule_name: String,
+    pub day_utc: String,
+    pub created_at_ms: i64,
+}
+
+/// One row of `release_staging_builds` (Schema v2, Spec §4.5, ADR-0015).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseStagingBuildRow {
+    pub project_id: String,
+    pub asc_app_id: String,
+    pub marketing_version: String,
+    pub build_number: i64,
+    pub source_sha: String,
+    pub candidate_id: String,
+    pub asc_build_id: Option<String>,
+    pub state: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One row of `release_staging_records` (Schema v2, Spec §4.5, ADR-0015).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseStagingRecordRow {
+    pub candidate_id: String,
+    pub project_id: String,
+    pub version: String,
+    pub generation: i64,
+    pub source_sha: String,
+    pub private_pr_number: Option<i64>,
+    pub private_pr_head_sha: Option<String>,
+    pub public_pr_number: Option<i64>,
+    pub public_head_sha: Option<String>,
+    pub public_tree_sha: Option<String>,
+    pub build_number: Option<i64>,
+    pub asc_build_id: Option<String>,
+    pub state: String,
+    pub updated_at_ms: i64,
+}
+
 /// Schema-owned SQLite WAL + FTS5 handle for `runs-ledger.db`.
 pub struct RunsLedger {
     pub(crate) conn: Connection,
@@ -342,10 +438,21 @@ impl RunsLedger {
     }
 
     fn migrate(&self) -> Result<(), LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
         self.conn.execute_batch(SCHEMA_V1_SQL)?;
+        self.conn.execute_batch(SCHEMA_V2_SQL)?;
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {LEDGER_SCHEMA_VERSION};"))?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Query the current SQLite `PRAGMA user_version`.
+    pub fn schema_version(&self) -> Result<i32, LedgerError> {
+        let version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        Ok(version)
     }
 
     /// Query the active SQLite `journal_mode` pragma (e.g., `"wal"`).
@@ -1270,6 +1377,756 @@ impl RunsLedger {
             .optional()
             .map_err(LedgerError::from)
     }
+
+    // --- Schema v2: Upstream Release Watchers (Spec §2.2, ADR-0016) ---
+
+    /// Retrieve the persisted cursor for `(project_id, repo, schedule_name)`.
+    pub fn get_upstream_watch_cursor(
+        &self,
+        project_id: &str,
+        repo: &str,
+        schedule_name: &str,
+    ) -> Result<Option<UpstreamWatchCursorRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT project_id, repo, schedule_name, source_fingerprint,
+                        baseline_release_id, last_seen_version, last_assessed_version,
+                        etag, last_modified, last_checked_at_ms, last_success_at_ms,
+                        consecutive_errors, backoff_until_ms, updated_at_ms
+                 FROM upstream_watch_cursors
+                 WHERE project_id = ?1 AND repo = ?2 AND schedule_name = ?3",
+                params![project_id, repo, schedule_name],
+                row_to_upstream_cursor,
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Upsert an `upstream_watch_cursors` row directly.
+    pub fn upsert_upstream_watch_cursor(
+        &self,
+        row: &UpstreamWatchCursorRow,
+    ) -> Result<(), LedgerError> {
+        upsert_upstream_cursor_conn(&self.conn, row)?;
+        Ok(())
+    }
+
+    /// Atomically update `upstream_watch_cursors` and optionally insert/coalesce a pending
+    /// `upstream_watch_assessments` row in the same SQLite `IMMEDIATE` transaction (Spec §2.2).
+    ///
+    /// Returns `true` when an assessment row was inserted or coalesced.
+    pub fn record_upstream_observation_tx(
+        &self,
+        cursor: &UpstreamWatchCursorRow,
+        assessment: Option<&UpstreamWatchAssessmentRow>,
+    ) -> Result<bool, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        upsert_upstream_cursor_conn(&self.conn, cursor)?;
+        let mut wrote_assessment = false;
+        if let Some(asm) = assessment {
+            let changed = self.conn.execute(
+                "INSERT INTO upstream_watch_assessments (
+                    assessment_id, project_id, repo, schedule_name, source_fingerprint,
+                    release_identity, observed_version, covered_releases_json,
+                    evidence_sha256, evidence_path, base_sha, status, run_ulid,
+                    verdict_json, issue_number, attempts, updated_at_ms
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17
+                )
+                ON CONFLICT(project_id, repo, schedule_name, source_fingerprint, release_identity)
+                DO UPDATE SET
+                    observed_version = excluded.observed_version,
+                    covered_releases_json = excluded.covered_releases_json,
+                    evidence_sha256 = excluded.evidence_sha256,
+                    evidence_path = COALESCE(excluded.evidence_path, upstream_watch_assessments.evidence_path),
+                    updated_at_ms = excluded.updated_at_ms
+                WHERE upstream_watch_assessments.status IN ('pending', 'retryable')",
+                params![
+                    asm.assessment_id,
+                    asm.project_id,
+                    asm.repo,
+                    asm.schedule_name,
+                    asm.source_fingerprint,
+                    asm.release_identity,
+                    asm.observed_version,
+                    asm.covered_releases_json,
+                    asm.evidence_sha256,
+                    asm.evidence_path,
+                    asm.base_sha,
+                    asm.status,
+                    asm.run_ulid,
+                    asm.verdict_json,
+                    asm.issue_number,
+                    asm.attempts,
+                    asm.updated_at_ms,
+                ],
+            )?;
+            wrote_assessment = changed > 0;
+        }
+        tx.commit()?;
+        Ok(wrote_assessment)
+    }
+
+    /// Retrieve one `upstream_watch_assessments` row by `assessment_id`.
+    pub fn get_upstream_watch_assessment(
+        &self,
+        assessment_id: &str,
+    ) -> Result<Option<UpstreamWatchAssessmentRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT assessment_id, project_id, repo, schedule_name, source_fingerprint,
+                        release_identity, observed_version, covered_releases_json,
+                        evidence_sha256, evidence_path, base_sha, status, run_ulid,
+                        verdict_json, issue_number, attempts, updated_at_ms
+                 FROM upstream_watch_assessments
+                 WHERE assessment_id = ?1",
+                params![assessment_id],
+                row_to_upstream_assessment,
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Query the next drainable assessment for `(project_id, repo, schedule_name)` (even on HTTP 304).
+    ///
+    /// Prioritizes unpublished `'assessed'` / `'publishing'` rows ahead of `'pending'` / `'retryable'`
+    /// so crashed GitHub publications resume directly without running a second LLM assessment.
+    pub fn find_drainable_upstream_assessment(
+        &self,
+        project_id: &str,
+        repo: &str,
+        schedule_name: &str,
+    ) -> Result<Option<UpstreamWatchAssessmentRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT assessment_id, project_id, repo, schedule_name, source_fingerprint,
+                        release_identity, observed_version, covered_releases_json,
+                        evidence_sha256, evidence_path, base_sha, status, run_ulid,
+                        verdict_json, issue_number, attempts, updated_at_ms
+                 FROM upstream_watch_assessments
+                 WHERE project_id = ?1 AND repo = ?2 AND schedule_name = ?3
+                   AND status IN ('assessed', 'publishing', 'pending', 'retryable')
+                 ORDER BY
+                     CASE status
+                         WHEN 'publishing' THEN 0
+                         WHEN 'assessed' THEN 1
+                         WHEN 'retryable' THEN 2
+                         ELSE 3
+                     END ASC,
+                     updated_at_ms ASC
+                 LIMIT 1",
+                params![project_id, repo, schedule_name],
+                row_to_upstream_assessment,
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Transition an `upstream_watch_assessments` row's status and optional fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_upstream_assessment_status(
+        &self,
+        assessment_id: &str,
+        status: &str,
+        run_ulid: Option<&str>,
+        base_sha: Option<&str>,
+        verdict_json: Option<&str>,
+        issue_number: Option<i64>,
+        increment_attempts: bool,
+        updated_at_ms: i64,
+    ) -> Result<bool, LedgerError> {
+        let delta: i64 = i64::from(increment_attempts);
+        let changed = self.conn.execute(
+            "UPDATE upstream_watch_assessments
+             SET status = ?2,
+                 run_ulid = COALESCE(?3, run_ulid),
+                 base_sha = COALESCE(?4, base_sha),
+                 verdict_json = COALESCE(?5, verdict_json),
+                 issue_number = COALESCE(?6, issue_number),
+                 attempts = attempts + ?7,
+                 updated_at_ms = ?8
+             WHERE assessment_id = ?1",
+            params![
+                assessment_id,
+                status,
+                run_ulid,
+                base_sha,
+                verdict_json,
+                issue_number,
+                delta,
+                updated_at_ms,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically mark an assessment `'complete'` and advance `upstream_watch_cursors.last_assessed_version`
+    /// in a single `IMMEDIATE` transaction (Spec §2.5).
+    pub fn complete_upstream_assessment_tx(
+        &self,
+        assessment_id: &str,
+        issue_number: Option<i64>,
+        last_assessed_version: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let Some(existing) = self.get_upstream_watch_assessment(assessment_id)? else {
+            return Ok(false);
+        };
+        let changed = self.conn.execute(
+            "UPDATE upstream_watch_assessments
+             SET status = 'complete',
+                 issue_number = COALESCE(?2, issue_number),
+                 updated_at_ms = ?3
+             WHERE assessment_id = ?1",
+            params![assessment_id, issue_number, updated_at_ms],
+        )?;
+        self.conn.execute(
+            "UPDATE upstream_watch_cursors
+             SET last_assessed_version = ?4,
+                 updated_at_ms = ?5
+             WHERE project_id = ?1 AND repo = ?2 AND schedule_name = ?3",
+            params![
+                existing.project_id,
+                existing.repo,
+                existing.schedule_name,
+                last_assessed_version,
+                updated_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Upsert shared upstream provider rate-limit backoff state (`upstream_provider_rate_limits`).
+    pub fn upsert_upstream_provider_rate_limit(
+        &self,
+        row: &UpstreamProviderRateLimitRow,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO upstream_provider_rate_limits (
+                provider, auth_scope, blocked_until_ms, last_status, reason, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider, auth_scope) DO UPDATE SET
+                blocked_until_ms = MAX(upstream_provider_rate_limits.blocked_until_ms, excluded.blocked_until_ms),
+                last_status = excluded.last_status,
+                reason = excluded.reason,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.provider,
+                row.auth_scope,
+                row.blocked_until_ms,
+                row.last_status,
+                row.reason,
+                row.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Return the active rate-limit backoff row for `(provider, auth_scope)` if `blocked_until_ms > now_ms`.
+    pub fn get_active_upstream_provider_rate_limit(
+        &self,
+        provider: &str,
+        auth_scope: &str,
+        now_ms: i64,
+    ) -> Result<Option<UpstreamProviderRateLimitRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT provider, auth_scope, blocked_until_ms, last_status, reason, updated_at_ms
+                 FROM upstream_provider_rate_limits
+                 WHERE provider = ?1 AND auth_scope = ?2 AND blocked_until_ms > ?3",
+                params![provider, auth_scope, now_ms],
+                |row| {
+                    Ok(UpstreamProviderRateLimitRow {
+                        provider: row.get(0)?,
+                        auth_scope: row.get(1)?,
+                        blocked_until_ms: row.get(2)?,
+                        last_status: row.get(3)?,
+                        reason: row.get(4)?,
+                        updated_at_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Atomically reserve 1 daily scheduled-run budget slot in `scheduled_run_reservations`
+    /// inside an `IMMEDIATE` transaction (idempotent by `run_id`, Spec §2.2).
+    ///
+    /// Returns `Ok(true)` if reserved (or already reserved for `run_id`), `Ok(false)` if
+    /// `(project_id, day_utc)` has reached `max_per_day`.
+    pub fn reserve_scheduled_run_slot(
+        &self,
+        run_id: &str,
+        project_id: &str,
+        schedule_name: &str,
+        day_utc: &str,
+        max_per_day: u32,
+        now_ms: i64,
+    ) -> Result<bool, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let already: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT run_id FROM scheduled_run_reservations WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already.is_some() {
+            tx.commit()?;
+            return Ok(true);
+        }
+        let current: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM scheduled_run_reservations
+             WHERE project_id = ?1 AND day_utc = ?2",
+            params![project_id, day_utc],
+            |row| row.get(0),
+        )?;
+        if current >= i64::from(max_per_day) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO scheduled_run_reservations (
+                run_id, project_id, schedule_name, day_utc, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![run_id, project_id, schedule_name, day_utc, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Count reserved scheduled runs for `(project_id, day_utc)`.
+    pub fn count_scheduled_run_reservations(
+        &self,
+        project_id: &str,
+        day_utc: &str,
+    ) -> Result<u32, LedgerError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM scheduled_run_reservations
+             WHERE project_id = ?1 AND day_utc = ?2",
+            params![project_id, day_utc],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    }
+
+    // --- Schema v2: Trusted Release Staging Builds & Records (Spec §4.5, ADR-0015) ---
+
+    /// Atomically allocate `next = max(ledger_high_watermark, asc_max_build, floor) + 1`
+    /// inside an `IMMEDIATE` transaction and persist with `state = 'allocated'` (Spec §4.5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_release_build_number(
+        &self,
+        project_id: &str,
+        asc_app_id: &str,
+        marketing_version: &str,
+        source_sha: &str,
+        candidate_id: &str,
+        asc_max_build: Option<i64>,
+        floor: i64,
+        now_ms: i64,
+    ) -> Result<ReleaseStagingBuildRow, LedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let watermark: Option<i64> = self.conn.query_row(
+            "SELECT MAX(build_number) FROM release_staging_builds
+             WHERE project_id = ?1 AND asc_app_id = ?2 AND marketing_version = ?3",
+            params![project_id, asc_app_id, marketing_version],
+            |row| row.get(0),
+        )?;
+        let base = watermark
+            .unwrap_or(0)
+            .max(asc_max_build.unwrap_or(0))
+            .max(floor);
+        let next_build = base.saturating_add(1);
+        let row = ReleaseStagingBuildRow {
+            project_id: project_id.to_string(),
+            asc_app_id: asc_app_id.to_string(),
+            marketing_version: marketing_version.to_string(),
+            build_number: next_build,
+            source_sha: source_sha.to_string(),
+            candidate_id: candidate_id.to_string(),
+            asc_build_id: None,
+            state: "allocated".into(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        self.conn.execute(
+            "INSERT INTO release_staging_builds (
+                project_id, asc_app_id, marketing_version, build_number,
+                source_sha, candidate_id, asc_build_id, state,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.project_id,
+                row.asc_app_id,
+                row.marketing_version,
+                row.build_number,
+                row.source_sha,
+                row.candidate_id,
+                row.asc_build_id,
+                row.state,
+                row.created_at_ms,
+                row.updated_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Retrieve one `release_staging_builds` row by primary key.
+    pub fn get_release_staging_build(
+        &self,
+        project_id: &str,
+        asc_app_id: &str,
+        marketing_version: &str,
+        build_number: i64,
+    ) -> Result<Option<ReleaseStagingBuildRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT project_id, asc_app_id, marketing_version, build_number,
+                        source_sha, candidate_id, asc_build_id, state,
+                        created_at_ms, updated_at_ms
+                 FROM release_staging_builds
+                 WHERE project_id = ?1 AND asc_app_id = ?2
+                   AND marketing_version = ?3 AND build_number = ?4",
+                params![project_id, asc_app_id, marketing_version, build_number],
+                row_to_release_staging_build,
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Retrieve the most recent `release_staging_builds` row for `candidate_id`.
+    pub fn latest_release_staging_build_for_candidate(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Option<ReleaseStagingBuildRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT project_id, asc_app_id, marketing_version, build_number,
+                        source_sha, candidate_id, asc_build_id, state,
+                        created_at_ms, updated_at_ms
+                 FROM release_staging_builds
+                 WHERE candidate_id = ?1
+                 ORDER BY build_number DESC
+                 LIMIT 1",
+                params![candidate_id],
+                row_to_release_staging_build,
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Update the `state` and optional `asc_build_id` of a `release_staging_builds` row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_release_staging_build_state(
+        &self,
+        project_id: &str,
+        asc_app_id: &str,
+        marketing_version: &str,
+        build_number: i64,
+        state: &str,
+        asc_build_id: Option<&str>,
+        updated_at_ms: i64,
+    ) -> Result<bool, LedgerError> {
+        let changed = self.conn.execute(
+            "UPDATE release_staging_builds
+             SET state = ?5,
+                 asc_build_id = COALESCE(?6, asc_build_id),
+                 updated_at_ms = ?7
+             WHERE project_id = ?1 AND asc_app_id = ?2
+               AND marketing_version = ?3 AND build_number = ?4",
+            params![
+                project_id,
+                asc_app_id,
+                marketing_version,
+                build_number,
+                state,
+                asc_build_id,
+                updated_at_ms,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Insert a new immutable-key `release_staging_records` row (`UNIQUE (project_id, version, generation)`).
+    pub fn insert_release_staging_record(
+        &self,
+        row: &ReleaseStagingRecordRow,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO release_staging_records (
+                candidate_id, project_id, version, generation, source_sha,
+                private_pr_number, private_pr_head_sha, public_pr_number,
+                public_head_sha, public_tree_sha, build_number, asc_build_id,
+                state, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13, ?14
+             )",
+            params![
+                row.candidate_id,
+                row.project_id,
+                row.version,
+                row.generation,
+                row.source_sha,
+                row.private_pr_number,
+                row.private_pr_head_sha,
+                row.public_pr_number,
+                row.public_head_sha,
+                row.public_tree_sha,
+                row.build_number,
+                row.asc_build_id,
+                row.state,
+                row.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch a `release_staging_records` row by `candidate_id`.
+    pub fn get_release_staging_record(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Option<ReleaseStagingRecordRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT candidate_id, project_id, version, generation, source_sha,
+                        private_pr_number, private_pr_head_sha, public_pr_number,
+                        public_head_sha, public_tree_sha, build_number, asc_build_id,
+                        state, updated_at_ms
+                 FROM release_staging_records
+                 WHERE candidate_id = ?1",
+                params![candidate_id],
+                row_to_release_staging_record,
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Fetch the latest generation `release_staging_records` row for `(project_id, version)`.
+    pub fn latest_release_staging_record(
+        &self,
+        project_id: &str,
+        version: &str,
+    ) -> Result<Option<ReleaseStagingRecordRow>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT candidate_id, project_id, version, generation, source_sha,
+                        private_pr_number, private_pr_head_sha, public_pr_number,
+                        public_head_sha, public_tree_sha, build_number, asc_build_id,
+                        state, updated_at_ms
+                 FROM release_staging_records
+                 WHERE project_id = ?1 AND version = ?2
+                 ORDER BY generation DESC
+                 LIMIT 1",
+                params![project_id, version],
+                row_to_release_staging_record,
+            )
+            .optional()
+            .map_err(LedgerError::from)
+    }
+
+    /// Update mutable fields (`private_pr_*`, `public_*`, `build_number`, `asc_build_id`, `state`, `updated_at_ms`)
+    /// on an existing `release_staging_records` row.
+    pub fn update_release_staging_record(
+        &self,
+        row: &ReleaseStagingRecordRow,
+    ) -> Result<bool, LedgerError> {
+        let changed = self.conn.execute(
+            "UPDATE release_staging_records
+             SET private_pr_number = ?2,
+                 private_pr_head_sha = ?3,
+                 public_pr_number = ?4,
+                 public_head_sha = ?5,
+                 public_tree_sha = ?6,
+                 build_number = ?7,
+                 asc_build_id = ?8,
+                 state = ?9,
+                 updated_at_ms = ?10
+             WHERE candidate_id = ?1",
+            params![
+                row.candidate_id,
+                row.private_pr_number,
+                row.private_pr_head_sha,
+                row.public_pr_number,
+                row.public_head_sha,
+                row.public_tree_sha,
+                row.build_number,
+                row.asc_build_id,
+                row.state,
+                row.updated_at_ms,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, LedgerError> {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), LedgerError> {
+        self.conn.execute_batch("COMMIT;")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+fn upsert_upstream_cursor_conn(
+    conn: &Connection,
+    row: &UpstreamWatchCursorRow,
+) -> Result<(), LedgerError> {
+    conn.execute(
+        "INSERT INTO upstream_watch_cursors (
+            project_id, repo, schedule_name, source_fingerprint,
+            baseline_release_id, last_seen_version, last_assessed_version,
+            etag, last_modified, last_checked_at_ms, last_success_at_ms,
+            consecutive_errors, backoff_until_ms, updated_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4,
+            ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14
+         )
+         ON CONFLICT(project_id, repo, schedule_name) DO UPDATE SET
+            source_fingerprint = excluded.source_fingerprint,
+            baseline_release_id = excluded.baseline_release_id,
+            last_seen_version = excluded.last_seen_version,
+            last_assessed_version = excluded.last_assessed_version,
+            etag = excluded.etag,
+            last_modified = excluded.last_modified,
+            last_checked_at_ms = excluded.last_checked_at_ms,
+            last_success_at_ms = excluded.last_success_at_ms,
+            consecutive_errors = excluded.consecutive_errors,
+            backoff_until_ms = excluded.backoff_until_ms,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            row.project_id,
+            row.repo,
+            row.schedule_name,
+            row.source_fingerprint,
+            row.baseline_release_id,
+            row.last_seen_version,
+            row.last_assessed_version,
+            row.etag,
+            row.last_modified,
+            row.last_checked_at_ms,
+            row.last_success_at_ms,
+            row.consecutive_errors,
+            row.backoff_until_ms,
+            row.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn row_to_upstream_cursor(row: &rusqlite::Row<'_>) -> rusqlite::Result<UpstreamWatchCursorRow> {
+    Ok(UpstreamWatchCursorRow {
+        project_id: row.get(0)?,
+        repo: row.get(1)?,
+        schedule_name: row.get(2)?,
+        source_fingerprint: row.get(3)?,
+        baseline_release_id: row.get(4)?,
+        last_seen_version: row.get(5)?,
+        last_assessed_version: row.get(6)?,
+        etag: row.get(7)?,
+        last_modified: row.get(8)?,
+        last_checked_at_ms: row.get(9)?,
+        last_success_at_ms: row.get(10)?,
+        consecutive_errors: row.get(11)?,
+        backoff_until_ms: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+    })
+}
+
+fn row_to_upstream_assessment(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<UpstreamWatchAssessmentRow> {
+    Ok(UpstreamWatchAssessmentRow {
+        assessment_id: row.get(0)?,
+        project_id: row.get(1)?,
+        repo: row.get(2)?,
+        schedule_name: row.get(3)?,
+        source_fingerprint: row.get(4)?,
+        release_identity: row.get(5)?,
+        observed_version: row.get(6)?,
+        covered_releases_json: row.get(7)?,
+        evidence_sha256: row.get(8)?,
+        evidence_path: row.get(9)?,
+        base_sha: row.get(10)?,
+        status: row.get(11)?,
+        run_ulid: row.get(12)?,
+        verdict_json: row.get(13)?,
+        issue_number: row.get(14)?,
+        attempts: row.get(15)?,
+        updated_at_ms: row.get(16)?,
+    })
+}
+
+fn row_to_release_staging_build(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ReleaseStagingBuildRow> {
+    Ok(ReleaseStagingBuildRow {
+        project_id: row.get(0)?,
+        asc_app_id: row.get(1)?,
+        marketing_version: row.get(2)?,
+        build_number: row.get(3)?,
+        source_sha: row.get(4)?,
+        candidate_id: row.get(5)?,
+        asc_build_id: row.get(6)?,
+        state: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        updated_at_ms: row.get(9)?,
+    })
+}
+
+fn row_to_release_staging_record(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ReleaseStagingRecordRow> {
+    Ok(ReleaseStagingRecordRow {
+        candidate_id: row.get(0)?,
+        project_id: row.get(1)?,
+        version: row.get(2)?,
+        generation: row.get(3)?,
+        source_sha: row.get(4)?,
+        private_pr_number: row.get(5)?,
+        private_pr_head_sha: row.get(6)?,
+        public_pr_number: row.get(7)?,
+        public_head_sha: row.get(8)?,
+        public_tree_sha: row.get(9)?,
+        build_number: row.get(10)?,
+        asc_build_id: row.get(11)?,
+        state: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+    })
 }
 
 /// Truncate an FTS entry cleanly on UTF-8 boundaries so the sum of its text columns
@@ -1547,5 +2404,111 @@ CREATE TABLE IF NOT EXISTS project_rollups (
     last_post_merge_break_at_ms INTEGER,
     last_human_revert_at_ms INTEGER,
     rolling_outcomes_json TEXT NOT NULL DEFAULT '[]'
+);
+";
+
+const SCHEMA_V2_SQL: &str = "
+CREATE TABLE IF NOT EXISTS upstream_watch_cursors (
+    project_id           TEXT NOT NULL,
+    repo                 TEXT NOT NULL,
+    schedule_name        TEXT NOT NULL,
+    source_fingerprint   TEXT NOT NULL,
+    baseline_release_id  TEXT,
+    last_seen_version    TEXT,
+    last_assessed_version TEXT,
+    etag                 TEXT,
+    last_modified        TEXT,
+    last_checked_at_ms   INTEGER,
+    last_success_at_ms   INTEGER,
+    consecutive_errors   INTEGER NOT NULL DEFAULT 0,
+    backoff_until_ms     INTEGER,
+    updated_at_ms        INTEGER NOT NULL,
+    PRIMARY KEY (project_id, repo, schedule_name)
+);
+
+CREATE TABLE IF NOT EXISTS upstream_watch_assessments (
+    assessment_id        TEXT PRIMARY KEY,
+    project_id           TEXT NOT NULL,
+    repo                 TEXT NOT NULL,
+    schedule_name        TEXT NOT NULL,
+    source_fingerprint   TEXT NOT NULL,
+    release_identity     TEXT NOT NULL,
+    observed_version     TEXT NOT NULL,
+    covered_releases_json TEXT NOT NULL,
+    evidence_sha256      TEXT NOT NULL,
+    evidence_path        TEXT,
+    base_sha             TEXT,
+    status               TEXT NOT NULL CHECK (status IN (
+                             'pending','assessing','retryable',
+                             'assessed','publishing','complete','failed'
+                         )),
+    run_ulid             TEXT,
+    verdict_json         TEXT,
+    issue_number         INTEGER,
+    attempts             INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms        INTEGER NOT NULL,
+    UNIQUE (project_id, repo, schedule_name, source_fingerprint, release_identity)
+);
+
+CREATE INDEX IF NOT EXISTS idx_upstream_assessments_drain
+    ON upstream_watch_assessments (project_id, repo, schedule_name, status, updated_at_ms);
+
+CREATE TABLE IF NOT EXISTS upstream_provider_rate_limits (
+    provider             TEXT NOT NULL,
+    auth_scope           TEXT NOT NULL,
+    blocked_until_ms     INTEGER NOT NULL,
+    last_status          INTEGER,
+    reason               TEXT,
+    updated_at_ms        INTEGER NOT NULL,
+    PRIMARY KEY (provider, auth_scope)
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_run_reservations (
+    run_id               TEXT PRIMARY KEY,
+    project_id           TEXT NOT NULL,
+    schedule_name        TEXT NOT NULL,
+    day_utc              TEXT NOT NULL,
+    created_at_ms        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_reservations_day
+    ON scheduled_run_reservations (project_id, day_utc);
+
+CREATE TABLE IF NOT EXISTS release_staging_builds (
+    project_id           TEXT NOT NULL,
+    asc_app_id           TEXT NOT NULL,
+    marketing_version    TEXT NOT NULL,
+    build_number         INTEGER NOT NULL,
+    source_sha           TEXT NOT NULL,
+    candidate_id         TEXT NOT NULL,
+    asc_build_id         TEXT,
+    state                TEXT NOT NULL CHECK (state IN (
+                             'allocated','archiving','uploading','upload_unknown',
+                             'processing','valid','failed','invalid','superseded'
+                         )),
+    created_at_ms        INTEGER NOT NULL,
+    updated_at_ms        INTEGER NOT NULL,
+    PRIMARY KEY (project_id, asc_app_id, marketing_version, build_number)
+);
+
+CREATE TABLE IF NOT EXISTS release_staging_records (
+    candidate_id         TEXT PRIMARY KEY,
+    project_id           TEXT NOT NULL,
+    version              TEXT NOT NULL,
+    generation           INTEGER NOT NULL,
+    source_sha           TEXT NOT NULL,
+    private_pr_number    INTEGER,
+    private_pr_head_sha  TEXT,
+    public_pr_number     INTEGER,
+    public_head_sha      TEXT,
+    public_tree_sha      TEXT,
+    build_number         INTEGER,
+    asc_build_id         TEXT,
+    state                TEXT NOT NULL CHECK (state IN (
+                             'staging','staged','stale',
+                             'premature_public_merge','finalized','failed','cancelled'
+                         )),
+    updated_at_ms        INTEGER NOT NULL,
+    UNIQUE (project_id, version, generation)
 );
 ";

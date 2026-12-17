@@ -438,6 +438,7 @@ fn webhook_routing_extracts_explore_and_intake_labels_contract_sha_and_operator_
                 role: RepoRole::Primary,
             }],
             public_sanitization: None,
+            testflight: None,
         }],
     };
 

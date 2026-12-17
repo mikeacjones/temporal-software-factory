@@ -211,6 +211,8 @@ impl RunnerCheckRunExecutor {
                     forbidden_path_failure: None,
                     climb_measurement: None,
                     executed_tests: None,
+                    perf_guard_results: Vec::new(),
+                    perf_evidence: None,
                 });
             }
         }
@@ -368,6 +370,8 @@ impl RunnerCheckRunExecutor {
                         forbidden_path_failure: Some(msg),
                         climb_measurement: None,
                         executed_tests: None,
+                        perf_guard_results: Vec::new(),
+                        perf_evidence: None,
                     });
                 }
                 let mut out = preflight_failed_output(
@@ -480,6 +484,8 @@ impl RunnerCheckRunExecutor {
                     forbidden_path_failure: Some(msg),
                     climb_measurement: None,
                     executed_tests: None,
+                    perf_guard_results: Vec::new(),
+                    perf_evidence: None,
                 });
             }
             let adv_on = floor
@@ -607,6 +613,8 @@ impl RunnerCheckRunExecutor {
                     forbidden_path_failure: Some(msg),
                     climb_measurement: None,
                     executed_tests: None,
+                    perf_guard_results: Vec::new(),
+                    perf_evidence: None,
                 });
             }
             found
@@ -678,6 +686,8 @@ impl RunnerCheckRunExecutor {
                     forbidden_path_failure: None,
                     climb_measurement: None,
                     executed_tests: None,
+                    perf_guard_results: Vec::new(),
+                    perf_evidence: None,
                 });
             }
         }
@@ -1561,6 +1571,8 @@ impl RunnerCheckRunExecutor {
             forbidden_path_failure: None,
             climb_measurement,
             executed_tests,
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
         })
     }
 }
@@ -2065,6 +2077,8 @@ fn preflight_failed_output(
         forbidden_path_failure: None,
         climb_measurement: None,
         executed_tests: None,
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
     }
 }
 
@@ -2097,6 +2111,8 @@ fn runner_failed_output(
         forbidden_path_failure: None,
         climb_measurement: None,
         executed_tests: None,
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
     }
 }
 

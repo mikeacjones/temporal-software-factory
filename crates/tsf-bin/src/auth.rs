@@ -41,7 +41,7 @@ pub const DEFAULT_CODEX_BIN: &str = "codex";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error("specify at least one action: --init-keychain, --init-ledger, --import-github-app, --import-claude-token, --capture-agy, --login-codex, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
+    #[error("specify at least one action: --init-keychain, --init-ledger, --import-github-app, --import-claude-token, --capture-agy, --login-codex, --import-asc-key, --write-temporal-profile, --install-launch-agents, or --reconcile-temporal")]
     NoActionSpecified,
 
     #[error("missing required argument: {0}")]
@@ -76,6 +76,9 @@ pub enum AuthError {
 
     #[error("codex auth bootstrap failed: {0}")]
     CodexAuthFailed(String),
+
+    #[error("App Store Connect key bootstrap failed: {0}")]
+    AscKeyBootstrapFailed(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -192,6 +195,31 @@ pub struct AuthBootstrapArgs {
     #[arg(long)]
     pub skip_codex_probe: bool,
 
+    /// Import an App Store Connect `App Manager` `.p8` API key into `tsf.keychain-db`
+    /// (`tsf-asc-key-<project>`, ADR-0015, Spec §4.6).
+    #[arg(long)]
+    pub import_asc_key: bool,
+
+    /// Enrolled Project ID for `--import-asc-key` (e.g. `audiobookshelf-ios`).
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// App Store Connect API Key ID (`kid`, e.g. `ABC1234DEF`) for `--import-asc-key`.
+    #[arg(long)]
+    pub key_id: Option<String>,
+
+    /// App Store Connect Issuer ID (`iss` UUID) for `--import-asc-key`.
+    #[arg(long)]
+    pub issuer_id: Option<String>,
+
+    /// Path to downloaded App Store Connect `.p8` ECDSA P-256 private key file.
+    #[arg(long)]
+    pub p8_path: Option<PathBuf>,
+
+    /// Securely overwrite with zeros and delete `--p8-path` after Keychain import.
+    #[arg(long)]
+    pub shred_source: bool,
+
     /// Write `[profile.factory]` to `~/.config/temporalio/temporal.toml`.
     #[arg(long)]
     pub write_temporal_profile: bool,
@@ -266,6 +294,7 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         && !args.import_claude_token
         && !args.capture_agy
         && !args.login_codex
+        && !args.import_asc_key
         && !args.write_temporal_profile
         && !args.install_launch_agents
         && !args.reconcile_temporal
@@ -507,6 +536,32 @@ pub async fn run_auth_bootstrap(args: AuthBootstrapArgs) -> Result<(), AuthError
         reconcile_namespace_retention(&client, &ns, FACTORY_NAMESPACE_RETENTION).await?;
         register_tsf_search_attributes(&client, &ns).await?;
         report.temporal_reconciled = true;
+    }
+
+    if args.import_asc_key {
+        let project = args
+            .project
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AuthError::MissingArgument("--project is required with --import-asc-key".into()))?;
+        let key_id = args
+            .key_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AuthError::MissingArgument("--key-id is required with --import-asc-key".into()))?;
+        let issuer_id = args
+            .issuer_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AuthError::MissingArgument("--issuer-id is required with --import-asc-key".into()))?;
+        let p8_path = args.p8_path.as_deref().ok_or_else(|| {
+            AuthError::MissingArgument("--p8-path is required with --import-asc-key".into())
+        })?;
+        return Err(AuthError::AscKeyBootstrapFailed(format!(
+            "live ASC key verification & import for project '{project}' (key_id='{key_id}', issuer_id='{issuer_id}', p8='{}', shred={}) pending Ticket #111",
+            p8_path.display(),
+            args.shred_source
+        )));
     }
 
     if args.json {

@@ -47,6 +47,8 @@ pub struct ActiveLease {
     pub priority: LeasePriority,
     #[serde(default)]
     pub maintenance_barrier: bool,
+    #[serde(default)]
+    pub trusted_macos_release: bool,
 }
 
 impl ActiveLease {
@@ -60,6 +62,7 @@ impl ActiveLease {
             cli_slot: granted.cli_slot,
             priority: granted.priority,
             maintenance_barrier: granted.maintenance_barrier,
+            trusted_macos_release: granted.trusted_macos_release,
         }
     }
 
@@ -82,6 +85,7 @@ impl ActiveLease {
             project_id: self.project_id.clone(),
             priority: self.priority,
             maintenance_barrier: self.maintenance_barrier,
+            trusted_macos_release: self.trusted_macos_release,
         }
     }
 }

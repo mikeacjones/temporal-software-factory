@@ -577,6 +577,12 @@ pub fn onboard_project(
         || !args.public_pages_urls.is_empty()
         || args.ingest_public_issues;
 
+    let mut projects_cfg = load_projects_config_or_empty(state_dir)?;
+    let existing_project = projects_cfg
+        .projects
+        .iter()
+        .find(|p| p.project_id == project_id);
+
     let public_sanitization = if has_public_release && has_any_sanitization_flag {
         Some(PublicSanitizationConfig {
             include_paths: args.include_paths.clone(),
@@ -584,6 +590,10 @@ pub fn onboard_project(
             forbidden_patterns: args.forbidden_patterns.clone(),
             public_pages_urls: args.public_pages_urls.clone(),
             ingest_public_issues: args.ingest_public_issues,
+            asset_copies: existing_project
+                .and_then(|p| p.public_sanitization.as_ref())
+                .map(|s| s.asset_copies.clone())
+                .unwrap_or_default(),
         })
     } else if has_any_sanitization_flag {
         return Err(
@@ -592,12 +602,6 @@ pub fn onboard_project(
     } else {
         None
     };
-
-    let mut projects_cfg = load_projects_config_or_empty(state_dir)?;
-    let existing_project = projects_cfg
-        .projects
-        .iter()
-        .find(|p| p.project_id == project_id);
 
     let entry = ProjectEntry {
         project_id: project_id.clone(),
@@ -615,6 +619,7 @@ pub fn onboard_project(
             .unwrap_or(ScheduledTicketPolicy::Intake),
         repos: repos.clone(),
         public_sanitization,
+        testflight: existing_project.and_then(|p| p.testflight.clone()),
     };
 
     // Validate candidate registry state before touching mirrors, GitHub, or disk.

@@ -19,6 +19,7 @@ pub mod retro;
 mod review;
 mod rework;
 pub mod scout;
+pub mod upstream_watch;
 mod wayfinder;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,8 +47,8 @@ use tsf_policy::workitem::{
 
 use crate::WorkflowTimingConfig;
 use crate::activities::{
-    ImplementEffectKind, PublishImplementEffectsInput, PublishReviewEffectsInput, ReviewEffectKind,
-    ReworkTriggerSpec,
+    ImplementEffectKind, PerfEvidenceSnapshot, PublishImplementEffectsInput,
+    PublishReviewEffectsInput, ReviewEffectKind, ReworkTriggerSpec,
 };
 use crate::select::{RaceOutcome, race_biased};
 
@@ -91,7 +92,7 @@ pub const MAX_ARBITER_REWORKS_PER_EPOCH: u8 = 1;
 
 /// Initialization input for `WorkItemWorkflow` (used with `signal_with_start_workflow`
 /// and preserved across proactive `Continue-As-New`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkItemWorkflowInput {
     pub workitem_id: String,
     pub project_id: String,
@@ -175,7 +176,7 @@ fn default_branch_prefix() -> String {
 }
 
 /// Serializable state preserved across proactive `Continue-As-New` in [`WorkItemWorkflow`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkItemCarryOverState {
     #[serde(default)]
     pub mailbox: Vec<WorkItemSignal>,
@@ -387,6 +388,18 @@ pub struct WorkItemCarryOverState {
     pub last_green_check_sha: Option<String>,
     #[serde(default)]
     pub last_green_check_contract_sha256: Option<String>,
+    #[serde(default)]
+    pub polish_attempted_this_epoch: bool,
+    #[serde(default)]
+    pub optimized_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub last_perf_evidence: Option<PerfEvidenceSnapshot>,
+    #[serde(default)]
+    pub last_green_check_base_sha: Option<String>,
+    #[serde(default)]
+    pub last_green_check_perf_sha: Option<String>,
+    #[serde(default)]
+    pub last_green_check_toolchain_fp: Option<String>,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -963,6 +976,13 @@ pub struct WorkItemWorkflow {
     pub(crate) arbiter_reworks_in_epoch: u8,
     pub(crate) last_green_check_sha: Option<String>,
     pub(crate) last_green_check_contract_sha256: Option<String>,
+    // Track 2: Per-PR [[perf_guards]] & shared Optimize/Simplify polish slot (Spec §3.3, §3.4)
+    pub(crate) polish_attempted_this_epoch: bool,
+    pub(crate) optimized_keys: BTreeSet<String>,
+    pub(crate) last_perf_evidence: Option<PerfEvidenceSnapshot>,
+    pub(crate) last_green_check_base_sha: Option<String>,
+    pub(crate) last_green_check_perf_sha: Option<String>,
+    pub(crate) last_green_check_toolchain_fp: Option<String>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -1097,6 +1117,12 @@ impl WorkItemWorkflow {
         self.arbiter_reworks_in_epoch = carried.arbiter_reworks_in_epoch;
         self.last_green_check_sha = carried.last_green_check_sha;
         self.last_green_check_contract_sha256 = carried.last_green_check_contract_sha256;
+        self.polish_attempted_this_epoch = carried.polish_attempted_this_epoch;
+        self.optimized_keys = carried.optimized_keys;
+        self.last_perf_evidence = carried.last_perf_evidence;
+        self.last_green_check_base_sha = carried.last_green_check_base_sha;
+        self.last_green_check_perf_sha = carried.last_green_check_perf_sha;
+        self.last_green_check_toolchain_fp = carried.last_green_check_toolchain_fp;
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -1206,6 +1232,12 @@ impl WorkItemWorkflow {
             arbiter_reworks_in_epoch: self.arbiter_reworks_in_epoch,
             last_green_check_sha: self.last_green_check_sha.clone(),
             last_green_check_contract_sha256: self.last_green_check_contract_sha256.clone(),
+            polish_attempted_this_epoch: self.polish_attempted_this_epoch,
+            optimized_keys: self.optimized_keys.clone(),
+            last_perf_evidence: self.last_perf_evidence.clone(),
+            last_green_check_base_sha: self.last_green_check_base_sha.clone(),
+            last_green_check_perf_sha: self.last_green_check_perf_sha.clone(),
+            last_green_check_toolchain_fp: self.last_green_check_toolchain_fp.clone(),
         }
     }
 

@@ -14,7 +14,8 @@ use thiserror::Error;
 
 use crate::config::{
     AdversarialConfig, AdversarialProbeMode, AutonomyMode, CheckStepConfig, CheckTier, ClimbConfig,
-    ClimbDirection, EvidenceConfig, RepoConfig, TriageConfig,
+    ClimbDirection, EvidenceConfig, PerfGuardConfig, PerfGuardMode, PerfOptimizeConfig, RepoConfig,
+    TriageConfig,
 };
 use crate::fault::FaultCode;
 use crate::implement::{PromptCommentInput, is_bot_status_comment};
@@ -455,7 +456,8 @@ pub fn validate_code_change_against_contract(
 }
 
 /// Result of anchoring `.tsf.toml` policy floors (`[[checks]]`, `[adversarial]`, `[evidence]`,
-/// `[triage]`, `[[climbs]]`) to `base_sha` while unioning strictly additive `head_sha` gates (`#46` AC 2).
+/// `[triage]`, `[[climbs]]`, `[[perf_guards]]`, `[perf_optimize]`) to `base_sha` while unioning
+/// strictly additive `head_sha` gates (`#46` AC 2, ADR-0013).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveRepoPolicyFloor {
     pub effective_checks: Vec<CheckStepConfig>,
@@ -463,6 +465,8 @@ pub struct EffectiveRepoPolicyFloor {
     pub effective_evidence: Option<EvidenceConfig>,
     pub effective_triage: TriageConfig,
     pub effective_climbs: Vec<ClimbConfig>,
+    pub effective_perf_guards: Vec<PerfGuardConfig>,
+    pub effective_perf_optimize: Option<PerfOptimizeConfig>,
     pub relaxations: Vec<String>,
     pub force_human_merge: bool,
     pub rejected_fault: Option<FaultCode>,
@@ -494,6 +498,8 @@ pub fn evaluate_base_anchored_repo_config(
             effective_evidence: head_cfg.evidence.clone(),
             effective_triage: head_cfg.triage.clone(),
             effective_climbs: head_cfg.climbs.clone(),
+            effective_perf_guards: head_cfg.perf_guards.clone(),
+            effective_perf_optimize: head_cfg.perf_optimize.clone(),
             relaxations: Vec::new(),
             force_human_merge: false,
             rejected_fault: None,
@@ -786,6 +792,125 @@ pub fn evaluate_base_anchored_repo_config(
         }
     }
 
+    // 6. `[[perf_guards]]` floor + additive union (ADR-0013 amendment).
+    let mut effective_perf_guards = base.perf_guards.clone();
+    let mut base_guard_names = BTreeSet::new();
+    for base_guard in &base.perf_guards {
+        base_guard_names.insert(base_guard.name.as_str());
+        match head_cfg
+            .perf_guards
+            .iter()
+            .find(|g| g.name == base_guard.name)
+        {
+            None => relaxations.push(format!(
+                "[[perf_guards]] '{}' was deleted from base_sha .tsf.toml",
+                base_guard.name
+            )),
+            Some(head_guard) => {
+                if head_guard.cmd != base_guard.cmd {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' cmd was altered",
+                        base_guard.name
+                    ));
+                }
+                if head_guard.tier != base_guard.tier {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' tier was altered",
+                        base_guard.name
+                    ));
+                }
+                if head_guard.direction != base_guard.direction {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' direction was altered",
+                        base_guard.name
+                    ));
+                }
+                if base_guard.mode == PerfGuardMode::Blocking
+                    && head_guard.mode == PerfGuardMode::Advisory
+                {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' mode was weakened from blocking to advisory",
+                        base_guard.name
+                    ));
+                }
+                if head_guard.max_regression_abs > base_guard.max_regression_abs {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' max_regression_abs was widened from {} to {}",
+                        base_guard.name, base_guard.max_regression_abs, head_guard.max_regression_abs
+                    ));
+                }
+                if head_guard.max_regression_rel > base_guard.max_regression_rel {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' max_regression_rel was widened from {} to {}",
+                        base_guard.name, base_guard.max_regression_rel, head_guard.max_regression_rel
+                    ));
+                }
+                if head_guard.samples < base_guard.samples {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' samples was lowered from {} to {}",
+                        base_guard.name, base_guard.samples, head_guard.samples
+                    ));
+                }
+                if base_guard.trigger_globs.is_empty() && !head_guard.trigger_globs.is_empty() {
+                    relaxations.push(format!(
+                        "[[perf_guards]] '{}' trigger_globs narrowed base_sha always-run guard",
+                        base_guard.name
+                    ));
+                } else if !base_guard.trigger_globs.is_empty()
+                    && !head_guard.trigger_globs.is_empty()
+                {
+                    let head_trig: BTreeSet<&str> = head_guard
+                        .trigger_globs
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    for g in &base_guard.trigger_globs {
+                        if !head_trig.contains(g.as_str()) {
+                            relaxations.push(format!(
+                                "[[perf_guards]] '{}' trigger_globs removed '{g}'",
+                                base_guard.name
+                            ));
+                        }
+                    }
+                }
+                let head_imm: BTreeSet<&str> = head_guard
+                    .immutable_globs
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for g in &base_guard.immutable_globs {
+                    if !head_imm.contains(g.as_str()) {
+                        relaxations.push(format!(
+                            "[[perf_guards]] '{}' immutable_globs removed '{g}'",
+                            base_guard.name
+                        ));
+                    }
+                }
+                let head_harness: BTreeSet<&str> = head_guard
+                    .harness_globs
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for g in &base_guard.harness_globs {
+                    if !head_harness.contains(g.as_str()) {
+                        relaxations.push(format!(
+                            "[[perf_guards]] '{}' harness_globs removed '{g}'",
+                            base_guard.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for head_guard in &head_cfg.perf_guards {
+        if !base_guard_names.contains(head_guard.name.as_str()) {
+            effective_perf_guards.push(head_guard.clone());
+        }
+    }
+
+    // 7. `[perf_optimize]` anchored strictly to `base_sha`.
+    let effective_perf_optimize = base.perf_optimize.clone();
+
     let has_relaxations = !relaxations.is_empty();
     let (force_human_merge, rejected_fault) = if has_relaxations {
         match autonomy_mode {
@@ -802,6 +927,8 @@ pub fn evaluate_base_anchored_repo_config(
         effective_evidence,
         effective_triage,
         effective_climbs,
+        effective_perf_guards,
+        effective_perf_optimize,
         relaxations,
         force_human_merge,
         rejected_fault,

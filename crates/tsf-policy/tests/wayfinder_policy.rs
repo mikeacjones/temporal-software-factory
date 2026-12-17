@@ -49,6 +49,7 @@ fn enrolled_projects() -> ProjectsConfig {
                 role: RepoRole::Primary,
             }],
             public_sanitization: None,
+            testflight: None,
         }],
     }
 }

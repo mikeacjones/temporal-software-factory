@@ -399,6 +399,8 @@ fn synthetic_check_failure(
         forbidden_path_failure: None,
         climb_measurement: None,
         executed_tests: None,
+        perf_guard_results: Vec::new(),
+        perf_evidence: None,
     }
 }
 
@@ -512,6 +514,7 @@ impl RunWorkflow {
                         cli_slot: None,
                         priority: LeasePriority::P3,
                         maintenance_barrier: false,
+                        trusted_macos_release: false,
                     };
                     let _ = ctx
                         .external_workflow(coord_id.clone(), None)
@@ -607,6 +610,7 @@ impl RunWorkflow {
                         max_project_workitems: req.max_project_workitems,
                         priority: req.priority,
                         maintenance_barrier: false,
+                        trusted_macos_release: false,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}
@@ -743,6 +747,7 @@ impl RunWorkflow {
                         max_project_workitems: req.max_project_workitems,
                         priority: req.priority,
                         maintenance_barrier: false,
+                        trusted_macos_release: false,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}
@@ -896,6 +901,7 @@ impl RunWorkflow {
                         max_project_workitems: req.max_project_workitems,
                         priority: req.priority,
                         maintenance_barrier: false,
+                        trusted_macos_release: false,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}
@@ -1011,6 +1017,7 @@ impl RunWorkflow {
                         max_project_workitems: req.max_project_workitems,
                         priority: req.priority,
                         maintenance_barrier: false,
+                        trusted_macos_release: false,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, rebind_req).await {
                         LeaseAcquireOutcome::Acquired => {
@@ -1267,6 +1274,7 @@ impl RunWorkflow {
                         max_project_workitems: DEFAULT_MAX_PROJECT_WORKITEMS,
                         priority: LeasePriority::P4,
                         maintenance_barrier: true,
+                        trusted_macos_release: false,
                     };
                     match acquire_coordinator_lease(ctx, coord_id, lease_req).await {
                         LeaseAcquireOutcome::Acquired => {}

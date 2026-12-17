@@ -33,6 +33,7 @@ use tsf_activities::reaper::LiveOrphanReconcileExecutor;
 use tsf_activities::telemetry::{TsfActivityTracingInterceptor, TsfWorkflowTracingInterceptor};
 use tsf_activities::{
     MaintenanceActivitiesImpl, OpsAlertSink, OrchestratorActivitiesImpl, RunnerActivitiesImpl,
+    TrustedReleaseActivitiesImpl,
 };
 use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::github::OpsFaultReport;
@@ -50,6 +51,7 @@ use tsf_workflows::activities::{
     RunHotBackupsInput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
+use tsf_workflows::release_staging::ReleaseStagingWorkflow;
 use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::scheduled::{
     ScheduledTaskKind, ScheduledTriggerInput, ScheduledTriggerWorkflow,
@@ -59,8 +61,8 @@ use tsf_workflows::workitem::WorkItemWorkflow;
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, HOT_BACKUPS_SCHEDULE_ID, ORCHESTRATOR_TASK_QUEUE,
     PRUNE_CACHES_SCHEDULE_ID, RECONCILE_ORPHANS_SCHEDULE_ID, RUNNER_LINUX_TASK_QUEUE,
-    RUNNER_MACOS_TASK_QUEUE, TSF_DEPLOYMENT_NAME, TSF_SEARCH_ATTRIBUTES,
-    WEBHOOK_REPLAY_SCHEDULE_ID, WorkflowTimingConfig,
+    RUNNER_MACOS_TASK_QUEUE, TRUSTED_MACOS_RELEASE_TASK_QUEUE, TSF_DEPLOYMENT_NAME,
+    TSF_SEARCH_ATTRIBUTES, WEBHOOK_REPLAY_SCHEDULE_ID, WorkflowTimingConfig,
 };
 
 /// Default `factory` namespace workflow history retention (`30d`, ADR-0002).
@@ -147,6 +149,9 @@ pub struct WorkerSupervisorConfig {
     /// Optional dedicated `TartRunner`-backed activity set registered on `"runner-macos"` (`#34` AC 1).
     /// Falls back to `runner_activities` when `None` (e.g., in supervisor drain unit tests).
     pub macos_runner_activities: Option<RunnerActivitiesImpl>,
+    /// Optional dedicated trusted host-side release staging worker on `"trusted-macos-release"`
+    /// (Trust Boundary 3, ADR-0015). Enabled when `Some(...)`.
+    pub trusted_release_activities: Option<TrustedReleaseActivitiesImpl>,
     pub reconcile_egress_guard_on_startup: bool,
     pub reconcile_orphans_on_startup: bool,
     pub reconcile_hot_backups_schedule: bool,
@@ -174,6 +179,7 @@ impl WorkerSupervisorConfig {
             coordinator_budget: CapacityBudget::default(),
             enable_runner_macos: true,
             macos_runner_activities: None,
+            trusted_release_activities: None,
             reconcile_egress_guard_on_startup: true,
             reconcile_orphans_on_startup: true,
             reconcile_hot_backups_schedule: true,
@@ -686,6 +692,8 @@ pub async fn run_worker_supervisor_with_telemetry(
         .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
         .register_workflow::<WorkItemWorkflow>()
         .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
+        .register_workflow::<ReleaseStagingWorkflow>()
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
         .register_activities(orch_activities)
         .register_activities(maintenance_activities);
     if let Some(ref exporter) = otlp_exporter {
@@ -733,7 +741,7 @@ pub async fn run_worker_supervisor_with_telemetry(
             .with_optional_telemetry(otlp_exporter.clone());
         let mut macos_builder = WorkerOptions::new(RUNNER_MACOS_TASK_QUEUE)
             .deployment_options(
-                WorkerDeploymentOptions::new(deployment_version)
+                WorkerDeploymentOptions::new(deployment_version.clone())
                     .use_worker_versioning(false)
                     .build(),
             )
@@ -747,6 +755,30 @@ pub async fn run_worker_supervisor_with_telemetry(
         }
         let macos_opts = macos_builder.build();
         let w = Worker::new(&runtime, client.clone(), macos_opts)
+            .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
+        let sh = w.shutdown_handle();
+        Some((w, sh))
+    } else {
+        None
+    };
+
+    let trusted_release_worker_pair = if let Some(trusted_acts) = cfg.trusted_release_activities {
+        let mut rel_builder = WorkerOptions::new(TRUSTED_MACOS_RELEASE_TASK_QUEUE)
+            .deployment_options(
+                WorkerDeploymentOptions::new(deployment_version)
+                    .use_worker_versioning(false)
+                    .build(),
+            )
+            .max_heartbeat_throttle_interval(Duration::from_millis(500))
+            .graceful_shutdown_period(sdk_runner_graceful)
+            .register_activities(trusted_acts);
+        if let Some(ref exporter) = otlp_exporter {
+            rel_builder = rel_builder.activity_inbound_interceptor(
+                TsfActivityTracingInterceptor::new(Arc::clone(exporter)),
+            );
+        }
+        let rel_opts = rel_builder.build();
+        let w = Worker::new(&runtime, client.clone(), rel_opts)
             .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?;
         let sh = w.shutdown_handle();
         Some((w, sh))
@@ -785,6 +817,20 @@ pub async fn run_worker_supervisor_with_telemetry(
                 None => (None, None),
             };
 
+            let (mut trusted_release_task, trusted_release_shutdown) =
+                match trusted_release_worker_pair {
+                    Some((mut w, sh)) => {
+                        let handle = tokio::task::spawn_local(async move {
+                            w.run().await.map_err(|e| WorkerSupervisorError::WorkerRun {
+                                queue: TRUSTED_MACOS_RELEASE_TASK_QUEUE.into(),
+                                message: e.to_string(),
+                            })
+                        });
+                        (Some(handle), Some(sh))
+                    }
+                    None => (None, None),
+                };
+
             // 4. Bounded 200ms x 25 (5s) self-promotion waiting for initial poller registration.
             if let Err(err) = promote_worker_deployment_version(
                 &client,
@@ -799,9 +845,15 @@ pub async fn run_worker_supervisor_with_telemetry(
                 if let Some(sh) = &macos_shutdown {
                     sh();
                 }
+                if let Some(sh) = &trusted_release_shutdown {
+                    sh();
+                }
                 orch_shutdown();
                 let _ = linux_task.await;
                 if let Some(t) = macos_task.take() {
+                    let _ = t.await;
+                }
+                if let Some(t) = trusted_release_task.take() {
                     let _ = t.await;
                 }
                 let _ = orch_task.await;
@@ -907,6 +959,9 @@ pub async fn run_worker_supervisor_with_telemetry(
             if let Some(sh) = &macos_shutdown {
                 sh();
             }
+            if let Some(sh) = &trusted_release_shutdown {
+                sh();
+            }
 
             let mut drain_stalled = false;
             let stage_a_join = async {
@@ -915,7 +970,11 @@ pub async fn run_worker_supervisor_with_telemetry(
                     Some(t) => Some(t.await),
                     None => None,
                 };
-                (linux_res, macos_res)
+                let trusted_res = match trusted_release_task.as_mut() {
+                    Some(t) => Some(t.await),
+                    None => None,
+                };
+                (linux_res, macos_res, trusted_res)
             };
 
             let deadline_sleep = tokio::time::sleep(cfg.runner_graceful_shutdown_period);

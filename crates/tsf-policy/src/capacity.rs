@@ -27,6 +27,10 @@ pub const DEFAULT_MAX_CONCURRENT_AGY: u32 = 2;
 pub const DEFAULT_MAX_CONCURRENT_CLAUDE: u32 = 2;
 /// Default concurrent `codex` CLI slots (`2`).
 pub const DEFAULT_MAX_CONCURRENT_CODEX: u32 = 2;
+/// Default concurrent trusted host-side macOS release signing slots (`1`, ADR-0015).
+pub const DEFAULT_TRUSTED_MACOS_RELEASE_SLOTS: u32 = 1;
+/// Default host RAM charged for a trusted macOS release archive/export lease (`16 GiB`, ADR-0015).
+pub const DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB: u32 = 16;
 /// Default per-Project concurrent active Work items (`2`).
 pub const DEFAULT_MAX_PROJECT_WORKITEMS: u32 = 2;
 /// Default TTL (5 minutes) for an inferred CLI provider fallback override (`agy -> claude`, `#74`).
@@ -119,6 +123,10 @@ pub struct CapacityBudget {
     pub max_concurrent_claude: u32,
     #[serde(default = "default_max_concurrent_codex")]
     pub max_concurrent_codex: u32,
+    #[serde(default = "default_trusted_macos_release_slots")]
+    pub trusted_macos_release_slots: u32,
+    #[serde(default = "default_trusted_macos_release_ram_gib")]
+    pub trusted_macos_release_ram_gib: u32,
 }
 
 const fn default_total_ram_gib() -> u32 {
@@ -145,6 +153,12 @@ const fn default_max_concurrent_claude() -> u32 {
 const fn default_max_concurrent_codex() -> u32 {
     DEFAULT_MAX_CONCURRENT_CODEX
 }
+const fn default_trusted_macos_release_slots() -> u32 {
+    DEFAULT_TRUSTED_MACOS_RELEASE_SLOTS
+}
+const fn default_trusted_macos_release_ram_gib() -> u32 {
+    DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB
+}
 
 impl Default for CapacityBudget {
     fn default() -> Self {
@@ -157,6 +171,8 @@ impl Default for CapacityBudget {
             max_concurrent_agy: DEFAULT_MAX_CONCURRENT_AGY,
             max_concurrent_claude: DEFAULT_MAX_CONCURRENT_CLAUDE,
             max_concurrent_codex: DEFAULT_MAX_CONCURRENT_CODEX,
+            trusted_macos_release_slots: DEFAULT_TRUSTED_MACOS_RELEASE_SLOTS,
+            trusted_macos_release_ram_gib: DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB,
         }
     }
 }
@@ -172,6 +188,8 @@ impl From<&CapacityHostConfig> for CapacityBudget {
             max_concurrent_agy: cfg.max_concurrent_agy,
             max_concurrent_claude: cfg.max_concurrent_claude,
             max_concurrent_codex: cfg.max_concurrent_codex,
+            trusted_macos_release_slots: DEFAULT_TRUSTED_MACOS_RELEASE_SLOTS,
+            trusted_macos_release_ram_gib: DEFAULT_TRUSTED_MACOS_RELEASE_RAM_GIB,
         }
     }
 }
@@ -198,6 +216,10 @@ pub struct LeaseRequest {
     /// When `true` (P4 daily cache maintenance barrier), admits strictly when `active_linux_leases == 0`.
     #[serde(default)]
     pub maintenance_barrier: bool,
+    /// When `true`, requests the dedicated `trusted_macos_release` host signing pool
+    /// (`max_concurrent = 1`, charged against total host RAM, `0` CLI slots consumed, ADR-0015).
+    #[serde(default)]
+    pub trusted_macos_release: bool,
 }
 
 const fn default_max_project_workitems() -> u32 {
@@ -222,6 +244,8 @@ pub struct GrantedLease {
     pub priority: LeasePriority,
     #[serde(default)]
     pub maintenance_barrier: bool,
+    #[serde(default)]
+    pub trusted_macos_release: bool,
 }
 
 /// Deterministic provider-fallback routing override recorded on [`CapacityAdmissionState`] (`#74`).
@@ -410,7 +434,10 @@ impl CapacityAdmissionState {
     pub fn used_linux_gib(&self) -> u32 {
         self.active
             .values()
-            .filter(|l| matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy))
+            .filter(|l| {
+                !l.trusted_macos_release
+                    && matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy)
+            })
             .map(|l| l.ram_gib)
             .sum()
     }
@@ -421,6 +448,7 @@ impl CapacityAdmissionState {
             .values()
             .filter(|l| {
                 !l.maintenance_barrier
+                    && !l.trusted_macos_release
                     && matches!(l.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy)
             })
             .count()
@@ -430,7 +458,7 @@ impl CapacityAdmissionState {
     pub fn used_macos_gib(&self) -> u32 {
         self.active
             .values()
-            .filter(|l| l.pool == RunnerPool::MacosXcode)
+            .filter(|l| !l.trusted_macos_release && l.pool == RunnerPool::MacosXcode)
             .map(|l| l.ram_gib)
             .sum()
     }
@@ -439,7 +467,24 @@ impl CapacityAdmissionState {
     pub fn active_macos_count(&self) -> u32 {
         self.active
             .values()
-            .filter(|l| l.pool == RunnerPool::MacosXcode)
+            .filter(|l| !l.trusted_macos_release && l.pool == RunnerPool::MacosXcode)
+            .count() as u32
+    }
+
+    /// Total trusted host-side macOS release RAM currently held (GiB, ADR-0015).
+    pub fn used_trusted_macos_release_gib(&self) -> u32 {
+        self.active
+            .values()
+            .filter(|l| l.trusted_macos_release)
+            .map(|l| l.ram_gib)
+            .sum()
+    }
+
+    /// Number of active trusted host-side macOS release leases (ADR-0015).
+    pub fn active_trusted_macos_release_count(&self) -> u32 {
+        self.active
+            .values()
+            .filter(|l| l.trusted_macos_release)
             .count() as u32
     }
 
@@ -510,6 +555,7 @@ impl CapacityAdmissionState {
             max_project_workitems: max_project_workitems.max(1),
             priority: existing.priority,
             maintenance_barrier: existing.maintenance_barrier,
+            trusted_macos_release: existing.trusted_macos_release,
         });
         Err(true)
     }
@@ -562,6 +608,7 @@ impl CapacityAdmissionState {
         // requests cannot starve a blocked higher-priority request (e.g., 8 GiB jumping ahead of P1 16 GiB).
         let mut linux_blocked_at: Option<LeasePriority> = None;
         let mut macos_blocked_at: Option<LeasePriority> = None;
+        let mut trusted_release_blocked_at: Option<LeasePriority> = None;
         let mut agy_blocked_at: Option<LeasePriority> = None;
         let mut claude_blocked_at: Option<LeasePriority> = None;
         let mut codex_blocked_at: Option<LeasePriority> = None;
@@ -571,12 +618,20 @@ impl CapacityAdmissionState {
         let entries = std::mem::take(&mut self.wait_queue);
         for entry in entries {
             let req = &entry.request;
-            let is_linux = matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
-            let is_macos = req.pool == RunnerPool::MacosXcode;
+            let is_trusted_release = req.trusted_macos_release;
+            let is_linux = !is_trusted_release
+                && matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
+            let is_macos = !is_trusted_release && req.pool == RunnerPool::MacosXcode;
             let is_base_check = is_post_merge_base_check_workitem(req.workitem_id.as_deref());
-            let effective_slot = self.effective_cli_slot_for(req, now_ms);
+            let effective_slot = if is_trusted_release {
+                None
+            } else {
+                self.effective_cli_slot_for(req, now_ms)
+            };
 
-            let project_starved = if is_base_check {
+            let project_starved = if is_trusted_release {
+                false
+            } else if is_base_check {
                 project_base_check_blocked_at
                     .get(&req.project_id)
                     .is_some_and(|&p| p < req.priority)
@@ -590,6 +645,8 @@ impl CapacityAdmissionState {
             let starved_by_higher_priority =
                 (is_linux && linux_blocked_at.is_some_and(|p| p < req.priority))
                     || (is_macos && macos_blocked_at.is_some_and(|p| p < req.priority))
+                    || (is_trusted_release
+                        && trusted_release_blocked_at.is_some_and(|p| p < req.priority))
                     || (effective_slot == Some(CliSlotKind::Agy)
                         && agy_blocked_at.is_some_and(|p| p < req.priority))
                     || (effective_slot == Some(CliSlotKind::Claude)
@@ -610,11 +667,16 @@ impl CapacityAdmissionState {
                         pool: req.pool,
                         ram_gib,
                         cli_slot: effective_slot,
-                        requested_cli_slot: req.cli_slot,
+                        requested_cli_slot: if is_trusted_release {
+                            None
+                        } else {
+                            req.cli_slot
+                        },
                         workitem_id: req.workitem_id.clone(),
                         project_id: req.project_id.clone(),
                         priority: req.priority,
                         maintenance_barrier: req.maintenance_barrier,
+                        trusted_macos_release: is_trusted_release,
                     };
                     self.active.insert(lease.run_id, lease.clone());
                     granted.push(lease);
@@ -622,10 +684,17 @@ impl CapacityAdmissionState {
                 AdmissionCheck::Blocked(reason) => {
                     match reason {
                         BlockReason::LinuxPool | BlockReason::TotalRam => {
-                            linux_blocked_at.get_or_insert(req.priority);
+                            if is_trusted_release {
+                                trusted_release_blocked_at.get_or_insert(req.priority);
+                            } else {
+                                linux_blocked_at.get_or_insert(req.priority);
+                            }
                         }
                         BlockReason::MacosPool => {
                             macos_blocked_at.get_or_insert(req.priority);
+                        }
+                        BlockReason::TrustedMacosReleasePool => {
+                            trusted_release_blocked_at.get_or_insert(req.priority);
                         }
                         BlockReason::AgyCap => {
                             agy_blocked_at.get_or_insert(req.priority);
@@ -665,7 +734,8 @@ impl CapacityAdmissionState {
         effective_cli_slot: Option<CliSlotKind>,
     ) -> AdmissionCheck {
         // Active maintenance barrier holds exclusive access over Linux pool until released.
-        let is_linux = matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
+        let is_linux = !req.trusted_macos_release
+            && matches!(req.pool, RunnerPool::LinuxStandard | RunnerPool::LinuxHeavy);
         if is_linux && self.active.values().any(|l| l.maintenance_barrier) {
             return AdmissionCheck::Blocked(BlockReason::LinuxPool);
         }
@@ -675,6 +745,27 @@ impl CapacityAdmissionState {
                 return AdmissionCheck::Blocked(BlockReason::MaintenanceBarrier);
             }
             return AdmissionCheck::Admit { ram_gib: 0 };
+        }
+
+        // Dedicated `trusted_macos_release` host signing pool (`max_concurrent = 1`,
+        // charged against machine total RAM alongside Tart VMs, `0` CLI slots consumed, ADR-0015).
+        if req.trusted_macos_release {
+            if self.active_trusted_macos_release_count() >= self.budget.trusted_macos_release_slots
+            {
+                return AdmissionCheck::Blocked(BlockReason::TrustedMacosReleasePool);
+            }
+            let ram_gib = self.budget.trusted_macos_release_ram_gib;
+            let total_after = self
+                .budget
+                .host_reserve_gib
+                .saturating_add(self.used_linux_gib())
+                .saturating_add(self.used_macos_gib())
+                .saturating_add(self.used_trusted_macos_release_gib())
+                .saturating_add(ram_gib);
+            if total_after > self.budget.total_ram_gib {
+                return AdmissionCheck::Blocked(BlockReason::TotalRam);
+            }
+            return AdmissionCheck::Admit { ram_gib };
         }
 
         // Scheduled `post-merge-base-check` maintenance checks are serialized to at most 1
@@ -702,12 +793,13 @@ impl CapacityAdmissionState {
             return AdmissionCheck::Blocked(BlockReason::MacosPool);
         }
 
-        // 2. Machine-wide total RAM ceiling (`host_reserve + linux + macos <= total_ram_gib`)
+        // 2. Machine-wide total RAM ceiling (`host_reserve + linux + macos + trusted_release <= total_ram_gib`)
         let total_after = self
             .budget
             .host_reserve_gib
             .saturating_add(self.used_linux_gib())
             .saturating_add(self.used_macos_gib())
+            .saturating_add(self.used_trusted_macos_release_gib())
             .saturating_add(ram_gib);
         if total_after > self.budget.total_ram_gib {
             return AdmissionCheck::Blocked(BlockReason::TotalRam);
@@ -755,6 +847,7 @@ enum AdmissionCheck {
 enum BlockReason {
     LinuxPool,
     MacosPool,
+    TrustedMacosReleasePool,
     TotalRam,
     AgyCap,
     ClaudeCap,

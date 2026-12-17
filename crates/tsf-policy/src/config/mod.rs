@@ -13,12 +13,15 @@ pub use host::{
     TemporalHostConfig,
 };
 pub use projects::{
-    AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectUpsertOutcome, ProjectsConfig,
-    PublicSanitizationConfig, RepoRole, ScheduledTicketPolicy,
+    AppleSigningMode, AutonomyMode, ProjectEntry, ProjectRepoEntry, ProjectTestFlightConfig,
+    ProjectUpsertOutcome, ProjectsConfig, PublicAssetCopy, PublicSanitizationConfig,
+    ReleaseStagingTrigger, RepoRole, ScheduledTicketPolicy,
 };
 pub use repo::{
     AdversarialConfig, AdversarialProbeMode, CheckStepConfig, CheckTier, ClimbConfig,
-    ClimbDirection, EvidenceConfig, GitConfig, MergeMethod, PreflightConfig, RepoConfig,
-    RunnerCache, RunnerConfig, RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig,
-    SimulatorDeviceConfig, TriageConfig, repo_config_json_schema,
+    ClimbDirection, EvidenceConfig, GitConfig, MergeMethod, PerfDirection, PerfGuardConfig,
+    PerfGuardMode, PerfOptimizeConfig, PreflightConfig, RepoConfig, RunnerCache, RunnerConfig,
+    RunnerPool, ScheduleConfig, ScheduleTask, SimulatorConfig, SimulatorDeviceConfig,
+    TriageConfig, UpstreamSourceConfig, UpstreamWatchConfig, UpstreamWatchSource, VersionBumpKind,
+    WatchBootstrapMode, repo_config_json_schema,
 };

@@ -97,6 +97,8 @@ impl ScriptedAdvActivities {
                 forbidden_path_failure: Some(msg),
                 climb_measurement: None,
                 executed_tests: None,
+                perf_guard_results: Vec::new(),
+                perf_evidence: None,
             });
         }
         Ok(ExecuteCheckRunOutput {
@@ -121,6 +123,8 @@ impl ScriptedAdvActivities {
             forbidden_path_failure: None,
             climb_measurement: None,
             executed_tests: None,
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
         })
     }
 

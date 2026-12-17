@@ -1694,6 +1694,92 @@ impl HostMcpBroker {
             }
         }
 
+        if let RunProposal::OptimizeOutcome(prop) = &proposal {
+            let git_state = match self.inner.proposal_validator.validate_git_state().await {
+                Ok(g) => g,
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "optimize git validation error: {err}"
+                    ))]));
+                }
+            };
+            let diff_stats = match self.inner.proposal_validator.inspect_simplify_diff().await {
+                Ok(s) => s,
+                Err(err) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "optimize diff validation error: {err}"
+                    ))]));
+                }
+            };
+            let base_ref = if diff_stats.base_ref.is_empty() {
+                "base commit"
+            } else {
+                diff_stats.base_ref.as_str()
+            };
+
+            let mut opt_errors = Vec::new();
+            if !git_state.working_tree_clean {
+                opt_errors.push(format!(
+                    "working tree is not clean (commit or discard changes before submit_proposal): {}",
+                    git_state.dirty_files.join(", ")
+                ));
+            }
+            match prop.status {
+                tsf_policy::mcp::OptimizeStatus::Noop => {
+                    if diff_stats.commits_since > 0 {
+                        opt_errors.push(format!(
+                            "OptimizeOutcome(status=noop) rejected: found {} commit(s) ahead of {base_ref}. Either revert to {base_ref} or submit status=optimized.",
+                            diff_stats.commits_since
+                        ));
+                    }
+                }
+                tsf_policy::mcp::OptimizeStatus::Optimized => {
+                    if diff_stats.commits_since == 0 {
+                        opt_errors.push(format!(
+                            "OptimizeOutcome(status=optimized) rejected: found 0 commits ahead of {base_ref}. Commit your optimization changes or submit status=noop."
+                        ));
+                    }
+                    if !git_state.changed_paths.is_empty() {
+                        if let Err(path_errs) = validate_changed_paths(
+                            &git_state.changed_paths,
+                            &self.inner.immutable_globs,
+                        ) {
+                            opt_errors.extend(path_errs);
+                        }
+                        if let Some(raw_toml) = &git_state.modified_tsf_toml {
+                            if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
+                                opt_errors.push(format!("invalid .tsf.toml update: {toml_err}"));
+                            } else if let Ok(head_cfg) = RepoConfig::from_toml_str(raw_toml) {
+                                let (base_cfg_opt, autonomy_mode) = self
+                                    .inner
+                                    .base_repo_policy
+                                    .lock()
+                                    .expect("poisoned base repo policy lock")
+                                    .clone();
+                                let floor = evaluate_base_anchored_repo_config(
+                                    base_cfg_opt.as_ref(),
+                                    &head_cfg,
+                                    autonomy_mode,
+                                );
+                                if floor.rejected_fault == Some(FaultCode::ForbiddenPath) {
+                                    opt_errors.push(format!(
+                                        "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                        floor.relaxations.join("; ")
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !opt_errors.is_empty() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "optimize proposal validation failed — fix and call submit_proposal again: {}",
+                    opt_errors.join("; ")
+                ))]));
+            }
+        }
+
         let variant = proposal.variant_name();
         {
             let mut st = self.inner.state.lock().expect("poisoned broker state");

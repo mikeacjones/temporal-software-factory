@@ -1683,17 +1683,24 @@ impl RunnerAgentRunExecutor {
 
         let mut extracted_companion_bundles: Vec<(PersistedCompanionBundleMeta, Vec<u8>)> =
             Vec::new();
-        let skip_simplify_bundle = input.role == AgentTaskRole::Simplify
+        let skip_polish_bundle = (input.role == AgentTaskRole::Simplify
             && matches!(
                 broker.accepted_proposal(),
                 Some(RunProposal::SimplifyOutcome(ref s)) if !s.changed
-            );
-        let mut bundle_bytes = if input.role.extracts_git_bundle() && !skip_simplify_bundle {
-            let bundle_range_base = if input.role == AgentTaskRole::Simplify {
-                checkout_sha
-            } else {
-                input.base_sha.as_str()
-            };
+            ))
+            || (input.role == AgentTaskRole::Optimize
+                && matches!(
+                    broker.accepted_proposal(),
+                    Some(RunProposal::OptimizeOutcome(ref o))
+                        if o.status == tsf_policy::mcp::OptimizeStatus::Noop
+                ));
+        let mut bundle_bytes = if input.role.extracts_git_bundle() && !skip_polish_bundle {
+            let bundle_range_base =
+                if matches!(input.role, AgentTaskRole::Simplify | AgentTaskRole::Optimize) {
+                    checkout_sha
+                } else {
+                    input.base_sha.as_str()
+                };
             let bundle_guest_path = format!("/tmp/workspace-{}.bundle", input.repo);
             let bundle_script = format!(
                 "if [ \"$(git rev-parse HEAD 2>/dev/null || echo '')\" != {} ] && [ \"$(git rev-list --count {}..HEAD 2>/dev/null || echo 0)\" -gt 0 ]; then git bundle create {} {}..HEAD; fi",
@@ -1716,7 +1723,7 @@ impl RunnerAgentRunExecutor {
                 .ok()
                 .filter(|b| !b.is_empty());
 
-            if input.role != AgentTaskRole::Simplify {
+            if !matches!(input.role, AgentTaskRole::Simplify | AgentTaskRole::Optimize) {
                 for comp in companion_checkouts {
                     let comp_wd = format!("{workspace_root}/{}", comp.repo);
                     let comp_bundle_filename = format!("workspace-{}.bundle", comp.repo);
@@ -1806,11 +1813,12 @@ impl RunnerAgentRunExecutor {
         } else {
             None
         };
-        let fallback_simplify_stats = if input.role == AgentTaskRole::Simplify {
-            Some(proposal_validator.inspect_simplify_diff().await)
-        } else {
-            None
-        };
+        let fallback_simplify_stats =
+            if matches!(input.role, AgentTaskRole::Simplify | AgentTaskRole::Optimize) {
+                Some(proposal_validator.inspect_simplify_diff().await)
+            } else {
+                None
+            };
         let fallback_comp_states = if input.role.requires_git_commits() {
             proposal_validator
                 .validate_companion_git_states()
@@ -2150,6 +2158,71 @@ impl RunnerAgentRunExecutor {
                                 None => {}
                             }
                         }
+                        if let RunProposal::OptimizeOutcome(ref opt) = prop {
+                            let is_optimized =
+                                opt.status == tsf_policy::mcp::OptimizeStatus::Optimized;
+                            if let Some(ref gs) = fallback_git_state {
+                                if !gs.working_tree_clean {
+                                    collision_errs.push(
+                                        "working tree has uncommitted changes; commit or discard before finalizing OptimizeOutcome"
+                                            .into(),
+                                    );
+                                }
+                                if is_optimized && !gs.changed_paths.is_empty() {
+                                    if let Err(errs) = validate_changed_paths(
+                                        &gs.changed_paths,
+                                        &input.immutable_globs,
+                                    ) {
+                                        if errs.iter().any(|e| e.starts_with("ForbiddenPath")) {
+                                            fallback_fault_code = Some(FaultCode::ForbiddenPath);
+                                        }
+                                        collision_errs.extend(errs);
+                                    }
+                                    if let Some(ref raw_toml) = gs.modified_tsf_toml {
+                                        if let Err(toml_err) = validate_tsf_toml_update(raw_toml) {
+                                            collision_errs.push(format!(
+                                                "invalid .tsf.toml update: {toml_err}"
+                                            ));
+                                        } else if let Ok(head_cfg) =
+                                            RepoConfig::from_toml_str(raw_toml)
+                                        {
+                                            let floor = evaluate_base_anchored_repo_config(
+                                                base_repo_cfg,
+                                                &head_cfg,
+                                                input.autonomy_mode,
+                                            );
+                                            if floor.rejected_fault
+                                                == Some(FaultCode::ForbiddenPath)
+                                            {
+                                                fallback_fault_code =
+                                                    Some(FaultCode::ForbiddenPath);
+                                                collision_errs.push(format!(
+                                                    "ForbiddenPath: .tsf.toml relaxes base_sha policy floor under autonomous_squash: {}",
+                                                    floor.relaxations.join("; ")
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            match &fallback_simplify_stats {
+                                Some(Ok(stats)) => {
+                                    if !is_optimized && stats.commits_since > 0 {
+                                        collision_errs.push(format!(
+                                            "OptimizeOutcome(status=noop) rejected: found {} commit(s) ahead of {}",
+                                            stats.commits_since, stats.base_ref
+                                        ));
+                                    } else if is_optimized && stats.commits_since == 0 {
+                                        collision_errs.push(format!(
+                                            "OptimizeOutcome(status=optimized) rejected: found 0 commits ahead of {}",
+                                            stats.base_ref
+                                        ));
+                                    }
+                                }
+                                Some(Err(err)) => collision_errs.push(err.clone()),
+                                None => {}
+                            }
+                        }
                         if collision_errs.is_empty() {
                             accepted_proposal = Some(prop);
                         } else {
@@ -2238,11 +2311,17 @@ impl RunnerAgentRunExecutor {
                 )
             };
 
-        if input.role == AgentTaskRole::Simplify
+        if (input.role == AgentTaskRole::Simplify
             && !matches!(
                 accepted_proposal,
                 Some(RunProposal::SimplifyOutcome(ref s)) if s.changed
-            )
+            ))
+            || (input.role == AgentTaskRole::Optimize
+                && !matches!(
+                    accepted_proposal,
+                    Some(RunProposal::OptimizeOutcome(ref o))
+                        if o.status == tsf_policy::mcp::OptimizeStatus::Optimized
+                ))
         {
             bundle_bytes = None;
             extracted_companion_bundles.clear();

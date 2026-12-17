@@ -756,6 +756,10 @@ pub fn format_slash_command(cmd: &SlashCommand) -> String {
         SlashCommand::Decompose => "/tsf decompose".into(),
         SlashCommand::ApprovePlan => "/tsf approve-plan".into(),
         SlashCommand::Pause => "/tsf pause".into(),
+        SlashCommand::StageRelease {
+            version_spec: Some(spec),
+        } if !spec.trim().is_empty() => format!("/tsf stage-release {}", spec.trim()),
+        SlashCommand::StageRelease { .. } => "/tsf stage-release".into(),
     }
 }
 

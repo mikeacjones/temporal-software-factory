@@ -310,7 +310,9 @@ fn projects_config_slug_parsing_upsert_and_pause_resume_work() {
             forbidden_patterns: vec!["audiobookshelf-ios".into()],
             public_pages_urls: vec![],
             ingest_public_issues: true,
+            asset_copies: vec![],
         }),
+        testflight: None,
     };
 
     cfg.upsert_project(entry.clone())

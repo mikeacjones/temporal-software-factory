@@ -114,6 +114,8 @@ impl GatedAgentActivities {
             forbidden_path_failure: None,
             climb_measurement: None,
             executed_tests: None,
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
         })
     }
 
@@ -651,6 +653,8 @@ impl LifecycleActivities {
             forbidden_path_failure: None,
             climb_measurement: None,
             executed_tests: None,
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
         })
     }
 
@@ -1374,6 +1378,8 @@ impl BaseCheckGateActivities {
             forbidden_path_failure: None,
             climb_measurement: None,
             executed_tests: None,
+            perf_guard_results: Vec::new(),
+            perf_evidence: None,
         })
     }
 

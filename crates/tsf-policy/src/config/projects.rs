@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ pub struct ProjectEntry {
     pub repos: Vec<ProjectRepoEntry>,
     #[serde(default)]
     pub public_sanitization: Option<PublicSanitizationConfig>,
+    #[serde(default)]
+    pub testflight: Option<ProjectTestFlightConfig>,
 }
 
 /// Autonomy graduation level for a Project (ADR-0011, ADR-0012).
@@ -70,6 +72,16 @@ pub struct ProjectRepoEntry {
     pub role: RepoRole,
 }
 
+/// One declarative Layer-1 asset copy entry executed during `Public Release` extraction (Spec §4.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicAssetCopy {
+    pub src: String,
+    pub dst: String,
+    #[serde(default)]
+    pub strip_png_metadata: bool,
+}
+
 /// Four-layer zero-leak sanitization rules required when a `public_release` repo is attached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +92,88 @@ pub struct PublicSanitizationConfig {
     #[serde(default)]
     pub public_pages_urls: Vec<String>,
     pub ingest_public_issues: bool,
+    #[serde(default)]
+    pub asset_copies: Vec<PublicAssetCopy>,
+}
+
+/// Only explicit operator-triggered release staging is permitted (ADR-0015, Spec §5.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseStagingTrigger {
+    #[default]
+    Explicit,
+}
+
+/// Distribution signing mode for trusted host-side iOS archiving (ADR-0015).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppleSigningMode {
+    #[default]
+    Manual,
+}
+
+/// Host-owned `[projects.testflight]` release-staging settings in `projects.toml` (ADR-0015, Spec §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectTestFlightConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trigger: ReleaseStagingTrigger,
+    #[serde(default = "default_signing_user")]
+    pub signing_user: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub asc_app_id: String,
+    #[serde(default)]
+    pub bundle_id: String,
+    #[serde(default)]
+    pub scheme: String,
+    #[serde(default)]
+    pub signing_mode: AppleSigningMode,
+    #[serde(default)]
+    pub internal_only: bool,
+    #[serde(default)]
+    pub internal_group_ids: Vec<String>,
+    #[serde(default = "default_processing_timeout_minutes")]
+    pub processing_timeout_minutes: u32,
+    #[serde(default = "default_build_number_floor")]
+    pub build_number_floor: u64,
+    #[serde(default, alias = "provisioning_profiles")]
+    pub profiles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub asc_key_id: Option<String>,
+    #[serde(default)]
+    pub asc_issuer_id: Option<String>,
+    #[serde(default)]
+    pub asc_key_keychain_account: Option<String>,
+    #[serde(default = "default_signing_identity")]
+    pub signing_identity: String,
+    #[serde(default)]
+    pub signing_keychain_path: Option<String>,
+    #[serde(default = "default_export_method")]
+    pub export_method: String,
+}
+
+fn default_signing_user() -> String {
+    "tsf-signer".into()
+}
+
+const fn default_processing_timeout_minutes() -> u32 {
+    45
+}
+
+const fn default_build_number_floor() -> u64 {
+    1
+}
+
+fn default_signing_identity() -> String {
+    "Apple Distribution".into()
+}
+
+fn default_export_method() -> String {
+    "app-store-connect".into()
 }
 
 /// Outcome of upserting a Project into `projects.toml`.
@@ -364,8 +458,142 @@ impl ProjectEntry {
                     self.project_id
                 )));
             }
+            for (idx, copy) in sanitization.asset_copies.iter().enumerate() {
+                validate_safe_relative_asset_path(
+                    &self.project_id,
+                    idx,
+                    "src",
+                    &copy.src,
+                )?;
+                validate_safe_relative_asset_path(
+                    &self.project_id,
+                    idx,
+                    "dst",
+                    &copy.dst,
+                )?;
+            }
+        } else if let Some(sanitization) = &self.public_sanitization {
+            for (idx, copy) in sanitization.asset_copies.iter().enumerate() {
+                validate_safe_relative_asset_path(
+                    &self.project_id,
+                    idx,
+                    "src",
+                    &copy.src,
+                )?;
+                validate_safe_relative_asset_path(
+                    &self.project_id,
+                    idx,
+                    "dst",
+                    &copy.dst,
+                )?;
+            }
+        }
+
+        if let Some(tf) = &self.testflight {
+            validate_project_testflight_config(&self.project_id, tf)?;
         }
 
         Ok(())
     }
+}
+
+fn validate_safe_relative_asset_path(
+    project_id: &str,
+    idx: usize,
+    field: &str,
+    raw: &str,
+) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(ConfigError::validation(format!(
+            "project '{project_id}' public_sanitization.asset_copies[{idx}].{field} must be a non-empty relative path without surrounding whitespace"
+        )));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.starts_with('~')
+    {
+        return Err(ConfigError::validation(format!(
+            "project '{project_id}' public_sanitization.asset_copies[{idx}].{field} '{raw}' must be a relative POSIX path (no leading '/', '~', or backslashes)"
+        )));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == "..") {
+        return Err(ConfigError::validation(format!(
+            "project '{project_id}' public_sanitization.asset_copies[{idx}].{field} '{raw}' must not contain empty, '.', or '..' path segments"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_project_testflight_config(
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+) -> Result<(), ConfigError> {
+    if tf.processing_timeout_minutes == 0 || tf.processing_timeout_minutes > 180 {
+        return Err(ConfigError::validation(format!(
+            "project '{project_id}' testflight.processing_timeout_minutes={} must be within 1..=180",
+            tf.processing_timeout_minutes
+        )));
+    }
+    if tf.build_number_floor == 0 {
+        return Err(ConfigError::validation(format!(
+            "project '{project_id}' testflight.build_number_floor must be >= 1"
+        )));
+    }
+    if !matches!(tf.export_method.as_str(), "app-store-connect" | "app-store") {
+        return Err(ConfigError::validation(format!(
+            "project '{project_id}' testflight.export_method '{}' must be 'app-store-connect' or 'app-store'",
+            tf.export_method
+        )));
+    }
+    if let Some(kc_path) = &tf.signing_keychain_path
+        && (kc_path.trim().is_empty() || kc_path.contains('\0'))
+    {
+        return Err(ConfigError::validation(format!(
+            "project '{project_id}' testflight.signing_keychain_path must be non-empty if specified"
+        )));
+    }
+    if tf.enabled {
+        for (name, val) in [
+            ("signing_user", tf.signing_user.as_str()),
+            ("team_id", tf.team_id.as_str()),
+            ("asc_app_id", tf.asc_app_id.as_str()),
+            ("bundle_id", tf.bundle_id.as_str()),
+            ("scheme", tf.scheme.as_str()),
+            ("signing_identity", tf.signing_identity.as_str()),
+        ] {
+            if val.trim().is_empty() {
+                return Err(ConfigError::validation(format!(
+                    "project '{project_id}' testflight.{name} must not be empty when testflight.enabled = true"
+                )));
+            }
+        }
+        if !tf.asc_app_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ConfigError::validation(format!(
+                "project '{project_id}' testflight.asc_app_id '{}' must be numeric when testflight.enabled = true",
+                tf.asc_app_id
+            )));
+        }
+        if tf.internal_group_ids.is_empty()
+            || tf.internal_group_ids.iter().any(|g| g.trim().is_empty())
+        {
+            return Err(ConfigError::validation(format!(
+                "project '{project_id}' testflight.internal_group_ids must contain at least one non-empty group ID when testflight.enabled = true"
+            )));
+        }
+        if tf.profiles.is_empty()
+            || tf
+                .profiles
+                .iter()
+                .any(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
+        {
+            return Err(ConfigError::validation(format!(
+                "project '{project_id}' testflight.profiles must contain at least one non-empty target -> profile mapping when testflight.enabled = true"
+            )));
+        }
+    }
+    Ok(())
 }

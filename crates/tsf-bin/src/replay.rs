@@ -9,8 +9,8 @@ use temporalio_client::{
 use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
 use thiserror::Error;
 use tsf_workflows::{
-    CapacityCoordinatorWorkflow, RunWorkflow, ScheduledTriggerWorkflow, UpgradeWorkflow,
-    WorkItemWorkflow,
+    CapacityCoordinatorWorkflow, ReleaseStagingWorkflow, RunWorkflow, ScheduledTriggerWorkflow,
+    UpgradeWorkflow, WorkItemWorkflow,
 };
 
 #[derive(Debug, Error)]
@@ -51,6 +51,8 @@ pub fn build_replayer() -> Result<WorkflowReplayer, ReplayVerifyError> {
         .register_workflow::<RunWorkflow>()
         .map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))?
         .register_workflow::<WorkItemWorkflow>()
+        .map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))?
+        .register_workflow::<ReleaseStagingWorkflow>()
         .map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))?
         .build();
     WorkflowReplayer::new(opts).map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))

@@ -637,6 +637,7 @@ fn codex_astra_medium_v1_routing_replaces_claude_and_enforces_slot_rebind() {
             max_project_workitems: 4,
             priority: prio,
             maintenance_barrier: false,
+            trusted_macos_release: false,
         });
     }
     let admitted = state.admit_ready(false);
@@ -702,6 +703,9 @@ fn codex_astra_medium_v1_routing_replaces_claude_and_enforces_slot_rebind() {
         AgentTaskRole::Retro,
         AgentTaskRole::PublicRelease,
         AgentTaskRole::Inception,
+        AgentTaskRole::UpstreamAssess,
+        AgentTaskRole::Optimize,
+        AgentTaskRole::ReleasePrep,
     ] {
         let raw = codex_output_schema_for_role(role).expect("role must have strict schema");
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();

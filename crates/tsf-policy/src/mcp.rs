@@ -52,6 +52,9 @@ pub enum AgentTaskRole {
     Retro,
     PublicRelease,
     Inception,
+    UpstreamAssess,
+    Optimize,
+    ReleasePrep,
 }
 
 impl AgentTaskRole {
@@ -71,6 +74,9 @@ impl AgentTaskRole {
             Self::Retro => "retro",
             Self::PublicRelease => "public_release",
             Self::Inception => "inception",
+            Self::UpstreamAssess => "upstream_assess",
+            Self::Optimize => "optimize",
+            Self::ReleasePrep => "release_prep",
         }
     }
 
@@ -99,9 +105,15 @@ impl AgentTaskRole {
     /// Return `true` for Tasks whose committed git output (mandatory or optional) must be extracted
     /// as `workspace-<repo>.bundle` before disposable Runner teardown (`Wayfinder` may optionally
     /// commit `GLOSSARY.md`/ADR/spec updates or `research/<slug>` reports on `resolve_ticket`, `#48`;
-    /// `Simplify` conditionally commits net-less-code edits when `changed == true`, `#86`).
+    /// `Simplify` conditionally commits net-less-code edits when `changed == true`, `#86`;
+    /// `Optimize` conditionally commits targeted perf improvements when `status == Optimized`;
+    /// `ReleasePrep` conditionally commits Fastlane metadata updates when diff is non-empty).
     pub const fn extracts_git_bundle(self) -> bool {
-        self.requires_git_commits() || matches!(self, Self::Wayfinder | Self::Simplify)
+        self.requires_git_commits()
+            || matches!(
+                self,
+                Self::Wayfinder | Self::Simplify | Self::Optimize | Self::ReleasePrep
+            )
     }
 }
 
@@ -177,12 +189,15 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
             AgentTaskRole::Implement
                 | AgentTaskRole::Rework
                 | AgentTaskRole::Simplify
+                | AgentTaskRole::Optimize
                 | AgentTaskRole::Explore
                 | AgentTaskRole::Decompose
                 | AgentTaskRole::Wayfinder
                 | AgentTaskRole::Scout
+                | AgentTaskRole::UpstreamAssess
                 | AgentTaskRole::Ratchet
                 | AgentTaskRole::Retro
+                | AgentTaskRole::ReleasePrep
         ),
 
         ContextStreamKind::CiHealth => matches!(
@@ -218,6 +233,7 @@ pub const fn can_call_tool(role: AgentTaskRole, tool: McpToolKind) -> bool {
             role,
             AgentTaskRole::Implement
                 | AgentTaskRole::Rework
+                | AgentTaskRole::Optimize
                 | AgentTaskRole::Ratchet
                 | AgentTaskRole::Retro
         ),
@@ -225,13 +241,18 @@ pub const fn can_call_tool(role: AgentTaskRole, tool: McpToolKind) -> bool {
             role,
             AgentTaskRole::Implement
                 | AgentTaskRole::Rework
+                | AgentTaskRole::Optimize
                 | AgentTaskRole::Explore
                 | AgentTaskRole::Scout
+                | AgentTaskRole::UpstreamAssess
                 | AgentTaskRole::Ratchet
         ),
         McpToolKind::StageArtifact => matches!(
             role,
-            AgentTaskRole::Implement | AgentTaskRole::Rework | AgentTaskRole::PublicRelease
+            AgentTaskRole::Implement
+                | AgentTaskRole::Rework
+                | AgentTaskRole::PublicRelease
+                | AgentTaskRole::ReleasePrep
         ),
     }
 }
@@ -320,17 +341,20 @@ pub fn submit_proposal_json_schema() -> String {
 /// Allowed `RunProposal` `kind` discriminator values for `role` (`codex_output_schema_for_role`).
 fn allowed_proposal_kinds_for_role(role: AgentTaskRole) -> &'static [&'static str] {
     match role {
-        AgentTaskRole::Implement | AgentTaskRole::Rework | AgentTaskRole::PublicRelease => {
-            &["code_change", "needs_clarification"]
-        }
+        AgentTaskRole::Implement
+        | AgentTaskRole::Rework
+        | AgentTaskRole::PublicRelease
+        | AgentTaskRole::ReleasePrep => &["code_change", "needs_clarification"],
         AgentTaskRole::AutomatedReview => &["review_verdict"],
         AgentTaskRole::JudgementCallArbiter => &["judgement_call_dispositions"],
         AgentTaskRole::Simplify => &["simplify_outcome"],
+        AgentTaskRole::Optimize => &["optimize_outcome"],
         AgentTaskRole::AdversarialVerify => &["adversarial_probe_result"],
         AgentTaskRole::Explore => &["explore_proposal"],
         AgentTaskRole::Decompose => &["decompose_plan"],
         AgentTaskRole::Ratchet => &["climb_outcome"],
         AgentTaskRole::Scout => &["scout_report"],
+        AgentTaskRole::UpstreamAssess => &["upstream_assessment"],
         AgentTaskRole::Retro => &["code_change", "climb_outcome", "scout_report"],
         AgentTaskRole::Inception => &["inception_slugs"],
         AgentTaskRole::Wayfinder => &[],
@@ -609,6 +633,61 @@ pub struct SimplifyOutcomeProposal {
     pub changes_made: Vec<String>,
 }
 
+/// Disposition status of a post-review `AgentTaskRole::Optimize` pass (Spec §3.4, ADR-0013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizeStatus {
+    Optimized,
+    Noop,
+}
+
+/// Structured outcome submitted by the post-review `AgentTaskRole::Optimize` pass (Spec §3.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OptimizeOutcomeProposal {
+    pub status: OptimizeStatus,
+    pub target_guard: String,
+    pub summary: String,
+    #[serde(default)]
+    pub hypothesis: Option<String>,
+    #[serde(default)]
+    pub changes_made: Vec<String>,
+}
+
+/// Action verdict emitted by read-only `AgentTaskRole::UpstreamAssess` (Spec §2.4, ADR-0016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamAssessmentAction {
+    Noop,
+    SinglePr,
+    Decompose,
+    Wayfinder,
+    NeedsHuman,
+}
+
+/// Structured assessment emitted by read-only `AgentTaskRole::UpstreamAssess` (0 or 1 parent ticket;
+/// model never controls cursors or GitHub labels, Spec §2.4, ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpstreamAssessmentProposal {
+    pub action: UpstreamAssessmentAction,
+    pub summary: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub affected_paths: Vec<String>,
+    #[serde(default)]
+    pub migration_scope: Vec<String>,
+    #[serde(default)]
+    pub open_decisions: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub contract: Option<VerificationContract>,
+}
+
 /// Outcome of a Stage-2 `AdversarialVerify` probe Run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -791,6 +870,8 @@ pub enum RunProposal {
     ScoutReport(ScoutReportProposal),
     InceptionSlugs(InceptionSlugsProposal),
     WayfinderTurn(WayfinderTurnProposal),
+    UpstreamAssessment(UpstreamAssessmentProposal),
+    OptimizeOutcome(OptimizeOutcomeProposal),
 }
 
 impl RunProposal {
@@ -808,6 +889,8 @@ impl RunProposal {
             Self::ScoutReport(_) => "scout_report",
             Self::InceptionSlugs(_) => "inception_slugs",
             Self::WayfinderTurn(_) => "wayfinder_turn",
+            Self::UpstreamAssessment(_) => "upstream_assessment",
+            Self::OptimizeOutcome(_) => "optimize_outcome",
         }
     }
 
@@ -816,6 +899,7 @@ impl RunProposal {
         match self {
             Self::CodeChange(_) => true,
             Self::ClimbOutcome(c) => matches!(c.status, ClimbStatus::Candidate),
+            Self::OptimizeOutcome(o) => matches!(o.status, OptimizeStatus::Optimized),
             _ => false,
         }
     }
@@ -824,7 +908,10 @@ impl RunProposal {
 /// Role-lock check enforcing that each Task may only submit its permitted `RunProposal` variant(s).
 pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunProposal) -> bool {
     match role {
-        AgentTaskRole::Implement | AgentTaskRole::Rework | AgentTaskRole::PublicRelease => {
+        AgentTaskRole::Implement
+        | AgentTaskRole::Rework
+        | AgentTaskRole::PublicRelease
+        | AgentTaskRole::ReleasePrep => {
             matches!(
                 proposal,
                 RunProposal::CodeChange(_) | RunProposal::NeedsClarification(_)
@@ -835,6 +922,7 @@ pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunPro
             matches!(proposal, RunProposal::JudgementCallDispositions(_))
         }
         AgentTaskRole::Simplify => matches!(proposal, RunProposal::SimplifyOutcome(_)),
+        AgentTaskRole::Optimize => matches!(proposal, RunProposal::OptimizeOutcome(_)),
         AgentTaskRole::AdversarialVerify => {
             matches!(proposal, RunProposal::AdversarialProbeResult(_))
         }
@@ -842,6 +930,7 @@ pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunPro
         AgentTaskRole::Decompose => matches!(proposal, RunProposal::DecomposePlan(_)),
         AgentTaskRole::Ratchet => matches!(proposal, RunProposal::ClimbOutcome(_)),
         AgentTaskRole::Scout => matches!(proposal, RunProposal::ScoutReport(_)),
+        AgentTaskRole::UpstreamAssess => matches!(proposal, RunProposal::UpstreamAssessment(_)),
         AgentTaskRole::Retro => matches!(
             proposal,
             RunProposal::CodeChange(_)
@@ -1206,6 +1295,151 @@ pub fn validate_proposal_structure(
                     "SimplifyOutcome with changed=false must not include changes_made entries"
                         .into(),
                 );
+            }
+        }
+        RunProposal::UpstreamAssessment(prop) => {
+            if prop.summary.trim().is_empty() {
+                errors.push("UpstreamAssessment.summary must not be empty".into());
+            }
+            match prop.action {
+                UpstreamAssessmentAction::Noop => {
+                    if prop.contract.is_some() {
+                        errors.push(
+                            "UpstreamAssessment with action=noop must not include a VerificationContract"
+                                .into(),
+                        );
+                    }
+                }
+                UpstreamAssessmentAction::SinglePr => {
+                    if prop.title.as_deref().unwrap_or("").trim().is_empty() {
+                        errors.push(
+                            "UpstreamAssessment with action=single_pr requires non-empty title"
+                                .into(),
+                        );
+                    }
+                    if prop.affected_paths.is_empty()
+                        || prop.affected_paths.iter().all(|p| p.trim().is_empty())
+                    {
+                        errors.push(
+                            "UpstreamAssessment with action=single_pr requires non-empty affected_paths"
+                                .into(),
+                        );
+                    }
+                    match &prop.contract {
+                        None => errors.push(
+                            "UpstreamAssessment with action=single_pr requires contract (VerificationContract)"
+                                .into(),
+                        ),
+                        Some(contract) => {
+                            if let Err(c_errs) = contract.validate() {
+                                errors.extend(c_errs);
+                            }
+                            if contract.verifications.is_empty() {
+                                errors.push(
+                                    "UpstreamAssessment single_pr contract.verifications must not be empty"
+                                        .into(),
+                                );
+                            }
+                            if contract.behavioral_criteria.is_empty()
+                                || contract
+                                    .behavioral_criteria
+                                    .iter()
+                                    .all(|c| c.trim().is_empty())
+                            {
+                                errors.push(
+                                    "UpstreamAssessment single_pr contract.behavioral_criteria must not be empty"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                UpstreamAssessmentAction::Decompose => {
+                    if prop.title.as_deref().unwrap_or("").trim().is_empty() {
+                        errors.push(
+                            "UpstreamAssessment with action=decompose requires non-empty title"
+                                .into(),
+                        );
+                    }
+                    if prop.migration_scope.is_empty()
+                        || prop.migration_scope.iter().all(|s| s.trim().is_empty())
+                    {
+                        errors.push(
+                            "UpstreamAssessment with action=decompose requires non-empty migration_scope"
+                                .into(),
+                        );
+                    }
+                    if prop.contract.is_some() {
+                        errors.push(
+                            "UpstreamAssessment with action=decompose must not include a single VerificationContract"
+                                .into(),
+                        );
+                    }
+                }
+                UpstreamAssessmentAction::Wayfinder => {
+                    if prop.title.as_deref().unwrap_or("").trim().is_empty() {
+                        errors.push(
+                            "UpstreamAssessment with action=wayfinder requires non-empty title"
+                                .into(),
+                        );
+                    }
+                    if prop.open_decisions.is_empty()
+                        || prop.open_decisions.iter().all(|d| d.trim().is_empty())
+                    {
+                        errors.push(
+                            "UpstreamAssessment with action=wayfinder requires non-empty open_decisions"
+                                .into(),
+                        );
+                    }
+                    if prop.contract.is_some() {
+                        errors.push(
+                            "UpstreamAssessment with action=wayfinder must not include a single VerificationContract"
+                                .into(),
+                        );
+                    }
+                }
+                UpstreamAssessmentAction::NeedsHuman => {
+                    if prop.title.as_deref().unwrap_or("").trim().is_empty() {
+                        errors.push(
+                            "UpstreamAssessment with action=needs_human requires non-empty title"
+                                .into(),
+                        );
+                    }
+                    if prop.reason.as_deref().unwrap_or("").trim().is_empty() {
+                        errors.push(
+                            "UpstreamAssessment with action=needs_human requires non-empty reason"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        RunProposal::OptimizeOutcome(prop) => {
+            if prop.target_guard.trim().is_empty() {
+                errors.push("OptimizeOutcome.target_guard must not be empty".into());
+            }
+            if prop.summary.trim().is_empty() {
+                errors.push("OptimizeOutcome.summary must not be empty".into());
+            }
+            match prop.status {
+                OptimizeStatus::Noop => {
+                    if !prop.changes_made.is_empty() {
+                        errors.push(
+                            "OptimizeOutcome with status=noop must not include changes_made entries"
+                                .into(),
+                        );
+                    }
+                }
+                OptimizeStatus::Optimized => {
+                    if prop.changes_made.is_empty()
+                        || prop.changes_made.iter().all(|c| c.trim().is_empty())
+                    {
+                        errors.push(
+                            "OptimizeOutcome with status=optimized requires non-empty changes_made"
+                                .into(),
+                        );
+                    }
+                }
             }
         }
     }
