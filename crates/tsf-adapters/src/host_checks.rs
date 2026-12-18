@@ -871,6 +871,7 @@ pub fn check_release_staging_signing(
         "codesigning".into(),
     ];
 
+    let mut use_signer_sudo = false;
     if let Some(kc_path) = tf
         .signing_keychain_path
         .as_deref()
@@ -886,7 +887,13 @@ pub fn check_release_staging_signing(
                 ),
             };
         }
-        if !Path::new(kc_path).exists() {
+        let signer_prefix = format!("/Users/{}/", tf.signing_user.trim());
+        let is_signer_owned_path = !tf.signing_user.trim().is_empty()
+            && kc_path.starts_with(&signer_prefix)
+            && security_bin == Path::new("/usr/bin/security");
+        if is_signer_owned_path {
+            use_signer_sudo = true;
+        } else if !Path::new(kc_path).exists() {
             return HostCheckResult {
                 name,
                 status: CheckStatus::Fail,
@@ -898,17 +905,45 @@ pub fn check_release_staging_signing(
         args.push(kc_path.to_string());
     }
 
-    let output = match Command::new(security_bin).args(&args).output() {
-        Ok(o) => o,
-        Err(err) => {
-            return HostCheckResult {
-                name,
-                status: CheckStatus::Fail,
-                detail: format!(
-                    "failed to execute '{}' find-identity: {err}",
-                    security_bin.display()
-                ),
-            };
+    let output = if use_signer_sudo {
+        let signer_user = tf.signing_user.trim();
+        let signer_home = format!("HOME=/Users/{signer_user}");
+        let mut sudo_args: Vec<String> = vec![
+            "-n".into(),
+            "-u".into(),
+            signer_user.into(),
+            "/usr/bin/env".into(),
+            "-i".into(),
+            signer_home,
+            "PATH=/usr/bin:/bin".into(),
+            security_bin.display().to_string(),
+        ];
+        sudo_args.extend(args.iter().cloned());
+        match Command::new("/usr/bin/sudo").args(&sudo_args).output() {
+            Ok(o) => o,
+            Err(err) => {
+                return HostCheckResult {
+                    name,
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "failed to execute isolated sudo signing check as '{signer_user}': {err}"
+                    ),
+                };
+            }
+        }
+    } else {
+        match Command::new(security_bin).args(&args).output() {
+            Ok(o) => o,
+            Err(err) => {
+                return HostCheckResult {
+                    name,
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "failed to execute '{}' find-identity: {err}",
+                        security_bin.display()
+                    ),
+                };
+            }
         }
     };
 
