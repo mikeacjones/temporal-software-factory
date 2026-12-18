@@ -474,6 +474,13 @@ fn upstream_watch_policy_escapes_untrusted_notes_filters_backports_and_clamps_ro
     assert!(!patch_up.satisfies_min_bump(&base, VersionBumpKind::Minor));
     assert!(minor_up.satisfies_min_bump(&base, VersionBumpKind::Minor));
 
+    let swift_rel = UpstreamSemver::parse("swift-6.4.4-RELEASE", Some("swift-")).unwrap();
+    assert!(!swift_rel.is_prerelease());
+    assert_eq!((swift_rel.major, swift_rel.minor, swift_rel.patch), (6, 4, 4));
+    let swift_snap =
+        UpstreamSemver::parse("swift-6.5.0-DEVELOPMENT-SNAPSHOT", Some("swift-")).unwrap();
+    assert!(swift_snap.is_prerelease());
+
     let fp_a = compute_upstream_source_fingerprint(&UpstreamWatchSource::GithubReleases {
         repo: "advplyr/audiobookshelf".into(),
         tag_prefix: Some("v".into()),

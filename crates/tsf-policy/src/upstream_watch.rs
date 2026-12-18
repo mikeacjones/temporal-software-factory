@@ -142,8 +142,10 @@ impl UpstreamSemver {
         }
         // Strip build metadata (`+...`)
         let (before_build, _) = s.split_once('+').unwrap_or((s, ""));
-        // Split optional prerelease (`-...`)
+        // Split optional prerelease (`-...`), treating canonical stable release markers like
+        // Swift's `swift-6.4.4-RELEASE` as stable (`prerelease: None`).
         let (core, prerelease) = match before_build.split_once('-') {
+            Some((c, pre)) if pre.eq_ignore_ascii_case("release") => (c, None),
             Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
             Some(_) => return None,
             None => (before_build, None),
