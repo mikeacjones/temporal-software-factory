@@ -972,6 +972,8 @@ pub fn default_host_config() -> HostConfig {
                 "192.168.3.0/24".into(),
                 "192.168.1.0/24".into(),
             ],
+            lan_ip: None,
+            webhook_url: None,
         },
         capacity: CapacityHostConfig {
             total_ram_gib: 128,

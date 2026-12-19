@@ -5075,3 +5075,128 @@ async fn turn_yield_empty_continuation_capture_clears_stale_digest() {
     );
     assert_eq!(*seen.lock().unwrap(), vec![false, false, true]);
 }
+
+#[test]
+fn p3g_bootstrap_proposals_enforce_testflight_cas_and_safe_paths() {
+    use tsf_adapters::session_runtime::{
+        BootstrapCheckpointFile, BootstrapProposalEnvelope, persist_bootstrap_proposals_to_ledger,
+        resolve_bootstrap_container_image, write_bootstrap_checkpoint_file_atomic_0600,
+    };
+    use tsf_policy::console_contracts::ProposalKind;
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap();
+    let now_ms = 1_765_400_000_000i64;
+    let (sess, att) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::HostOnboarding,
+            project_id: None,
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("codex".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            title: "Bootstrap Proposal Guards".into(),
+            created_by_device: "dev_local_1".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: Some("sess-p3g-guards".into()),
+            now_ms,
+        })
+        .unwrap();
+    let turn = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: sess.session_id.clone(),
+            caller_device_id: "dev_local_1".into(),
+            idempotency_key: "turn-p3g-guards".into(),
+            prompt: "Bootstrap".into(),
+            harness: "codex".into(),
+            model: None,
+            writer_revision: att.writer_revision,
+            now_ms,
+        })
+        .unwrap();
+
+    // #17: TestFlight proposal missing registry_revision MUST be rejected.
+    // #10: Softnet / signing keychain proposals with shell injection or traversal MUST be rejected.
+    // Valid TestFlight proposal WITH registry_revision MUST be accepted.
+    let envelopes = vec![
+        BootstrapProposalEnvelope {
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "release.configure_project_testflight".into(),
+            target: "host:projects.toml".into(),
+            summary: "Missing CAS".into(),
+            canonical_payload: json!({ "project_id": "acme-ios" }),
+            diff_text: Some("+ tf\n".into()),
+            base_sha: None,
+            registry_revision: None,
+            policy_revision: None,
+        },
+        BootstrapProposalEnvelope {
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "host.verify_softnet_and_temporal_pin".into(),
+            target: "host".into(),
+            summary: "Injected softnet".into(),
+            canonical_payload: json!({ "softnet_path": "/opt/homebrew/bin/softnet'; id; '" }),
+            diff_text: Some("+ softnet\n".into()),
+            base_sha: None,
+            registry_revision: None,
+            policy_revision: None,
+        },
+        BootstrapProposalEnvelope {
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "release.setup_signing_keychain".into(),
+            target: "host:signing".into(),
+            summary: "Traversal keychain".into(),
+            canonical_payload: json!({ "signing_keychain_path": "/Users/tsf-signer/../../etc/passwd" }),
+            diff_text: Some("+ signing\n".into()),
+            base_sha: None,
+            registry_revision: None,
+            policy_revision: None,
+        },
+        BootstrapProposalEnvelope {
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "release.configure_project_testflight".into(),
+            target: "host:projects.toml".into(),
+            summary: "Valid CAS".into(),
+            canonical_payload: json!({ "project_id": "acme-ios" }),
+            diff_text: Some("+ tf\n".into()),
+            base_sha: None,
+            registry_revision: Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            policy_revision: None,
+        },
+    ];
+    let persisted = persist_bootstrap_proposals_to_ledger(
+        &ledger,
+        &sess.session_id,
+        &turn.turn_id,
+        "local:mac",
+        &envelopes,
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(persisted, 1, "only the valid CAS TestFlight proposal should persist");
+
+    // #13: Resolve B3 image from B1 durable bootstrap-checkpoint.json when explicit/env is None.
+    assert!(resolve_bootstrap_container_image(None, Some(tmp.path())).is_err());
+    let pinned = "ghcr.io/example/bootstrap@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    write_bootstrap_checkpoint_file_atomic_0600(
+        tmp.path(),
+        &BootstrapCheckpointFile {
+            version: 1,
+            verified_bootstrap_image: Some(pinned.into()),
+            verified_bootstrap_image_digest: Some(
+                "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+            ),
+            operations: BTreeMap::new(),
+            updated_at_ms: now_ms,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_bootstrap_container_image(None, Some(tmp.path())).unwrap(),
+        pinned
+    );
+    // Unpinned explicit override STILL fails closed!
+    assert!(resolve_bootstrap_container_image(Some("tsf-linux-runner:spike"), Some(tmp.path())).is_err());
+}

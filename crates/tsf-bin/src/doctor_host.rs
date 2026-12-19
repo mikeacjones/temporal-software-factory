@@ -14,8 +14,9 @@ use tsf_adapters::host_checks::{
     DEFAULT_TART_BIN, DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials,
     check_codex_credentials, check_codex_quota_live, check_free_ssd_floor, check_gh_auth_status,
     check_github_app_health, check_keychain_read, check_release_staging_asc_live,
-    check_release_staging_readiness, check_softnet_suid, check_swag_webhook_reachability,
-    check_tart_base_image, check_temporal_endpoint, check_temporal_sqlite_wal,
+    check_release_staging_readiness_with_policy, check_softnet_suid,
+    check_swag_webhook_reachability, check_tart_base_image, check_temporal_endpoint,
+    check_temporal_sqlite_wal,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
@@ -56,8 +57,10 @@ pub struct HostDoctorOptions {
 }
 
 /// Run host readiness checks and print either JSON or a human-readable summary.
+///
+/// CLI `tsf doctor` permits isolated `sudo -n -u <signing_user>` signing-Keychain probes.
 pub async fn run_host_doctor(args: HostDoctorOptions) -> Result<(), DoctorHostError> {
-    let checks = collect_host_checks(&args).await?;
+    let checks = collect_host_checks_with_sudo_policy(&args, true).await?;
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&checks)
@@ -85,9 +88,29 @@ pub async fn run_host_doctor(args: HostDoctorOptions) -> Result<(), DoctorHostEr
     Ok(())
 }
 
-/// Execute all host readiness checks and return structured results.
+/// Execute all host readiness checks in strict unprivileged mode (NEVER invokes `sudo`)
+/// and return structured results.
 pub async fn collect_host_checks(
     args: &HostDoctorOptions,
+) -> Result<Vec<HostCheckResult>, DoctorHostError> {
+    collect_host_checks_with_sudo_policy(args, false).await
+}
+
+/// Explicit unprivileged alias for [`collect_host_checks`] used by `tsf console helper`
+/// and Clean-Host Bootstrap probes (Spec §5.3–§5.4: helper MUST NEVER invoke `sudo`).
+pub async fn collect_host_checks_unprivileged(
+    args: &HostDoctorOptions,
+) -> Result<Vec<HostCheckResult>, DoctorHostError> {
+    collect_host_checks_with_sudo_policy(args, false).await
+}
+
+/// Execute all host readiness checks with explicit `allow_sudo_probes` policy.
+///
+/// - CLI `tsf doctor` passes `allow_sudo_probes = true`.
+/// - `tsf console helper` and bootstrap discovery MUST pass `allow_sudo_probes = false`.
+pub async fn collect_host_checks_with_sudo_policy(
+    args: &HostDoctorOptions,
+    allow_sudo_probes: bool,
 ) -> Result<Vec<HostCheckResult>, DoctorHostError> {
     let state_dir = match &args.state_dir {
         Some(dir) => dir.clone(),
@@ -169,11 +192,12 @@ pub async fn collect_host_checks(
         check_temporal_endpoint(&temporal_addr, Duration::from_secs(5)).await,
     ];
 
-    results.extend(check_release_staging_readiness(
+    results.extend(check_release_staging_readiness_with_policy(
         &kc,
         projects_cfg.as_ref(),
         &security_bin,
         now_secs,
+        allow_sudo_probes,
     ));
 
     if args.verify_live {
@@ -278,9 +302,28 @@ pub async fn collect_host_checks(
         }
 
         results.push(check_codex_quota_live(&state_dir).await);
-        results.push(
-            check_swag_webhook_reachability(&args.swag_webhook_url, Duration::from_secs(10)).await,
-        );
+        let effective_webhook_url = {
+            let explicit = args.swag_webhook_url.trim();
+            if !explicit.is_empty() {
+                Some(explicit.to_string())
+            } else {
+                host_cfg
+                    .as_ref()
+                    .and_then(|c| c.ingress.webhook_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }
+        };
+        if let Some(url) = effective_webhook_url {
+            results.push(check_swag_webhook_reachability(&url, Duration::from_secs(10)).await);
+        } else {
+            results.push(HostCheckResult {
+                name: "swag_webhook_reachability".into(),
+                status: CheckStatus::Skip,
+                detail: "webhook_url not configured in host.toml or --swag-webhook-url; skipping live webhook reachability probe".into(),
+            });
+        }
 
         if let Some(projects) = &projects_cfg {
             let asc_base = std::env::var("TSF_ASC_API_BASE_URL").ok();

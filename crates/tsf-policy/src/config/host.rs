@@ -45,6 +45,12 @@ pub struct IngressHostConfig {
     pub ui_bind: String,
     pub trusted_webhook_proxies: Vec<String>,
     pub ui_allowed_cidrs: Vec<String>,
+    /// Parameterized host LAN IPv4/IPv6 address (persisted by B4 `host.configure_ingress_network`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ip: Option<String>,
+    /// Parameterized external GitHub webhook URL (e.g. `https://hooks.example.org/webhooks/github`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +153,24 @@ impl HostConfig {
             return Err(ConfigError::validation(
                 "ingress.ui_allowed_cidrs must contain at least one CIDR",
             ));
+        }
+        if let Some(ref lan_ip) = self.ingress.lan_ip {
+            let trimmed = lan_ip.trim();
+            if trimmed.is_empty() || trimmed.parse::<std::net::IpAddr>().is_err() {
+                return Err(ConfigError::validation(format!(
+                    "ingress.lan_ip '{lan_ip}' must be a valid IPv4 or IPv6 address"
+                )));
+            }
+        }
+        if let Some(ref webhook_url) = self.ingress.webhook_url {
+            let trimmed = webhook_url.trim();
+            if trimmed.is_empty()
+                || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            {
+                return Err(ConfigError::validation(format!(
+                    "ingress.webhook_url '{webhook_url}' must start with 'https://' or 'http://'"
+                )));
+            }
         }
 
         self.capacity.validate()?;

@@ -349,6 +349,39 @@ pub fn persist_bootstrap_proposals_to_ledger(
             );
             continue;
         }
+        // Spec #17: Agent-originated TestFlight updates MUST bind an explicit registry_revision
+        // so execution unconditionally enforces CAS against live projects.toml.
+        if matches!(
+            operation,
+            "release.configure_project_testflight" | "bootstrap.configure_project_testflight"
+        ) {
+            let has_valid_rev = env
+                .registry_revision
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|r| !r.is_empty());
+            if !has_valid_rev {
+                tracing::warn!(
+                    session_id,
+                    turn_id,
+                    operation,
+                    "rejecting agent-originated TestFlight proposal missing required registry_revision CAS token"
+                );
+                continue;
+            }
+        }
+        // Spec #10: Reject agent-originated host path proposals containing traversal, quotes,
+        // control characters, or shell metacharacters before they can enter approval manifests.
+        if let Err(reason) = validate_bootstrap_proposal_paths(operation, &env.canonical_payload) {
+            tracing::warn!(
+                session_id,
+                turn_id,
+                operation,
+                reason,
+                "rejecting bootstrap proposal with unsafe host path"
+            );
+            continue;
+        }
         let canonical_payload =
             serde_json::to_string(&scrub_json_value(&env.canonical_payload))
                 .unwrap_or_else(|_| "{}".to_string());
@@ -407,6 +440,196 @@ pub fn is_digest_pinned_image(image: &str) -> bool {
     !repo.is_empty()
         && digest.len() == 64
         && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Durable host bootstrap checkpoint filename inside `<state_dir>` (`0600`).
+/// Records Stage B1 verified digest-pinned bootstrap image for Stage B3 execution AND
+/// completed bootstrap operation IDs for crash-recovery reconciliation.
+pub const BOOTSTRAP_CHECKPOINT_FILENAME: &str = "bootstrap-checkpoint.json";
+
+/// One durable completed bootstrap operation record inside `bootstrap-checkpoint.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapCheckpointOpRecord {
+    pub operation_id: String,
+    pub approval_id: String,
+    pub operation: String,
+    pub target: String,
+    pub payload_sha256: String,
+    pub diff_sha256: String,
+    pub step_id: String,
+    pub stage: String,
+    pub status: String,
+    pub summary: String,
+    pub recorded_at_ms: i64,
+}
+
+/// Durable checkpoint file `<state_dir>/bootstrap-checkpoint.json` written atomically (`0600`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapCheckpointFile {
+    #[serde(default = "default_bootstrap_checkpoint_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub verified_bootstrap_image: Option<String>,
+    #[serde(default)]
+    pub verified_bootstrap_image_digest: Option<String>,
+    #[serde(default)]
+    pub operations: BTreeMap<String, BootstrapCheckpointOpRecord>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+const fn default_bootstrap_checkpoint_version() -> u32 {
+    1
+}
+
+/// Return `<state_dir>/bootstrap-checkpoint.json`.
+pub fn bootstrap_checkpoint_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(BOOTSTRAP_CHECKPOINT_FILENAME)
+}
+
+/// Read `<state_dir>/bootstrap-checkpoint.json` if present.
+pub fn read_bootstrap_checkpoint_file(
+    state_dir: &Path,
+) -> Result<Option<BootstrapCheckpointFile>, String> {
+    let path = bootstrap_checkpoint_path(state_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("read '{}': {e}", path.display()))?;
+    let parsed: BootstrapCheckpointFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse '{}': {e}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+/// Atomically write `<state_dir>/bootstrap-checkpoint.json` (`0600`, temp + fsync + rename).
+pub fn write_bootstrap_checkpoint_file_atomic_0600(
+    state_dir: &Path,
+    checkpoint: &BootstrapCheckpointFile,
+) -> Result<(), String> {
+    use std::sync::atomic::AtomicU64;
+    static NEXT_CP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fs::create_dir_all(state_dir)
+        .map_err(|e| format!("create state_dir '{}': {e}", state_dir.display()))?;
+    let path = bootstrap_checkpoint_path(state_dir);
+    let seq = NEXT_CP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!(
+        ".bootstrap-checkpoint.json.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let rendered = serde_json::to_vec_pretty(checkpoint)
+        .map_err(|e| format!("serialize bootstrap checkpoint: {e}"))?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("open temp bootstrap checkpoint: {e}"))?;
+    f.write_all(&rendered)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("write temp bootstrap checkpoint: {e}"))?;
+    drop(f);
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 temp bootstrap checkpoint: {e}"))?;
+    fs::rename(&tmp_path, &path)
+        .map_err(|e| format!("rename bootstrap checkpoint '{}': {e}", path.display()))?;
+    Ok(())
+}
+
+/// Return the Stage B1 verified digest-pinned `@sha256:` image recorded in
+/// `<state_dir>/bootstrap-checkpoint.json`, if present and validly pinned.
+pub fn read_verified_b1_bootstrap_image(state_dir: &Path) -> Option<String> {
+    let cp = read_bootstrap_checkpoint_file(state_dir).ok().flatten()?;
+    let img = cp.verified_bootstrap_image?;
+    let trimmed = img.trim();
+    if is_digest_pinned_image(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolve the digest-pinned `@sha256:` image for a Stage B3 `BootstrapContainer` turn.
+///
+/// Precedence:
+/// 1. Explicit `configured_image` (from `TSF_BOOTSTRAP_CONTAINER_IMAGE` env or
+///    `DockerSessionContainerConfig::with_bootstrap_image`) — MUST be digest-pinned.
+/// 2. Stage B1 verified pinned image from `<state_dir>/bootstrap-checkpoint.json`.
+/// 3. Actionable error instructing the operator to run Stage B1 (`host.verify_bootstrap_substrate`).
+///
+/// NEVER falls back to unpinned `tsf-linux-runner:spike`.
+pub fn resolve_bootstrap_container_image(
+    configured_image: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Result<String, SessionRuntimeError> {
+    if let Some(img) = configured_image.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_digest_pinned_image(img) {
+            return Err(SessionRuntimeError::Executor(format!(
+                "BootstrapContainer requires a digest-pinned image reference (@sha256:<64-hex>), got '{img}'"
+            )));
+        }
+        return Ok(img.to_string());
+    }
+
+    if let Some(sd) = state_dir
+        && let Some(pinned) = read_verified_b1_bootstrap_image(sd)
+    {
+        return Ok(pinned);
+    }
+
+    Err(SessionRuntimeError::Executor(format!(
+        "BootstrapContainer requires a digest-pinned image reference (@sha256:<64-hex>): \
+         {BOOTSTRAP_CONTAINER_IMAGE_ENV} is unset and no verified Stage B1 image was found in \
+         bootstrap-checkpoint.json; run Stage B1 (host.verify_bootstrap_substrate) first"
+    )))
+}
+
+fn is_safe_bootstrap_abs_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.starts_with('/')
+        && !trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\'' | '"' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '\\' | '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']'
+                )
+        })
+        && !trimmed.split('/').any(|seg| seg == "..")
+}
+
+fn validate_bootstrap_proposal_paths(operation: &str, payload: &Value) -> Result<(), String> {
+    let path_fields: &[&str] = match operation {
+        "host.verify_softnet_and_temporal_pin"
+        | "bootstrap.verify_softnet_and_temporal_pin"
+        | "host.install_softnet_helper" => &["softnet_path"],
+        "release.setup_signing_keychain" | "bootstrap.setup_signing_keychain" => {
+            &["signing_keychain_path", "temp_p12_path"]
+        }
+        "host.verify_github_ssh_signing_key" | "bootstrap.verify_github_ssh_signing_key" => {
+            &["public_key_path"]
+        }
+        "host.import_github_app" | "bootstrap.import_github_app" => &["pem_path"],
+        "release.import_asc_key" | "bootstrap.import_asc_key" => &["p8_path"],
+        _ => &[],
+    };
+    for &field in path_fields {
+        if let Some(val) = payload.get(field)
+            && !val.is_null()
+        {
+            let Some(raw) = val.as_str() else {
+                return Err(format!("field '{field}' must be a string path"));
+            };
+            if !is_safe_bootstrap_abs_path(raw) {
+                return Err(format!(
+                    "field '{field}' contains unsafe path characters or traversal"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Return the container-visible vendor CLI state directory where `DisposableRunner` mounts the
@@ -4027,7 +4250,7 @@ impl Default for DockerSessionContainerConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| runner_image.clone());
+            .unwrap_or_default();
         let egress_network = std::env::var(BOOTSTRAP_EGRESS_NETWORK_ENV)
             .ok()
             .map(|s| s.trim().to_string())
@@ -4165,16 +4388,11 @@ pub fn build_session_container_run_args(
     let run_id = parse_tsf_runner_name(&req.container_name)
         .unwrap_or_else(|| RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce())));
     let image = match req.execution_mode {
-        SessionExecutionMode::BootstrapContainer => {
-            if !is_digest_pinned_image(&cfg.bootstrap_image) {
-                return Err(SessionRuntimeError::Executor(format!(
-                    "BootstrapContainer requires a digest-pinned image reference (@sha256:<64-hex>), got '{}'",
-                    cfg.bootstrap_image
-                )));
-            }
-            &cfg.bootstrap_image
-        }
-        SessionExecutionMode::DisposableRunner => &cfg.runner_image,
+        SessionExecutionMode::BootstrapContainer => resolve_bootstrap_container_image(
+            Some(cfg.bootstrap_image.as_str()).filter(|s| !s.trim().is_empty()),
+            cfg.state_dir.as_deref(),
+        )?,
+        SessionExecutionMode::DisposableRunner => cfg.runner_image.clone(),
         SessionExecutionMode::DeterministicLocal => {
             return Err(SessionRuntimeError::BareHostExecutionForbidden {
                 profile: req.profile,
@@ -4343,7 +4561,7 @@ pub fn build_session_container_run_args(
         args.push(format!("{k}={v}"));
     }
 
-    args.push(image.clone());
+    args.push(image);
 
     if req.execution_mode == SessionExecutionMode::BootstrapContainer {
         // Materialize refreshless `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` inside container-local tmpfs

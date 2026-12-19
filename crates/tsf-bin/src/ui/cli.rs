@@ -469,6 +469,16 @@ pub(crate) fn build_helper_session_docker_config(
         .with_state_dir(state_dir.to_path_buf())
         .with_ledger(ledger)
         .with_turn_timeout(tsf_adapters::session_runtime::DEFAULT_SESSION_TURN_TIMEOUT);
+    // Spec #13: Wire Stage B1 verified pinned `@sha256:` image from durable
+    // `<state_dir>/bootstrap-checkpoint.json` when `TSF_BOOTSTRAP_CONTAINER_IMAGE` is unset.
+    // (Dynamic resolution in `build_session_container_run_args` also reads the checkpoint if
+    // B1 completes after helper startup.)
+    if cfg.bootstrap_image.trim().is_empty()
+        && let Some(pinned) =
+            tsf_adapters::session_runtime::read_verified_b1_bootstrap_image(state_dir)
+    {
+        cfg = cfg.with_bootstrap_image(pinned);
+    }
     if let Ok(container_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN") {
         let trimmed = container_tsf_bin.trim();
         if !trimmed.is_empty() {
@@ -1020,6 +1030,28 @@ mod helper_runtime_wiring_tests {
             .unwrap_or(true)
         {
             assert_eq!(cfg.tsf_bin_host_mount.as_deref(), Some(staged_bin.as_path()));
+        }
+
+        // Spec #13: Verify B1 checkpointed `@sha256:` image is wired into helper docker config.
+        let pinned = "ghcr.io/example/tsf-bootstrap@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let cp = tsf_adapters::session_runtime::BootstrapCheckpointFile {
+            version: 1,
+            verified_bootstrap_image: Some(pinned.to_string()),
+            verified_bootstrap_image_digest: Some(
+                "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
+            ),
+            operations: std::collections::BTreeMap::new(),
+            updated_at_ms: 1_765_400_000_000,
+        };
+        tsf_adapters::session_runtime::write_bootstrap_checkpoint_file_atomic_0600(state_dir, &cp)
+            .unwrap();
+        let cfg_with_b1 = build_helper_session_docker_config(state_dir, ledger);
+        if std::env::var(tsf_adapters::session_runtime::BOOTSTRAP_CONTAINER_IMAGE_ENV)
+            .ok()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(cfg_with_b1.bootstrap_image, pinned);
         }
     }
 }

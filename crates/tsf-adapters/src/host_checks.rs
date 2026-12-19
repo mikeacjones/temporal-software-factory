@@ -28,7 +28,9 @@ pub const DEFAULT_TART_BIN: &str = "/opt/homebrew/bin/tart";
 pub const DEFAULT_GH_BIN: &str = "/opt/homebrew/bin/gh";
 pub const DEFAULT_SECURITY_BIN: &str = "/usr/bin/security";
 pub const DEFAULT_SSD_FLOOR_GIB: u64 = 80;
-pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "https://tsf-hooks.example.com/webhooks/github";
+/// Default SWAG webhook URL for `tsf doctor --verify-live` when neither `--swag-webhook-url`
+/// nor `host.toml` `[ingress].webhook_url` is configured (empty = skip live SWAG probe).
+pub const DEFAULT_SWAG_WEBHOOK_URL: &str = "";
 pub const DEFAULT_TEMPORAL_ADDR: &str = "127.0.0.1:7333";
 pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -847,10 +849,30 @@ pub fn check_release_staging_asc_key(
 
 /// Verify isolated host signing keychain, distribution codesigning identity, and manual
 /// provisioning profile configuration for `project_id` (Spec §4.3, §4.6, ADR-0015).
+///
+/// Allows isolated `sudo -n -u <signing_user>` probes for CLI `tsf doctor`.
+/// Unprivileged helper / bootstrap callers MUST use [`check_release_staging_signing_with_policy`]
+/// with `allow_sudo_probes = false` (Spec §5.3–§5.4).
 pub fn check_release_staging_signing(
     project_id: &str,
     tf: &ProjectTestFlightConfig,
     security_bin: &Path,
+) -> HostCheckResult {
+    check_release_staging_signing_with_policy(project_id, tf, security_bin, true)
+}
+
+/// Verify isolated host signing keychain with an explicit `allow_sudo_probes` policy.
+///
+/// When `allow_sudo_probes == false` (required for `tsf console helper` and all bootstrap
+/// discovery/verification flows per Spec §5.3–§5.4), `/usr/bin/sudo` is NEVER executed.
+/// If the Keychain file is readable by the current unprivileged user, `security_bin` is
+/// invoked directly without `sudo`; otherwise an explicit `unprivileged_check_required`
+/// warning (or missing-file failure) is returned.
+pub fn check_release_staging_signing_with_policy(
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    security_bin: &Path,
+    allow_sudo_probes: bool,
 ) -> HostCheckResult {
     let name = format!("release_staging_signing:{project_id}");
 
@@ -891,8 +913,55 @@ pub fn check_release_staging_signing(
         let is_signer_owned_path = !tf.signing_user.trim().is_empty()
             && kc_path.starts_with(&signer_prefix)
             && security_bin == Path::new("/usr/bin/security");
-        if is_signer_owned_path {
+        if is_signer_owned_path && allow_sudo_probes {
             use_signer_sudo = true;
+        } else if !allow_sudo_probes {
+            match fs::File::open(kc_path) {
+                Ok(_) => {
+                    // Readable by the current unprivileged user; invoke `security_bin` directly without sudo.
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return HostCheckResult {
+                        name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "unprivileged_check_required: signing Keychain '{kc_path}' (signing_user='{}', profiles={}) is not readable by the current unprivileged user without sudo; verify via Terminal or CLI `tsf doctor`",
+                            tf.signing_user,
+                            tf.profiles.len()
+                        ),
+                    };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if is_signer_owned_path {
+                        // A signer home directory that is missing or unreadable cannot be verified without sudo.
+                        return HostCheckResult {
+                            name,
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "unprivileged_check_required: isolated signer Keychain '{kc_path}' (signing_user='{}', profiles={}) not accessible unprivileged ({err}); run manual verification in Terminal or CLI `tsf doctor`",
+                                tf.signing_user,
+                                tf.profiles.len()
+                            ),
+                        };
+                    }
+                    return HostCheckResult {
+                        name,
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "isolated signing Keychain '{kc_path}' does not exist (run scripts/setup-ios-release-staging.sh)"
+                        ),
+                    };
+                }
+                Err(err) => {
+                    return HostCheckResult {
+                        name,
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "unprivileged_check_required: cannot inspect signing Keychain '{kc_path}' without sudo ({err})"
+                        ),
+                    };
+                }
+            }
         } else if !Path::new(kc_path).exists() {
             return HostCheckResult {
                 name,
@@ -905,7 +974,7 @@ pub fn check_release_staging_signing(
         args.push(kc_path.to_string());
     }
 
-    let output = if use_signer_sudo {
+    let output = if allow_sudo_probes && use_signer_sudo {
         let signer_user = tf.signing_user.trim();
         let signer_home = format!("HOME=/Users/{signer_user}");
         let mut sudo_args: Vec<String> = vec![
@@ -1037,6 +1106,18 @@ pub fn check_release_staging_readiness(
     security_bin: &Path,
     now_secs: u64,
 ) -> Vec<HostCheckResult> {
+    check_release_staging_readiness_with_policy(store, projects, security_bin, now_secs, true)
+}
+
+/// Variant of [`check_release_staging_readiness`] with explicit `allow_sudo_probes` control.
+/// Helper / bootstrap callers MUST pass `allow_sudo_probes = false` (Spec §5.3–§5.4).
+pub fn check_release_staging_readiness_with_policy(
+    store: &dyn SecretStore,
+    projects: Option<&ProjectsConfig>,
+    security_bin: &Path,
+    now_secs: u64,
+    allow_sudo_probes: bool,
+) -> Vec<HostCheckResult> {
     let enabled_projects: Vec<_> = projects
         .map(|cfg| {
             cfg.projects
@@ -1063,10 +1144,11 @@ pub fn check_release_staging_readiness(
                 tf,
                 now_secs,
             ));
-            out.push(check_release_staging_signing(
+            out.push(check_release_staging_signing_with_policy(
                 &project.project_id,
                 tf,
                 security_bin,
+                allow_sudo_probes,
             ));
         }
     }

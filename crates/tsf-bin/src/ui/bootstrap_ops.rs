@@ -16,9 +16,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
@@ -33,16 +33,16 @@ use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tsf_adapters::app_store_connect::{
-    ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, StoredAscKey, asc_keychain_account,
-    mint_asc_jwt,
+    ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, DEFAULT_ASC_API_BASE_URL, StoredAscKey,
+    asc_keychain_account, mint_asc_jwt,
 };
 use tsf_adapters::console_auth::ensure_console_tls_identity;
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{
-    CheckStatus, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, DEFAULT_SWAG_WEBHOOK_URL,
-    HostCheckResult, check_agy_credentials, check_codex_credentials, check_free_ssd_floor,
-    check_release_staging_signing, check_softnet_suid, check_temporal_endpoint,
+    CheckStatus, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
+    check_agy_credentials, check_codex_credentials, check_free_ssd_floor,
+    check_release_staging_signing_with_policy, check_softnet_suid, check_temporal_endpoint,
 };
 use tsf_adapters::keychain::{FactoryKeychain, random_hex};
 use tsf_adapters::launchd::{
@@ -53,6 +53,10 @@ use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, BootstrapStepRow, CreateProposalAndApprovalParams, CreateSessionParams,
     scrub_json_value, scrub_secrets,
+};
+use tsf_adapters::session_runtime::{
+    BootstrapCheckpointFile, BootstrapCheckpointOpRecord, read_bootstrap_checkpoint_file,
+    write_bootstrap_checkpoint_file_atomic_0600,
 };
 use tsf_adapters::signing::{SshCommitSigner, generate_ed25519_signing_key};
 use tsf_policy::config::{
@@ -69,14 +73,14 @@ use tsf_policy::webhook::CidrAllowlist;
 use zeroize::Zeroizing;
 
 use crate::auth::{DEFAULT_AGY_BIN, DEFAULT_CODEX_BIN, DEFAULT_SSH_SIGNING_ACCOUNT};
-use crate::doctor_host::{HostDoctorOptions, collect_host_checks};
+use crate::doctor_host::{HostDoctorOptions, collect_host_checks_unprivileged};
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::console_routes::{
     ApprovalExecutionContext, ApprovalExecutionEvidence, ApprovalExecutionOutcome,
-    json_no_store, map_session_ledger_err, read_projects_toml_raw_and_rev,
-    render_projects_toml_canonical_diff, require_authority, resolve_approval_core,
-    write_approval_evidence_standalone, write_approval_evidence_unlocked,
+    ApprovalReconciliationOutcome, json_no_store, map_session_ledger_err,
+    read_projects_toml_raw_and_rev, render_projects_toml_canonical_diff, require_authority,
+    resolve_approval_core, write_approval_evidence_standalone, write_approval_evidence_unlocked,
 };
 use crate::ui::ingress_control::default_ingress_control_socket_path;
 
@@ -528,19 +532,15 @@ pub struct SetupSigningKeychainPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportAscKeyPayload {
     pub project_id: String,
     pub key_id: String,
     pub issuer_id: String,
     pub p8_path: String,
-    #[serde(default)]
-    pub asc_app_id: Option<String>,
+    pub asc_app_id: String,
     #[serde(default = "default_true")]
     pub shred_source: bool,
-    #[serde(default)]
-    pub skip_asc_probe: bool,
-    #[serde(default)]
-    pub asc_api_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,9 +668,7 @@ pub trait BootstrapHostOpBackend: Send + Sync {
         project_id: &'a str,
         keychain_account: &'a str,
         payload_bytes: &'a [u8],
-        asc_app_id: Option<&'a str>,
-        skip_probe: bool,
-        asc_api_base_url: Option<&'a str>,
+        asc_app_id: &'a str,
         stored_key: &'a StoredAscKey,
     ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, String>>;
 }
@@ -678,6 +676,91 @@ pub trait BootstrapHostOpBackend: Send + Sync {
 /// Live Mac Studio implementation of [`BootstrapHostOpBackend`].
 #[derive(Debug, Default)]
 pub struct LiveHostOpBackend;
+
+/// Pure helper evaluating whether Temporal gRPC endpoint doctor checks are passing (#6).
+/// Matches the live `temporal_grpc_endpoint` check name emitted by `check_temporal_endpoint`
+/// (and legacy `temporal_endpoint` if emitted by older mocks).
+pub fn evaluate_temporal_check_ok(checks: &[HostCheckResult]) -> bool {
+    checks.iter().any(|c| {
+        matches!(
+            c.name.as_str(),
+            "temporal_grpc_endpoint" | "temporal_endpoint"
+        ) && c.status == CheckStatus::Pass
+    })
+}
+
+/// Pure helper evaluating `infrastructure_ready` 100% independently of `agent_providers_ready` (#6).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_infrastructure_ready(
+    host_toml_present: bool,
+    keychain_present: bool,
+    doctor_checks: &[HostCheckResult],
+    ingress_health_ok: bool,
+    orbstack_ready: bool,
+    softnet_ready: bool,
+    ssd_ok: bool,
+) -> bool {
+    let temporal_ok = evaluate_temporal_check_ok(doctor_checks);
+    host_toml_present
+        && keychain_present
+        && temporal_ok
+        && ingress_health_ok
+        && orbstack_ready
+        && softnet_ready
+        && ssd_ok
+}
+
+/// Shared live App Store Connect probe + Keychain import helper.
+///
+/// In production [`LiveHostOpBackend`], `test_asc_api_base_url` is ALWAYS `None`, locking
+/// bearer JWT transmission strictly to [`DEFAULT_ASC_API_BASE_URL`] (`https://api.appstoreconnect.apple.com`).
+/// Only Rust-level test harnesses may inject a local mock base URL — NEVER HTTP/JSON proposal payloads (#9).
+pub async fn execute_live_import_asc_key_secret(
+    state_dir: &Path,
+    keychain_account: &str,
+    payload_bytes: &[u8],
+    asc_app_id: &str,
+    stored_key: &StoredAscKey,
+    test_asc_api_base_url: Option<&str>,
+    skip_keychain_write_for_test: bool,
+) -> Result<AscKeyImportResult, String> {
+    let app_id = asc_app_id.trim();
+    if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "asc_app_id '{asc_app_id}' must be a non-empty numeric App Store Connect app ID"
+        ));
+    }
+
+    let mut client = AppStoreConnectClient::from_stored_key(stored_key.clone())
+        .map_err(|e| format!("construct AppStoreConnectClient: {e}"))?;
+    let effective_base = test_asc_api_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ASC_API_BASE_URL);
+    client = client.with_api_base_url(effective_base);
+
+    let now_secs = tsf_adapters::time::current_unix_secs();
+    client
+        .verify_app_access(app_id, now_secs)
+        .await
+        .map_err(|e| {
+            format!("live App Store Connect verification for asc_app_id '{app_id}' failed: {e}")
+        })?;
+
+    if !skip_keychain_write_for_test {
+        let bin_path = std::env::current_exe()
+            .map_err(|e| format!("resolve current tsf binary path: {e}"))?;
+        let kc = FactoryKeychain::in_dir(state_dir);
+        kc.init().map_err(|e| format!("keychain init failed: {e}"))?;
+        kc.set_generic_password(keychain_account, payload_bytes, &[bin_path.as_path()])
+            .map_err(|e| format!("store ASC key in Keychain: {e}"))?;
+    }
+
+    Ok(AscKeyImportResult {
+        keychain_account: keychain_account.to_string(),
+        asc_probe_ok: true,
+    })
+}
 
 impl BootstrapHostOpBackend for LiveHostOpBackend {
     fn probe_status<'a>(
@@ -687,6 +770,11 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
     ) -> BoxBootstrapFuture<'a, Result<BootstrapProbeSnapshot, String>> {
         Box::pin(async move {
             let ssd_floor_gib = opts.ssd_floor_gib.unwrap_or(DEFAULT_SSD_FLOOR_GIB);
+            let configured_webhook_url = state_dir
+                .and_then(|sd| fs::read_to_string(sd.join("host.toml")).ok())
+                .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
+                .and_then(|cfg| cfg.ingress.webhook_url)
+                .unwrap_or_default();
             let doctor_opts = HostDoctorOptions {
                 state_dir: state_dir.map(Path::to_path_buf),
                 softnet_path: None,
@@ -698,11 +786,12 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 temporal_config_path: None,
                 verify_live: false,
                 github_api_base_url: None,
-                swag_webhook_url: DEFAULT_SWAG_WEBHOOK_URL.to_string(),
+                swag_webhook_url: configured_webhook_url,
                 json: true,
             };
 
-            let mut doctor_checks = collect_host_checks(&doctor_opts)
+            // Spec §5.3–§5.4: helper/bootstrap discovery MUST NEVER execute `sudo`.
+            let mut doctor_checks = collect_host_checks_unprivileged(&doctor_opts)
                 .await
                 .unwrap_or_else(|err| {
                     vec![HostCheckResult {
@@ -739,9 +828,6 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
             let existing_host_detected =
                 ingress_health_ok || (host_toml_present && ingress_sock_exists);
 
-            let temporal_ok = doctor_checks
-                .iter()
-                .any(|c| c.name == "temporal_endpoint" && c.status == CheckStatus::Pass);
             let tart_base_image_ready = doctor_checks
                 .iter()
                 .any(|c| c.name == "tart_base_image" && c.status == CheckStatus::Pass);
@@ -797,13 +883,19 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
             let agent_providers_ready = codex_ready || agy_ready;
 
             // Infrastructure readiness is 100% independent of CLI provider auth!
-            let infrastructure_ready = host_toml_present
-                && keychain_present
-                && temporal_ok
-                && ingress_health_ok
-                && orbstack_ready
-                && softnet_ready
-                && ssd_ok;
+            let infrastructure_ready = evaluate_infrastructure_ready(
+                host_toml_present,
+                keychain_present,
+                &doctor_checks,
+                ingress_health_ok,
+                orbstack_ready,
+                softnet_ready,
+                ssd_ok,
+            );
+
+            let pinned_bootstrap_image = opts.bootstrap_image.clone().or_else(|| {
+                state_dir.and_then(tsf_adapters::session_runtime::read_verified_b1_bootstrap_image)
+            });
 
             Ok(BootstrapProbeSnapshot {
                 infrastructure_ready,
@@ -822,7 +914,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 ssd_free_gib,
                 ssd_floor_gib,
                 ssd_ok,
-                pinned_bootstrap_image: opts.bootstrap_image.clone(),
+                pinned_bootstrap_image,
                 tart_base_image_ready,
             })
         })
@@ -918,9 +1010,10 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 .softnet_path
                 .as_deref()
                 .unwrap_or(DEFAULT_SOFTNET_PATH);
+            validate_safe_abs_path("softnet_path", softnet_path)?;
             let check = check_softnet_suid(Path::new(softnet_path));
             if check.status != CheckStatus::Pass {
-                let cmd = format_softnet_sudo_command(softnet_path);
+                let cmd = format_softnet_sudo_command(softnet_path)?;
                 return Ok(HostOpVerifyResult {
                     verified: false,
                     waiting_human: true,
@@ -1085,9 +1178,7 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
         req: &'a VerifyGitHubSshSigningKeyPayload,
     ) -> BoxBootstrapFuture<'a, Result<HostOpVerifyResult, String>> {
         Box::pin(async move {
-            let expected_pub = resolve_expected_ssh_pub_key(state_dir, req)?;
-            let expected_blob = normalize_ssh_pub_key(&expected_pub)
-                .ok_or_else(|| "invalid OpenSSH public key format".to_string())?;
+            let expected_blob = resolve_expected_ssh_pub_key(state_dir, req)?;
 
             let out = Command::new("gh")
                 .args(["api", "user/ssh_signing_keys"])
@@ -1104,7 +1195,8 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
 
             for entry in &keys {
                 if let Some(key_str) = entry.get("key").and_then(Value::as_str)
-                    && normalize_ssh_pub_key(key_str).as_deref() == Some(expected_blob.as_str())
+                    && parse_and_validate_openssh_public_key(key_str).ok().as_deref()
+                        == Some(expected_blob.as_str())
                 {
                     let key_id = entry.get("id").and_then(Value::as_u64);
                     let title = entry
@@ -1127,8 +1219,10 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
                 }
             }
 
+            // Never echo raw unparsed file contents; only reference the verified canonical
+            // RFC 4253 OpenSSH public key (`<alg> <base64>`).
             let instructions = format!(
-                "Upload your SSH signing public key at https://github.com/settings/ssh/new (Key type: Signing Key), then retry verification. Public key: {expected_pub}"
+                "Upload your SSH signing public key at https://github.com/settings/ssh/new (Key type: Signing Key), then retry verification. Public key: {expected_blob}"
             );
             Ok(HostOpVerifyResult {
                 verified: false,
@@ -1479,9 +1573,11 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
             let security_bin = std::env::var_os("TSF_SECURITY_BIN")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(tsf_adapters::host_checks::DEFAULT_SECURITY_BIN));
-            let check = check_release_staging_signing(&req.project_id, &tf, &security_bin);
+            // Spec §5.3–§5.4: helper MUST NEVER invoke `sudo` during signing Keychain verification.
+            let check =
+                check_release_staging_signing_with_policy(&req.project_id, &tf, &security_bin, false);
             if check.status != CheckStatus::Pass {
-                let manual = format_signer_sudo_instructions(req);
+                let manual = format_signer_sudo_instructions(req)?;
                 return Ok(HostOpVerifyResult {
                     verified: false,
                     waiting_human: true,
@@ -1518,44 +1614,20 @@ impl BootstrapHostOpBackend for LiveHostOpBackend {
         _project_id: &'a str,
         keychain_account: &'a str,
         payload_bytes: &'a [u8],
-        asc_app_id: Option<&'a str>,
-        skip_probe: bool,
-        asc_api_base_url: Option<&'a str>,
+        asc_app_id: &'a str,
         stored_key: &'a StoredAscKey,
     ) -> BoxBootstrapFuture<'a, Result<AscKeyImportResult, String>> {
         Box::pin(async move {
-            let mut asc_probe_ok = false;
-            if !skip_probe
-                && let Some(app_id) = asc_app_id.map(str::trim).filter(|s| !s.is_empty())
-            {
-                let mut client = AppStoreConnectClient::from_stored_key(stored_key.clone())
-                    .map_err(|e| format!("construct AppStoreConnectClient: {e}"))?;
-                if let Some(base_url) = asc_api_base_url.map(str::trim).filter(|s| !s.is_empty()) {
-                    client = client.with_api_base_url(base_url);
-                }
-                let now_secs = tsf_adapters::time::current_unix_secs();
-                client
-                    .verify_app_access(app_id, now_secs)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "live App Store Connect verification for asc_app_id '{app_id}' failed: {e}"
-                        )
-                    })?;
-                asc_probe_ok = true;
-            }
-
-            let bin_path = std::env::current_exe()
-                .map_err(|e| format!("resolve current tsf binary path: {e}"))?;
-            let kc = FactoryKeychain::in_dir(state_dir);
-            kc.init().map_err(|e| format!("keychain init failed: {e}"))?;
-            kc.set_generic_password(keychain_account, payload_bytes, &[bin_path.as_path()])
-                .map_err(|e| format!("store ASC key in Keychain: {e}"))?;
-
-            Ok(AscKeyImportResult {
-                keychain_account: keychain_account.to_string(),
-                asc_probe_ok,
-            })
+            execute_live_import_asc_key_secret(
+                state_dir,
+                keychain_account,
+                payload_bytes,
+                asc_app_id,
+                stored_key,
+                None,
+                false,
+            )
+            .await
         })
     }
 }
@@ -2040,7 +2112,8 @@ fn validate_and_prepare_bootstrap_proposal(
                 .unwrap_or(DEFAULT_SOFTNET_PATH);
             validate_safe_abs_path("softnet_path", softnet_path)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-            let manual_cmd = format_softnet_sudo_command(softnet_path);
+            let manual_cmd = format_softnet_sudo_command(softnet_path)
+                .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let canonical_payload = canonical_json_string(&parsed)?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated softnet verification request");
             Ok(PreparedBootstrapProposal {
@@ -2109,10 +2182,8 @@ fn validate_and_prepare_bootstrap_proposal(
         BootstrapHostOpKind::VerifyGitHubSshSigningKey => {
             let parsed: VerifyGitHubSshSigningKeyPayload = serde_json::from_value(payload_or_obj)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid host.verify_github_ssh_signing_key payload: {e}")))?;
-            if let Some(ref p) = parsed.public_key_path {
-                validate_safe_abs_path("public_key_path", p)
-                    .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-            }
+            validate_verify_github_ssh_payload(&parsed, state_dir)
+                .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let canonical_payload = canonical_json_string(&parsed)?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated GitHub SSH signing verification");
             Ok(PreparedBootstrapProposal {
@@ -2146,10 +2217,11 @@ fn validate_and_prepare_bootstrap_proposal(
                 default_target: format!("host:github-app:{owner_norm}"),
                 canonical_payload,
                 diff_text: format!(
-                    "+ [github.apps.{owner_norm}]\n+ app_slug = \"{}\"\n+ app_id = {}\n+ installation_id = {}\n+ delete_pem = {}\n",
+                    "+ [github.apps.{owner_norm}]\n+ app_slug = \"{}\"\n+ app_id = {}\n+ installation_id = {}\n+ pem_path = \"{}\"\n+ delete_pem = {}\n",
                     parsed.app_slug.trim(),
                     parsed.app_id,
                     parsed.installation_id,
+                    parsed.pem_path.trim(),
                     parsed.delete_pem
                 ),
                 validation_evidence_sha256: evidence,
@@ -2190,16 +2262,8 @@ fn validate_and_prepare_bootstrap_proposal(
         BootstrapHostOpKind::InstallAndStartServices => {
             let parsed: InstallAndStartServicesPayload = serde_json::from_value(payload_or_obj)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid host.install_and_start_services payload: {e}")))?;
-            if let Some(ref p) = parsed.temporal_profile
-                && p.trim().is_empty()
-            {
-                return Err((StatusCode::BAD_REQUEST, "temporal_profile must not be empty".into()));
-            }
-            if let Some(ref a) = parsed.temporal_address
-                && a.trim().is_empty()
-            {
-                return Err((StatusCode::BAD_REQUEST, "temporal_address must not be empty".into()));
-            }
+            validate_install_and_start_services_payload(&parsed)
+                .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let canonical_payload = canonical_json_string(&parsed)?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated B5 service install/start");
             Ok(PreparedBootstrapProposal {
@@ -2218,20 +2282,25 @@ fn validate_and_prepare_bootstrap_proposal(
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid release.setup_signing_keychain payload: {e}")))?;
             validate_setup_signing_keychain_payload(&parsed)
                 .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-            let manual = format_signer_sudo_instructions(&parsed);
+            let manual = format_signer_sudo_instructions(&parsed)
+                .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
             let canonical_payload = canonical_json_string(&parsed)?;
             let evidence = validation_evidence_digest(op, &canonical_payload, "validated isolated signing keychain setup");
+            let temp_p12_line = match parsed.temp_p12_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => format!("+ temp_p12_path_to_shred = \"{p}\"\n"),
+                None => "+ temp_p12_path_to_shred = none\n".to_string(),
+            };
             Ok(PreparedBootstrapProposal {
                 stage: "B5".into(),
                 step_id: op.default_step_id().into(),
                 default_target: format!("release:signing:{}", parsed.project_id.trim()),
                 canonical_payload,
                 diff_text: format!(
-                    "# Manual sudo -u {} command if signing identity not yet imported:\n# {manual}\n+ verify signing identity '{}' (team '{}') at {}\n",
-                    parsed.signing_user,
-                    parsed.signing_identity,
-                    parsed.team_id,
-                    parsed.signing_keychain_path
+                    "# Manual sudo -u {} command if signing identity not yet imported:\n# {manual}\n+ verify signing identity '{}' (team '{}') at {}\n{temp_p12_line}",
+                    parsed.signing_user.trim(),
+                    parsed.signing_identity.trim(),
+                    parsed.team_id.trim(),
+                    parsed.signing_keychain_path.trim(),
                 ),
                 validation_evidence_sha256: evidence,
                 registry_revision: None,
@@ -2254,10 +2323,12 @@ fn validate_and_prepare_bootstrap_proposal(
                 default_target: format!("release:asc-key:{}", parsed.project_id.trim()),
                 canonical_payload,
                 diff_text: format!(
-                    "+ import ASC ES256 key '{}' (issuer '{}') for project '{}' into Keychain (shred_source={})\n",
+                    "+ import ASC ES256 key '{}' (issuer '{}', asc_app_id '{}') for project '{}' into Keychain\n+ p8_path = \"{}\"\n+ shred_source = {}\n",
                     parsed.key_id.trim(),
                     parsed.issuer_id.trim(),
+                    parsed.asc_app_id.trim(),
                     parsed.project_id.trim(),
+                    parsed.p8_path.trim(),
                     parsed.shred_source
                 ),
                 validation_evidence_sha256: evidence,
@@ -2415,23 +2486,28 @@ pub async fn execute_bootstrap_host_operation(
         }
     };
 
-    // Determine whether this proposal came from an agent turn or the deterministic wizard.
-    let mode = {
+    // Determine proposal origin (`agent_assisted` vs `deterministic`) and fetch its approved
+    // `diff_text` so destructive cleanup operations can verify the approved preview (#8).
+    let (mode, approved_diff_text) = {
         let guard = ctx.state.ledger.lock().expect("runs-ledger mutex");
-        let is_agent_turn = guard
+        let matched = guard
             .list_session_proposals(&ctx.manifest.session_id)
             .ok()
             .and_then(|props| {
                 props
                     .into_iter()
                     .find(|p| p.proposal_id == ctx.manifest.proposal_id)
-            })
+            });
+        let is_agent_turn = matched
+            .as_ref()
             .is_some_and(|p| p.origin == ProposalOrigin::AgentTurn);
-        if is_agent_turn {
+        let diff_text = matched.and_then(|p| p.diff_text);
+        let mode = if is_agent_turn {
             "agent_assisted"
         } else {
             "deterministic"
-        }
+        };
+        (mode, diff_text)
     };
 
     let now_ms = current_unix_ms();
@@ -2468,19 +2544,27 @@ pub async fn execute_bootstrap_host_operation(
                         snapshot.agent_providers_ready,
                         snapshot.existing_host_detected
                     );
-                    record_bootstrap_checkpoint(
+                    if let Err(err) = persist_post_mutation_records(
                         &ctx,
                         "B0",
                         "B0",
                         op_kind,
                         "verified",
                         mode,
-                        None,
                         Some(details),
+                        "host",
+                        "verified",
+                        &summary,
                         None,
                         now_ms,
-                    );
-                    record_bootstrap_evidence(&ctx, "host", "verified");
+                    ) {
+                        return ApprovalExecutionOutcome::Uncertain {
+                            reason: format!(
+                                "op={}: B0 probe succeeded, but failed to persist durable checkpoint/evidence: {err}",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
                     ApprovalExecutionOutcome::Executed { summary }
                 }
                 Err(err) => fail_and_checkpoint(&ctx, "B0", "B0", op_kind, mode, err, now_ms),
@@ -2501,15 +2585,48 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
-            if let Err(msg) = parse_pinned_image_digest(&req.image_ref) {
-                return fail_and_checkpoint(&ctx, "B1", "B1", op_kind, mode, msg, now_ms);
+            let pinned_digest = match parse_pinned_image_digest(&req.image_ref) {
+                Ok(d) => d,
+                Err(msg) => {
+                    return fail_and_checkpoint(&ctx, "B1", "B1", op_kind, mode, msg, now_ms);
+                }
+            };
+            if let Some(ref exp) = req.expected_digest_sha256 {
+                let norm = exp
+                    .trim()
+                    .strip_prefix("sha256:")
+                    .unwrap_or(exp.trim())
+                    .to_ascii_lowercase();
+                if norm != pinned_digest {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        "B1",
+                        "B1",
+                        op_kind,
+                        mode,
+                        format!(
+                            "expected_digest_sha256 ('{exp}') does not match pinned digest in image_ref ('sha256:{pinned_digest}')"
+                        ),
+                        now_ms,
+                    );
+                }
             }
             let res = ctx
                 .state
                 .bootstrap_backend
                 .verify_bootstrap_substrate(&req)
                 .await;
-            finalize_verify_result(&ctx, "B1", "B1", op_kind, mode, res, now_ms)
+            finalize_verify_result(
+                &ctx,
+                "B1",
+                "B1",
+                op_kind,
+                mode,
+                res,
+                false,
+                Some((req.image_ref.trim(), pinned_digest.as_str())),
+                now_ms,
+            )
         }
         BootstrapHostOpKind::VerifySoftnetAndTemporalPin => {
             let req: VerifySoftnetAndTemporalPinPayload = match serde_json::from_value(payload_val)
@@ -2527,6 +2644,21 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            let softnet_path = req
+                .softnet_path
+                .as_deref()
+                .unwrap_or(DEFAULT_SOFTNET_PATH);
+            if let Err(msg) = validate_safe_abs_path("softnet_path", softnet_path) {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    msg,
+                    now_ms,
+                );
+            }
             let res = ctx
                 .state
                 .bootstrap_backend
@@ -2539,6 +2671,8 @@ pub async fn execute_bootstrap_host_operation(
                 op_kind,
                 mode,
                 res,
+                false,
+                None,
                 now_ms,
             )
         }
@@ -2616,32 +2750,39 @@ pub async fn execute_bootstrap_host_operation(
             let verify_details = json!({
                 "ui_bind": cfg.ingress.ui_bind,
                 "webhook_bind": cfg.ingress.webhook_bind,
-                "lan_ip": req.lan_ip.trim(),
+                "lan_ip": cfg.ingress.lan_ip,
                 "allowed_cidrs": cfg.ingress.ui_allowed_cidrs,
                 "trusted_webhook_proxies": cfg.ingress.trusted_webhook_proxies,
-                "webhook_url": req.webhook_url,
+                "webhook_url": cfg.ingress.webhook_url,
                 "mirror_nas_host": req.mirror_nas_host,
                 "host_toml_mode": "0600",
             });
-            record_bootstrap_checkpoint(
+            let summary = format!(
+                "op={} updated host.toml ingress (ui_bind={}, allowed_cidrs={:?})",
+                ctx.operation_id, cfg.ingress.ui_bind, cfg.ingress.ui_allowed_cidrs
+            );
+            if let Err(err) = persist_post_mutation_records(
                 &ctx,
                 op_kind.default_step_id(),
                 "B4",
                 op_kind,
                 "verified",
                 mode,
-                None,
                 Some(verify_details),
+                "host:host.toml",
+                "verified",
+                &summary,
                 None,
                 now_ms,
-            );
-            record_bootstrap_evidence(&ctx, "host:host.toml", "verified");
-            ApprovalExecutionOutcome::Executed {
-                summary: format!(
-                    "op={} updated host.toml ingress (ui_bind={}, allowed_cidrs={:?})",
-                    ctx.operation_id, cfg.ingress.ui_bind, cfg.ingress.ui_allowed_cidrs
-                ),
+            ) {
+                return ApprovalExecutionOutcome::Uncertain {
+                    reason: format!(
+                        "op={}: wrote host.toml ingress, but failed to persist durable checkpoint/evidence: {err}",
+                        ctx.operation_id
+                    ),
+                };
             }
+            ApprovalExecutionOutcome::Executed { summary }
         }
         BootstrapHostOpKind::InitKeychainAndSigning => {
             let Some(state_dir) = ctx.state.state_dir.as_deref() else {
@@ -2669,6 +2810,17 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            if let Err(msg) = validate_init_keychain_payload(&req) {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    msg,
+                    now_ms,
+                );
+            }
             let res = ctx
                 .state
                 .bootstrap_backend
@@ -2681,6 +2833,8 @@ pub async fn execute_bootstrap_host_operation(
                 op_kind,
                 mode,
                 res,
+                true,
+                None,
                 now_ms,
             )
         }
@@ -2710,6 +2864,17 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            if let Err(msg) = validate_verify_github_ssh_payload(&req, Some(state_dir)) {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    msg,
+                    now_ms,
+                );
+            }
             let res = ctx
                 .state
                 .bootstrap_backend
@@ -2722,6 +2887,8 @@ pub async fn execute_bootstrap_host_operation(
                 op_kind,
                 mode,
                 res,
+                false,
+                None,
                 now_ms,
             )
         }
@@ -2762,9 +2929,40 @@ pub async fn execute_bootstrap_host_operation(
                     now_ms,
                 );
             }
-            let pem_path = PathBuf::from(&req.pem_path);
-            let pem_bytes = match fs::read(&pem_path) {
-                Ok(b) => Zeroizing::new(b),
+            if req.delete_pem
+                && let Err(msg) = verify_shred_path_in_approved_preview(
+                    &ctx,
+                    approved_diff_text.as_deref(),
+                    "pem_path",
+                    &req.pem_path,
+                )
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B4",
+                    op_kind,
+                    mode,
+                    msg,
+                    now_ms,
+                );
+            }
+            let pem_path = match validate_shreddable_secret_path("pem_path", &req.pem_path, ".pem") {
+                Ok(p) => p,
+                Err(msg) => {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B4",
+                        op_kind,
+                        mode,
+                        msg,
+                        now_ms,
+                    );
+                }
+            };
+            let (pem_bytes_raw, pem_dev_ino) = match read_regular_file_nofollow(&pem_path, 65_536) {
+                Ok(v) => v,
                 Err(e) => {
                     return fail_and_checkpoint(
                         &ctx,
@@ -2777,6 +2975,7 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            let pem_bytes = Zeroizing::new(pem_bytes_raw);
             let pem_preview = String::from_utf8_lossy(pem_bytes.as_slice());
             if !pem_preview.contains("-----BEGIN ") || !pem_preview.contains("PRIVATE KEY-----") {
                 return fail_and_checkpoint(
@@ -2829,19 +3028,18 @@ pub async fn execute_bootstrap_host_operation(
                 }
             };
 
+            // External Keychain mutation has succeeded; any subsequent error MUST return
+            // `Uncertain` (NEVER terminal `Failed`) so crash recovery reconciles cleanly (#12).
             let mut host_cfg = match load_or_parameterized_host_config(state_dir, None, None, None)
             {
                 Ok(c) => c,
                 Err(e) => {
-                    return fail_and_checkpoint(
-                        &ctx,
-                        op_kind.default_step_id(),
-                        "B4",
-                        op_kind,
-                        mode,
-                        e,
-                        now_ms,
-                    );
+                    return ApprovalExecutionOutcome::Uncertain {
+                        reason: format!(
+                            "op={}: imported GitHub App '{owner_key}' secrets into Keychain, but failed to load host.toml: {e}",
+                            ctx.operation_id
+                        ),
+                    };
                 }
             };
             host_cfg
@@ -2859,20 +3057,17 @@ pub async fn execute_bootstrap_host_operation(
                 },
             );
             if let Err(e) = write_host_config_atomic_0600(state_dir, &host_cfg) {
-                return fail_and_checkpoint(
-                    &ctx,
-                    op_kind.default_step_id(),
-                    "B4",
-                    op_kind,
-                    mode,
-                    e,
-                    now_ms,
-                );
+                return ApprovalExecutionOutcome::Uncertain {
+                    reason: format!(
+                        "op={}: imported GitHub App '{owner_key}' secrets into Keychain, but failed to write host.toml: {e}",
+                        ctx.operation_id
+                    ),
+                };
             }
 
             let mut pem_shredded = false;
             if req.delete_pem {
-                if let Err(e) = shred_and_remove_file(&pem_path) {
+                if let Err(e) = zero_shred_file_with_identity(&pem_path, Some(pem_dev_ino)) {
                     return ApprovalExecutionOutcome::Uncertain {
                         reason: format!(
                             "op={}: imported GitHub App '{owner_key}' into Keychain and host.toml, but failed to zero-shred PEM '{}': {e}",
@@ -2894,28 +3089,35 @@ pub async fn execute_bootstrap_host_operation(
                 "webhook_secret_generated": import_res.webhook_secret_generated,
                 "pem_shredded": pem_shredded,
             });
-            record_bootstrap_checkpoint(
+            let summary = format!(
+                "op={} imported GitHub App '{}' (owner={}, app_id={}, pem_shredded={pem_shredded})",
+                ctx.operation_id,
+                req.app_slug.trim(),
+                owner_key,
+                req.app_id
+            );
+            if let Err(err) = persist_post_mutation_records(
                 &ctx,
                 op_kind.default_step_id(),
                 "B4",
                 op_kind,
                 "verified",
                 mode,
-                None,
                 Some(verify_details),
+                &format!("github-app:{owner_key}"),
+                "verified",
+                &summary,
                 None,
                 now_ms,
-            );
-            record_bootstrap_evidence(&ctx, &format!("github-app:{owner_key}"), "verified");
-            ApprovalExecutionOutcome::Executed {
-                summary: format!(
-                    "op={} imported GitHub App '{}' (owner={}, app_id={}, pem_shredded={pem_shredded})",
-                    ctx.operation_id,
-                    req.app_slug.trim(),
-                    owner_key,
-                    req.app_id
-                ),
+            ) {
+                return ApprovalExecutionOutcome::Uncertain {
+                    reason: format!(
+                        "op={}: imported GitHub App '{owner_key}' into Keychain and host.toml, but failed to persist durable checkpoint/evidence: {err}",
+                        ctx.operation_id
+                    ),
+                };
             }
+            ApprovalExecutionOutcome::Executed { summary }
         }
         BootstrapHostOpKind::ConfigureCliAuth => {
             let req: ConfigureCliAuthPayload = match serde_json::from_value(payload_val) {
@@ -2944,25 +3146,32 @@ pub async fn execute_bootstrap_host_operation(
                     "routing_policy_version": ACTIVE_ROUTING_POLICY_VERSION,
                     "note": "0-CLI deterministic bootstrap mode (agent_providers_ready=false is valid)",
                 });
-                record_bootstrap_checkpoint(
+                let summary = format!(
+                    "op={} skipped CLI provider auth for 0-CLI deterministic bootstrap ({stage})",
+                    ctx.operation_id
+                );
+                if let Err(err) = persist_post_mutation_records(
                     &ctx,
                     step_id,
                     stage,
                     op_kind,
                     "skipped",
                     mode,
-                    None,
                     Some(verify_details),
+                    "host:cli-auth",
+                    "skipped",
+                    &summary,
                     None,
                     now_ms,
-                );
-                record_bootstrap_evidence(&ctx, "host:cli-auth", "skipped");
-                return ApprovalExecutionOutcome::Executed {
-                    summary: format!(
-                        "op={} skipped CLI provider auth for 0-CLI deterministic bootstrap ({stage})",
-                        ctx.operation_id
-                    ),
-                };
+                ) {
+                    return ApprovalExecutionOutcome::Uncertain {
+                        reason: format!(
+                            "op={}: failed to persist CLI auth skip checkpoint/evidence: {err}",
+                            ctx.operation_id
+                        ),
+                    };
+                }
+                return ApprovalExecutionOutcome::Executed { summary };
             }
             let Some(state_dir) = ctx.state.state_dir.as_deref() else {
                 return fail_and_checkpoint(
@@ -2980,7 +3189,7 @@ pub async fn execute_bootstrap_host_operation(
                 .bootstrap_backend
                 .configure_cli_auth(state_dir, &req)
                 .await;
-            finalize_verify_result(&ctx, step_id, stage, op_kind, mode, res, now_ms)
+            finalize_verify_result(&ctx, step_id, stage, op_kind, mode, res, true, None, now_ms)
         }
         BootstrapHostOpKind::InstallAndStartServices => {
             let Some(state_dir) = ctx.state.state_dir.as_deref() else {
@@ -3008,12 +3217,15 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            if let Err(msg) = validate_install_and_start_services_payload(&req) {
+                return fail_and_checkpoint(&ctx, "B5", "B5", op_kind, mode, msg, now_ms);
+            }
             let res = ctx
                 .state
                 .bootstrap_backend
                 .install_and_start_services(state_dir, &req)
                 .await;
-            finalize_verify_result(&ctx, "B5", "B5", op_kind, mode, res, now_ms)
+            finalize_verify_result(&ctx, "B5", "B5", op_kind, mode, res, true, None, now_ms)
         }
         BootstrapHostOpKind::SetupSigningKeychain => {
             let Some(state_dir) = ctx.state.state_dir.as_deref() else {
@@ -3052,30 +3264,78 @@ pub async fn execute_bootstrap_host_operation(
                     now_ms,
                 );
             }
+            let validated_p12 = if let Some(ref p12_str) = req.temp_p12_path {
+                if let Err(msg) = verify_shred_path_in_approved_preview(
+                    &ctx,
+                    approved_diff_text.as_deref(),
+                    "temp_p12_path",
+                    p12_str,
+                ) {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B5",
+                        op_kind,
+                        mode,
+                        msg,
+                        now_ms,
+                    );
+                }
+                match validate_shreddable_secret_path("temp_p12_path", p12_str, ".p12") {
+                    Ok(p) => Some(p),
+                    Err(msg) => {
+                        return fail_and_checkpoint(
+                            &ctx,
+                            op_kind.default_step_id(),
+                            "B5",
+                            op_kind,
+                            mode,
+                            msg,
+                            now_ms,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
             let mut res = ctx
                 .state
                 .bootstrap_backend
                 .verify_release_signing_keychain(state_dir, &req)
                 .await;
 
-            // Security fix (Spec §5.4): zero-shred temporary .p12 copy instead of plain rm -f.
+            // Security fix (Spec §5.4, #8): zero-shred approved temporary .p12 copy via O_NOFOLLOW
+            // regular-file verification instead of plain rm -f or symlink-following overwrite.
+            let mut shredded_p12 = false;
             if let Ok(ref mut verify) = res
                 && verify.verified
-                && let Some(ref p12_str) = req.temp_p12_path
+                && let Some(ref p12_path) = validated_p12
             {
-                let p12_path = Path::new(p12_str);
-                if p12_path.exists() {
-                    if let Err(e) = shred_and_remove_file(p12_path) {
+                match fs::symlink_metadata(p12_path) {
+                    Ok(_) => {
+                        if let Err(e) = shred_and_remove_file(p12_path) {
+                            return ApprovalExecutionOutcome::Uncertain {
+                                reason: format!(
+                                    "op={}: signing Keychain verified, but failed to zero-shred temporary .p12 '{}': {e}",
+                                    ctx.operation_id,
+                                    p12_path.display()
+                                ),
+                            };
+                        }
+                        shredded_p12 = true;
+                        if let Some(obj) = verify.details.as_object_mut() {
+                            obj.insert("temp_p12_shredded".into(), json!(true));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
                         return ApprovalExecutionOutcome::Uncertain {
                             reason: format!(
-                                "op={}: signing Keychain verified, but failed to zero-shred temporary .p12 '{}': {e}",
+                                "op={}: signing Keychain verified, but failed to inspect temporary .p12 '{}': {err}",
                                 ctx.operation_id,
                                 p12_path.display()
                             ),
                         };
-                    }
-                    if let Some(obj) = verify.details.as_object_mut() {
-                        obj.insert("temp_p12_shredded".into(), json!(true));
                     }
                 }
             }
@@ -3087,6 +3347,8 @@ pub async fn execute_bootstrap_host_operation(
                 op_kind,
                 mode,
                 res,
+                shredded_p12,
+                None,
                 now_ms,
             )
         }
@@ -3127,9 +3389,40 @@ pub async fn execute_bootstrap_host_operation(
                     now_ms,
                 );
             }
-            let p8_path = PathBuf::from(&req.p8_path);
-            let raw_bytes = match fs::read(&p8_path) {
-                Ok(b) => Zeroizing::new(b),
+            if req.shred_source
+                && let Err(msg) = verify_shred_path_in_approved_preview(
+                    &ctx,
+                    approved_diff_text.as_deref(),
+                    "p8_path",
+                    &req.p8_path,
+                )
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B5",
+                    op_kind,
+                    mode,
+                    msg,
+                    now_ms,
+                );
+            }
+            let p8_path = match validate_shreddable_secret_path("p8_path", &req.p8_path, ".p8") {
+                Ok(p) => p,
+                Err(msg) => {
+                    return fail_and_checkpoint(
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B5",
+                        op_kind,
+                        mode,
+                        msg,
+                        now_ms,
+                    );
+                }
+            };
+            let (raw_bytes_vec, p8_dev_ino) = match read_regular_file_nofollow(&p8_path, 32_768) {
+                Ok(v) => v,
                 Err(e) => {
                     return fail_and_checkpoint(
                         &ctx,
@@ -3142,6 +3435,7 @@ pub async fn execute_bootstrap_host_operation(
                     );
                 }
             };
+            let raw_bytes = Zeroizing::new(raw_bytes_vec);
             let pem_text = match String::from_utf8(raw_bytes.to_vec()) {
                 Ok(t) => Zeroizing::new(t),
                 Err(_) => {
@@ -3212,9 +3506,7 @@ pub async fn execute_bootstrap_host_operation(
                     req.project_id.trim(),
                     &account,
                     payload_bytes.as_slice(),
-                    req.asc_app_id.as_deref(),
-                    req.skip_asc_probe,
-                    req.asc_api_base_url.as_deref(),
+                    req.asc_app_id.trim(),
                     &stored_key,
                 )
                 .await
@@ -3235,7 +3527,7 @@ pub async fn execute_bootstrap_host_operation(
 
             let mut source_shredded = false;
             if req.shred_source {
-                if let Err(e) = shred_and_remove_file(&p8_path) {
+                if let Err(e) = zero_shred_file_with_identity(&p8_path, Some(p8_dev_ino)) {
                     return ApprovalExecutionOutcome::Uncertain {
                         reason: format!(
                             "op={}: imported ASC key for '{}' into Keychain, but failed to zero-shred source '{}': {e}",
@@ -3252,36 +3544,41 @@ pub async fn execute_bootstrap_host_operation(
                 "project_id": req.project_id.trim(),
                 "key_id": req.key_id.trim(),
                 "issuer_id": req.issuer_id.trim(),
+                "asc_app_id": req.asc_app_id.trim(),
                 "keychain_account": import_res.keychain_account,
                 "asc_probe_ok": import_res.asc_probe_ok,
                 "source_shredded": source_shredded,
             });
-            record_bootstrap_checkpoint(
+            let summary = format!(
+                "op={} imported ES256 ASC key '{}' for '{}' (account={}, source_shredded={source_shredded})",
+                ctx.operation_id,
+                req.key_id.trim(),
+                req.project_id.trim(),
+                import_res.keychain_account
+            );
+            if let Err(err) = persist_post_mutation_records(
                 &ctx,
                 op_kind.default_step_id(),
                 "B5",
                 op_kind,
                 "verified",
                 mode,
-                None,
                 Some(verify_details),
-                None,
-                now_ms,
-            );
-            record_bootstrap_evidence(
-                &ctx,
                 &format!("release:asc-key:{}", req.project_id.trim()),
                 "verified",
-            );
-            ApprovalExecutionOutcome::Executed {
-                summary: format!(
-                    "op={} imported ES256 ASC key '{}' for '{}' (account={}, source_shredded={source_shredded})",
-                    ctx.operation_id,
-                    req.key_id.trim(),
-                    req.project_id.trim(),
-                    import_res.keychain_account
-                ),
+                &summary,
+                None,
+                now_ms,
+            ) {
+                return ApprovalExecutionOutcome::Uncertain {
+                    reason: format!(
+                        "op={}: imported ASC key for '{}' into Keychain, but failed to persist durable checkpoint/evidence: {err}",
+                        ctx.operation_id,
+                        req.project_id.trim()
+                    ),
+                };
             }
+            ApprovalExecutionOutcome::Executed { summary }
         }
         BootstrapHostOpKind::ConfigureProjectTestFlight => {
             let Some(state_dir) = ctx.state.state_dir.as_deref() else {
@@ -3321,8 +3618,49 @@ pub async fn execute_bootstrap_host_operation(
                 );
             }
 
+            // Spec #17: Unconditionally require manifest.registry_revision CAS token!
+            let Some(expected_manifest_rev) = ctx
+                .manifest
+                .registry_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B5",
+                    op_kind,
+                    mode,
+                    "409 conflict: release.configure_project_testflight requires a non-empty manifest.registry_revision CAS token".into(),
+                    now_ms,
+                );
+            };
+            if let Some(ref payload_rev) = req.expected_registry_revision
+                && !payload_rev.trim().is_empty()
+                && payload_rev.trim() != expected_manifest_rev
+            {
+                return fail_and_checkpoint(
+                    &ctx,
+                    op_kind.default_step_id(),
+                    "B5",
+                    op_kind,
+                    mode,
+                    format!(
+                        "409 conflict: payload expected_registry_revision ('{}') does not match manifest registry_revision ('{expected_manifest_rev}')",
+                        payload_rev.trim()
+                    ),
+                    now_ms,
+                );
+            }
+
+            enum TestFlightWriteErr {
+                PreMutation(String),
+                PostMutation(String),
+            }
+
             let state_dir_owned = state_dir.to_path_buf();
-            let manifest_rev = ctx.manifest.registry_revision.clone();
             let op_id = ctx.operation_id.to_string();
             let approval_id = ctx.manifest.approval_id.clone();
             let op_name = ctx.manifest.operation.clone();
@@ -3331,67 +3669,75 @@ pub async fn execute_bootstrap_host_operation(
             let diff_sha256 = ctx.manifest.diff_sha256.clone();
             let req_clone = req.clone();
 
-            let write_res = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-                let lock = RegistryFlockGuard::acquire(&state_dir_owned)?;
-                let (mut cfg, _raw, current_rev) =
-                    read_projects_toml_raw_and_rev(&state_dir_owned).map_err(|(_, m)| m)?;
-                if let Some(ref exp_rev) = manifest_rev
-                    && exp_rev != &current_rev
-                {
-                    return Err(format!(
-                        "projects.toml registry_revision mismatch: expected '{exp_rev}', current '{current_rev}'"
-                    ));
-                }
-                let Some(project) = cfg
-                    .projects
-                    .iter_mut()
-                    .find(|p| p.project_id == req_clone.project_id.trim())
-                else {
-                    return Err(format!(
-                        "project '{}' not found in projects.toml",
-                        req_clone.project_id.trim()
-                    ));
-                };
-                project.testflight = Some(req_clone.testflight.clone());
-                let after_toml = cfg
-                    .to_toml_string()
-                    .map_err(|e| format!("render projects.toml: {e}"))?;
-                let new_rev = format!("sha256:{}", sha256_hex(after_toml.as_bytes()));
-                write_projects_toml_rendered_unlocked(&state_dir_owned, &after_toml, &lock)?;
+            let write_res = tokio::task::spawn_blocking(
+                move || -> Result<(String, Vec<String>), TestFlightWriteErr> {
+                    let lock = RegistryFlockGuard::acquire(&state_dir_owned)
+                        .map_err(TestFlightWriteErr::PreMutation)?;
+                    let (mut cfg, _raw, current_rev) =
+                        read_projects_toml_raw_and_rev(&state_dir_owned)
+                            .map_err(|(_, m)| TestFlightWriteErr::PreMutation(m))?;
+                    if expected_manifest_rev != current_rev {
+                        return Err(TestFlightWriteErr::PreMutation(format!(
+                            "409 conflict: projects.toml registry_revision mismatch: expected '{expected_manifest_rev}', current '{current_rev}'"
+                        )));
+                    }
+                    let Some(project) = cfg
+                        .projects
+                        .iter_mut()
+                        .find(|p| p.project_id == req_clone.project_id.trim())
+                    else {
+                        return Err(TestFlightWriteErr::PreMutation(format!(
+                            "project '{}' not found in projects.toml",
+                            req_clone.project_id.trim()
+                        )));
+                    };
+                    project.testflight = Some(req_clone.testflight.clone());
+                    let after_toml = cfg
+                        .to_toml_string()
+                        .map_err(|e| TestFlightWriteErr::PreMutation(format!("render projects.toml: {e}")))?;
+                    let new_rev = format!("sha256:{}", sha256_hex(after_toml.as_bytes()));
+                    write_projects_toml_rendered_unlocked(&state_dir_owned, &after_toml, &lock)
+                        .map_err(TestFlightWriteErr::PreMutation)?;
 
-                // Post-condition: re-parse projects.toml and verify bundle IDs
-                let reparsed = ProjectsConfig::from_toml_str(
-                    &fs::read_to_string(state_dir_owned.join("projects.toml"))
-                        .map_err(|e| format!("re-read projects.toml: {e}"))?,
-                )
-                .map_err(|e| format!("re-parse projects.toml: {e}"))?;
-                let tf_verified = reparsed
-                    .projects
-                    .iter()
-                    .find(|p| p.project_id == req_clone.project_id.trim())
-                    .and_then(|p| p.testflight.as_ref())
-                    .ok_or_else(|| "testflight block missing after write".to_string())?;
-                tf_verified
-                    .validate_profile_bundle_ids(req_clone.project_id.trim())
-                    .map_err(|e| e.to_string())?;
+                    // External projects.toml write succeeded; any failure below MUST be Uncertain (#12).
+                    let reparsed = ProjectsConfig::from_toml_str(
+                        &fs::read_to_string(state_dir_owned.join("projects.toml"))
+                            .map_err(|e| TestFlightWriteErr::PostMutation(format!("re-read projects.toml: {e}")))?,
+                    )
+                    .map_err(|e| TestFlightWriteErr::PostMutation(format!("re-parse projects.toml: {e}")))?;
+                    let tf_verified = reparsed
+                        .projects
+                        .iter()
+                        .find(|p| p.project_id == req_clone.project_id.trim())
+                        .and_then(|p| p.testflight.as_ref())
+                        .ok_or_else(|| {
+                            TestFlightWriteErr::PostMutation(
+                                "testflight block missing after write".to_string(),
+                            )
+                        })?;
+                    tf_verified
+                        .validate_profile_bundle_ids(req_clone.project_id.trim())
+                        .map_err(|e| TestFlightWriteErr::PostMutation(e.to_string()))?;
 
-                let evidence = ApprovalExecutionEvidence {
-                    operation_id: op_id,
-                    approval_id,
-                    operation: op_name,
-                    target,
-                    payload_sha256,
-                    diff_sha256,
-                    project_id: req_clone.project_id.trim().to_string(),
-                    previous_registry_revision: current_rev,
-                    resulting_registry_revision: new_rev.clone(),
-                    reconciled_repos: Vec::new(),
-                    recorded_at_ms: current_unix_ms(),
-                };
-                write_approval_evidence_unlocked(&state_dir_owned, &evidence, &lock)?;
-                let profile_keys: Vec<String> = tf_verified.profiles.keys().cloned().collect();
-                Ok((new_rev, profile_keys))
-            })
+                    let evidence = ApprovalExecutionEvidence {
+                        operation_id: op_id,
+                        approval_id,
+                        operation: op_name,
+                        target,
+                        payload_sha256,
+                        diff_sha256,
+                        project_id: req_clone.project_id.trim().to_string(),
+                        previous_registry_revision: current_rev,
+                        resulting_registry_revision: new_rev.clone(),
+                        reconciled_repos: Vec::new(),
+                        recorded_at_ms: current_unix_ms(),
+                    };
+                    write_approval_evidence_unlocked(&state_dir_owned, &evidence, &lock)
+                        .map_err(TestFlightWriteErr::PostMutation)?;
+                    let profile_keys: Vec<String> = tf_verified.profiles.keys().cloned().collect();
+                    Ok((new_rev, profile_keys))
+                },
+            )
             .await;
 
             match write_res {
@@ -3402,7 +3748,13 @@ pub async fn execute_bootstrap_host_operation(
                         "profile_bundle_ids": profile_keys,
                         "enabled": req.testflight.enabled,
                     });
-                    record_bootstrap_checkpoint(
+                    let summary = format!(
+                        "op={} configured [projects.testflight] for '{}' ({new_rev}, profiles={:?})",
+                        ctx.operation_id,
+                        req.project_id.trim(),
+                        profile_keys
+                    );
+                    if let Err(err) = record_bootstrap_checkpoint(
                         &ctx,
                         op_kind.default_step_id(),
                         "B5",
@@ -3413,17 +3765,36 @@ pub async fn execute_bootstrap_host_operation(
                         Some(verify_details),
                         None,
                         now_ms,
-                    );
-                    ApprovalExecutionOutcome::Executed {
-                        summary: format!(
-                            "op={} configured [projects.testflight] for '{}' ({new_rev}, profiles={:?})",
-                            ctx.operation_id,
-                            req.project_id.trim(),
-                            profile_keys
-                        ),
+                    ) {
+                        return ApprovalExecutionOutcome::Uncertain {
+                            reason: format!(
+                                "op={}: updated projects.toml for '{}', but failed to persist SQLite bootstrap checkpoint: {err}",
+                                ctx.operation_id,
+                                req.project_id.trim()
+                            ),
+                        };
                     }
+                    if let Err(err) = record_bootstrap_checkpoint_file(
+                        state_dir,
+                        &ctx,
+                        op_kind.default_step_id(),
+                        "B5",
+                        "verified",
+                        &summary,
+                        None,
+                        now_ms,
+                    ) {
+                        return ApprovalExecutionOutcome::Uncertain {
+                            reason: format!(
+                                "op={}: updated projects.toml for '{}', but failed to persist bootstrap-checkpoint.json: {err}",
+                                ctx.operation_id,
+                                req.project_id.trim()
+                            ),
+                        };
+                    }
+                    ApprovalExecutionOutcome::Executed { summary }
                 }
-                Ok(Err(err)) => fail_and_checkpoint(
+                Ok(Err(TestFlightWriteErr::PreMutation(err))) => fail_and_checkpoint(
                     &ctx,
                     op_kind.default_step_id(),
                     "B5",
@@ -3432,6 +3803,15 @@ pub async fn execute_bootstrap_host_operation(
                     err,
                     now_ms,
                 ),
+                Ok(Err(TestFlightWriteErr::PostMutation(err))) => {
+                    ApprovalExecutionOutcome::Uncertain {
+                        reason: format!(
+                            "op={}: projects.toml mutated for '{}', but post-write verification/evidence failed: {err}",
+                            ctx.operation_id,
+                            req.project_id.trim()
+                        ),
+                    }
+                }
                 Err(err) => ApprovalExecutionOutcome::Uncertain {
                     reason: format!(
                         "op={}: testflight projects.toml task join failed: {err}",
@@ -3443,10 +3823,180 @@ pub async fn execute_bootstrap_host_operation(
     }
 }
 
+/// Synchronously reconcile an interrupted `uncertain_reconciling` bootstrap host operation (#12).
+///
+/// Order of verification (never produces false `Failed`):
+/// 1. Durable `<state_dir>/approval-evidence/<operation_id>.json` with strict 6-field manifest binding.
+/// 2. Durable `<state_dir>/bootstrap-checkpoint.json` `operations[operation_id]` with strict 6-field binding.
+/// 3. Deterministic live host state probes (`host.toml` / `projects.toml`) for operations whose
+///    post-mutation content is uniquely verifiable when the crash occurred before evidence/checkpoint write.
+/// 4. Otherwise returns `StillUncertain`.
+pub fn reconcile_bootstrap_operation_blocking(
+    operation_id: &str,
+    manifest: &ApprovalManifest,
+    canonical_payload: &str,
+    state_dir: &Path,
+) -> ApprovalReconciliationOutcome {
+    let Some(op_kind) = BootstrapHostOpKind::parse(&manifest.operation) else {
+        return ApprovalReconciliationOutcome::StillUncertain {
+            diagnostic: format!(
+                "operation '{}' is not a bootstrap host operation",
+                manifest.operation
+            ),
+        };
+    };
+
+    // 1. Check durable approval-evidence/<operation_id>.json first.
+    if let Some(ev) = read_bootstrap_approval_evidence(state_dir, operation_id) {
+        if ev.operation_id == operation_id
+            && ev.approval_id == manifest.approval_id
+            && ev.operation == manifest.operation
+            && ev.target == manifest.target
+            && ev.payload_sha256 == manifest.payload_sha256
+            && ev.diff_sha256 == manifest.diff_sha256
+        {
+            return ApprovalReconciliationOutcome::Executed {
+                summary: format!(
+                    "reconciled from durable approval-evidence: op={} ({}, state={})",
+                    ev.operation_id, ev.operation, ev.resulting_registry_revision
+                ),
+            };
+        }
+        return ApprovalReconciliationOutcome::StillUncertain {
+            diagnostic: format!(
+                "durable approval-evidence for op={operation_id} failed strict manifest binding check"
+            ),
+        };
+    }
+
+    // 2. Check durable bootstrap-checkpoint.json recording operation_id.
+    if let Ok(Some(cp)) = read_bootstrap_checkpoint_file(state_dir)
+        && let Some(rec) = cp.operations.get(operation_id)
+    {
+        if rec.operation_id == operation_id
+            && rec.approval_id == manifest.approval_id
+            && rec.operation == manifest.operation
+            && rec.target == manifest.target
+            && rec.payload_sha256 == manifest.payload_sha256
+            && rec.diff_sha256 == manifest.diff_sha256
+            && matches!(rec.status.as_str(), "verified" | "skipped")
+        {
+            return ApprovalReconciliationOutcome::Executed {
+                summary: format!(
+                    "reconciled from durable bootstrap-checkpoint.json: {}",
+                    rec.summary
+                ),
+            };
+        }
+        return ApprovalReconciliationOutcome::StillUncertain {
+            diagnostic: format!(
+                "bootstrap-checkpoint.json record for op={operation_id} failed strict manifest binding or status check"
+            ),
+        };
+    }
+
+    // 3. Crash window between external host mutation and durable evidence/checkpoint write:
+    //    probe deterministically verifiable local host state ONLY when canonical_payload matches
+    //    manifest.payload_sha256.
+    if !canonical_payload.is_empty()
+        && sha256_hex(canonical_payload.as_bytes()) == manifest.payload_sha256
+    {
+        match op_kind {
+            BootstrapHostOpKind::ConfigureIngressNetwork => {
+                if let Ok(req) =
+                    serde_json::from_str::<ConfigureIngressNetworkPayload>(canonical_payload)
+                    && let Ok(expected) =
+                        build_candidate_ingress_host_config(&req, Some(state_dir))
+                    && let Ok(raw) = fs::read_to_string(state_dir.join("host.toml"))
+                    && let Ok(live) = HostConfig::from_toml_str(&raw)
+                    && live.ingress == expected.ingress
+                {
+                    return ApprovalReconciliationOutcome::Executed {
+                        summary: format!(
+                            "reconciled from live host.toml ingress state: op={operation_id} (ui_bind={})",
+                            live.ingress.ui_bind
+                        ),
+                    };
+                }
+            }
+            BootstrapHostOpKind::ConfigureProjectTestFlight => {
+                if let Ok(req) =
+                    serde_json::from_str::<ConfigureProjectTestFlightPayload>(canonical_payload)
+                    && let Ok((live_cfg, _raw, live_rev)) =
+                        read_projects_toml_raw_and_rev(state_dir)
+                    && manifest.registry_revision.as_deref() != Some(live_rev.as_str())
+                    && live_cfg
+                        .projects
+                        .iter()
+                        .find(|p| p.project_id == req.project_id.trim())
+                        .and_then(|p| p.testflight.as_ref())
+                        == Some(&req.testflight)
+                {
+                    return ApprovalReconciliationOutcome::Executed {
+                        summary: format!(
+                            "reconciled from live projects.toml TestFlight state: op={operation_id} (project={}, rev={live_rev})",
+                            req.project_id.trim()
+                        ),
+                    };
+                }
+            }
+            BootstrapHostOpKind::ImportGitHubApp => {
+                if let Ok(req) = serde_json::from_str::<ImportGitHubAppPayload>(canonical_payload)
+                    && let Ok(raw) = fs::read_to_string(state_dir.join("host.toml"))
+                    && let Ok(live) = HostConfig::from_toml_str(&raw)
+                    && let Some(app) = live.github.app_for_owner(&req.owner)
+                    && app.app_slug == req.app_slug.trim()
+                    && app.app_id == req.app_id
+                    && app.installation_id == req.installation_id
+                    && (!req.delete_pem || fs::symlink_metadata(&req.pem_path).is_err())
+                {
+                    return ApprovalReconciliationOutcome::Executed {
+                        summary: format!(
+                            "reconciled from live host.toml GitHub App state: op={operation_id} (owner={}, app_id={})",
+                            req.owner.trim().to_ascii_lowercase(),
+                            req.app_id
+                        ),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ApprovalReconciliationOutcome::StillUncertain {
+        diagnostic: format!(
+            "no durable evidence, checkpoint, or conclusive post-mutation host state found for op={operation_id} ({}); keeping uncertain_reconciling",
+            manifest.operation
+        ),
+    }
+}
+
+fn read_bootstrap_approval_evidence(
+    state_dir: &Path,
+    operation_id: &str,
+) -> Option<ApprovalExecutionEvidence> {
+    let trimmed = operation_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    let path = state_dir
+        .join("approval-evidence")
+        .join(format!("{trimmed}.json"));
+    let raw = fs::read_to_string(&path).ok()?;
+    let ev: ApprovalExecutionEvidence = serde_json::from_str(&raw).ok()?;
+    (ev.operation_id == operation_id).then_some(ev)
+}
+
 // ---------------------------------------------------------------------------
 // Internal Validation, File I/O, Shredding & Checkpoint Helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_verify_result(
     ctx: &ApprovalExecutionContext<'_>,
     step_id: &str,
@@ -3454,27 +4004,36 @@ fn finalize_verify_result(
     op_kind: BootstrapHostOpKind,
     mode: &str,
     res: Result<HostOpVerifyResult, String>,
+    mutates_host_state: bool,
+    b1_verified_image: Option<(&str, &str)>,
     now_ms: i64,
 ) -> ApprovalExecutionOutcome {
     match res {
         Ok(verify) if verify.verified => {
             let clean_details = scrub_json_value(&verify.details);
-            record_bootstrap_checkpoint(
+            let summary = format!("op={} {}", ctx.operation_id, scrub_secrets(&verify.summary));
+            if let Err(err) = persist_post_mutation_records(
                 ctx,
                 step_id,
                 stage,
                 op_kind,
                 "verified",
                 mode,
-                None,
                 Some(clean_details),
-                None,
+                &ctx.manifest.target,
+                "verified",
+                &summary,
+                b1_verified_image,
                 now_ms,
-            );
-            record_bootstrap_evidence(ctx, &ctx.manifest.target, "verified");
-            ApprovalExecutionOutcome::Executed {
-                summary: format!("op={} {}", ctx.operation_id, scrub_secrets(&verify.summary)),
+            ) {
+                return ApprovalExecutionOutcome::Uncertain {
+                    reason: format!(
+                        "op={}: operation succeeded, but failed to persist durable checkpoint/evidence: {err}",
+                        ctx.operation_id
+                    ),
+                };
             }
+            ApprovalExecutionOutcome::Executed { summary }
         }
         Ok(verify) if verify.waiting_human => {
             let plan = verify
@@ -3483,7 +4042,7 @@ fn finalize_verify_result(
                 .map(|m| json!({ "manual_instructions": scrub_secrets(m) }));
             let clean_details = scrub_json_value(&verify.details);
             let clean_summary = scrub_secrets(&verify.summary);
-            record_bootstrap_checkpoint(
+            let _ = record_bootstrap_checkpoint(
                 ctx,
                 step_id,
                 stage,
@@ -3506,16 +4065,53 @@ fn finalize_verify_result(
             };
             ApprovalExecutionOutcome::Failed { reason }
         }
-        Ok(verify) => fail_and_checkpoint(
-            ctx,
-            step_id,
-            stage,
-            op_kind,
-            mode,
-            verify.summary,
-            now_ms,
-        ),
-        Err(err) => fail_and_checkpoint(ctx, step_id, stage, op_kind, mode, err, now_ms),
+        Ok(verify) => {
+            if mutates_host_state {
+                let clean = scrub_secrets(&verify.summary);
+                let _ = record_bootstrap_checkpoint(
+                    ctx,
+                    step_id,
+                    stage,
+                    op_kind,
+                    "failed",
+                    mode,
+                    None,
+                    None,
+                    Some(clean.clone()),
+                    now_ms,
+                );
+                ApprovalExecutionOutcome::Uncertain {
+                    reason: format!("op={}: {clean}", ctx.operation_id),
+                }
+            } else {
+                fail_and_checkpoint(ctx, step_id, stage, op_kind, mode, verify.summary, now_ms)
+            }
+        }
+        Err(err) => {
+            if mutates_host_state {
+                let clean = scrub_secrets(&err);
+                let _ = record_bootstrap_checkpoint(
+                    ctx,
+                    step_id,
+                    stage,
+                    op_kind,
+                    "failed",
+                    mode,
+                    None,
+                    None,
+                    Some(clean.clone()),
+                    now_ms,
+                );
+                ApprovalExecutionOutcome::Uncertain {
+                    reason: format!(
+                        "op={}: mutating host operation encountered an ambiguous failure: {clean}",
+                        ctx.operation_id
+                    ),
+                }
+            } else {
+                fail_and_checkpoint(ctx, step_id, stage, op_kind, mode, err, now_ms)
+            }
+        }
     }
 }
 
@@ -3529,7 +4125,7 @@ fn fail_and_checkpoint(
     now_ms: i64,
 ) -> ApprovalExecutionOutcome {
     let clean_reason = scrub_secrets(&reason);
-    record_bootstrap_checkpoint(
+    let _ = record_bootstrap_checkpoint(
         ctx,
         step_id,
         stage,
@@ -3547,6 +4143,49 @@ fn fail_and_checkpoint(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn persist_post_mutation_records(
+    ctx: &ApprovalExecutionContext<'_>,
+    step_id: &str,
+    stage: &str,
+    op_kind: BootstrapHostOpKind,
+    status: &str,
+    mode: &str,
+    verify_val: Option<Value>,
+    evidence_target_label: &str,
+    evidence_resulting_state: &str,
+    summary: &str,
+    b1_verified_image: Option<(&str, &str)>,
+    now_ms: i64,
+) -> Result<(), String> {
+    record_bootstrap_checkpoint(
+        ctx,
+        step_id,
+        stage,
+        op_kind,
+        status,
+        mode,
+        None,
+        verify_val,
+        None,
+        now_ms,
+    )?;
+    if let Some(state_dir) = ctx.state.state_dir.as_deref() {
+        record_bootstrap_checkpoint_file(
+            state_dir,
+            ctx,
+            step_id,
+            stage,
+            status,
+            summary,
+            b1_verified_image,
+            now_ms,
+        )?;
+        record_bootstrap_evidence(ctx, state_dir, evidence_target_label, evidence_resulting_state)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_bootstrap_checkpoint(
     ctx: &ApprovalExecutionContext<'_>,
     step_id: &str,
@@ -3558,7 +4197,7 @@ fn record_bootstrap_checkpoint(
     verify_val: Option<Value>,
     error_message: Option<String>,
     now_ms: i64,
-) {
+) -> Result<(), String> {
     let row = BootstrapStepRow {
         step_id: step_id.to_string(),
         stage: stage.to_string(),
@@ -3576,19 +4215,63 @@ fn record_bootstrap_checkpoint(
         error_message: error_message.map(|s| scrub_secrets(&s)),
         updated_at_ms: now_ms,
     };
-    if let Ok(guard) = ctx.state.ledger.lock() {
-        let _ = guard.upsert_bootstrap_step(&row);
+    let guard = ctx
+        .state
+        .ledger
+        .lock()
+        .map_err(|_| "runs-ledger mutex poisoned".to_string())?;
+    guard
+        .upsert_bootstrap_step(&row)
+        .map_err(|e| format!("upsert bootstrap_steps '{step_id}': {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_bootstrap_checkpoint_file(
+    state_dir: &Path,
+    ctx: &ApprovalExecutionContext<'_>,
+    step_id: &str,
+    stage: &str,
+    status: &str,
+    summary: &str,
+    b1_verified_image: Option<(&str, &str)>,
+    now_ms: i64,
+) -> Result<(), String> {
+    let mut cp = read_bootstrap_checkpoint_file(state_dir)?
+        .unwrap_or_else(|| BootstrapCheckpointFile {
+            version: 1,
+            ..Default::default()
+        });
+    cp.version = 1;
+    cp.updated_at_ms = now_ms;
+    if let Some((image_ref, digest_hex)) = b1_verified_image {
+        cp.verified_bootstrap_image = Some(image_ref.to_string());
+        cp.verified_bootstrap_image_digest = Some(format!("sha256:{digest_hex}"));
     }
+    cp.operations.insert(
+        ctx.operation_id.to_string(),
+        BootstrapCheckpointOpRecord {
+            operation_id: ctx.operation_id.to_string(),
+            approval_id: ctx.manifest.approval_id.clone(),
+            operation: ctx.manifest.operation.clone(),
+            target: ctx.manifest.target.clone(),
+            payload_sha256: ctx.manifest.payload_sha256.clone(),
+            diff_sha256: ctx.manifest.diff_sha256.clone(),
+            step_id: step_id.to_string(),
+            stage: stage.to_string(),
+            status: status.to_string(),
+            summary: scrub_secrets(summary),
+            recorded_at_ms: now_ms,
+        },
+    );
+    write_bootstrap_checkpoint_file_atomic_0600(state_dir, &cp)
 }
 
 fn record_bootstrap_evidence(
     ctx: &ApprovalExecutionContext<'_>,
+    state_dir: &Path,
     target_label: &str,
     resulting_state: &str,
-) {
-    let Some(state_dir) = ctx.state.state_dir.as_deref() else {
-        return;
-    };
+) -> Result<(), String> {
     let evidence = ApprovalExecutionEvidence {
         operation_id: ctx.operation_id.to_string(),
         approval_id: ctx.manifest.approval_id.clone(),
@@ -3606,7 +4289,7 @@ fn record_bootstrap_evidence(
         reconciled_repos: Vec::new(),
         recorded_at_ms: current_unix_ms(),
     };
-    let _ = write_approval_evidence_standalone(state_dir, &evidence);
+    write_approval_evidence_standalone(state_dir, &evidence)
 }
 
 fn build_stage_summaries(rows: &[BootstrapStepRow]) -> Vec<BootstrapStageStatusDto> {
@@ -3757,35 +4440,199 @@ pub fn parse_pinned_image_digest(image_ref: &str) -> Result<String, String> {
     Ok(digest_part.to_string())
 }
 
-fn format_softnet_sudo_command(softnet_path: &str) -> String {
-    format!("sudo chown root:wheel '{softnet_path}' && sudo chmod 4755 '{softnet_path}'")
+/// Strictly quote a single POSIX shell argument (`'...'`, escaping embedded `'` as `'\''`)
+/// while failing closed on any control characters (NUL, newlines, CR, etc.) (#10).
+pub fn shell_single_quote(arg: &str) -> Result<String, String> {
+    if arg.chars().any(char::is_control) {
+        return Err("shell argument contains forbidden control characters".into());
+    }
+    let escaped = arg.replace('\'', "'\\''");
+    Ok(format!("'{escaped}'"))
 }
 
-fn format_signer_sudo_instructions(req: &SetupSigningKeychainPayload) -> String {
-    format!(
-        "sudo -u '{}' security unlock-keychain '{}' && sudo -u '{}' security find-identity -v -p codesigning '{}'",
-        req.signing_user.trim(),
-        req.signing_keychain_path.trim(),
-        req.signing_user.trim(),
-        req.signing_keychain_path.trim(),
-    )
+fn format_softnet_sudo_command(softnet_path: &str) -> Result<String, String> {
+    let trimmed = softnet_path.trim();
+    validate_safe_abs_path("softnet_path", trimmed)?;
+    let quoted = shell_single_quote(trimmed)?;
+    Ok(format!(
+        "sudo chown root:wheel {quoted} && sudo chmod 4755 {quoted}"
+    ))
 }
 
-fn validate_safe_abs_path(field: &str, raw: &str) -> Result<(), String> {
+fn format_signer_sudo_instructions(req: &SetupSigningKeychainPayload) -> Result<String, String> {
+    let user = req.signing_user.trim();
+    if user.is_empty()
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid signing_user '{}'", req.signing_user));
+    }
+    let kc = req.signing_keychain_path.trim();
+    validate_safe_abs_path("signing_keychain_path", kc)?;
+    let q_user = shell_single_quote(user)?;
+    let q_kc = shell_single_quote(kc)?;
+    Ok(format!(
+        "sudo -u {q_user} security unlock-keychain {q_kc} && sudo -u {q_user} security find-identity -v -p codesigning {q_kc}"
+    ))
+}
+
+/// Strict host path validator shared across BOTH wizard HTTP endpoints and agent-originated
+/// proposals (#10): rejects non-absolute paths, `..` traversal, all control characters, quotes,
+/// and shell metacharacters.
+pub fn validate_safe_abs_path(field: &str, raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || !trimmed.starts_with('/')
-        || trimmed.contains('\0')
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-        || trimmed.contains('\'')
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\'' | '"' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '\\' | '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']'
+                )
+        })
         || trimmed.split('/').any(|seg| seg == "..")
     {
         return Err(format!(
-            "{field} '{raw}' must be a safe absolute path without '..', quotes, or control characters"
+            "{field} '{raw}' must be a safe absolute path without '..', quotes, shell metacharacters, or control characters"
         ));
     }
     Ok(())
+}
+
+/// Validate a shreddable secret file path (`.p12`, `.pem`, `.p8`): safe absolute path, required
+/// extension, canonical parent directory, and rejects symlinks / non-regular / hardlinked files (#8).
+fn validate_shreddable_secret_path(
+    field: &str,
+    raw: &str,
+    expected_ext: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    validate_safe_abs_path(field, trimmed)?;
+    let path = PathBuf::from(trimmed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{field} '{raw}' must include a valid file name"))?;
+    if !file_name
+        .to_ascii_lowercase()
+        .ends_with(&expected_ext.to_ascii_lowercase())
+    {
+        return Err(format!(
+            "{field} '{raw}' must have the expected '{expected_ext}' file extension"
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{field} '{raw}' must have a parent directory"))?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "{field} parent directory '{}' cannot be resolved: {e}",
+            parent.display()
+        )
+    })?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{field} '{raw}' must not be a symlink (refusing symlink secret target)"
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "{field} '{raw}' must be a regular file (refusing special file/directory)"
+                ));
+            }
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "{field} '{raw}' must not be a hardlinked file (nlink={})",
+                    meta.nlink()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "{field} '{raw}' cannot be inspected via lstat: {err}"
+            ));
+        }
+    }
+    Ok(canon_parent.join(file_name))
+}
+
+fn verify_shred_path_in_approved_preview(
+    ctx: &ApprovalExecutionContext<'_>,
+    approved_diff_text: Option<&str>,
+    field: &str,
+    raw_path: &str,
+) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    let Some(diff) = approved_diff_text else {
+        return Err(format!(
+            "refusing to shred {field} '{trimmed}': approved manifest preview diff_text is missing"
+        ));
+    };
+    let actual_diff_sha = sha256_hex(diff.as_bytes());
+    if actual_diff_sha != ctx.manifest.diff_sha256 {
+        return Err(format!(
+            "refusing to shred {field} '{trimmed}': approved diff_text hash mismatch"
+        ));
+    }
+    if !diff.contains(trimmed) {
+        return Err(format!(
+            "refusing to shred {field} '{trimmed}': path was not explicitly bound in the approved manifest preview"
+        ));
+    }
+    Ok(())
+}
+
+fn read_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, (u64, u64)), String> {
+    let lstat = fs::symlink_metadata(path)
+        .map_err(|e| format!("lstat '{}': {e}", path.display()))?;
+    if lstat.file_type().is_symlink() {
+        return Err(format!("refusing to read symlink '{}'", path.display()));
+    }
+    if !lstat.file_type().is_file() {
+        return Err(format!(
+            "refusing to read non-regular file '{}'",
+            path.display()
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("open '{}' (O_NOFOLLOW): {e}", path.display()))?;
+    let fstat = file
+        .metadata()
+        .map_err(|e| format!("fstat '{}': {e}", path.display()))?;
+    if !fstat.file_type().is_file() {
+        return Err(format!(
+            "refusing to read non-regular file descriptor '{}'",
+            path.display()
+        ));
+    }
+    if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+        return Err(format!(
+            "file '{}' changed identity between lstat and open",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(&mut file, (max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read '{}': {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok((buf, (fstat.dev(), fstat.ino())))
 }
 
 fn validate_init_keychain_payload(req: &InitKeychainAndSigningPayload) -> Result<(), String> {
@@ -3806,6 +4653,92 @@ fn validate_init_keychain_payload(req: &InitKeychainAndSigningPayload) -> Result
         ip.trim()
             .parse::<IpAddr>()
             .map_err(|_| format!("invalid IP address '{ip}' in san_ips"))?;
+    }
+    Ok(())
+}
+
+fn validate_verify_github_ssh_payload(
+    req: &VerifyGitHubSshSigningKeyPayload,
+    state_dir: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(ref explicit) = req.expected_public_key
+        && !explicit.trim().is_empty()
+    {
+        parse_and_validate_openssh_public_key(explicit)?;
+    }
+    if let Some(ref p) = req.public_key_path {
+        if let Some(sd) = state_dir {
+            validate_ssh_public_key_path(sd, p)?;
+        } else {
+            validate_safe_abs_path("public_key_path", p)?;
+            if !p.trim().to_ascii_lowercase().ends_with(".pub") {
+                return Err("public_key_path must have a '.pub' extension".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_ssh_public_key_path(state_dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    validate_safe_abs_path("public_key_path", trimmed)?;
+    let path = PathBuf::from(trimmed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "public_key_path must include a valid filename".to_string())?;
+    if !file_name.to_ascii_lowercase().ends_with(".pub") {
+        return Err("public_key_path must have a '.pub' extension".into());
+    }
+    let canon_state = fs::canonicalize(state_dir)
+        .map_err(|e| format!("resolve state_dir '{}': {e}", state_dir.display()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "public_key_path must have a parent directory".to_string())?;
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|_| "public_key_path must reside inside the host state directory".to_string())?;
+    if !canon_parent.starts_with(&canon_state) {
+        return Err(
+            "public_key_path must be confined strictly inside the host state directory (arbitrary host file reads are forbidden)"
+                .into(),
+        );
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(
+                    "public_key_path must be a non-symlink regular file inside the host state directory"
+                        .into(),
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("inspect public_key_path: {err}")),
+    }
+    Ok(canon_parent.join(file_name))
+}
+
+fn validate_install_and_start_services_payload(
+    req: &InstallAndStartServicesPayload,
+) -> Result<(), String> {
+    if let Some(ref p) = req.temporal_profile
+        && p.trim().is_empty()
+    {
+        return Err("temporal_profile must not be empty".into());
+    }
+    if let Some(ref a) = req.temporal_address
+        && a.trim().is_empty()
+    {
+        return Err("temporal_address must not be empty".into());
+    }
+    if let Some(ref p) = req.launch_agents_dir {
+        validate_safe_abs_path("launch_agents_dir", p)?;
+    }
+    if let Some(ref p) = req.logs_dir {
+        validate_safe_abs_path("logs_dir", p)?;
+    }
+    if let Some(ref p) = req.temporal_config_path {
+        validate_safe_abs_path("temporal_config_path", p)?;
     }
     Ok(())
 }
@@ -3834,10 +4767,7 @@ fn validate_import_github_app_payload(req: &ImportGitHubAppPayload) -> Result<()
     if req.installation_id == 0 {
         return Err("installation_id must be > 0".into());
     }
-    let pem = req.pem_path.trim();
-    if pem.is_empty() || pem.contains('\0') {
-        return Err("pem_path must be a non-empty file path".into());
-    }
+    validate_shreddable_secret_path("pem_path", &req.pem_path, ".pem")?;
     Ok(())
 }
 
@@ -3869,6 +4799,12 @@ fn validate_configure_cli_auth_payload(
                 .into(),
         );
     }
+    if let Some(ref p) = req.agy_token_src {
+        validate_safe_abs_path("agy_token_src", p)?;
+    }
+    if let Some(ref p) = req.agy_scope_src {
+        validate_safe_abs_path("agy_scope_src", p)?;
+    }
     Ok((stage, step_id))
 }
 
@@ -3885,14 +4821,15 @@ fn validate_setup_signing_keychain_payload(req: &SetupSigningKeychainPayload) ->
         return Err(format!("invalid signing_user '{}'", req.signing_user));
     }
     let kc = req.signing_keychain_path.trim();
-    if kc.is_empty() || kc.contains('\0') {
-        return Err("signing_keychain_path must not be empty".into());
-    }
+    validate_safe_abs_path("signing_keychain_path", kc)?;
     if kc.ends_with("login.keychain") || kc.ends_with("login.keychain-db") {
         return Err(
             "refusing operator login Keychain; signing_keychain_path must be an isolated signing Keychain (ADR-0015)"
                 .into(),
         );
+    }
+    if let Some(ref p12) = req.temp_p12_path {
+        validate_shreddable_secret_path("temp_p12_path", p12, ".p12")?;
     }
     if req.signing_identity.trim().is_empty() || req.team_id.trim().is_empty() {
         return Err("signing_identity and team_id must not be empty".into());
@@ -3915,14 +4852,13 @@ fn validate_import_asc_key_payload(req: &ImportAscKeyPayload) -> Result<(), Stri
     if req.key_id.trim().is_empty() || req.issuer_id.trim().is_empty() {
         return Err("key_id and issuer_id must not be empty".into());
     }
-    if req.p8_path.trim().is_empty() || req.p8_path.contains('\0') {
-        return Err("p8_path must be a non-empty path to an ES256 PKCS#8 .p8 file".into());
-    }
-    if let Some(ref app_id) = req.asc_app_id {
-        let trimmed = app_id.trim();
-        if !trimmed.is_empty() && !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("asc_app_id '{app_id}' must be numeric"));
-        }
+    validate_shreddable_secret_path("p8_path", &req.p8_path, ".p8")?;
+    let app_id = req.asc_app_id.trim();
+    if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "asc_app_id '{}' is required and must be a non-empty numeric App Store Connect app ID",
+            req.asc_app_id
+        ));
     }
     Ok(())
 }
@@ -3986,13 +4922,26 @@ fn preview_testflight_projects_toml_diff(
     state_dir: Option<&Path>,
 ) -> Result<(String, Option<String>), (StatusCode, String)> {
     let Some(sd) = state_dir else {
+        let Some(rev) = req
+            .expected_registry_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return Err((
+                StatusCode::CONFLICT,
+                "projects.toml registry_revision is required for release.configure_project_testflight"
+                    .into(),
+            ));
+        };
         return Ok((
             format!(
                 "+ configure [projects.testflight] for '{}' (profiles={:?})\n",
                 req.project_id.trim(),
                 req.testflight.profiles.keys().collect::<Vec<_>>()
             ),
-            req.expected_registry_revision.clone(),
+            Some(rev),
         ));
     };
     let projects_path = sd.join("projects.toml");
@@ -4051,7 +5000,7 @@ fn build_candidate_ingress_host_config(
         .trim()
         .parse()
         .map_err(|_| format!("invalid bind_host IP '{}'", req.bind_host))?;
-    let _lan_ip: IpAddr = req
+    let lan_ip: IpAddr = req
         .lan_ip
         .trim()
         .parse()
@@ -4131,6 +5080,15 @@ fn build_candidate_ingress_host_config(
         .map(|c| c.trim().to_string())
         .collect();
     cfg.ingress.trusted_webhook_proxies = proxies;
+    cfg.ingress.lan_ip = Some(lan_ip.to_string());
+    if let Some(ref url) = req.webhook_url {
+        let trimmed = url.trim();
+        cfg.ingress.webhook_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
 
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)
@@ -4158,6 +5116,8 @@ fn parameterized_neutral_host_config(
             ui_bind: "127.0.0.1:7334".into(),
             trusted_webhook_proxies: vec!["127.0.0.1".into()],
             ui_allowed_cidrs: vec!["127.0.0.0/8".into()],
+            lan_ip: None,
+            webhook_url: None,
         },
         capacity: CapacityHostConfig {
             total_ram_gib: 128,
@@ -4283,11 +5243,81 @@ fn ensure_projects_config_0600(state_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Overwrite file contents with zeros, fsync, and unlink (Spec §5.4).
+/// Overwrite a non-symlink regular file with zeros using `O_NOFOLLOW`, `fstat` verification,
+/// `sync_all()`, and unlink (Spec §5.4, #8).
+pub fn zero_shred_file(path: &Path) -> Result<(), std::io::Error> {
+    zero_shred_file_with_identity(path, None)
+}
+
+/// Alias for [`zero_shred_file`] (Spec §5.4, #8).
 pub fn shred_and_remove_file(path: &Path) -> Result<(), std::io::Error> {
-    let len = fs::metadata(path)?.len() as usize;
+    zero_shred_file_with_identity(path, None)
+}
+
+fn zero_shred_file_with_identity(
+    path: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+) -> Result<(), std::io::Error> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to shred symlink '{}'", path.display()),
+        ));
+    }
+    if !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to shred non-regular file '{}'", path.display()),
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to shred non-regular file descriptor '{}'",
+                path.display()
+            ),
+        ));
+    }
+    if fstat.nlink() > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to shred hardlinked file '{}' (nlink={})",
+                path.display(),
+                fstat.nlink()
+            ),
+        ));
+    }
+    if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to shred '{}': file identity changed between lstat and open",
+                path.display()
+            ),
+        ));
+    }
+    if let Some((exp_dev, exp_ino)) = expected_dev_ino
+        && (fstat.dev() != exp_dev || fstat.ino() != exp_ino)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to shred '{}': file device/inode changed after validation",
+                path.display()
+            ),
+        ));
+    }
+    let len = fstat.len() as usize;
     if len > 0 {
-        let mut file = OpenOptions::new().write(true).open(path)?;
         let chunk = [0u8; 8192];
         let mut remaining = len;
         while remaining > 0 {
@@ -4297,6 +5327,7 @@ pub fn shred_and_remove_file(path: &Path) -> Result<(), std::io::Error> {
         }
         file.sync_all()?;
     }
+    drop(file);
     fs::remove_file(path)?;
     Ok(())
 }
@@ -4381,28 +5412,195 @@ fn resolve_expected_ssh_pub_key(
     if let Some(ref explicit) = req.expected_public_key {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+            return parse_and_validate_openssh_public_key(trimmed);
         }
     }
-    let path = req
-        .public_key_path
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_dir.join("ssh-signing.pub"));
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("read SSH signing public key '{}': {e}", path.display()))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("SSH signing public key '{}' is empty", path.display()));
-    }
-    Ok(trimmed.to_string())
+    let path = match req.public_key_path.as_deref() {
+        Some(raw) => validate_ssh_public_key_path(state_dir, raw)?,
+        None => validate_ssh_public_key_path(
+            state_dir,
+            &state_dir.join("ssh-signing.pub").display().to_string(),
+        )?,
+    };
+    let (raw_bytes, _) = read_regular_file_nofollow(&path, 4096)
+        .map_err(|e| format!("failed to read SSH signing public key: {e}"))?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|_| "SSH signing public key file is not valid UTF-8".to_string())?;
+    parse_and_validate_openssh_public_key(&raw)
 }
 
-fn normalize_ssh_pub_key(raw: &str) -> Option<String> {
-    let mut parts = raw.split_whitespace();
-    let alg = parts.next()?;
-    let blob = parts.next()?;
-    Some(format!("{alg} {blob}"))
+/// Strictly parse and validate a single-line OpenSSH public key (RFC 4253 / RFC 8709) (#11).
+///
+/// Rejects private key PEM markers, multi-line files, oversized inputs (> 4096 bytes), unknown
+/// key algorithms, invalid base64, and decoded key blobs whose leading length-prefixed wire
+/// algorithm string does not match the outer key type. Returns ONLY canonical `<alg> <base64>`.
+pub fn parse_and_validate_openssh_public_key(raw: &str) -> Result<String, String> {
+    const MAX_SSH_PUB_KEY_BYTES: usize = 4096;
+    if raw.len() > MAX_SSH_PUB_KEY_BYTES {
+        return Err("SSH signing public key exceeds 4096 byte limit".into());
+    }
+    let upper = raw.to_ascii_uppercase();
+    if upper.contains("PRIVATE KEY") || upper.contains("-----BEGIN ") || upper.contains("-----END ")
+    {
+        return Err("refusing private key or PEM block where OpenSSH public key is expected".into());
+    }
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return Err("SSH signing public key must contain exactly one non-empty key line".into());
+    }
+    let line = lines[0];
+    if line.chars().any(char::is_control) {
+        return Err("SSH signing public key contains forbidden control characters".into());
+    }
+    let mut parts = line.split_whitespace();
+    let Some(alg) = parts.next() else {
+        return Err("SSH signing public key is empty".into());
+    };
+    let Some(b64_blob) = parts.next() else {
+        return Err("SSH signing public key is missing base64 key blob".into());
+    };
+    if !matches!(
+        alg,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    ) {
+        return Err(format!("unsupported OpenSSH public key algorithm '{alg}'"));
+    }
+    let blob = decode_strict_base64(b64_blob)
+        .map_err(|_| "invalid base64 encoding in OpenSSH public key blob".to_string())?;
+    verify_openssh_rfc4253_blob(alg, &blob)?;
+    Ok(format!("{alg} {b64_blob}"))
+}
+
+fn read_ssh_wire_bytes<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], String> {
+    if cursor.saturating_add(4) > buf.len() {
+        return Err("truncated RFC 4253 length prefix in OpenSSH public key blob".into());
+    }
+    let len = u32::from_be_bytes([
+        buf[*cursor],
+        buf[*cursor + 1],
+        buf[*cursor + 2],
+        buf[*cursor + 3],
+    ]) as usize;
+    *cursor += 4;
+    if cursor.saturating_add(len) > buf.len() {
+        return Err("truncated RFC 4253 field in OpenSSH public key blob".into());
+    }
+    let slice = &buf[*cursor..*cursor + len];
+    *cursor += len;
+    Ok(slice)
+}
+
+fn verify_openssh_rfc4253_blob(alg: &str, blob: &[u8]) -> Result<(), String> {
+    let mut cursor = 0usize;
+    let wire_alg = read_ssh_wire_bytes(blob, &mut cursor)?;
+    if wire_alg != alg.as_bytes() {
+        return Err(
+            "OpenSSH public key blob algorithm header does not match declared key type".into(),
+        );
+    }
+    match alg {
+        "ssh-ed25519" => {
+            let pk = read_ssh_wire_bytes(blob, &mut cursor)?;
+            if pk.len() != 32 {
+                return Err("invalid ssh-ed25519 public key length (expected 32 bytes)".into());
+            }
+        }
+        "ssh-rsa" => {
+            let exp = read_ssh_wire_bytes(blob, &mut cursor)?;
+            let modulus = read_ssh_wire_bytes(blob, &mut cursor)?;
+            if exp.is_empty() || modulus.len() < 128 {
+                return Err("invalid ssh-rsa public key parameters".into());
+            }
+        }
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
+            let expected_curve = alg.strip_prefix("ecdsa-sha2-").unwrap_or("");
+            let curve = read_ssh_wire_bytes(blob, &mut cursor)?;
+            let point = read_ssh_wire_bytes(blob, &mut cursor)?;
+            if curve != expected_curve.as_bytes() || point.is_empty() {
+                return Err("invalid ECDSA public key curve or point".into());
+            }
+        }
+        "sk-ssh-ed25519@openssh.com" => {
+            let pk = read_ssh_wire_bytes(blob, &mut cursor)?;
+            let app = read_ssh_wire_bytes(blob, &mut cursor)?;
+            if pk.len() != 32 || app.is_empty() {
+                return Err("invalid sk-ssh-ed25519 public key blob".into());
+            }
+        }
+        "sk-ecdsa-sha2-nistp256@openssh.com" => {
+            let curve = read_ssh_wire_bytes(blob, &mut cursor)?;
+            let point = read_ssh_wire_bytes(blob, &mut cursor)?;
+            let app = read_ssh_wire_bytes(blob, &mut cursor)?;
+            if curve != b"nistp256" || point.is_empty() || app.is_empty() {
+                return Err("invalid sk-ecdsa-sha2-nistp256 public key blob".into());
+            }
+        }
+        _ => return Err("unsupported OpenSSH public key algorithm".into()),
+    }
+    if cursor != blob.len() {
+        return Err("unexpected trailing bytes in OpenSSH public key blob".into());
+    }
+    Ok(())
+}
+
+fn decode_strict_base64(input: &str) -> Result<Vec<u8>, ()> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(());
+    }
+    let val = |b: u8| -> Result<u8, ()> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(()),
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(());
+    }
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return Err(());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(());
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return Err(());
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
 }
 
 fn default_testflight_config() -> ProjectTestFlightConfig {
