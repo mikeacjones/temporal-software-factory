@@ -162,10 +162,10 @@ impl FeaturePlanningLimits {
                 self.default_involvement, self.max_involvement
             ));
         }
-        if self.max_decision_rounds == 0 || self.max_decision_rounds > 10 {
+        if self.max_decision_rounds == 0 || self.max_decision_rounds > DEFAULT_MAX_DECISION_ROUNDS {
             return Err(format!(
-                "feature_planning.max_decision_rounds={} must be within 1..=10",
-                self.max_decision_rounds
+                "feature_planning.max_decision_rounds={} must be within 1..={}",
+                self.max_decision_rounds, DEFAULT_MAX_DECISION_ROUNDS
             ));
         }
         if self.max_planning_turns == 0 {

@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, HOST_MAX_TIMEOUT_MINUTES};
+use crate::feature::FeaturePlanningLimits;
 
 /// Host-owned registry of enrolled Projects (`~/Library/Application Support/tsf/projects.toml`).
 ///
@@ -34,6 +35,8 @@ pub struct ProjectEntry {
     pub public_sanitization: Option<PublicSanitizationConfig>,
     #[serde(default)]
     pub testflight: Option<ProjectTestFlightConfig>,
+    #[serde(default)]
+    pub feature_planning: Option<FeaturePlanningLimits>,
 }
 
 /// Autonomy graduation level for a Project (ADR-0011, ADR-0012).
@@ -491,6 +494,12 @@ impl ProjectEntry {
 
         if let Some(tf) = &self.testflight {
             validate_project_testflight_config(&self.project_id, tf)?;
+        }
+
+        if let Some(fp) = &self.feature_planning {
+            fp.validate().map_err(|msg| {
+                ConfigError::validation(format!("project '{}': {msg}", self.project_id))
+            })?;
         }
 
         Ok(())

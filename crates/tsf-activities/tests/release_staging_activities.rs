@@ -100,6 +100,7 @@ fn sample_projects_config(tf: ProjectTestFlightConfig) -> Arc<ProjectsConfig> {
             }],
             public_sanitization: None,
             testflight: Some(tf),
+            feature_planning: None,
         }],
     })
 }

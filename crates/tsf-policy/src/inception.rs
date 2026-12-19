@@ -366,5 +366,6 @@ pub fn build_inception_project_entry(owner: InceptionOwner, slug: &str) -> Proje
         }],
         public_sanitization: None,
         testflight: None,
+        feature_planning: None,
     }
 }

@@ -332,6 +332,7 @@ fn release_staging_readiness_skips_when_disabled_and_verifies_asc_key_and_signin
             }],
             public_sanitization: None,
             testflight: Some(tf),
+            feature_planning: None,
         }],
     };
 

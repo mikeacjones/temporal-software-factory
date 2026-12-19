@@ -50,6 +50,7 @@ fn enrolled_projects() -> ProjectsConfig {
             }],
             public_sanitization: None,
             testflight: None,
+            feature_planning: None,
         }],
     }
 }

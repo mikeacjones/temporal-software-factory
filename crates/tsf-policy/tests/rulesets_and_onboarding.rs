@@ -313,6 +313,7 @@ fn projects_config_slug_parsing_upsert_and_pause_resume_work() {
             asset_copies: vec![],
         }),
         testflight: None,
+        feature_planning: None,
     };
 
     cfg.upsert_project(entry.clone())

@@ -620,6 +620,7 @@ pub fn onboard_project(
         repos: repos.clone(),
         public_sanitization,
         testflight: existing_project.and_then(|p| p.testflight.clone()),
+        feature_planning: None,
     };
 
     // Validate candidate registry state before touching mirrors, GitHub, or disk.
