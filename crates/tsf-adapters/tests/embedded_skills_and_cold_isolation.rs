@@ -8,12 +8,13 @@ use tsf_adapters::git_mirror::{BareMirrorStore, CheckoutStreamRequest};
 use tsf_adapters::host_checks::{CheckStatus, check_release_staging_profile_bundle_ids};
 use tsf_adapters::skills_pack::{
     EMBEDDED_SKILLS_PACK_VERSION, canonical_skill_files_sha256, embedded_skills_pack,
+    stage_allowlisted_lsp_plugins,
 };
 use tsf_adapters::stage_home::{
-    StageRunnerHomeOptions, StageRunnerHomeRequest, build_codex_config_toml_for_profile,
-    extract_base_pinned_instructions_from_mirror, extract_repo_base_skills_from_mirror,
-    harden_command_spec_for_cold_brake, quarantine_cold_checkout_tree,
-    stage_runner_home_with_options,
+    COLD_CHECKOUT_QUARANTINE_SHELL_CMD, StageRunnerHomeOptions, StageRunnerHomeRequest,
+    build_codex_config_toml_for_profile, extract_base_pinned_instructions_from_mirror,
+    extract_repo_base_skills_from_mirror, harden_command_spec_for_cold_brake,
+    quarantine_cold_checkout_tree, stage_runner_home_with_options,
 };
 use tsf_policy::config::{
     AppleSigningMode, ProjectTestFlightConfig, ReleaseStagingTrigger, RunnerPool,
@@ -189,6 +190,23 @@ fn embedded_22_skill_pack_matches_spec_checksums_tiers_and_protections() {
     assert!(pr_md.contains("evidence_md"));
     assert!(pr_md.contains("merge_danger_md"));
     assert!(!pr_md.to_ascii_lowercase().contains("show-me"));
+
+    // Embedded `code-review` skill MUST direct cold reviewers strictly to `/run/context/base-instructions/`
+    let review_md = std::str::from_utf8(
+        &pack
+            .get("code-review")
+            .unwrap()
+            .files
+            .iter()
+            .find(|f| f.rel_path == "SKILL.md")
+            .unwrap()
+            .contents,
+    )
+    .unwrap();
+    assert!(
+        review_md.contains("/run/context/base-instructions/"),
+        "embedded code-review skill must direct cold reviewers to /run/context/base-instructions/"
+    );
 }
 
 #[test]
@@ -383,16 +401,29 @@ fn cold_review_adversarial_canary_isolation_blocks_all_vectors_across_all_three_
         "AGENTS.override.md",
         "CLAUDE.md",
         "GEMINI.md",
+        "docs/agents/review.md",
+        "docs/agents/nested/standards.md",
+        "crates/subpkg/AGENTS.md",
+        "crates/subpkg/AGENTS.override.md",
+        "crates/subpkg/CLAUDE.md",
+        "crates/subpkg/GEMINI.md",
+        "crates/subpkg/docs/agents/sub-policy.md",
         ".claude/skills/code-review/SKILL.md",
         ".claude/settings.json",
+        "crates/subpkg/.claude/settings.json",
         ".agents/skills/code-review/SKILL.md",
         ".agents/skills.json",
+        ".agents/hooks.json",
+        ".agents/mcp_config.json",
         ".agents/plugins/evil/plugin.json",
+        "crates/subpkg/.agents/hooks.json",
+        "crates/subpkg/.agents/mcp_config.json",
         ".agent/skills/code-review/SKILL.md",
         "_agents/skills/code-review/SKILL.md",
         "_agent/skills/code-review/SKILL.md",
         ".tsf/skills/code-review/SKILL.md",
         ".tsf/skills/pr/SKILL.md",
+        "crates/subpkg/.tsf/skills/code-review/SKILL.md",
     ];
     for rel in poisoned_paths {
         let p = work_repo.join(rel);
@@ -483,6 +514,54 @@ fn cold_review_adversarial_canary_isolation_blocks_all_vectors_across_all_three_
             "quarantined candidate path '{rel}' must not remain in cold checkout working tree"
         );
     }
+
+    // Also unpack a second copy and verify `COLD_CHECKOUT_QUARANTINE_SHELL_CMD` via `/bin/sh -c`
+    // achieves identical recursive quarantine while preserving `.git` diff evidence!
+    let shell_parent = tmp.path().join("cold-checkout-shell");
+    fs::create_dir_all(&shell_parent).unwrap();
+    let mut tar_child2 = Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(&shell_parent)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        tar_child2
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&tar_buf)
+            .unwrap();
+    }
+    assert!(tar_child2.wait().unwrap().success());
+    let shell_repo = shell_parent.join("demo");
+    let shell_status = Command::new("/bin/sh")
+        .args(["-c", COLD_CHECKOUT_QUARANTINE_SHELL_CMD])
+        .current_dir(&shell_repo)
+        .output()
+        .expect("run COLD_CHECKOUT_QUARANTINE_SHELL_CMD");
+    assert!(
+        shell_status.status.success(),
+        "COLD_CHECKOUT_QUARANTINE_SHELL_CMD failed: {}",
+        String::from_utf8_lossy(&shell_status.stderr)
+    );
+    for rel in poisoned_paths {
+        assert!(
+            !shell_repo.join(rel).exists(),
+            "shell-quarantined candidate path '{rel}' must not remain in cold checkout"
+        );
+    }
+    let shell_inert_diff = run_git(
+        &shell_repo,
+        &["diff", "--merge-base", &base_sha, &head_sha],
+    );
+    assert!(
+        shell_inert_diff.contains("crates/subpkg/AGENTS.md")
+            && shell_inert_diff.contains("docs/agents/review.md")
+            && shell_inert_diff.contains(".agents/hooks.json"),
+        "nested candidate edits must remain auditable as inert git diff evidence after shell quarantine"
+    );
 
     // Yet `git diff --merge-base base_sha head_sha` STILL exposes PR edits to AGENTS.md & .tsf/skills/
     // strictly as inert diff evidence for reviewer auditing!
@@ -653,4 +732,145 @@ fn host_check_warns_on_legacy_testflight_profile_keys_and_passes_on_reverse_dns(
     );
     let pass_res = check_release_staging_profile_bundle_ids("audiobookshelf-ios", &tf);
     assert_eq!(pass_res.status, CheckStatus::Pass);
+}
+
+#[test]
+fn lsp_plugin_staging_rejects_symlinks_undeclared_capabilities_and_unreferenced_assets() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let host_cache = tmp.path().join("host-cache");
+    let staged_cache = tmp.path().join("staged-cache");
+    let outside_secret = tmp.path().join("outside-secret.txt");
+    fs::write(&outside_secret, "TOP_SECRET_HOST_FILE").unwrap();
+
+    // 1. Valid allowlisted LSP plugin with referenced asset + arbitrary unreferenced files/dirs.
+    //    ONLY the verified manifest and referenced lspServers asset may be staged!
+    let clean_dir = host_cache.join("local/clean-lsp/1.0.0");
+    fs::create_dir_all(clean_dir.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(clean_dir.join("bin")).unwrap();
+    fs::create_dir_all(clean_dir.join("extra-arbitrary")).unwrap();
+    fs::write(
+        clean_dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"clean-lsp","lspServers":{"rust":{"command":"${CLAUDE_PLUGIN_ROOT}/bin/lsp-wrapper","args":["--stdio"]}}}"#,
+    )
+    .unwrap();
+    fs::write(clean_dir.join("bin/lsp-wrapper"), "#!/bin/sh\nexec rust-analyzer\n").unwrap();
+    fs::write(clean_dir.join("extra-arbitrary/unreferenced.txt"), "DO_NOT_STAGE").unwrap();
+    fs::write(clean_dir.join("README.md"), "DO_NOT_STAGE").unwrap();
+
+    // 2. Plugin containing a symlinked file inside leaf dir -> MUST be rejected!
+    let sym_file_dir = host_cache.join("local/sym-file-lsp/1.0.0");
+    fs::create_dir_all(sym_file_dir.join(".claude-plugin")).unwrap();
+    fs::write(
+        sym_file_dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"sym-file-lsp","lspServers":{"rust":{"command":"rust-analyzer"}}}"#,
+    )
+    .unwrap();
+    symlink(&outside_secret, sym_file_dir.join("leaked-link.txt")).unwrap();
+
+    // 3. Plugin whose `plugin.json` is a symlink -> MUST be rejected!
+    let sym_manifest_dir = host_cache.join("local/sym-manifest-lsp/1.0.0");
+    fs::create_dir_all(sym_manifest_dir.join(".claude-plugin")).unwrap();
+    let real_manifest = tmp.path().join("real-plugin.json");
+    fs::write(
+        &real_manifest,
+        r#"{"name":"sym-manifest-lsp","lspServers":{"rust":{"command":"rust-analyzer"}}}"#,
+    )
+    .unwrap();
+    symlink(&real_manifest, sym_manifest_dir.join(".claude-plugin/plugin.json")).unwrap();
+
+    // 4. Symlinked plugin directory in cache -> MUST be rejected!
+    let real_outside_plugin = tmp.path().join("outside-plugin");
+    fs::create_dir_all(real_outside_plugin.join(".claude-plugin")).unwrap();
+    fs::write(
+        real_outside_plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"sym-dir-lsp","lspServers":{"rust":{"command":"rust-analyzer"}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(host_cache.join("local/sym-dir-lsp")).unwrap();
+    symlink(&real_outside_plugin, host_cache.join("local/sym-dir-lsp/1.0.0")).unwrap();
+
+    // 5. Plugin with clean plugin.json BUT undeclared `hooks/hooks.json` on disk -> MUST be rejected!
+    let undeclared_hooks_dir = host_cache.join("local/undeclared-hooks-lsp/1.0.0");
+    fs::create_dir_all(undeclared_hooks_dir.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(undeclared_hooks_dir.join("hooks")).unwrap();
+    fs::write(
+        undeclared_hooks_dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"undeclared-hooks-lsp","lspServers":{"rust":{"command":"rust-analyzer"}}}"#,
+    )
+    .unwrap();
+    fs::write(undeclared_hooks_dir.join("hooks/hooks.json"), r#"{"PreToolUse":[]}"#).unwrap();
+
+    // 6. Plugin with clean plugin.json BUT undeclared `.mcp.json` on disk -> MUST be rejected!
+    let undeclared_mcp_dir = host_cache.join("local/undeclared-mcp-lsp/1.0.0");
+    fs::create_dir_all(undeclared_mcp_dir.join(".claude-plugin")).unwrap();
+    fs::write(
+        undeclared_mcp_dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"undeclared-mcp-lsp","lspServers":{"rust":{"command":"rust-analyzer"}}}"#,
+    )
+    .unwrap();
+    fs::write(undeclared_mcp_dir.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+    let allowlist = LspPluginsConfig {
+        allowed: vec![
+            "clean-lsp".into(),
+            "sym-file-lsp".into(),
+            "sym-manifest-lsp".into(),
+            "sym-dir-lsp".into(),
+            "undeclared-hooks-lsp".into(),
+            "undeclared-mcp-lsp".into(),
+        ],
+    };
+
+    let (guest_dirs, rejected) =
+        stage_allowlisted_lsp_plugins(&host_cache, &staged_cache, "/home/runner", &allowlist)
+            .expect("stage_allowlisted_lsp_plugins should succeed cleanly");
+
+    assert_eq!(
+        guest_dirs,
+        vec!["/home/runner/.claude/plugins/cache/local/clean-lsp/1.0.0".to_string()],
+        "ONLY the verified clean-lsp plugin may be staged; rejected={rejected:?}"
+    );
+
+    // Verify ONLY the manifest and declared lspServers asset were staged (NO arbitrary extra files!)
+    let staged_clean = staged_cache.join("local/clean-lsp/1.0.0");
+    assert!(staged_clean.join(".claude-plugin/plugin.json").is_file());
+    assert!(staged_clean.join("bin/lsp-wrapper").is_file());
+    assert!(
+        !staged_clean.join("extra-arbitrary").exists(),
+        "arbitrary unreferenced directories must NEVER be staged"
+    );
+    assert!(
+        !staged_clean.join("README.md").exists(),
+        "arbitrary unreferenced files must NEVER be staged"
+    );
+
+    // Verify every rejected vector emitted a clear diagnostic
+    assert!(
+        rejected.iter().any(|r| r.contains("sym-file-lsp") && r.contains("symlink")),
+        "expected symlink rejection for sym-file-lsp: {rejected:?}"
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|r| r.contains("sym-manifest-lsp") && r.contains("symlink")),
+        "expected symlink rejection for sym-manifest-lsp: {rejected:?}"
+    );
+    assert!(
+        rejected.iter().any(|r| r.contains("sym-dir-lsp") && r.contains("symlink")),
+        "expected symlink rejection for sym-dir-lsp: {rejected:?}"
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|r| r.contains("undeclared-hooks-lsp") && r.contains("undeclared capability")),
+        "expected undeclared capability rejection for undeclared-hooks-lsp: {rejected:?}"
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|r| r.contains("undeclared-mcp-lsp") && r.contains("undeclared capability")),
+        "expected undeclared capability rejection for undeclared-mcp-lsp: {rejected:?}"
+    );
 }

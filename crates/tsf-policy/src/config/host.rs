@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
+use crate::skills::LspPluginsConfig;
 
 /// Host-wide hard ceiling for any single Run timeout (minutes), bounded by the
 /// 40-minute phased drain window and 1-hour `agy` OAuth TTL (ADR-0008, ADR-0011).
@@ -24,6 +25,11 @@ pub struct HostConfig {
     pub signing: SigningHostConfig,
     pub github: GitHubHostConfig,
     pub observability: ObservabilityHostConfig,
+    /// Host-owned allowlist of `lspServers`-only Claude plugins permitted inside
+    /// non-cold Runners (Spec §4.5, ADR-0018). Exclusively sourced from `host.toml`
+    /// so untrusted repository `.tsf.toml` files cannot authorize host plugins.
+    #[serde(default)]
+    pub lsp_plugins: Option<LspPluginsConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +153,9 @@ impl HostConfig {
         self.signing.validate()?;
         self.github.validate()?;
         self.observability.validate()?;
+        if let Some(lsp) = &self.lsp_plugins {
+            lsp.validate().map_err(ConfigError::validation)?;
+        }
         Ok(())
     }
 }

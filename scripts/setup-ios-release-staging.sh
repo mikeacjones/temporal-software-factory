@@ -299,21 +299,49 @@ if confirm "Run '$TSF_SIGNING_USER'-owned isolated signing keychain creation & .
   sudo -u "$TSF_SIGNING_USER" security set-keychain-settings "$SIGNING_KEYCHAIN_PATH"
   sudo -u "$TSF_SIGNING_USER" security unlock-keychain -p "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
 
+  STAGED_P12=""
+  cleanup_p12() {
+    local rc=0
+    if [[ -n "${STAGED_P12:-}" ]] && sudo test -e "$STAGED_P12"; then
+      local p12_size
+      if ! p12_size=$(sudo stat -f%z "$STAGED_P12"); then
+        warn "Failed to stat temporary .p12 '$STAGED_P12' for zero-overwrite cleanup"
+        rc=1
+      elif [[ "$p12_size" -gt 0 ]]; then
+        if ! sudo dd if=/dev/zero of="$STAGED_P12" bs=1 count="$p12_size" conv=notrunc status=none; then
+          warn "Failed to zero-overwrite temporary .p12 '$STAGED_P12'"
+          rc=1
+        fi
+      fi
+      if ! sudo rm -f "$STAGED_P12"; then
+        warn "Failed to remove temporary .p12 '$STAGED_P12'"
+        rc=1
+      fi
+    fi
+    STAGED_P12=""
+    return "$rc"
+  }
+
   # Stage a short-lived signer-owned copy of the .p12 for import, then zero-shred and remove immediately.
   STAGED_P12=$(mktemp "/tmp/tsf-p12-import.XXXXXX.p12")
+  trap cleanup_p12 EXIT INT TERM
+  chmod 0600 "$STAGED_P12"
   cp "$DIST_P12_PATH" "$STAGED_P12"
   sudo chown "$TSF_SIGNING_USER" "$STAGED_P12"
   sudo chmod 0600 "$STAGED_P12"
   IMPORT_RC=0
   sudo -u "$TSF_SIGNING_USER" security import "$STAGED_P12" -k "$SIGNING_KEYCHAIN_PATH" -P "$DIST_P12_PASS" -T /usr/bin/codesign -T /usr/bin/security || IMPORT_RC=$?
   # Zero-overwrite temporary .p12 in place before unlinking (Spec §5.4, §5.6; matches auth.rs zero-shred).
-  STAGED_P12_SIZE=$(sudo stat -f%z "$STAGED_P12" 2>/dev/null || echo 0)
-  if [[ "$STAGED_P12_SIZE" -gt 0 ]]; then
-    sudo dd if=/dev/zero of="$STAGED_P12" bs=1 count="$STAGED_P12_SIZE" conv=notrunc status=none 2>/dev/null || true
+  # Require zero-overwrite and unlink to succeed (never swallow dd/rm errors) before reporting success.
+  CLEANUP_RC=0
+  cleanup_p12 || CLEANUP_RC=$?
+  trap - EXIT INT TERM
+  if [[ "$CLEANUP_RC" -ne 0 ]]; then
+    warn "Refusing to continue: temporary .p12 zero-overwrite/cleanup failed."
+    exit "$CLEANUP_RC"
   fi
-  sudo rm -f "$STAGED_P12"
   if [[ "$IMPORT_RC" -ne 0 ]]; then
-    return "$IMPORT_RC"
+    exit "$IMPORT_RC"
   fi
   sudo -u "$TSF_SIGNING_USER" security set-key-partition-list -S "apple-tool:,apple:,codesign:" -s -k "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
   unset SIGNING_KC_PASS DIST_P12_PASS

@@ -1005,6 +1005,7 @@ pub fn default_host_config() -> HostConfig {
             desktop_notifications: true,
             otlp_endpoint: None,
         },
+        lsp_plugins: None,
     }
 }
 

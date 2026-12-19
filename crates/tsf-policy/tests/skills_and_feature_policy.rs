@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tsf_policy::config::{
-    AppleSigningMode, ProjectTestFlightConfig, ReleaseStagingTrigger, RepoConfig,
+    AppleSigningMode, HostConfig, ProjectTestFlightConfig, ReleaseStagingTrigger, RepoConfig,
 };
 use tsf_policy::feature::{
     DecisionObjection, DecisionVerdict, DecisionVerdictProposal, FeatureInvolvement,
@@ -406,6 +406,66 @@ cmd = "cargo test"
         allowed: vec!["../evil".into()],
     };
     assert!(trav.validate().is_err());
+
+    // HostConfig parses and validates host-owned [lsp_plugins] exclusively from host.toml
+    let host_toml = r#"
+version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "127.0.0.1:7335"
+ui_bind = "127.0.0.1:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-xcode-27.2"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+
+[signing]
+committer_name = "TSF"
+committer_email = "tsf@local"
+ssh_signing_keychain_account = "ssh-key"
+codesign_cert_sha1 = ""
+
+[github]
+
+[observability]
+ops_repo = "acme/ops"
+desktop_notifications = false
+
+[lsp_plugins]
+allowed = ["rust-analyzer-lsp", "swift-lsp"]
+"#;
+    let host_cfg = HostConfig::from_toml_str(host_toml).expect("valid host.toml with [lsp_plugins]");
+    assert_eq!(
+        host_cfg
+            .lsp_plugins
+            .as_ref()
+            .expect("host lsp_plugins present")
+            .allowed,
+        vec!["rust-analyzer-lsp", "swift-lsp"]
+    );
+
+    let bad_host_toml = host_toml.replace("swift-lsp", "../evil");
+    assert!(
+        HostConfig::from_toml_str(&bad_host_toml).is_err(),
+        "HostConfig must reject invalid [lsp_plugins] entries"
+    );
 }
 
 #[test]
