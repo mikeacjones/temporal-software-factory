@@ -2244,6 +2244,8 @@ impl WorkItemWorkflow {
     }
 
     /// Start Phase 3 Feature Request planning on this parent `WorkItemWorkflow` (Spec §8.1–§8.3).
+    /// Idempotent when the same `feature_id` is already active so HTTP retry `signal_with_start`
+    /// calls never clobber in-progress feature planning state.
     #[signal(name = "start_feature_planning")]
     pub fn start_feature_planning(
         &mut self,
@@ -2251,6 +2253,11 @@ impl WorkItemWorkflow {
         signal: StartFeaturePlanningSignal,
     ) {
         self.received_signals = self.received_signals.saturating_add(1);
+        if self.feature_planning.as_ref().is_some_and(|fp| {
+            fp.feature_request.feature_id == signal.feature_request.feature_id
+        }) {
+            return;
+        }
         self.last_issue_number = Some(signal.feature_request.parent_issue_number);
         self.feature_planning = Some(FeaturePlanningState::from_start_signal(signal));
         self.phase_label = "feature_wayfinder".into();

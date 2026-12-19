@@ -50,7 +50,9 @@ use tsf_policy::ui::{
 use tsf_policy::webhook::{workitem_issue_workflow_id, workitem_pr_workflow_id};
 use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::workitem::{
-    InceptionWorkflowSpec, PickInceptionSlugSignal, WorkItemWorkflow, WorkItemWorkflowInput,
+    ApproveFeaturePlanSignal, InceptionWorkflowSpec, NotifyChildMergedSignal,
+    PickInceptionSlugSignal, RequestFeaturePlanChangesSignal, ResolveHumanBlockerSignal,
+    StartFeaturePlanningSignal, WorkItemWorkflow, WorkItemWorkflowInput,
 };
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -72,6 +74,52 @@ pub trait UiOrchestratorClient: Send + Sync {
         workflow_id: String,
         choice: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Start (or idempotently signal-with-start) a parent Feature Request `WorkItemWorkflow`
+    /// on the factory orchestrator task queue (`#10`, Spec §8.1–§8.3).
+    fn start_feature_workitem<'a>(
+        &'a self,
+        _input: WorkItemWorkflowInput,
+        _signal: StartFeaturePlanningSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Signal `approve_feature_plan` on a parent Feature Request `WorkItemWorkflow`.
+    fn signal_approve_feature_plan<'a>(
+        &'a self,
+        _workflow_id: String,
+        _signal: ApproveFeaturePlanSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Signal `request_feature_plan_changes` on a parent Feature Request `WorkItemWorkflow`.
+    fn signal_request_feature_plan_changes<'a>(
+        &'a self,
+        _workflow_id: String,
+        _signal: RequestFeaturePlanChangesSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Signal `resolve_human_blocker` on a parent Feature Request `WorkItemWorkflow`.
+    fn signal_resolve_human_blocker<'a>(
+        &'a self,
+        _workflow_id: String,
+        _signal: ResolveHumanBlockerSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Signal `notify_child_merged` on a parent Feature Request `WorkItemWorkflow`.
+    fn signal_notify_child_merged<'a>(
+        &'a self,
+        _workflow_id: String,
+        _signal: NotifyChildMergedSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Live Temporal gRPC implementation of [`UiOrchestratorClient`].
@@ -138,6 +186,115 @@ impl UiOrchestratorClient for TemporalUiOrchestratorClient {
                 .signal(
                     WorkItemWorkflow::pick_inception_slug,
                     PickInceptionSlugSignal { choice },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn start_feature_workitem<'a>(
+        &'a self,
+        mut input: WorkItemWorkflowInput,
+        signal: StartFeaturePlanningSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            input.timing = self.timing;
+            if let Some(coord) = &self.coordinator_workflow_id {
+                input.coordinator_workflow_id = Some(coord.clone());
+                input.enable_check_execution = true;
+                input.enable_implement_execution = true;
+                input.enable_rework_execution = true;
+                input.enable_explore_execution = true;
+            }
+            let wf_id = input.workitem_id.clone();
+            self.client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    input,
+                    WorkItemWorkflow::start_feature_planning,
+                    signal,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn signal_approve_feature_plan<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeaturePlanSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<WorkItemWorkflow>(&workflow_id);
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_plan,
+                    signal,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn signal_request_feature_plan_changes<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: RequestFeaturePlanChangesSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<WorkItemWorkflow>(&workflow_id);
+            handle
+                .signal(
+                    WorkItemWorkflow::request_feature_plan_changes,
+                    signal,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn signal_resolve_human_blocker<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ResolveHumanBlockerSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<WorkItemWorkflow>(&workflow_id);
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    signal,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn signal_notify_child_merged<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: NotifyChildMergedSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<WorkItemWorkflow>(&workflow_id);
+            handle
+                .signal(
+                    WorkItemWorkflow::notify_child_merged,
+                    signal,
                     WorkflowSignalOptions::default(),
                 )
                 .await

@@ -33,7 +33,8 @@ use tsf_policy::release_staging::{release_staging_workflow_id, resolve_target_re
 use tsf_policy::ui::{UiWebhookEchoKey, extract_ui_echo_key_from_webhook};
 use tsf_policy::webhook::{
     RoutedWebhookDetail, RoutedWebhookDispatch, WebhookDropReason, WebhookRouteDecision,
-    WebhookRouteError, route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
+    WebhookRouteError, extract_factory_issue_number,
+    route_github_webhook_with_base_branch_override, workitem_issue_workflow_id,
 };
 use tsf_policy::workitem::{
     BlockerCloseReason, DEFAULT_OPERATOR_LOGIN, SlashCommand, WorkItemKind, parse_slash_command,
@@ -44,7 +45,9 @@ use tsf_workflows::scheduled::{
     ScheduledPostMergeBaseCheckInput, ScheduledRetroInput, ScheduledTaskKind,
     ScheduledTriggerInput, ScheduledTriggerWorkflow,
 };
-use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput};
+use tsf_workflows::workitem::{
+    NotifyChildMergedSignal, WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput,
+};
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
 use crate::{OpsAlertSink, WebhookReplayExecutor};
@@ -155,6 +158,21 @@ pub trait WebhookTriggerClient: Send + Sync {
         _input: ReleaseStagingWorkflowInput,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Notify a parent Feature Request `WorkItemWorkflow` that a linked child ticket PR merged
+    /// onto the repository's default branch (`#10`, Spec §8.3), triggering verified merge
+    /// verification and frontier reconciliation.
+    ///
+    /// Returns `Ok(true)` if delivered to a running parent workflow, `Ok(false)` if no running
+    /// parent workflow exists (`NotFound` / `WorkflowExecutionAlreadyCompleted`), or `Err(msg)` on
+    /// transient Temporal transport failure.
+    fn signal_notify_child_merged<'a>(
+        &'a self,
+        _workflow_id: String,
+        _signal: NotifyChildMergedSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
     }
 }
 
@@ -318,6 +336,36 @@ impl WebhookTriggerClient for TemporalTriggerClient {
                         Err(format!(
                             "release staging workflow '{workflow_id}' is already running: {msg}"
                         ))
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
+        })
+    }
+
+    fn signal_notify_child_merged<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: NotifyChildMergedSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<WorkItemWorkflow>(workflow_id);
+            match handle
+                .signal(
+                    WorkItemWorkflow::notify_child_merged,
+                    signal,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+            {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if is_temporal_workflow_not_running_error(&msg) {
+                        Ok(false)
                     } else {
                         Err(msg)
                     }
@@ -1291,6 +1339,7 @@ impl WebhookProcessor {
                     }
                 }
 
+                let pr_head_branch = signal.head_branch.clone();
                 let delivered_to_workflow = if enroll_via_signal_with_start {
                     if let Err(message) = self
                         .trigger_client
@@ -1329,6 +1378,107 @@ impl WebhookProcessor {
                         }
                     }
                 };
+
+                // Notify active parent Feature Request `WorkItemWorkflow`(s) when a linked child
+                // PR merges onto the repository's default branch with a valid `merge_commit_sha`
+                // (`#10`, Spec §8.3).
+                let mut notified_feature_parent = false;
+                if pr_merged
+                    && !is_human_revert_pr
+                    && !is_retro_pr
+                    && let Some(merged_pr_num) = pr_number
+                {
+                    let pr_base_ref = delivery
+                        .payload
+                        .get("pull_request")
+                        .and_then(|p| p.get("base"))
+                        .and_then(|b| b.get("ref"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let repo_default_branch = delivery
+                        .payload
+                        .get("repository")
+                        .and_then(|r| r.get("default_branch"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(base_branch.as_str());
+                    let merge_commit_sha = delivery
+                        .payload
+                        .get("pull_request")
+                        .and_then(|p| p.get("merge_commit_sha"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                    let linked_child_issues = extract_linked_child_issue_numbers(
+                        pr_head_branch.as_deref(),
+                        raw_pr_body,
+                    );
+
+                    if pr_base_ref == Some(repo_default_branch)
+                        && let Some(merge_sha) = merge_commit_sha
+                        && !linked_child_issues.is_empty()
+                    {
+                        let target_repo_slug = format!("{owner_clone}/{repo_clone}");
+                        let parent_feature_wfs: Vec<String> = {
+                            let guard = self.ledger.lock().expect("poisoned RunsLedger mutex");
+                            let mut seen = std::collections::BTreeSet::new();
+                            let mut wfs = Vec::new();
+                            if let Ok(features) =
+                                guard.list_feature_requests(Some(&project_id_clone), 200)
+                            {
+                                for feat in features {
+                                    if feat.repo.eq_ignore_ascii_case(&target_repo_slug)
+                                        && !feat.workitem_id.trim().is_empty()
+                                        && seen.insert(feat.workitem_id.clone())
+                                    {
+                                        wfs.push(feat.workitem_id);
+                                    }
+                                }
+                            }
+                            wfs
+                        };
+
+                        for parent_wf_id in parent_feature_wfs {
+                            for &child_issue_number in &linked_child_issues {
+                                match self
+                                    .trigger_client
+                                    .signal_notify_child_merged(
+                                        parent_wf_id.clone(),
+                                        NotifyChildMergedSignal {
+                                            child_issue_number,
+                                            pr_number: merged_pr_num,
+                                            merged_commit_sha: Some(merge_sha.to_string()),
+                                            target_branch: Some(repo_default_branch.to_string()),
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        notified_feature_parent = true;
+                                    }
+                                    Ok(false) => {}
+                                    Err(message) => {
+                                        let guard = self
+                                            .ledger
+                                            .lock()
+                                            .expect("poisoned RunsLedger mutex");
+                                        let _ =
+                                            guard.delete_webhook_delivery(&delivery.delivery_guid);
+                                        if let Some(echo_guid) = &newly_claimed_immutable_echo {
+                                            let _ = guard.delete_webhook_delivery(echo_guid);
+                                        }
+                                        return Err(WebhookProcessError::Dispatch {
+                                            workflow_id: parent_wf_id,
+                                            message,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if let Some(merged_count) = retro_watermark_to_dispatch {
                     let retro_wf_id =
@@ -1451,7 +1601,7 @@ impl WebhookProcessor {
                     }
                 }
 
-                if delivered_to_workflow {
+                if delivered_to_workflow || notified_feature_parent {
                     Ok(WebhookProcessOutcome::Dispatched {
                         workflow_id,
                         workitem_kind,
@@ -2370,4 +2520,47 @@ fn is_temporal_workflow_not_running_error(err_msg: &str) -> bool {
         || lower.contains("already completed")
         || lower.contains("workflowexecutionalreadycompleted")
         || lower.contains("workflow execution already completed")
+}
+
+/// Extract linked child issue numbers from a merged PR's head branch and body via
+/// [`extract_factory_issue_number`] (`tsf/issue-<n>`, `<!-- tsf-workitem: ... -->`) as well as
+/// `Fixes #<n>` / `Closes #<n>` / `Resolves #<n>` references with strict numeric boundaries.
+pub fn extract_linked_child_issue_numbers(
+    head_ref: Option<&str>,
+    pr_body: Option<&str>,
+) -> Vec<u64> {
+    let mut issues = std::collections::BTreeSet::new();
+    if let Some(num) = extract_factory_issue_number(head_ref, pr_body)
+        && num > 0
+    {
+        issues.insert(num);
+    }
+    if let Some(body) = pr_body {
+        let lower = body.to_ascii_lowercase();
+        for kw in ["fixes", "closes", "resolves"] {
+            let mut cursor = lower.as_str();
+            while let Some(pos) = cursor.find(kw) {
+                let before_ok =
+                    pos == 0 || !cursor.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                let rest = &cursor[pos + kw.len()..];
+                if before_ok {
+                    let trimmed = rest.trim_start_matches([' ', '\t', ':']);
+                    if let Some(after_hash) = trimmed.strip_prefix('#') {
+                        let digits_len = after_hash
+                            .bytes()
+                            .take_while(|b| b.is_ascii_digit())
+                            .count();
+                        if digits_len > 0
+                            && let Ok(num) = after_hash[..digits_len].parse::<u64>()
+                            && num > 0
+                        {
+                            issues.insert(num);
+                        }
+                    }
+                }
+                cursor = rest;
+            }
+        }
+    }
+    issues.into_iter().collect()
 }

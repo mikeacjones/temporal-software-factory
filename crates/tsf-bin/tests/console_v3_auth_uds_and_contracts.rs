@@ -4209,3 +4209,704 @@ cmd = \"cargo test\"
     let _ = helper_tx.send(());
     let _ = helper_bound.server_task.await;
 }
+
+#[tokio::test]
+async fn p3e_finding4_http_session_create_and_turn_submission_enforce_active_harness_policy() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let remote_token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "iPhone Harness Test",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_700_000_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf()),
+    );
+
+    let cap = Zeroizing::new("cap-finding4-harness-test".to_string());
+    let local_router =
+        tsf_bin::ui::helper_uds::build_local_helper_router(Arc::clone(&state), cap.clone());
+    let remote_router = tsf_bin::ui::build_console_router(Arc::clone(&state));
+
+    async fn call_local(
+        router: &axum::Router,
+        cap: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(LOCAL_CAPABILITY_HEADER, cap)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (st, serde_json::from_slice(&bytes).unwrap_or(json!({})))
+    }
+
+    async fn call_remote(
+        router: &axum::Router,
+        token: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("host", "127.0.0.1:7334")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (st, serde_json::from_slice(&bytes).unwrap_or(json!({})))
+    }
+
+    // 1. `host_onboarding` + `agy` MUST be rejected with 400 `invalid_harness` BEFORE persistence.
+    let (st_host_agy, body_host_agy) = call_local(
+        &local_router,
+        cap.as_str(),
+        "/local/v1/sessions",
+        json!({
+            "profile": "host_onboarding",
+            "title": "Bad host agy",
+            "preferred_harness": "agy"
+        }),
+    )
+    .await;
+    assert_eq!(st_host_agy, StatusCode::BAD_REQUEST);
+    assert_eq!(body_host_agy["code"], "invalid_harness");
+
+    // 2. `host_onboarding` + `claude` MUST be rejected with 400 `invalid_harness`.
+    let (st_host_claude, body_host_claude) = call_local(
+        &local_router,
+        cap.as_str(),
+        "/local/v1/sessions",
+        json!({
+            "profile": "host_onboarding",
+            "title": "Bad host claude",
+            "preferred_harness": "claude"
+        }),
+    )
+    .await;
+    assert_eq!(st_host_claude, StatusCode::BAD_REQUEST);
+    assert_eq!(body_host_claude["code"], "invalid_harness");
+
+    // 3. `project_assist` + `claude` MUST be rejected with 400 `invalid_harness` under NeonAstraHighV2.
+    let (st_proj_claude, body_proj_claude) = call_remote(
+        &remote_router,
+        &remote_token,
+        "/api/v1/sessions",
+        json!({
+            "profile": "project_assist",
+            "title": "Bad claude",
+            "preferred_harness": "claude"
+        }),
+    )
+    .await;
+    assert_eq!(st_proj_claude, StatusCode::BAD_REQUEST);
+    assert_eq!(body_proj_claude["code"], "invalid_harness");
+
+    // Confirm ZERO invalid sessions were persisted.
+    assert!(
+        ledger
+            .lock()
+            .unwrap()
+            .list_interactive_sessions(&tsf_adapters::ledger_sessions::SessionListFilter::default())
+            .unwrap()
+            .is_empty(),
+        "rejected harness sessions must not be persisted to RunsLedger"
+    );
+
+    // 4. `host_onboarding` with omitted `preferred_harness` defaults to `codex`.
+    let (st_host_ok, host_created) = call_local(
+        &local_router,
+        cap.as_str(),
+        "/local/v1/sessions",
+        json!({
+            "profile": "host_onboarding",
+            "title": "Valid host onboarding"
+        }),
+    )
+    .await;
+    assert_eq!(st_host_ok, StatusCode::CREATED);
+    assert_eq!(host_created["session"]["harness"], "codex");
+    let host_sid = host_created["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let host_rev = host_created["writer_lease"]["writer_revision"]
+        .as_i64()
+        .unwrap();
+
+    // 5. Turn submission on `host_onboarding` requesting `agy` or `claude` MUST fail with 400 `invalid_harness`
+    //    without persisting a queued turn.
+    for bad_harness in ["agy", "claude"] {
+        let (st_turn_bad, body_turn_bad) = call_local(
+            &local_router,
+            cap.as_str(),
+            &format!("/local/v1/sessions/{host_sid}/turns"),
+            json!({
+                "prompt": "Attempt disallowed harness",
+                "harness": bad_harness,
+                "writer_revision": host_rev
+            }),
+        )
+        .await;
+        assert_eq!(st_turn_bad, StatusCode::BAD_REQUEST);
+        assert_eq!(body_turn_bad["code"], "invalid_harness");
+    }
+    assert!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_active_turn(&host_sid)
+            .unwrap()
+            .is_none(),
+        "invalid_harness turn rejections must not persist queued turns"
+    );
+
+    // Default turn on `host_onboarding` uses `codex` and succeeds.
+    let (st_host_turn_ok, host_turn) = call_local(
+        &local_router,
+        cap.as_str(),
+        &format!("/local/v1/sessions/{host_sid}/turns"),
+        json!({
+            "prompt": "Check host bootstrap status",
+            "writer_revision": host_rev
+        }),
+    )
+    .await;
+    assert_eq!(st_host_turn_ok, StatusCode::ACCEPTED);
+    assert_eq!(host_turn["turn"]["harness"], "codex");
+
+    // 6. `project_assist` defaults to `agy`, rejects `claude` turn submission, accepts `agy` / `codex`.
+    let (st_proj_ok, proj_created) = call_remote(
+        &remote_router,
+        &remote_token,
+        "/api/v1/sessions",
+        json!({
+            "profile": "project_assist",
+            "title": "Valid project assist"
+        }),
+    )
+    .await;
+    assert_eq!(st_proj_ok, StatusCode::CREATED);
+    assert_eq!(proj_created["session"]["harness"], "agy");
+    let proj_sid = proj_created["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proj_rev = proj_created["writer_lease"]["writer_revision"]
+        .as_i64()
+        .unwrap();
+
+    let (st_proj_claude_turn, body_proj_claude_turn) = call_remote(
+        &remote_router,
+        &remote_token,
+        &format!("/api/v1/sessions/{proj_sid}/turns"),
+        json!({
+            "prompt": "Attempt claude turn",
+            "harness": "claude",
+            "writer_revision": proj_rev
+        }),
+    )
+    .await;
+    assert_eq!(st_proj_claude_turn, StatusCode::BAD_REQUEST);
+    assert_eq!(body_proj_claude_turn["code"], "invalid_harness");
+    assert!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_active_turn(&proj_sid)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notification() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use tsf_activities::webhook::{IncomingWebhookDelivery, WebhookProcessOutcome};
+    use tsf_bin::ui::UiOrchestratorClient;
+    use tsf_policy::workitem::WorkItemKind;
+    use tsf_workflows::workitem::{
+        ApproveFeaturePlanSignal, NotifyChildMergedSignal, RequestFeaturePlanChangesSignal,
+        ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
+    };
+
+    #[derive(Default)]
+    struct RecordingFeatureOrchestrator {
+        started: Mutex<Vec<(WorkItemWorkflowInput, StartFeaturePlanningSignal)>>,
+        approved: Mutex<Vec<(String, ApproveFeaturePlanSignal)>>,
+        changes_requested: Mutex<Vec<(String, RequestFeaturePlanChangesSignal)>>,
+        blockers_resolved: Mutex<Vec<(String, ResolveHumanBlockerSignal)>>,
+        child_merges: Mutex<Vec<(String, NotifyChildMergedSignal)>>,
+        fail_next_blocker_signal: Mutex<bool>,
+    }
+
+    impl UiOrchestratorClient for RecordingFeatureOrchestrator {
+        fn start_inception_workflow<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move { Ok(input.workitem_id) })
+        }
+
+        fn pick_inception_slug<'a>(
+            &'a self,
+            _workflow_id: String,
+            _choice: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn start_feature_workitem<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+            signal: StartFeaturePlanningSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.started.lock().unwrap().push((input, signal));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_approve_feature_plan<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: ApproveFeaturePlanSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.approved.lock().unwrap().push((workflow_id, signal));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_request_feature_plan_changes<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: RequestFeaturePlanChangesSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.changes_requested
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_resolve_human_blocker<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: ResolveHumanBlockerSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let mut should_fail = self.fail_next_blocker_signal.lock().unwrap();
+            if *should_fail {
+                *should_fail = false;
+                return Box::pin(async { Err("temporal rpc unavailable".to_string()) });
+            }
+            self.blockers_resolved
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_notify_child_merged<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: NotifyChildMergedSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.child_merges
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingMergeTrigger {
+        child_merges: Mutex<Vec<(String, NotifyChildMergedSignal)>>,
+    }
+
+    impl WebhookTriggerClient for RecordingMergeTrigger {
+        fn signal_with_start_workitem<'a>(
+            &'a self,
+            _input: WorkItemWorkflowInput,
+            _signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_existing_workitem<'a>(
+            &'a self,
+            _workflow_id: String,
+            _signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn signal_notify_child_merged<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: NotifyChildMergedSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            self.child_merges
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let remote_token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Mac Feature Wiring",
+                ConsoleDevicePlatform::MacosLan,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_700_000_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+
+    let orch = Arc::new(RecordingFeatureOrchestrator::default());
+    let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::clone(&projects) as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_orchestrator(Arc::clone(&orch) as Arc<dyn UiOrchestratorClient>),
+    );
+    let router = tsf_bin::ui::build_console_router(Arc::clone(&state));
+
+    async fn post_api(
+        router: &axum::Router,
+        token: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("host", "127.0.0.1:7334")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (st, serde_json::from_slice(&bytes).unwrap_or(json!({})))
+    }
+
+    // 1. POST /api/v1/features -> invokes `start_feature_workitem` with exact workflow ID & payloads.
+    let (st_create, created) = post_api(
+        &router,
+        &remote_token,
+        "/api/v1/features",
+        json!({
+            "project_id": "temporal-sdk-zig",
+            "parent_issue_number": 505,
+            "request": "Add streaming batch worker support",
+            "involvement": "checkpoint"
+        }),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "body: {created}");
+    let feature_id = created["feature_id"].as_str().unwrap().to_string();
+    let workitem_id = created["workitem_id"].as_str().unwrap().to_string();
+
+    {
+        let started = orch.started.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        let (wf_input, start_sig) = &started[0];
+        assert_eq!(wf_input.workitem_id, workitem_id);
+        assert_eq!(wf_input.project_id, "temporal-sdk-zig");
+        assert_eq!(wf_input.owner, "mikeacjones");
+        assert_eq!(wf_input.repo, "temporal-sdk-zig");
+        assert_eq!(wf_input.kind, WorkItemKind::Planning);
+        assert_eq!(start_sig.feature_request.feature_id, feature_id);
+        assert_eq!(start_sig.feature_request.parent_issue_number, 505);
+        assert_eq!(start_sig.request_prompt, "Add streaming batch worker support");
+    }
+
+    // 2. POST /api/v1/features/{id}/approve-plan -> invokes `signal_approve_feature_plan`.
+    let plan_sha = "sha256-plan-wiring-10";
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: plan_sha.to_string(),
+                    spec_summary_md: "## Spec ok".into(),
+                    accepted_decisions: Vec::new(),
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: Vec::new(),
+                    assumptions_and_risks: Vec::new(),
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                1_700_000_000_100,
+            )
+            .unwrap();
+    }
+    let (st_approve, approve_body) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{feature_id}/approve-plan"),
+        json!({
+            "expected_planning_revision": 1,
+            "expected_plan_sha256": plan_sha,
+            "approved_child_issue_numbers": [101, 102]
+        }),
+    )
+    .await;
+    assert_eq!(st_approve, StatusCode::OK, "body: {approve_body}");
+    {
+        let approved = orch.approved.lock().unwrap();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].0, workitem_id);
+        assert_eq!(approved[0].1.planning_revision, 1);
+        assert_eq!(approved[0].1.plan_sha256, plan_sha);
+        assert_eq!(approved[0].1.approved_child_issue_numbers, vec![101, 102]);
+        assert!(approved[0].1.operator_login.is_some());
+    }
+
+    // 3. POST /api/v1/features/{id}/blockers/{bid}/resolve -> fails cleanly on Temporal 503 leaving
+    //    blocker open, then succeeds on retry and invokes `signal_resolve_human_blocker`.
+    let blk = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: feature_id.clone(),
+                workitem_id: workitem_id.clone(),
+                kind: ConsoleHumanOnlyBlockerKind::DecisionRoundCapExceeded,
+                summary: "Choose batch flush default".into(),
+                required_action: "Confirm with confirm-batch-505".into(),
+                verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                    confirmation_key: "confirm-batch-505".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_700_000_000_200,
+            })
+            .unwrap()
+    };
+
+    *orch.fail_next_blocker_signal.lock().unwrap() = true;
+    let (st_blk_503, body_blk_503) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{feature_id}/blockers/{}/resolve", blk.blocker_id),
+        json!({ "verification_note": "confirm-batch-505" }),
+    )
+    .await;
+    assert_eq!(st_blk_503, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_blk_503["code"], "orchestrator_dispatch_failed");
+
+    let (st_blk_ok, body_blk_ok) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{feature_id}/blockers/{}/resolve", blk.blocker_id),
+        json!({ "verification_note": "confirm-batch-505" }),
+    )
+    .await;
+    assert_eq!(st_blk_ok, StatusCode::OK, "body: {body_blk_ok}");
+    {
+        let resolved = orch.blockers_resolved.lock().unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].0, workitem_id);
+        assert_eq!(resolved[0].1.blocker_id, blk.blocker_id);
+        assert_eq!(resolved[0].1.resolution_note, "confirm-batch-505");
+        assert!(resolved[0].1.verification_passed);
+        assert!(resolved[0].1.resolved_by_principal.is_some());
+    }
+
+    // 4. Merged PR webhook delivery triggers `signal_notify_child_merged` on the matching parent
+    //    feature `WorkItemWorkflow`, while closed-unmerged / missing-sha / non-default-branch PRs do NOT.
+    let merge_trigger = Arc::new(RecordingMergeTrigger::default());
+    let processor = WebhookProcessor::new(
+        Arc::clone(&ledger),
+        projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+        Arc::clone(&merge_trigger) as Arc<dyn WebhookTriggerClient>,
+    );
+
+    // Negative 4a: closed but unmerged PR -> NO notify_child_merged
+    let _ = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "deliv-unmerged-101".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": {
+                    "name": "temporal-sdk-zig",
+                    "default_branch": "main",
+                    "owner": { "login": "mikeacjones" }
+                },
+                "pull_request": {
+                    "number": 210,
+                    "merged": false,
+                    "merge_commit_sha": null,
+                    "body": "Fixes #101",
+                    "head": { "ref": "tsf/issue-101-impl", "sha": "head101" },
+                    "base": { "ref": "main", "sha": "base101" }
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_700_000_000_300,
+        })
+        .await
+        .unwrap();
+    assert!(merge_trigger.child_merges.lock().unwrap().is_empty());
+
+    // Negative 4b: merged PR targeting non-default branch -> NO notify_child_merged
+    let _ = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "deliv-nondefault-101".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": {
+                    "name": "temporal-sdk-zig",
+                    "default_branch": "main",
+                    "owner": { "login": "mikeacjones" }
+                },
+                "pull_request": {
+                    "number": 211,
+                    "merged": true,
+                    "merge_commit_sha": "abcdef1234567890abcdef1234567890abcdef12",
+                    "body": "Fixes #101",
+                    "head": { "ref": "tsf/issue-101-impl", "sha": "head101" },
+                    "base": { "ref": "develop", "sha": "base101" }
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_700_000_000_350,
+        })
+        .await
+        .unwrap();
+    assert!(merge_trigger.child_merges.lock().unwrap().is_empty());
+
+    // Negative 4c: merged PR missing valid `merge_commit_sha` -> NO notify_child_merged
+    let _ = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "deliv-nosha-101".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": {
+                    "name": "temporal-sdk-zig",
+                    "default_branch": "main",
+                    "owner": { "login": "mikeacjones" }
+                },
+                "pull_request": {
+                    "number": 212,
+                    "merged": true,
+                    "merge_commit_sha": "",
+                    "body": "Fixes #101",
+                    "head": { "ref": "tsf/issue-101-impl", "sha": "head101" },
+                    "base": { "ref": "main", "sha": "base101" }
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_700_000_000_380,
+        })
+        .await
+        .unwrap();
+    assert!(merge_trigger.child_merges.lock().unwrap().is_empty());
+
+    // Positive 4d: merged PR targeting `main` with valid `merge_commit_sha` and `Fixes #101`
+    // MUST trigger `notify_child_merged` on the matching parent feature `WorkItemWorkflow`!
+    let outcome = processor
+        .process_delivery(IncomingWebhookDelivery {
+            delivery_guid: "deliv-merged-101".into(),
+            owner_app: "mikeacjones".into(),
+            event_type: "pull_request".into(),
+            payload: json!({
+                "action": "closed",
+                "repository": {
+                    "name": "temporal-sdk-zig",
+                    "default_branch": "main",
+                    "owner": { "login": "mikeacjones" }
+                },
+                "pull_request": {
+                    "number": 213,
+                    "merged": true,
+                    "merge_commit_sha": "abcdef1234567890abcdef1234567890abcdef12",
+                    "body": "Implement streaming batch worker\n\nFixes #101",
+                    "head": { "ref": "feat/streaming-worker", "sha": "head101" },
+                    "base": { "ref": "main", "sha": "base101" }
+                },
+                "sender": { "login": "mikeacjones" }
+            }),
+            received_at_ms: 1_700_000_000_400,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, WebhookProcessOutcome::Dispatched { .. }),
+        "expected Dispatched outcome when parent feature workflow was signaled, got {outcome:?}"
+    );
+    let merges = merge_trigger.child_merges.lock().unwrap();
+    assert_eq!(merges.len(), 1);
+    assert_eq!(merges[0].0, workitem_id);
+    assert_eq!(
+        merges[0].1,
+        NotifyChildMergedSignal {
+            child_issue_number: 101,
+            pr_number: 213,
+            merged_commit_sha: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
+            target_branch: Some("main".into()),
+        }
+    );
+}

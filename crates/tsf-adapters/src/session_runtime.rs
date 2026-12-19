@@ -3947,13 +3947,28 @@ struct ActiveTurnHandle {
 /// early error returns, panics, or Tokio task aborts.
 struct ActiveTurnPermitGuard {
     active_turns: Arc<Mutex<HashMap<(String, String), ActiveTurnHandle>>>,
+    ledger: Arc<Mutex<RunsLedger>>,
     key: (String, String),
+    disarmed: bool,
 }
 
 impl Drop for ActiveTurnPermitGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.active_turns.lock() {
             map.remove(&self.key);
+        }
+        if !self.disarmed
+            && let Ok(guard) = self.ledger.lock()
+        {
+            let _ = guard.mark_turn_failed(
+                &self.key.0,
+                &self.key.1,
+                "runner_aborted",
+                Some("task_dropped"),
+                "interactive turn task aborted before reaching a terminal state",
+                true,
+                current_unix_ms(),
+            );
         }
     }
 }
@@ -4121,9 +4136,11 @@ impl InteractiveSessionRuntime {
         cancel: TurnCancellationToken,
         container_name: String,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
-        let _permit_guard = ActiveTurnPermitGuard {
+        let mut permit_guard = ActiveTurnPermitGuard {
             active_turns: Arc::clone(&self.active_turns),
+            ledger: Arc::clone(&self.ledger),
             key: (req.session_id.clone(), req.turn_id.clone()),
+            disarmed: false,
         };
 
         if let Err(err) = validate_session_execution_mode(req.profile, req.execution_mode)
@@ -4166,6 +4183,7 @@ impl InteractiveSessionRuntime {
                 &err.to_string(),
             );
         }
+        permit_guard.disarmed = true;
 
         result
     }

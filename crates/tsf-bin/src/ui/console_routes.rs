@@ -38,10 +38,12 @@ use tsf_adapters::ledger_sessions::{
 };
 use tsf_adapters::session_runtime::{
     InteractiveSessionRuntime, RunInteractiveTurnRequest, SessionRuntimeError,
+    default_harness_for_profile, validate_session_harness,
 };
 use tsf_adapters::skills_pack::{embedded_skills_pack, load_override_skills_from_dir};
 use tsf_policy::config::{
-    AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole, ScheduledTicketPolicy,
+    AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
+    ScheduledTicketPolicy,
 };
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ApprovalDecisionRequest, ApprovalDecisionResponse,
@@ -49,23 +51,24 @@ use tsf_policy::console_contracts::{
     AttachSessionRequest, AttachSessionResponse, AttachmentMode, CONSOLE_CONTRACT_VERSION,
     CallerAuthority, CliInventoryResponse, CliToolStatusDto, CloseSessionRequest,
     CloseSessionResponse, ConflictErrorResponse, ConsoleFeatureInvolvement,
-    ConsoleFeaturePlanningLimits, ConsoleMetaResponse, ConsoleOperation, CreateFeatureRequestBody,
-    CreatePairChallengeRequest, CreateSessionRequest, CreateSessionResponse, DetachSessionRequest,
-    DetachSessionResponse, DevicesListResponse, DoctorCheckItemDto, DoctorReportResponse,
-    ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY, ERROR_CODE_LOCAL_UDS_REQUIRED,
-    ERROR_CODE_STALE_WRITER_REVISION, FeatureDetailResponse, FeaturesListResponse,
-    ForbiddenErrorResponse, InterruptSessionRequest, InterruptSessionResponse,
-    OnboardingValidateRequest, OnboardingValidateResponse, OpsStatusResponse, PairExchangeRequest,
-    PairExchangeResponse, ReleaseActionResponse, ReleaseCandidateDto, ReleasesResponse,
-    ResolveBlockerRequest, ResolveBlockerResponse, RestageReleaseRequest, RevokeDeviceRequest,
-    SSE_CATCHUP_POLL_INTERVAL_MS, SSE_HEARTBEAT_INTERVAL_MS, SessionDetailResponse,
-    SessionEventsResponse, SessionExecutionMode, SessionProfile, SessionState,
-    SessionsListResponse, SkillDetailResponse, SkillEntryDto, SkillsResponse, StageReleaseRequest,
-    SubmitTurnRequest, SubmitTurnResponse, WatchAssessmentDto, WatchCursorDto, WatchesResponse,
-    check_operation_authority, console_api_json_schema,
+    ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerStatus, ConsoleMetaResponse,
+    ConsoleOperation, CreateFeatureRequestBody, CreatePairChallengeRequest, CreateSessionRequest,
+    CreateSessionResponse, DetachSessionRequest, DetachSessionResponse, DevicesListResponse,
+    DoctorCheckItemDto, DoctorReportResponse, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
+    ERROR_CODE_LOCAL_UDS_REQUIRED, ERROR_CODE_STALE_WRITER_REVISION, FeatureDetailResponse,
+    FeaturesListResponse, ForbiddenErrorResponse, InterruptSessionRequest,
+    InterruptSessionResponse, OnboardingValidateRequest, OnboardingValidateResponse,
+    OpsStatusResponse, PairExchangeRequest, PairExchangeResponse, ReleaseActionResponse,
+    ReleaseCandidateDto, ReleasesResponse, ResolveBlockerRequest, ResolveBlockerResponse,
+    RestageReleaseRequest, RevokeDeviceRequest, SSE_CATCHUP_POLL_INTERVAL_MS,
+    SSE_HEARTBEAT_INTERVAL_MS, SessionDetailResponse, SessionEventsResponse, SessionExecutionMode,
+    SessionProfile, SessionState, SessionsListResponse, SkillDetailResponse, SkillEntryDto,
+    SkillsResponse, StageReleaseRequest, SubmitTurnRequest, SubmitTurnResponse,
+    WatchAssessmentDto, WatchCursorDto, WatchesResponse, check_operation_authority,
+    console_api_json_schema,
 };
 use tsf_policy::feature::{
-    DEFAULT_MAX_DECISION_ROUNDS, FeatureInvolvement, FeaturePlanningLimits,
+    DEFAULT_MAX_DECISION_ROUNDS, FeatureInvolvement, FeaturePlanningLimits, FeatureRequest,
     VerificationRequirement,
 };
 use tsf_policy::inception::{resolve_inception_slug_choice, workitem_inception_workflow_id};
@@ -74,6 +77,12 @@ use tsf_policy::skills::{
     SkillBundle, SkillSourceLayer, SkillTier, validate_skill_bundle, validate_skill_frontmatter,
 };
 use tsf_policy::ui::INCEPTION_OPTIONS_BLOCK_SCHEMA;
+use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
+use tsf_workflows::WorkflowTimingConfig;
+use tsf_workflows::workitem::{
+    ApproveFeaturePlanSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
+    WorkItemWorkflowInput,
+};
 
 use crate::build_id::current_build_id;
 use crate::ctl_release::{ReleaseCliError, ReleaseRestageArgs, ReleaseStageArgs};
@@ -773,11 +782,16 @@ pub async fn handle_create_feature(
             &json!({ "error": format!("project '{project_id}' not found") }),
         );
     };
-    let repo = project
+    let (primary_owner, primary_repo) = project
         .repos
         .first()
-        .map(|r| format!("{}/{}", r.owner, r.name))
-        .unwrap_or_else(|| project_id.clone());
+        .map(|r| (r.owner.clone(), r.name.clone()))
+        .unwrap_or_else(|| (String::new(), project_id.clone()));
+    let repo = if primary_owner.is_empty() {
+        primary_repo.clone()
+    } else {
+        format!("{primary_owner}/{primary_repo}")
+    };
 
     let (involvement, limits) =
         resolve_project_feature_limits(project.feature_planning.as_ref(), req.involvement);
@@ -794,7 +808,7 @@ pub async fn handle_create_feature(
                 parent_issue_number,
                 workitem_id,
                 involvement,
-                request_body,
+                request_body: request_body.clone(),
                 policy_revision: format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"),
                 limits,
                 created_by_principal: caller.principal(),
@@ -803,10 +817,74 @@ pub async fn handle_create_feature(
             idemp.as_deref(),
         )
     };
-    match created {
-        Ok(summary) => json_no_store(StatusCode::CREATED, &summary),
-        Err(err) => map_session_ledger_err(err),
+    let summary = match created {
+        Ok(summary) => summary,
+        Err(err) => return map_session_ledger_err(err),
+    };
+
+    if let Some(orch) = &state.orchestrator {
+        let policy_limits = FeaturePlanningLimits {
+            default_involvement: console_to_policy_involvement(summary.limits.default_involvement),
+            max_involvement: console_to_policy_involvement(summary.limits.max_involvement),
+            max_decision_rounds: summary.limits.max_decision_rounds,
+            max_planning_turns: summary.limits.max_planning_turns,
+            max_delivery_tickets: summary.limits.max_delivery_tickets,
+            max_replans: summary.limits.max_replans,
+        };
+        let wf_input = WorkItemWorkflowInput {
+            workitem_id: summary.workitem_id.clone(),
+            project_id: summary.project_id.clone(),
+            owner: primary_owner,
+            repo: primary_repo,
+            kind: WorkItemKind::Planning,
+            timing: WorkflowTimingConfig::default(),
+            coordinator_workflow_id: None,
+            enable_check_execution: false,
+            enable_implement_execution: false,
+            enable_rework_execution: false,
+            autonomy_mode: project.autonomy_mode,
+            default_pool: RunnerPool::LinuxStandard,
+            max_project_workitems: project.max_concurrent_workitems,
+            operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
+            base_branch: "main".to_string(),
+            branch_prefix: "tsf/".to_string(),
+            continue_as_new_event_threshold: None,
+            carried_state: None,
+            inception: None,
+            enable_explore_execution: false,
+            explore_auto_ready: project.explore_auto_ready,
+        };
+        let start_signal = StartFeaturePlanningSignal {
+            feature_request: FeatureRequest {
+                feature_id: summary.feature_id.clone(),
+                project_id: summary.project_id.clone(),
+                repo: summary.repo.clone(),
+                parent_issue_number: summary.parent_issue_number,
+                involvement: console_to_policy_involvement(summary.involvement),
+                request_body_sha256: summary.request_body_sha256.clone(),
+                planning_revision: summary.planning_revision,
+                policy_revision: summary.policy_revision.clone(),
+                limits: policy_limits,
+            },
+            request_prompt: request_body,
+            decision_topics: Vec::new(),
+            max_parallel_tickets: None,
+        };
+        if let Err(err) = orch.start_feature_workitem(wf_input, start_signal).await {
+            return json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!(
+                        "failed to start feature workflow '{}': {err}",
+                        summary.workitem_id
+                    ),
+                    "code": "orchestrator_dispatch_failed",
+                }),
+            );
+        }
     }
+
+    json_no_store(StatusCode::CREATED, &summary)
 }
 
 pub async fn handle_list_features(
@@ -877,21 +955,49 @@ pub async fn handle_approve_feature_plan(
             now_ms,
         )
     };
-    match res {
-        Ok((updated, approved_children)) => json_no_store(
-            StatusCode::OK,
-            &ApproveFeaturePlanResponse {
-                feature_id: updated.feature_id,
-                planning_revision: updated.planning_revision,
-                plan_authorization_state: updated.plan_authorization_state,
-                authorized_plan_sha256: updated
-                    .authorized_plan_sha256
-                    .unwrap_or(req.expected_plan_sha256),
-                approved_child_issue_numbers: approved_children,
-            },
-        ),
-        Err(err) => map_session_ledger_err(err),
+    let (updated, approved_children) = match res {
+        Ok(pair) => pair,
+        Err(err) => return map_session_ledger_err(err),
+    };
+    let authorized_plan_sha256 = updated
+        .authorized_plan_sha256
+        .clone()
+        .unwrap_or(req.expected_plan_sha256);
+
+    if let Some(orch) = &state.orchestrator {
+        let sig = ApproveFeaturePlanSignal {
+            planning_revision: updated.planning_revision,
+            plan_sha256: authorized_plan_sha256.clone(),
+            approved_child_issue_numbers: approved_children.clone(),
+            operator_login: Some(caller.principal()),
+        };
+        if let Err(err) = orch
+            .signal_approve_feature_plan(updated.workitem_id.clone(), sig)
+            .await
+        {
+            return json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!(
+                        "failed to signal approve_feature_plan on '{}': {err}",
+                        updated.workitem_id
+                    ),
+                    "code": "orchestrator_dispatch_failed",
+                }),
+            );
+        }
     }
+
+    json_no_store(
+        StatusCode::OK,
+        &ApproveFeaturePlanResponse {
+            feature_id: updated.feature_id,
+            planning_revision: updated.planning_revision,
+            plan_authorization_state: updated.plan_authorization_state,
+            authorized_plan_sha256,
+            approved_child_issue_numbers: approved_children,
+        },
+    )
 }
 
 async fn verify_human_only_blocker_requirement(
@@ -1007,6 +1113,19 @@ pub async fn handle_resolve_feature_blocker(
         return resp;
     }
 
+    if !matches!(
+        blocker.status,
+        ConsoleHumanOnlyBlockerStatus::Open | ConsoleHumanOnlyBlockerStatus::Verifying
+    ) {
+        return conflict_response(
+            format!("blocker '{blocker_id}' is already {:?}", blocker.status),
+            "blocker_verification_failed",
+            None,
+            None,
+            None,
+        );
+    }
+
     let requirement: VerificationRequirement = match serde_json::from_value(blocker.verification.clone()) {
         Ok(r) => r,
         Err(err) => {
@@ -1031,6 +1150,49 @@ pub async fn handle_resolve_feature_blocker(
             return conflict_response(reason, "blocker_verification_failed", None, None, None);
         }
     };
+
+    if let Some(orch) = &state.orchestrator {
+        let target_workflow_id = if !blocker.workitem_id.trim().is_empty() {
+            blocker.workitem_id.clone()
+        } else {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            guard
+                .get_feature_request(&feature_id)
+                .ok()
+                .flatten()
+                .map(|f| f.workitem_id)
+                .unwrap_or_default()
+        };
+        if !target_workflow_id.trim().is_empty() {
+            let resolution_note = req
+                .verification_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| evidence.clone());
+            let sig = ResolveHumanBlockerSignal {
+                blocker_id: blocker.blocker_id.clone(),
+                resolution_note,
+                resolved_by_principal: Some(caller.principal()),
+                verification_passed: true,
+            };
+            if let Err(err) = orch
+                .signal_resolve_human_blocker(target_workflow_id.clone(), sig)
+                .await
+            {
+                return json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({
+                        "error": format!(
+                            "failed to signal resolve_human_blocker on '{target_workflow_id}': {err}"
+                        ),
+                        "code": "orchestrator_dispatch_failed",
+                    }),
+                );
+            }
+        }
+    }
 
     let now_ms = current_unix_ms();
     let res = {
@@ -4261,6 +4423,23 @@ pub async fn handle_create_session(
         return resp;
     }
 
+    let resolved_harness = req
+        .preferred_harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| default_harness_for_profile(req.profile).to_string());
+    if let Err(err) = validate_session_harness(req.profile, &resolved_harness, false) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": err.to_string(),
+                "code": "invalid_harness",
+            }),
+        );
+    }
+
     let now_ms = current_unix_ms();
     let execution_mode = match req.profile {
         SessionProfile::HostOnboarding => SessionExecutionMode::BootstrapContainer,
@@ -4284,7 +4463,7 @@ pub async fn handle_create_session(
             repo: req.repo,
             workitem_id: req.workitem_id,
             pinned_sha: req.pinned_sha,
-            harness: req.preferred_harness,
+            harness: Some(resolved_harness),
             adapter_mode: "app_server".to_string(),
             execution_mode,
             title,
@@ -4760,6 +4939,7 @@ pub struct DispatchSessionTurnRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTurnDispatchError {
     BareHostForbidden(String),
+    InvalidHarness(String),
     ConcurrencyCapExceeded {
         harness: String,
         active: usize,
@@ -4772,6 +4952,7 @@ impl std::fmt::Display for SessionTurnDispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BareHostForbidden(msg) => write!(f, "{msg}"),
+            Self::InvalidHarness(msg) => write!(f, "{msg}"),
             Self::ConcurrencyCapExceeded {
                 harness,
                 active,
@@ -4852,6 +5033,9 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                         SessionRuntimeError::BareHostExecutionForbidden { .. } => {
                             SessionTurnDispatchError::BareHostForbidden(err.to_string())
                         }
+                        SessionRuntimeError::HarnessNotAllowed { .. } => {
+                            SessionTurnDispatchError::InvalidHarness(err.to_string())
+                        }
                         SessionRuntimeError::ConcurrencyCapExceeded {
                             harness,
                             active,
@@ -4911,9 +5095,28 @@ pub async fn handle_submit_turn(
     let prompt_raw = req.prompt.clone();
     let effective_harness = req
         .harness
-        .clone()
-        .or_else(|| session.harness.clone())
-        .unwrap_or_else(|| "agy".to_string());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            session
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+        })
+        .unwrap_or_else(|| default_harness_for_profile(session.profile).to_string());
+    if let Err(err) = validate_session_harness(session.profile, &effective_harness, false) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": err.to_string(),
+                "code": "invalid_harness",
+            }),
+        );
+    }
     let model_opt = req.model.clone();
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -4964,6 +5167,9 @@ pub async fn handle_submit_turn(
         let (status, code) = match err {
             SessionTurnDispatchError::BareHostForbidden(_) => {
                 (StatusCode::BAD_REQUEST, "bare_host_execution_forbidden")
+            }
+            SessionTurnDispatchError::InvalidHarness(_) => {
+                (StatusCode::BAD_REQUEST, "invalid_harness")
             }
             SessionTurnDispatchError::ConcurrencyCapExceeded { .. } => {
                 (StatusCode::TOO_MANY_REQUESTS, "concurrency_cap_exceeded")
@@ -5640,5 +5846,172 @@ mod session_dispatch_tests {
             1,
             "expected exactly one turn.interrupted event"
         );
+    }
+
+    struct FlakyTurnDispatcher {
+        failures_remaining: Mutex<Vec<SessionTurnDispatchError>>,
+        dispatched: Mutex<Vec<DispatchSessionTurnRequest>>,
+    }
+
+    impl SessionTurnDispatcher for FlakyTurnDispatcher {
+        fn dispatch_turn<'a>(
+            &'a self,
+            req: DispatchSessionTurnRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<(), SessionTurnDispatchError>> + Send + 'a>>
+        {
+            let mut failures = self.failures_remaining.lock().unwrap();
+            if !failures.is_empty() {
+                let err = failures.remove(0);
+                return Box::pin(async move { Err(err) });
+            }
+            self.dispatched.lock().unwrap().push(req);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn interrupt_turn<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _turn_id: Option<&'a str>,
+            _reason: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, SessionTurnDispatchError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_session_turn_dispatcher_marks_turn_failed_and_unblocks_subsequent_turn() {
+        let tmp = TempDir::new().unwrap();
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+        ));
+        let token = {
+            let guard = ledger.lock().unwrap();
+            guard
+                .provision_console_device(
+                    "Test Mac",
+                    ConsoleDevicePlatform::MacosLan,
+                    CallerAuthority::RemotePairedDevice,
+                    None,
+                    current_unix_ms(),
+                )
+                .unwrap()
+                .raw_token
+                .to_string()
+        };
+        let dispatcher = Arc::new(FlakyTurnDispatcher {
+            failures_remaining: Mutex::new(vec![
+                SessionTurnDispatchError::DispatchFailed("runner daemon unavailable".into()),
+                SessionTurnDispatchError::ConcurrencyCapExceeded {
+                    harness: "agy".into(),
+                    active: 2,
+                    cap: 2,
+                },
+            ]),
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(
+            UiConsoleState::new(UiConsoleConfig {
+                ledger: Arc::clone(&ledger),
+                projects: Arc::new(EmptyProjectsProvider),
+                secret_store: Arc::new(InMemorySecretStore::default()),
+                ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+                quota_reserves: QuotaReserves::default(),
+                poll_interval_ms: 50,
+                default_long_poll_timeout_ms: 1000,
+            })
+            .with_state_dir(tmp.path().to_path_buf())
+            .with_session_dispatcher(Arc::clone(&dispatcher) as Arc<dyn SessionTurnDispatcher>),
+        );
+        let router = build_console_router(Arc::clone(&state));
+
+        let (st, created) = send_json(
+            &router,
+            Method::POST,
+            "/api/v1/sessions",
+            &token,
+            Some("create-fail-cleanup-1"),
+            json!({
+                "profile": "project_assist",
+                "title": "Failure cleanup test"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(created["session"]["harness"], "agy");
+        let session_id = created["session"]["session_id"].as_str().unwrap().to_string();
+        let writer_rev = created["writer_lease"]["writer_revision"].as_i64().unwrap();
+
+        // 1. First turn dispatch fails with 503 -> turn MUST transition out of queued -> failed & session -> idle.
+        let (st_fail1, body_fail1) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/turns"),
+            &token,
+            Some("turn-fail-1"),
+            json!({
+                "prompt": "First attempt",
+                "writer_revision": writer_rev
+            }),
+        )
+        .await;
+        assert_eq!(st_fail1, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_fail1["code"], "turn_dispatch_failed");
+
+        {
+            let guard = ledger.lock().unwrap();
+            assert!(
+                guard.get_active_turn(&session_id).unwrap().is_none(),
+                "failed dispatch MUST NOT leave a turn wedged in queued"
+            );
+            let sess = guard.get_interactive_session(&session_id).unwrap().unwrap();
+            assert_eq!(sess.state, SessionState::Idle);
+        }
+
+        // 2. Second turn fails with 429 concurrency cap -> still marks failed & leaves session idle.
+        let (st_fail2, body_fail2) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/turns"),
+            &token,
+            Some("turn-fail-2"),
+            json!({
+                "prompt": "Second attempt",
+                "writer_revision": writer_rev
+            }),
+        )
+        .await;
+        assert_eq!(st_fail2, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body_fail2["code"], "concurrency_cap_exceeded");
+
+        // 3. Subsequent turn submission on the SAME session MUST succeed cleanly!
+        let (st_ok, body_ok) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/turns"),
+            &token,
+            Some("turn-ok-3"),
+            json!({
+                "prompt": "Third attempt succeeds",
+                "writer_revision": writer_rev
+            }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::ACCEPTED);
+        assert!(body_ok["turn"]["turn_id"].as_str().is_some());
+        assert_eq!(dispatcher.dispatched.lock().unwrap().len(), 1);
+        assert_eq!(dispatcher.dispatched.lock().unwrap()[0].harness, "agy");
+
+        let events = ledger
+            .lock()
+            .unwrap()
+            .list_session_events_after(&session_id, 0, 100)
+            .unwrap()
+            .events;
+        let failed_events = events
+            .iter()
+            .filter(|e| e.kind == SessionEventKind::TurnFailed)
+            .count();
+        assert_eq!(failed_events, 2, "expected 2 turn.failed events for the 2 failed dispatches");
     }
 }
