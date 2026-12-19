@@ -348,7 +348,9 @@ impl GitHubAppClient {
         req: &SubmitPullRequestReviewRequest,
     ) -> Result<u64, GitHubError> {
         let now_secs = current_unix_secs();
-        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+        let scope = TokenScope::for_repo(repo)
+            .with_permission("pull_requests", "write")
+            .with_permission("contents", "read");
         let token = self.installation_token(owner, &scope, now_secs).await?;
 
         let comments_json: Vec<serde_json::Value> = req
@@ -589,7 +591,9 @@ impl GitHubAppClient {
             return Ok(());
         }
         let now_secs = current_unix_secs();
-        let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+        let scope = TokenScope::for_repo(repo)
+            .with_permission("pull_requests", "write")
+            .with_permission("contents", "read");
         let token = self.installation_token(owner, &scope, now_secs).await?;
 
         let resp = self

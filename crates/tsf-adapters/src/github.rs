@@ -1622,7 +1622,9 @@ impl HumanSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestInfo, GitHubError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("pull_requests", "write")
+                .with_permission("contents", "read");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let payload = serde_json::json!({
@@ -1657,7 +1659,9 @@ impl HumanSurface for GitHubAppClient {
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestInfo, GitHubError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("pull_requests", "write")
+                .with_permission("contents", "read");
             let token = self.installation_token(owner, &scope, now_secs).await?;
 
             let mut payload = serde_json::json!({ "body": body });
@@ -1694,7 +1698,9 @@ impl HumanSurface for GitHubAppClient {
                 let _ = HumanSurface::create_comment(self, owner, repo, pr_number, body).await?;
             }
             let now_secs = current_unix_secs();
-            let scope = TokenScope::for_repo(repo).with_permission("pull_requests", "write");
+            let scope = TokenScope::for_repo(repo)
+                .with_permission("pull_requests", "write")
+                .with_permission("contents", "read");
             let token = self.installation_token(owner, &scope, now_secs).await?;
             let resp = self
                 .http
