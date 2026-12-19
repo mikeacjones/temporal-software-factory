@@ -1,0 +1,18 @@
+{
+  "approval_id": "apr_01jcontract000000000001",
+  "authorized_principal": "device:dev_local_01",
+  "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "diff_sha256": "e50e15aec4de091d82d4c1a3052e8ee989c0ea4411088a82657ad25cbfdadca4",
+  "expires_at_ms": 1797695900000,
+  "nonce": "nce_01jcontract000000000001",
+  "operation": "onboarding.enroll",
+  "payload_sha256": "cf576adfb29eb4866487ec6f758feeb31fc0e9a35c510fe005c666a560aa70da",
+  "policy_revision": "v3:neon_astra_high_v2",
+  "proposal_id": "prp_01jcontract000000000001",
+  "registry_revision": "sha256:3c9b00000000000000000000000000000000000000000000000000000000f12a",
+  "required_authority": "local_uds",
+  "session_id": "ses_01jcontract000000000001",
+  "status": "pending",
+  "target": "host:projects.toml:mikeacjones/temporal-sdk-zig",
+  "validation_evidence_sha256": "d7e403959d53e634f43bb838f75ef99bc92a07f83ee6f1541b3d7a613879681b"
+}

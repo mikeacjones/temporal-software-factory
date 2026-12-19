@@ -1,0 +1,4 @@
+{
+  "code": "autonomy_graduation_cli_only",
+  "error": "graduation into autonomous_squash is strictly CLI-only (tsf ctl project autonomy)"
+}

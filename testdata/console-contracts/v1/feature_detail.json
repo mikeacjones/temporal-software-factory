@@ -1,0 +1,81 @@
+{
+  "blockers": [
+    {
+      "blocker_id": "blk_01jcontract000000000001",
+      "created_at_ms": 1797695005000,
+      "feature_id": "ftr_01jcontract000000000001",
+      "host_privileged": false,
+      "kind": "missing_credential",
+      "planning_revision": 1,
+      "required_action": "Run `tsf auth bootstrap --import-asc-key` on the operator Mac",
+      "resolved_at_ms": null,
+      "resolved_by_principal": null,
+      "status": "open",
+      "summary": "App Store Connect API key not configured for TestFlight verification",
+      "verification": {
+        "account": "tsf-asc-key-temporal-sdk-zig",
+        "check": "keychain_secret_present"
+      },
+      "workitem_id": "workitem/feature/temporal-sdk-zig/204"
+    }
+  ],
+  "checkpoint": {
+    "accepted_decisions": [
+      {
+        "arbiter_model": "codex/gpt-6.3-astra",
+        "decision_id": "dec_01",
+        "proposer_model": "agy/gemini-4-neon-high",
+        "rounds": 1,
+        "title": "Use protocol message framing v2",
+        "verdict": "accept"
+      }
+    ],
+    "assumptions_and_risks": [
+      "Preserve replay compatibility for existing histories"
+    ],
+    "child_issue_numbers": [
+      205,
+      206
+    ],
+    "feature_id": "ftr_01jcontract000000000001",
+    "limits": {
+      "default_involvement": "checkpoint",
+      "max_decision_rounds": 3,
+      "max_delivery_tickets": 25,
+      "max_involvement": "autonomous",
+      "max_planning_turns": 30,
+      "max_replans": 2
+    },
+    "plan_sha256": "1fea83d776375c36fd9bb82d49d35662f87d9407bbefc3218d58f6c707f776e9",
+    "planning_revision": 1,
+    "prerequisites": [
+      "Verify Temporal dev server >= 1.4"
+    ],
+    "spec_summary_md": "## Workflow Update Support\nImplements durable update handler and SDK tests."
+  },
+  "feature": {
+    "authorized_plan_sha256": null,
+    "created_at_ms": 1797695000000,
+    "created_by_principal": "device:dev_local_01",
+    "feature_id": "ftr_01jcontract000000000001",
+    "involvement": "checkpoint",
+    "limits": {
+      "default_involvement": "checkpoint",
+      "max_decision_rounds": 3,
+      "max_delivery_tickets": 25,
+      "max_involvement": "autonomous",
+      "max_planning_turns": 30,
+      "max_replans": 2
+    },
+    "open_blocker_count": 1,
+    "parent_issue_number": 204,
+    "plan_authorization_state": "awaiting_operator",
+    "planning_revision": 1,
+    "policy_revision": "v3:neon_astra_high_v2",
+    "project_id": "temporal-sdk-zig",
+    "repo": "mikeacjones/temporal-sdk-zig",
+    "request_body_sha256": "5de7a8b752347e15000f8f2db97a7767a94e42afb8b313a39d910627ee752a3f",
+    "updated_at_ms": 1797695010000,
+    "workitem_id": "workitem/feature/temporal-sdk-zig/204"
+  }
+}

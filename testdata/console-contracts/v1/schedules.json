@@ -1,0 +1,10 @@
+{
+  "schedules": [
+    {
+      "note": "Active upstream watch",
+      "paused": false,
+      "project_id": "temporal-sdk-zig",
+      "schedule_id": "tsf-sched-temporal-sdk-zig-upstream-watch"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "devices": [
+    {
+      "authority_tier": "remote_paired",
+      "created_at_ms": 1797695000000,
+      "device_id": "dev_local_01",
+      "display_name": "Mac Studio Local",
+      "last_seen_at_ms": 1797695001000,
+      "platform": "macos_local",
+      "revoked_at_ms": null,
+      "revoked_reason": null,
+      "spki_pin_sha256": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
+    },
+    {
+      "authority_tier": "remote_paired",
+      "created_at_ms": 1797695000500,
+      "device_id": "dev_iphone_01",
+      "display_name": "Mike's iPhone",
+      "last_seen_at_ms": 1797695001500,
+      "platform": "ios",
+      "revoked_at_ms": null,
+      "revoked_reason": null,
+      "spki_pin_sha256": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "lines": [
+    "zig build test",
+    "All 142 tests passed."
+  ],
+  "run_ulid": "01JEXAMPLE0000000000000001",
+  "start_line": 1,
+  "total_lines": 2
+}

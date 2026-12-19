@@ -1,0 +1,36 @@
+{
+  "agent_providers_ready": true,
+  "checked_at_ms": 1797695000000,
+  "checks": [
+    {
+      "category": "infrastructure",
+      "detail": "tsf.keychain-db readable",
+      "informational_only": false,
+      "name": "keychain-read",
+      "status": "pass"
+    },
+    {
+      "category": "agent_provider",
+      "detail": "agy Gemini Neon High credentials present",
+      "informational_only": false,
+      "name": "agy-credentials",
+      "status": "pass"
+    },
+    {
+      "category": "agent_provider",
+      "detail": "codex Astra 6.3 High credentials present",
+      "informational_only": false,
+      "name": "codex-credentials",
+      "status": "pass"
+    },
+    {
+      "category": "agent_provider",
+      "detail": "Claude CLI is retired from default NeonAstraHighV2 routing (optional opt-in only)",
+      "informational_only": true,
+      "name": "claude-cli-optional",
+      "status": "skip"
+    }
+  ],
+  "infrastructure_ready": true,
+  "routing_policy_version": "neon_astra_high_v2"
+}

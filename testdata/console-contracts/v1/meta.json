@@ -1,0 +1,15 @@
+{
+  "build_id": "0.1.0+console-contract-v1",
+  "caller_authority": "remote_paired",
+  "capabilities": [
+    "sessions_v1",
+    "features_v1",
+    "two_phase_approvals",
+    "per_device_auth",
+    "sse_410_resync"
+  ],
+  "contract_version": 1,
+  "routing_policy_version": "neon_astra_high_v2",
+  "schema_sha256": "25c83d2b9d1ee5fd8660cf0671e351f8cea319987d59b20e97d04acacbcf1b23",
+  "tls_spki_pin": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730"
+}

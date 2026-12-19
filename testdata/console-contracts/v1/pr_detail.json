@@ -1,0 +1,23 @@
+{
+  "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "checks": [
+    {
+      "conclusion": "success",
+      "name": "tsf/check"
+    }
+  ],
+  "draft": false,
+  "files": [
+    {
+      "additions": 128,
+      "deletions": 4,
+      "path": "src/update.zig"
+    }
+  ],
+  "head_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+  "number": 12,
+  "owner": "mikeacjones",
+  "repo": "temporal-sdk-zig",
+  "state": "open",
+  "title": "Add durable workflow update support"
+}

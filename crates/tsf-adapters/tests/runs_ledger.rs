@@ -485,7 +485,7 @@ fn schema_v2_migrations_create_all_six_tables_idempotently_and_bump_user_version
 
     let ledger = RunsLedger::open(&db_path).expect("open v2 ledger");
     assert_eq!(ledger.schema_version().expect("version"), LEDGER_SCHEMA_VERSION);
-    assert_eq!(LEDGER_SCHEMA_VERSION, 2);
+    assert_eq!(LEDGER_SCHEMA_VERSION, 3);
 
     let tables = ledger.list_tables().expect("list_tables");
     for required in [
@@ -503,9 +503,9 @@ fn schema_v2_migrations_create_all_six_tables_idempotently_and_bump_user_version
     }
     drop(ledger);
 
-    // Reopening existing DB must remain idempotent at user_version = 2.
+    // Reopening existing DB must remain idempotent at current LEDGER_SCHEMA_VERSION (3).
     let reopened = RunsLedger::open(&db_path).expect("reopen v2 ledger");
-    assert_eq!(reopened.schema_version().expect("version"), 2);
+    assert_eq!(reopened.schema_version().expect("version"), LEDGER_SCHEMA_VERSION);
 }
 
 #[test]

@@ -40,12 +40,15 @@ use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::runner::{DockerRunner, DockerRunnerConfig, default_cache_dir};
 use tsf_adapters::upstream_watch::UpstreamSourceClient;
 use tsf_policy::capacity::CapacityBudget;
-use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig, repo_config_json_schema};
+use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig};
 use tsf_policy::harness::QuotaReserves;
 use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 
 use crate::auth::{AuthCommands, AuthError, run_auth_bootstrap};
 use crate::build_id::current_build_id;
+use crate::ctl_contract::{
+    ContractArgs, ContractCliError, SchemaArgs, run_ctl_contract, run_ctl_schema,
+};
 use crate::ctl_deploy::{DeployArgs, DeployError, DrainArgs, run_ctl_deploy, run_ctl_drain};
 use crate::ctl_release::{ReleaseArgs, ReleaseCliError, run_ctl_release};
 use crate::doctor::{DoctorArgs, DoctorError, run_doctor};
@@ -110,6 +113,9 @@ pub enum CliError {
 
     #[error("{0}")]
     Console(#[from] ConsoleCliError),
+
+    #[error("{0}")]
+    Contract(#[from] ContractCliError),
 
     #[error("{0}")]
     Unsupported(String),
@@ -203,8 +209,11 @@ pub enum CtlCommands {
     /// Print the deterministic `BuildID` (`<ver>+<git12>[.dirty.<exe_sha8>]`) for this binary.
     BuildId,
 
-    /// Print the `.tsf.toml` v1 JSON Schema to stdout.
-    Schema,
+    /// Print the `.tsf.toml` v1 (`--target repo-config`, default) or Console API (`--target console-api`) JSON Schema to stdout.
+    Schema(SchemaArgs),
+
+    /// Export golden Console API contract fixtures (`export-fixtures --out <dir>`).
+    Contract(ContractArgs),
 
     /// Validate `host.toml`, `projects.toml`, and/or `.tsf.toml` files.
     ValidateConfig(ValidateConfigArgs),
@@ -295,7 +304,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             AuthCommands::Bootstrap(args) => Ok(run_auth_bootstrap(args).await?),
         },
         Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
-        Commands::Console(args) => Ok(run_console_command(args)?),
+        Commands::Console(args) => Ok(run_console_command(args).await?),
     }
 }
 
@@ -929,13 +938,8 @@ async fn run_ctl(command: CtlCommands) -> Result<(), CliError> {
             println!("{}", current_build_id()?);
             Ok(())
         }
-        CtlCommands::Schema => {
-            let schema = repo_config_json_schema();
-            let rendered = serde_json::to_string_pretty(&schema)
-                .expect("JSON schema serialization cannot fail");
-            println!("{rendered}");
-            Ok(())
-        }
+        CtlCommands::Schema(args) => Ok(run_ctl_schema(args)?),
+        CtlCommands::Contract(args) => Ok(run_ctl_contract(args)?),
         CtlCommands::ValidateConfig(args) => run_validate_config(args),
         CtlCommands::ExportHistory(args) => {
             let client = connect_temporal_client(

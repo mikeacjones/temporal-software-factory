@@ -1,0 +1,27 @@
+{
+  "sessions": [
+    {
+      "adapter_mode": "stream_json",
+      "closed_at_ms": null,
+      "created_at_ms": 1797695000000,
+      "created_by_device": "dev_local_01",
+      "earliest_retained_seq": 1,
+      "execution_mode": "disposable_runner",
+      "harness": "agy",
+      "last_seq": 17,
+      "pending_approval_count": 1,
+      "pinned_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+      "profile": "project_assist",
+      "project_id": "temporal-sdk-zig",
+      "repo": "mikeacjones/temporal-sdk-zig",
+      "session_id": "ses_01jcontract000000000001",
+      "state": "waiting_approval",
+      "title": "Diagnose perf guard regression",
+      "updated_at_ms": 1797695015000,
+      "workitem_id": null,
+      "writer_device_id": "dev_local_01",
+      "writer_lease_exp_ms": 1797695060000,
+      "writer_revision": 1
+    }
+  ]
+}

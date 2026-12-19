@@ -22,27 +22,21 @@ use tsf_adapters::gh_rulesets::{
 use tsf_adapters::git_mirror::BareMirrorStore;
 use tsf_adapters::github_inception::write_projects_toml_atomic;
 use tsf_adapters::github_review::ReviewPullRequestDetail;
-use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
+use tsf_adapters::keychain::InMemorySecretStore;
 use tsf_adapters::ledger::{ProjectRollupRow, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::pr_inspect::{
     BoxGitHubFuture, PrCheckRunSummary, PrDiffFileEntry, PrInspectionGitHubSource,
     PrReviewCommentSummary, PrReviewSummary,
 };
 use tsf_adapters::runner::{RunArchiveManifest, write_agent_archive_atomic, write_check_archive_zst};
-use tsf_bin::auth::DEFAULT_UI_SECRET_ACCOUNT;
 use tsf_bin::ingress::{UiListenerState, build_ui_router_with_console};
 use tsf_bin::schedule::{ListedScheduleEntry, ScheduleCliError, ScheduleMutationReport};
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState, UiScheduleClient};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, ScheduledTicketPolicy};
+use tsf_policy::console_contracts::{CallerAuthority, ConsoleDevicePlatform};
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::id::RunId;
 use tsf_policy::webhook::CidrAllowlist;
-
-const TEST_BEARER_SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-fn bearer_header() -> String {
-    format!("Bearer {TEST_BEARER_SECRET}")
-}
 
 fn default_allowlist() -> CidrAllowlist {
     CidrAllowlist::from_strings(&[
@@ -504,13 +498,21 @@ fn build_test_router(console: Arc<UiConsoleState>) -> axum::Router {
     )
 }
 
-fn make_console_state(state_dir: &Path, ledger: RunsLedger) -> UiConsoleState {
+fn make_console_state(state_dir: &Path, ledger: RunsLedger) -> (UiConsoleState, String) {
     let secrets = Arc::new(InMemorySecretStore::new());
-    secrets
-        .set_secret(DEFAULT_UI_SECRET_ACCOUNT, TEST_BEARER_SECRET.as_bytes())
-        .unwrap();
+    let token = ledger
+        .provision_console_device(
+            "Test Ops Device",
+            ConsoleDevicePlatform::MacosLan,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            1_797_695_000_000,
+        )
+        .unwrap()
+        .raw_token
+        .to_string();
     let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
-    UiConsoleState::new(UiConsoleConfig {
+    let state = UiConsoleState::new(UiConsoleConfig {
         ledger: Arc::new(Mutex::new(ledger)),
         projects,
         secret_store: secrets,
@@ -519,7 +521,8 @@ fn make_console_state(state_dir: &Path, ledger: RunsLedger) -> UiConsoleState {
         poll_interval_ms: 25,
         default_long_poll_timeout_ms: 1_000,
     })
-    .with_state_dir(state_dir.to_path_buf())
+    .with_state_dir(state_dir.to_path_buf());
+    (state, format!("Bearer {token}"))
 }
 
 fn sample_run_record(
@@ -563,8 +566,8 @@ async fn new_ops_routes_enforce_bearer_auth_and_anti_browser_403() {
     let tmp = TempDir::new().unwrap();
     write_projects_toml_atomic(tmp.path(), &sample_projects_toml("human_merge", false)).unwrap();
     let ledger = RunsLedger::open_in_memory().unwrap();
-    let router = build_test_router(Arc::new(make_console_state(tmp.path(), ledger)));
-    let auth = bearer_header();
+    let (state, auth) = make_console_state(tmp.path(), ledger);
+    let router = build_test_router(Arc::new(state));
 
     for (method, path) in [
         (Method::GET, "/api/v1/runs"),
@@ -757,8 +760,8 @@ async fn runs_list_fts5_search_detail_zstd_log_and_transcript_slices_work() {
     )
     .unwrap();
 
-    let router = build_test_router(Arc::new(make_console_state(tmp.path(), ledger)));
-    let auth = bearer_header();
+    let (state, auth) = make_console_state(tmp.path(), ledger);
+    let router = build_test_router(Arc::new(state));
 
     // 1. GET /api/v1/runs (list)
     let resp = router
@@ -1073,8 +1076,8 @@ async fn prs_detail_and_pr_artifact_proxy_enforce_enrolled_repos_and_safe_images
 
     // First verify PR artifact proxy works for local BareMirrorStore even when pr_github is None.
     let ledger_local = RunsLedger::open_in_memory().unwrap();
-    let router_no_gh = build_test_router(Arc::new(make_console_state(tmp.path(), ledger_local)));
-    let auth = bearer_header();
+    let (state_local, auth_local) = make_console_state(tmp.path(), ledger_local);
+    let router_no_gh = build_test_router(Arc::new(state_local));
 
     let resp = router_no_gh
         .clone()
@@ -1082,7 +1085,7 @@ async fn prs_detail_and_pr_artifact_proxy_enforce_enrolled_repos_and_safe_images
             Method::GET,
             "/api/v1/artifacts/repo/mikeacjones/temporal-sdk-zig/pr/42/pr-shot.png",
             "127.0.0.1",
-            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth_local)],
             vec![],
         ))
         .await
@@ -1098,9 +1101,8 @@ async fn prs_detail_and_pr_artifact_proxy_enforce_enrolled_repos_and_safe_images
 
     // Now wire MockPrSource and test full PR inspection + artifact endpoints.
     let ledger = RunsLedger::open_in_memory().unwrap();
-    let router = build_test_router(Arc::new(
-        make_console_state(tmp.path(), ledger).with_pr_github(pr_mock),
-    ));
+    let (state_gh, auth) = make_console_state(tmp.path(), ledger);
+    let router = build_test_router(Arc::new(state_gh.with_pr_github(pr_mock)));
 
     // Enrolled repo PR detail -> 200 with local_mirror diff, check_runs, artifacts
     let resp = router
@@ -1270,15 +1272,15 @@ async fn projects_readiness_pause_resume_and_emergency_demote_autonomy_work() {
     let reconciler = Arc::new(RecordingRulesetReconciler::default());
     let mock_schedules = Arc::new(MockUiScheduleClient::default());
     let app_ids = BTreeMap::from([("mikeacjones".to_string(), 987654)]);
+    let (state, auth) = make_console_state(tmp.path(), ledger);
     let console = Arc::new(
-        make_console_state(tmp.path(), ledger)
+        state
             .with_ruleset_reconciler(Arc::clone(&reconciler) as Arc<dyn RulesetProtectionReconciler>)
             .with_schedules(Arc::clone(&mock_schedules) as Arc<dyn UiScheduleClient>)
             .with_app_ids_by_owner(app_ids),
     );
     let ledger_handle = Arc::clone(&console.ledger);
     let router = build_test_router(console);
-    let auth = bearer_header();
 
     // 1. GET /api/v1/projects
     let resp = router
@@ -1465,11 +1467,10 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
     });
 
     let ledger = RunsLedger::open_in_memory().unwrap();
+    let (state, auth) = make_console_state(tmp.path(), ledger);
     let router = build_test_router(Arc::new(
-        make_console_state(tmp.path(), ledger)
-            .with_schedules(Arc::clone(&mock_schedules) as Arc<dyn UiScheduleClient>),
+        state.with_schedules(Arc::clone(&mock_schedules) as Arc<dyn UiScheduleClient>),
     ));
-    let auth = bearer_header();
 
     // 1. GET /api/v1/schedules (all + ?project=)
     let resp = router
@@ -1570,7 +1571,7 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
     assert_eq!(factory_resumed["schedule_id"], "sched/_factory/quota-poll");
     assert_eq!(factory_resumed["action"], "resumed");
 
-    // 2. POST trigger + pause
+    // 2. POST trigger when schedules_enabled = false -> 409 Conflict (Spec §3.4: never bypasses policy/readiness!)
     let resp = router
         .clone()
         .oneshot(req_with_peer(
@@ -1582,9 +1583,7 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let trig = read_body_json(resp).await;
-    assert_eq!(trig["action"], "triggered");
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
 
     let resp = router
         .clone()
@@ -1619,10 +1618,25 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert_eq!(mock_schedules.calls.lock().unwrap().len(), 5);
+    assert_eq!(mock_schedules.calls.lock().unwrap().len(), 4);
 
-    // 4. Enable schedules_enabled = true -> resume succeeds (200 OK)
+    // 4. Enable schedules_enabled = true -> both trigger and resume succeed (200 OK)
     write_projects_toml_atomic(tmp.path(), &sample_projects_toml("human_merge", true)).unwrap();
+    let resp = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/schedules/temporal-sdk-zig/nightly-scout/trigger",
+            "127.0.0.1",
+            &[("host", "127.0.0.1:7334"), ("authorization", &auth)],
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trig = read_body_json(resp).await;
+    assert_eq!(trig["action"], "triggered");
+
     let resp = router
         .oneshot(req_with_peer(
             Method::POST,
@@ -1646,12 +1660,12 @@ async fn schedules_list_trigger_pause_and_resume_with_rung1_gate_work() {
             ("pause".into(), "_factory".into(), "quota-poll".into()),
             ("resume".into(), "_factory".into(), "quota-poll".into()),
             (
-                "trigger".into(),
+                "pause".into(),
                 "temporal-sdk-zig".into(),
                 "nightly-scout".into()
             ),
             (
-                "pause".into(),
+                "trigger".into(),
                 "temporal-sdk-zig".into(),
                 "nightly-scout".into()
             ),

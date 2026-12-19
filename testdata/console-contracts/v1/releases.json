@@ -1,0 +1,17 @@
+{
+  "releases": [
+    {
+      "asc_build_id": "asc-build-01",
+      "build_number": 42,
+      "candidate_id": "rel_audiobookshelf-ios_1.2.0_g1",
+      "generation": 1,
+      "private_pr_number": 88,
+      "project_id": "audiobookshelf-ios",
+      "public_pr_number": 14,
+      "source_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+      "state": "staged",
+      "updated_at_ms": 1797695000000,
+      "version": "1.2.0"
+    }
+  ]
+}

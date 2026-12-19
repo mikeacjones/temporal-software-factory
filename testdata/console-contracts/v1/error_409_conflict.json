@@ -1,0 +1,8 @@
+{
+  "code": "stale_writer_revision",
+  "current_writer_device_id": "dev_local_01",
+  "current_writer_name": "Mac Studio Local",
+  "error": "writer lease conflict or stale writer_revision",
+  "lease_expires_at_ms": 1797695060000,
+  "writer_revision": 2
+}

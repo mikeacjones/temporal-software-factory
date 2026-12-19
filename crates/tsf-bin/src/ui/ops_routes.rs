@@ -239,6 +239,9 @@ impl UiScheduleClient for TemporalUiScheduleClient {
 pub struct RunsListQuery {
     pub project: Option<String>,
     pub task: Option<String>,
+    pub workitem_id: Option<String>,
+    pub failure_bucket: Option<String>,
+    pub fault_code: Option<String>,
     pub q: Option<String>,
     pub limit: Option<usize>,
 }
@@ -289,10 +292,17 @@ pub async fn handle_list_runs(
         .clamp(1, MAX_RUNS_LIST_LIMIT);
     let project = trim_non_empty(query.project);
     let task = trim_non_empty(query.task);
+    let workitem_id = trim_non_empty(query.workitem_id);
+    let failure_bucket = trim_non_empty(query.failure_bucket);
+    let fault_code = trim_non_empty(query.fault_code);
     let fts_query = trim_non_empty(query.q);
 
     if let Some(q) = fts_query {
-        let search_limit = if task.is_some() {
+        let has_post_filters = task.is_some()
+            || workitem_id.is_some()
+            || failure_bucket.is_some()
+            || fault_code.is_some();
+        let search_limit = if has_post_filters {
             limit.saturating_mul(10).max(MAX_RUNS_LIST_LIMIT)
         } else {
             limit
@@ -310,6 +320,15 @@ pub async fn handle_list_runs(
             Ok(mut hits) => {
                 if let Some(task_filter) = task.as_deref() {
                     hits.retain(|hit| hit.run.task == task_filter);
+                }
+                if let Some(wi_filter) = workitem_id.as_deref() {
+                    hits.retain(|hit| hit.run.workitem_id == wi_filter);
+                }
+                if let Some(fb_filter) = failure_bucket.as_deref() {
+                    hits.retain(|hit| hit.run.failure_bucket.as_deref() == Some(fb_filter));
+                }
+                if let Some(fc_filter) = fault_code.as_deref() {
+                    hits.retain(|hit| hit.run.fault_code.as_deref() == Some(fc_filter));
                 }
                 hits.truncate(limit);
                 let runs: Vec<RunRecord> = hits.iter().map(|hit| hit.run.clone()).collect();
@@ -340,9 +359,9 @@ pub async fn handle_list_runs(
             project_id: project,
             repo: None,
             task,
-            workitem_id: None,
-            failure_bucket: None,
-            fault_code: None,
+            workitem_id,
+            failure_bucket,
+            fault_code,
             limit: Some(limit),
         };
         let runs_res = {
@@ -953,7 +972,9 @@ pub async fn handle_list_schedules(
     }
 }
 
-/// `POST /api/v1/schedules/{project_id}/{name}/trigger`.
+/// `POST /api/v1/schedules/{project_id}/{name}/trigger` — initiates an eligible scheduled run
+/// while strictly enforcing Rung-1 readiness, `enabled`, `schedules_enabled`, daily budgets,
+/// and backoff (Spec §3.4: never sets `manual_trigger: true` policy bypass over HTTP).
 pub async fn handle_trigger_schedule(
     State(state): State<Arc<UiConsoleState>>,
     AxumPath((project_id, name)): AxumPath<(String, String)>,
@@ -962,6 +983,15 @@ pub async fn handle_trigger_schedule(
         Ok(parts) => parts,
         Err(resp) => return resp,
     };
+    if project_id != "_factory"
+        && let Some(state_dir) = &state.state_dir
+    {
+        let display_id = format!("{project_id}/{name}");
+        if let Err(err) = verify_project_allows_schedule_resume(state_dir, &project_id, &display_id)
+        {
+            return schedule_err_response(err);
+        }
+    }
     let Some(schedules) = state.schedules.as_ref() else {
         return schedules_unconfigured_response();
     };

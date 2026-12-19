@@ -1,0 +1,31 @@
+{
+  "feature_planning": {
+    "default_involvement": "checkpoint",
+    "max_decision_rounds": 3,
+    "max_delivery_tickets": 25,
+    "max_involvement": "autonomous",
+    "max_planning_turns": 30,
+    "max_replans": 2
+  },
+  "mirror_head_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "project": {
+    "autonomy_mode": "human_merge",
+    "enabled": true,
+    "max_concurrent_workitems": 2,
+    "max_timeout_minutes": 30,
+    "project_id": "temporal-sdk-zig",
+    "readiness": {
+      "rung1_ready": true,
+      "rung2_ready": true,
+      "rung3_eligible": false
+    },
+    "repos": [
+      {
+        "name": "temporal-sdk-zig",
+        "owner": "mikeacjones",
+        "role": "primary"
+      }
+    ],
+    "schedules_enabled": true
+  }
+}

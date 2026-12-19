@@ -1,0 +1,11 @@
+{
+  "items": [
+    {
+      "kind": "assistant_message",
+      "text": "Implemented workflow update framing and verified tests."
+    }
+  ],
+  "offset": 0,
+  "run_ulid": "01JEXAMPLE0000000000000001",
+  "total_items": 1
+}

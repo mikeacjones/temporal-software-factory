@@ -1,9 +1,12 @@
-//! `tsf console pair [--qr]` CLI command (`#56`, Spec §3.1, ADR-0014):
-//! - loads (or provisions in `tsf.keychain-db` when absent) `tsf-ui-operator-secret`,
-//! - builds `tsf-console://pair?lan=<lan_ip>:<port>&local=127.0.0.1:<port>&token=<percent_encoded_secret>`
-//!   (never writing `.html` disk trampolines and never emitting `http://` browser URLs),
-//! - opens the `tsf-console://pair?...` deep link via LaunchServices (`/usr/bin/open`) locally
-//!   without `--qr`, or renders an ISO/IEC 18004 terminal Unicode QR code with `--qr`.
+//! `tsf console` CLI subcommands (Spec §3.2, §5.3, ADR-0014 amended, ADR-0017):
+//! - `tsf console pair [--qr]`: requests an ingress-owned 120s single-use pairing challenge over
+//!   `ingress-control.sock` and emits `tsf-console://pair?v=2&lan=...&local=...&challenge=...&pin=...`
+//!   (NEVER embedding a reusable Bearer token!).
+//! - `tsf console devices {list, revoke <device_id>}`: lists or revokes paired devices over
+//!   `ingress-control.sock` with synchronous immediate SSE stream teardown.
+//! - `tsf console helper [--capability-fd <fd> | --stdio]`: serves `/local/v1/*` HTTP/1.1 JSON + SSE
+//!   exclusively over `0600` `console-local.sock` (`0700` dir, `flock`, `LOCAL_PEERCRED` +
+//!   `X-TSF-Local-Capability`, never TCP, never root).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -12,19 +15,33 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use clap::{Args, Subcommand};
 use thiserror::Error;
-use tsf_adapters::keychain::{
-    FactoryKeychain, KeychainError, SecretStore, default_state_dir, random_hex,
+use tsf_activities::webhook::FileProjectsProvider;
+use tsf_adapters::console_auth::{
+    ConsoleAuthError, PairingChallengeStore, build_pair_v2_uri, ensure_console_tls_identity,
 };
+use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
+use tsf_adapters::ledger::{LedgerError, RunsLedger};
 use tsf_policy::config::HostConfig;
+use tsf_policy::console_contracts::ConsoleDevicePlatform;
+use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::{CidrAllowlist, CidrRange};
 use zeroize::Zeroizing;
 
-use crate::auth::DEFAULT_UI_SECRET_ACCOUNT;
+use crate::ui::helper_uds::{
+    HelperUdsError, default_console_local_lock_path, default_console_local_socket_path,
+    read_capability_from_fd, run_helper_stdio_loop, spawn_console_helper_uds_server,
+};
+use crate::ui::ingress_control::{
+    IngressControlError, IngressControlRequest, IngressControlResponse,
+    default_ingress_control_socket_path, send_ingress_control_request,
+};
 use crate::ui::qr::{QrError, encode_qr_matrix, render_qr_unicode};
+use crate::ui::{UiConsoleConfig, UiConsoleState};
+use crate::worker::spawn_unix_shutdown_listener;
 
 /// Default macOS LaunchServices opener binary (`/usr/bin/open`).
 pub const DEFAULT_MACOS_OPEN_BIN: &str = "/usr/bin/open";
@@ -34,8 +51,20 @@ pub enum ConsoleCliError {
     #[error("unable to resolve state directory: {0}")]
     StateDir(String),
 
-    #[error("keychain error accessing '{DEFAULT_UI_SECRET_ACCOUNT}': {0}")]
+    #[error("keychain error: {0}")]
     Keychain(#[from] KeychainError),
+
+    #[error("ledger error: {0}")]
+    Ledger(#[from] LedgerError),
+
+    #[error("console auth error: {0}")]
+    Auth(#[from] ConsoleAuthError),
+
+    #[error("ingress-control.sock IPC error: {0}")]
+    ControlIpc(#[from] IngressControlError),
+
+    #[error("local helper error: {0}")]
+    Helper(#[from] HelperUdsError),
 
     #[error("QR encoding failed: {0}")]
     Qr(#[from] QrError),
@@ -55,8 +84,14 @@ pub struct ConsoleArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ConsoleCommands {
-    /// Pair TSFConsole (native macOS / iOS / iPadOS Operator console) with `:7334`.
+    /// Pair TSFConsole (native macOS / iOS / iPadOS Operator console) using a 120s single-use challenge.
     Pair(ConsolePairArgs),
+
+    /// Serve `/local/v1/*` over `0600` `console-local.sock` (`LOCAL_PEERCRED` + `--capability-fd`, never TCP, never root).
+    Helper(ConsoleHelperArgs),
+
+    /// List or revoke paired TSFConsole devices over `ingress-control.sock`.
+    Devices(ConsoleDevicesArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -64,6 +99,10 @@ pub struct ConsolePairArgs {
     /// Render a terminal Unicode QR code for iPhone/iPad Camera pairing instead of invoking LaunchServices.
     #[arg(long)]
     pub qr: bool,
+
+    /// Human-readable display name hint for the pairing challenge.
+    #[arg(long, default_value = "TSFConsole Device")]
+    pub name: String,
 
     /// Explicit LAN/WireGuard IPv4 or host override (defaults to auto-detected `192.168.1.0/24` LAN IP).
     #[arg(long)]
@@ -77,9 +116,67 @@ pub struct ConsolePairArgs {
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
 
+    /// Override `ingress-control.sock` path (defaults to `<state_dir>/run/ingress-control.sock`).
+    #[arg(long)]
+    pub control_socket: Option<PathBuf>,
+
     /// Override URL-scheme launcher executable (defaults to `/usr/bin/open`).
     #[arg(long, hide = true)]
     pub opener: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ConsoleHelperArgs {
+    /// Inherited file descriptor carrying the 256-bit ephemeral per-launch capability token (Spec §5.3).
+    #[arg(long)]
+    pub capability_fd: Option<i32>,
+
+    /// Run deterministic newline-delimited JSON test-harness mode over stdin/stdout instead of binding a persistent UDS.
+    #[arg(long)]
+    pub stdio: bool,
+
+    /// Override host state directory (defaults to `~/Library/Application Support/tsf`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Override `console-local.sock` path (defaults to `<state_dir>/run/console-local.sock`).
+    #[arg(long)]
+    pub socket_path: Option<PathBuf>,
+
+    /// Override `ingress-control.sock` path (defaults to `<state_dir>/run/ingress-control.sock`).
+    #[arg(long)]
+    pub control_socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ConsoleDevicesArgs {
+    /// Override host state directory (defaults to `~/Library/Application Support/tsf`).
+    #[arg(long, global = true)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Override `ingress-control.sock` path.
+    #[arg(long, global = true)]
+    pub control_socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: ConsoleDevicesCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConsoleDevicesCommands {
+    /// List paired and revoked console devices.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a console device and immediately terminate all active SSE streams.
+    Revoke {
+        device_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Injectable seam for opening custom `tsf-console://` URL schemes via LaunchServices.
@@ -122,35 +219,297 @@ impl UrlSchemeOpener for CommandUrlSchemeOpener {
 }
 
 /// Entrypoint dispatched by `tsf console ...`.
-pub fn run_console_command(args: ConsoleArgs) -> Result<(), ConsoleCliError> {
+pub async fn run_console_command(args: ConsoleArgs) -> Result<(), ConsoleCliError> {
     match args.command {
-        ConsoleCommands::Pair(pair_args) => {
-            let state_dir = match &pair_args.state_dir {
-                Some(d) => d.clone(),
-                None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
+        ConsoleCommands::Pair(pair_args) => run_console_pair(pair_args).await,
+        ConsoleCommands::Helper(helper_args) => run_console_helper(helper_args).await,
+        ConsoleCommands::Devices(dev_args) => run_console_devices(dev_args).await,
+    }
+}
+
+async fn run_console_pair(pair_args: ConsolePairArgs) -> Result<(), ConsoleCliError> {
+    let state_dir = match &pair_args.state_dir {
+        Some(d) => d.clone(),
+        None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
+    };
+    let control_socket = pair_args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| default_ingress_control_socket_path(&state_dir));
+    let opener_bin = pair_args
+        .opener
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_MACOS_OPEN_BIN));
+    let opener: Arc<dyn UrlSchemeOpener> = Arc::new(CommandUrlSchemeOpener::new(opener_bin));
+    let mut stdout = std::io::stdout();
+
+    if control_socket.exists() {
+        return execute_console_pair_via_control_socket(
+            pair_args,
+            &control_socket,
+            Some(opener),
+            &mut stdout,
+        )
+        .await;
+    }
+
+    // Fallback when ingress isn't running yet (e.g. unit/offline rendering): generate an
+    // ephemeral v=2 challenge URI with real SPKI pin (still NEVER embedding any reusable token).
+    let mut kc = FactoryKeychain::in_dir(&state_dir);
+    if let Ok(exe) = std::env::current_exe() {
+        kc = kc.with_trusted_bin(exe);
+    }
+    execute_console_pair_with_store(pair_args, &kc, Some(opener), &mut stdout)
+}
+
+async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliError> {
+    let state_dir = match &args.state_dir {
+        Some(d) => d.clone(),
+        None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
+    };
+    fs::create_dir_all(&state_dir)?;
+    let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
+
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(
+        state_dir.join("runs-ledger.db"),
+    )?));
+    let projects = Arc::new(FileProjectsProvider::new(state_dir.join("projects.toml")));
+    let kc: Arc<dyn SecretStore> = Arc::new(FactoryKeychain::in_dir(&state_dir));
+    let allowlist = CidrAllowlist::from_strings(&["127.0.0.0/8".into()])
+        .expect("loopback CIDR allowlist");
+
+    let control_socket = args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| default_ingress_control_socket_path(&state_dir));
+
+    let tls_pin = ensure_console_tls_identity(
+        &state_dir.join("tls"),
+        &["127.0.0.1".to_string()],
+        &["localhost".to_string()],
+    )
+    .ok()
+    .map(|id| id.spki_pin_sha256);
+
+    let mut state_builder = UiConsoleState::new(UiConsoleConfig {
+        ledger,
+        projects,
+        secret_store: kc,
+        ui_allowed_cidrs: allowlist,
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 200,
+        default_long_poll_timeout_ms: 25_000,
+    })
+    .with_state_dir(state_dir.clone())
+    .with_ingress_control_socket(control_socket);
+    if let Some(pin) = tls_pin {
+        state_builder = state_builder.with_tls_spki_pin(pin);
+    }
+    let state = Arc::new(state_builder);
+
+    if args.stdio {
+        let cap = match args.capability_fd {
+            Some(fd) => Some(read_capability_from_fd(fd)?),
+            None => None,
+        };
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        run_helper_stdio_loop(state, cap, stdin.lock(), stdout.lock()).await?;
+        return Ok(());
+    }
+
+    let cap_fd = args
+        .capability_fd
+        .ok_or(HelperUdsError::MissingCapabilityFd)?;
+    let capability = read_capability_from_fd(cap_fd)?;
+    let socket_path = args
+        .socket_path
+        .unwrap_or_else(|| default_console_local_socket_path(&state_dir));
+    let lock_path = default_console_local_lock_path(&state_dir);
+    let shutdown_rx = spawn_unix_shutdown_listener();
+
+    let bound = spawn_console_helper_uds_server(
+        socket_path,
+        lock_path,
+        state,
+        capability,
+        shutdown_rx,
+    )?;
+    tracing::info!(
+        socket = %bound.socket_path.display(),
+        "tsf console helper listening on console-local.sock"
+    );
+    bound
+        .server_task
+        .await
+        .map_err(|e| HelperUdsError::Serve(format!("helper task join failed: {e}")))??;
+    Ok(())
+}
+
+async fn run_console_devices(args: ConsoleDevicesArgs) -> Result<(), ConsoleCliError> {
+    let state_dir = match &args.state_dir {
+        Some(d) => d.clone(),
+        None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
+    };
+    let control_socket = args
+        .control_socket
+        .unwrap_or_else(|| default_ingress_control_socket_path(&state_dir));
+
+    match args.command {
+        ConsoleDevicesCommands::List { json } => {
+            let devices = if control_socket.exists() {
+                match send_ingress_control_request(
+                    &control_socket,
+                    &IngressControlRequest::ListDevices,
+                )
+                .await?
+                {
+                    IngressControlResponse::Devices { devices } => devices.devices,
+                    other => {
+                        return Err(ConsoleCliError::ControlIpc(IngressControlError::Remote(
+                            format!("unexpected list response: {other:?}"),
+                        )));
+                    }
+                }
+            } else {
+                let ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))?;
+                ledger.list_console_devices()?
             };
-            let mut kc = FactoryKeychain::in_dir(&state_dir);
-            if let Ok(exe) = std::env::current_exe() {
-                kc = kc.with_trusted_bin(exe);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&devices).unwrap_or_else(|_| "[]".into())
+                );
+            } else if devices.is_empty() {
+                println!("no console devices paired");
+            } else {
+                println!(
+                    "{:<24}  {:<22}  {:<12}  {:<10}",
+                    "DEVICE_ID", "DISPLAY_NAME", "PLATFORM", "STATUS"
+                );
+                for dev in devices {
+                    let status = if dev.revoked_at_ms.is_some() {
+                        "revoked"
+                    } else {
+                        "active"
+                    };
+                    println!(
+                        "{:<24}  {:<22}  {:<12}  {:<10}",
+                        dev.device_id,
+                        dev.display_name,
+                        dev.platform.as_db_str(),
+                        status
+                    );
+                }
             }
-            if !kc.keychain_path().exists() {
-                kc.init()?;
+            Ok(())
+        }
+        ConsoleDevicesCommands::Revoke {
+            device_id,
+            reason,
+            json,
+        } => {
+            let revocation = if control_socket.exists() {
+                match send_ingress_control_request(
+                    &control_socket,
+                    &IngressControlRequest::RevokeDevice {
+                        device_id: device_id.clone(),
+                        reason: reason.clone(),
+                    },
+                )
+                .await?
+                {
+                    IngressControlResponse::Revoked { revocation } => revocation,
+                    other => {
+                        return Err(ConsoleCliError::ControlIpc(IngressControlError::Remote(
+                            format!("unexpected revoke response: {other:?}"),
+                        )));
+                    }
+                }
+            } else {
+                let ledger = RunsLedger::open(state_dir.join("runs-ledger.db"))?;
+                let now_ms = crate::ui::auth::current_unix_ms();
+                let dto = ledger.revoke_console_device(&device_id, reason.as_deref(), now_ms)?;
+                let released_leases = ledger
+                    .release_device_writer_leases(&device_id, now_ms)
+                    .unwrap_or(0);
+                tsf_policy::console_contracts::RevokeDeviceResponse {
+                    device_id: dto.device_id,
+                    revoked: true,
+                    closed_streams: 0,
+                    released_leases,
+                    revoked_at_ms: dto.revoked_at_ms.unwrap_or(now_ms),
+                }
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&revocation).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "revoked {} (closed_streams={}, released_leases={})",
+                    revocation.device_id, revocation.closed_streams, revocation.released_leases
+                );
             }
-            let opener_bin = pair_args
-                .opener
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_MACOS_OPEN_BIN));
-            let opener: Arc<dyn UrlSchemeOpener> = Arc::new(CommandUrlSchemeOpener::new(opener_bin));
-            let mut stdout = std::io::stdout();
-            execute_console_pair_with_store(pair_args, &kc, Some(opener), &mut stdout)
+            Ok(())
         }
     }
 }
 
-/// Testable execution core for `tsf console pair [--qr]`.
+/// Request an ingress-owned 120s single-use challenge over `ingress-control.sock` and emit the
+/// Phase 3 `v=2` QR or LaunchServices deep link (NEVER containing any reusable Bearer token).
+pub async fn execute_console_pair_via_control_socket(
+    args: ConsolePairArgs,
+    control_socket: &std::path::Path,
+    opener: Option<Arc<dyn UrlSchemeOpener>>,
+    out: &mut dyn Write,
+) -> Result<(), ConsoleCliError> {
+    let state_dir = match &args.state_dir {
+        Some(d) => d.clone(),
+        None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
+    };
+    let (lan_host, port) = resolve_console_lan_host_and_port(&args, &state_dir);
+    let platform_hint = if args.qr {
+        Some(ConsoleDevicePlatform::Ios)
+    } else {
+        Some(ConsoleDevicePlatform::MacosLan)
+    };
+    let resp = send_ingress_control_request(
+        control_socket,
+        &IngressControlRequest::CreatePairChallenge {
+            display_name: args.name.clone(),
+            platform_hint,
+            lan_host: lan_host.clone(),
+            port,
+        },
+    )
+    .await?;
+    let challenge = match resp {
+        IngressControlResponse::PairChallenge { challenge } => challenge,
+        other => {
+            return Err(ConsoleCliError::ControlIpc(IngressControlError::Remote(
+                format!("unexpected create_pair_challenge response: {other:?}"),
+            )));
+        }
+    };
+    emit_pair_challenge_output(
+        &args,
+        &lan_host,
+        port,
+        &challenge.pair_uri,
+        &challenge.challenge,
+        opener,
+        out,
+    )
+}
+
+/// Testable offline execution core for `tsf console pair [--qr]` (always emits Phase 3 `v=2`
+/// single-use challenge + TLS SPKI pin URI — NEVER embeds `tsf-ui-operator-secret` or any
+/// reusable Bearer token!).
 pub fn execute_console_pair_with_store(
     args: ConsolePairArgs,
-    secret_store: &dyn SecretStore,
+    _secret_store: &dyn SecretStore,
     opener: Option<Arc<dyn UrlSchemeOpener>>,
     out: &mut dyn Write,
 ) -> Result<(), ConsoleCliError> {
@@ -161,8 +520,84 @@ pub fn execute_console_pair_with_store(
     fs::create_dir_all(&state_dir)?;
     let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
 
-    let token = load_or_provision_operator_secret(secret_store)?;
+    let (lan_host, port) = resolve_console_lan_host_and_port(&args, &state_dir);
+    let tls_identity = ensure_console_tls_identity(
+        &state_dir.join("tls"),
+        &[lan_host.clone(), "127.0.0.1".to_string()],
+        &["localhost".to_string()],
+    )?;
+    let store = PairingChallengeStore::new();
+    let challenge = store.create_challenge(
+        &args.name,
+        if args.qr {
+            Some(ConsoleDevicePlatform::Ios)
+        } else {
+            Some(ConsoleDevicePlatform::MacosLan)
+        },
+        &tls_identity.spki_pin_sha256,
+        &lan_host,
+        port,
+        crate::ui::auth::current_unix_ms(),
+    )?;
 
+    emit_pair_challenge_output(
+        &args,
+        &lan_host,
+        port,
+        &challenge.pair_uri,
+        &challenge.challenge,
+        opener,
+        out,
+    )
+}
+
+fn emit_pair_challenge_output(
+    args: &ConsolePairArgs,
+    lan_host: &str,
+    port: u16,
+    pair_uri: &str,
+    challenge_secret: &str,
+    opener: Option<Arc<dyn UrlSchemeOpener>>,
+    out: &mut dyn Write,
+) -> Result<(), ConsoleCliError> {
+    let formatted_lan = format_url_host(lan_host);
+    if args.qr {
+        let matrix = encode_qr_matrix(pair_uri)?;
+        let qr_art = render_qr_unicode(&matrix);
+
+        writeln!(
+            out,
+            "TSFConsole pairing QR (v=2 single-use 120s challenge, lan={formatted_lan}:{port}, local=127.0.0.1:{port})"
+        )?;
+        writeln!(
+            out,
+            "Scan with iPhone or iPad Camera to pair TSFConsole over home Wi-Fi or WireGuard:\n"
+        )?;
+        write!(out, "{qr_art}")?;
+        out.flush()?;
+        return Ok(());
+    }
+
+    let opener =
+        opener.ok_or_else(|| ConsoleCliError::Launch("no URL scheme opener configured".into()))?;
+    if let Err(err) = opener.open_url(pair_uri) {
+        let encoded_c = percent_encode_query_component(challenge_secret);
+        let sanitized = err
+            .to_string()
+            .replace(challenge_secret, "<redacted>")
+            .replace(encoded_c.as_str(), "<redacted>");
+        return Err(ConsoleCliError::Launch(sanitized));
+    }
+
+    writeln!(
+        out,
+        "Opened TSFConsole pairing deep link (v=2 single-use 120s challenge, lan={formatted_lan}:{port}, local=127.0.0.1:{port})"
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+fn resolve_console_lan_host_and_port(args: &ConsolePairArgs, state_dir: &std::path::Path) -> (String, u16) {
     let host_cfg = fs::read_to_string(state_dir.join("host.toml"))
         .ok()
         .and_then(|raw| HostConfig::from_toml_str(&raw).ok());
@@ -191,53 +626,17 @@ pub fn execute_console_pair_with_store(
     let detected_ips = detect_active_ipv4_addrs();
     let lan_host =
         select_console_lan_host(args.lan_host.as_deref(), ui_bind, &allowlist, &detected_ips);
-    let formatted_lan = format_url_host(&lan_host);
-    let pair_uri = build_console_pair_uri(&lan_host, port, token.as_str());
-
-    if args.qr {
-        let matrix = encode_qr_matrix(pair_uri.as_str())?;
-        let qr_art = render_qr_unicode(&matrix);
-
-        writeln!(
-            out,
-            "TSFConsole pairing QR (lan={formatted_lan}:{port}, local=127.0.0.1:{port})"
-        )?;
-        writeln!(
-            out,
-            "Scan with iPhone or iPad Camera to pair TSFConsole over home Wi-Fi or WireGuard:\n"
-        )?;
-        write!(out, "{qr_art}")?;
-        out.flush()?;
-        return Ok(());
-    }
-
-    let opener =
-        opener.ok_or_else(|| ConsoleCliError::Launch("no URL scheme opener configured".into()))?;
-    if let Err(err) = opener.open_url(pair_uri.as_str()) {
-        let encoded_tok = percent_encode_query_component(token.as_str());
-        let sanitized = err
-            .to_string()
-            .replace(token.as_str(), "<redacted>")
-            .replace(encoded_tok.as_str(), "<redacted>");
-        return Err(ConsoleCliError::Launch(sanitized));
-    }
-
-    writeln!(
-        out,
-        "Opened TSFConsole pairing deep link (lan={formatted_lan}:{port}, local=127.0.0.1:{port})"
-    )?;
-    out.flush()?;
-    Ok(())
+    (lan_host, port)
 }
 
-/// Build the canonical `tsf-console://pair?lan=<lan_ip>:<port>&local=127.0.0.1:<port>&token=<percent_encoded_secret>` URI.
-pub fn build_console_pair_uri(lan_host: &str, port: u16, raw_secret: &str) -> Zeroizing<String> {
-    let encoded_token = percent_encode_query_component(raw_secret);
-    Zeroizing::new(format!(
-        "tsf-console://pair?lan={}:{port}&local=127.0.0.1:{port}&token={}",
-        format_url_host(lan_host),
-        encoded_token.as_str()
-    ))
+/// Build the Phase 3 `tsf-console://pair?v=2&lan=<lan_ip>:<port>&local=127.0.0.1:<port>&challenge=<c>&pin=<spki_pin>` URI.
+pub fn build_console_pair_v2_uri(
+    lan_host: &str,
+    port: u16,
+    challenge: &str,
+    spki_pin: &str,
+) -> String {
+    build_pair_v2_uri(&strip_host_port(lan_host), port, challenge, spki_pin)
 }
 
 /// Percent-encode a query parameter value according to RFC 3986 §2.3 unreserved characters.
@@ -253,13 +652,7 @@ pub fn percent_encode_query_component(raw: &str) -> Zeroizing<String> {
     Zeroizing::new(out)
 }
 
-/// Choose the optimal LAN host/IP for `tsf console pair`, prioritizing:
-/// 1. Explicit `--lan-host` CLI override,
-/// 2. Non-wildcard non-loopback `ui_bind` IP in `host.toml` within `ui_allowed_cidrs`,
-/// 3. Active home LAN interface IP (`192.168.1.0/24`, e.g. `192.168.1.201`) within `ui_allowed_cidrs`,
-/// 4. Active WireGuard interface IP (`192.168.3.0/24`) within `ui_allowed_cidrs`,
-/// 5. Any other active non-loopback IPv4 within `ui_allowed_cidrs`,
-/// 6. `"127.0.0.1"` fallback.
+/// Choose the optimal LAN host/IP for `tsf console pair`.
 pub fn select_console_lan_host(
     explicit_lan_host: Option<&str>,
     ui_bind: &str,
@@ -301,29 +694,6 @@ pub fn select_console_lan_host(
     }
 
     "127.0.0.1".to_string()
-}
-
-fn load_or_provision_operator_secret(
-    secret_store: &dyn SecretStore,
-) -> Result<Zeroizing<String>, ConsoleCliError> {
-    match secret_store.read_secret(DEFAULT_UI_SECRET_ACCOUNT) {
-        Ok(raw) => {
-            let trimmed = Zeroizing::new(
-                String::from_utf8_lossy(raw.as_slice())
-                    .trim()
-                    .to_string(),
-            );
-            if !trimmed.is_empty() {
-                return Ok(trimmed);
-            }
-        }
-        Err(KeychainError::NotFound(_)) => {}
-        Err(other) => return Err(ConsoleCliError::Keychain(other)),
-    }
-
-    let generated = random_hex(32)?;
-    secret_store.set_secret(DEFAULT_UI_SECRET_ACCOUNT, generated.as_bytes())?;
-    Ok(generated)
 }
 
 fn parse_bind_port(ui_bind: &str) -> Option<u16> {

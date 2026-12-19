@@ -19,16 +19,20 @@ use tsf_activities::webhook::{
 };
 use tsf_adapters::crypto::compute_github_webhook_signature;
 use tsf_adapters::gh_operator::GhCliOperatorClient;
-use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
+use tsf_adapters::keychain::InMemorySecretStore;
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
-use tsf_bin::auth::DEFAULT_UI_SECRET_ACCOUNT;
 use tsf_bin::ingress::{
     IngressRuntimeConfig, UiListenerState, WebhookListenerState, build_ui_router_with_console,
     build_webhook_router, run_ingress_servers_with_ui,
 };
 use tsf_bin::ui::actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
+use tsf_bin::ui::auth::LOCAL_CAPABILITY_HEADER;
+use tsf_bin::ui::helper_uds::build_local_helper_router;
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
 use tsf_policy::config::{ProjectsConfig, RunnerPool};
+use tsf_policy::console_contracts::{
+    CallerAuthority, ConsoleDevicePlatform, ERROR_CODE_LOCAL_UDS_REQUIRED,
+};
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::implement::compute_issue_body_sha256;
 use tsf_policy::ui::{CHECK_FAILURE_BLOCK_SCHEMA, INCEPTION_OPTIONS_BLOCK_SCHEMA};
@@ -232,10 +236,20 @@ async fn attention_inbox_triage_syncs_read_unread_and_early_wake_snooze_across_d
     ));
     let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
     let secrets = Arc::new(InMemorySecretStore::new());
-    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    secrets
-        .set_secret(DEFAULT_UI_SECRET_ACCOUNT, token.as_bytes())
-        .unwrap();
+    let token_owned = ledger
+        .lock()
+        .unwrap()
+        .provision_console_device(
+            "Test Inbox Device",
+            ConsoleDevicePlatform::MacosLan,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            1_797_695_000_000,
+        )
+        .unwrap()
+        .raw_token
+        .to_string();
+    let token = token_owned.as_str();
 
     let cidrs = vec![
         "127.0.0.0/8".to_string(),
@@ -454,10 +468,19 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     ));
     let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
     let secrets = Arc::new(InMemorySecretStore::new());
-    let op_token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-    secrets
-        .set_secret(DEFAULT_UI_SECRET_ACCOUNT, op_token.as_bytes())
-        .unwrap();
+    let op_token = ledger
+        .lock()
+        .unwrap()
+        .provision_console_device(
+            "Test Actions Device",
+            ConsoleDevicePlatform::MacosLan,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            1_797_695_000_000,
+        )
+        .unwrap()
+        .raw_token
+        .to_string();
 
     let cidrs = vec![
         "127.0.0.0/8".to_string(),
@@ -533,7 +556,7 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
         Arc::new(UiListenerState {
             ui_allowed_cidrs: allowlist,
         }),
-        Some(console),
+        Some(Arc::clone(&console)),
     );
     let wh_secret = b"top-secret-webhook-key".to_vec();
     let wh_router = build_webhook_router(Arc::new(WebhookListenerState {
@@ -912,8 +935,44 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
         assert_eq!(started[1].default_pool, RunnerPool::MacosXcode);
     }
 
-    let (st_bad_slug, _) = post_ui(
+    // Spec §3.1: Remote `:7334` callers are denied `inception/pick` (403 local_uds_required)
+    // because picking an inception slug triggers `projects.toml` enrollment; Local Mac UDS succeeds.
+    let (st_remote_pick, remote_pick_json) = post_ui(
         "/api/v1/actions/inception/pick",
+        json!({
+            "workflow_id": inception_wf_id,
+            "choice": "2",
+        }),
+    )
+    .await;
+    assert_eq!(st_remote_pick, StatusCode::FORBIDDEN);
+    assert_eq!(remote_pick_json["code"], ERROR_CODE_LOCAL_UDS_REQUIRED);
+
+    let local_cap = Zeroizing::new("local_test_capability_0123456789abcdef0123456789abcdef".to_string());
+    let local_router = build_local_helper_router(Arc::clone(&console), local_cap.clone());
+    let post_local = |path: &'static str, body: Value| {
+        let local_router = local_router.clone();
+        let cap = local_cap.to_string();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(LOCAL_CAPABILITY_HEADER, cap)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let resp = local_router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, val)
+        }
+    };
+
+    let (st_bad_slug, _) = post_local(
+        "/local/v1/actions/inception/pick",
         json!({
             "workflow_id": inception_wf_id,
             "choice": "nonexistent-slug",
@@ -922,8 +981,8 @@ async fn hitl_write_through_enforces_prompt_concurrency_executes_via_host_gh_mik
     .await;
     assert_eq!(st_bad_slug, StatusCode::BAD_REQUEST);
 
-    let (st_pick_slug, pick_json) = post_ui(
-        "/api/v1/actions/inception/pick",
+    let (st_pick_slug, pick_json) = post_local(
+        "/local/v1/actions/inception/pick",
         json!({
             "workflow_id": inception_wf_id,
             "thread_id": inception_wf_id,
@@ -1141,10 +1200,20 @@ async fn ui_reads_and_write_through_actions_remain_operational_during_40m_tsf_wo
         // Spin up `:7334` `tsf ui` bound to real TemporalTriggerClient + TemporalUiOrchestratorClient + host gh!
         let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
         let secrets = Arc::new(InMemorySecretStore::new());
-        let op_tok = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
-        secrets
-            .set_secret(DEFAULT_UI_SECRET_ACCOUNT, op_tok.as_bytes())
-            .unwrap();
+        let op_tok_owned = driver_ledger
+            .lock()
+            .unwrap()
+            .provision_console_device(
+                "Test Drain Actions Device",
+                ConsoleDevicePlatform::MacosLan,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_695_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string();
+        let op_tok = op_tok_owned.as_str();
         let cidrs = vec!["127.0.0.0/8".to_string()];
         let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
 

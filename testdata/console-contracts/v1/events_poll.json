@@ -1,0 +1,21 @@
+{
+  "after_cursor": 41,
+  "events": [
+    {
+      "actionable": false,
+      "block_schema": "review-finding@1",
+      "channel_path": "temporal-sdk-zig/pr/12",
+      "created_at_ms": 1797695000000,
+      "cursor_id": 42,
+      "payload": {
+        "summary": "All cold checks green",
+        "verdict": "approve"
+      },
+      "project_id": "temporal-sdk-zig",
+      "run_ulid": "01JEXAMPLE0000000000000001",
+      "thread_id": "workitem/temporal-sdk-zig/issue-101",
+      "workitem_id": "workitem/temporal-sdk-zig/issue-101"
+    }
+  ],
+  "latest_cursor": 42
+}

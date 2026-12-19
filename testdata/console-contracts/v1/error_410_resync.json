@@ -1,0 +1,7 @@
+{
+  "earliest_retained_seq": 840,
+  "error": "resync_required",
+  "latest_seq": 1024,
+  "requested_after": 12,
+  "session_id": "ses_01jcontract000000000001"
+}

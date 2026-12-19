@@ -1,0 +1,45 @@
+{
+  "checked_at_ms": 1797695000000,
+  "clis": [
+    {
+      "active_in_routing": true,
+      "auth_present": true,
+      "harness": "agy",
+      "informational_only": false,
+      "installed": true,
+      "policy_role": "primary_planning_and_coding (gemini-4-neon-high)",
+      "quota_remaining_fraction": 0.88,
+      "quota_resets_at_ms": 1797698600000,
+      "verified_version": "1.6.0",
+      "version": "1.6.0",
+      "version_drifted": false
+    },
+    {
+      "active_in_routing": true,
+      "auth_present": true,
+      "harness": "codex",
+      "informational_only": false,
+      "installed": true,
+      "policy_role": "cross_family_brake_and_decision_arbiter (gpt-6.3-astra)",
+      "quota_remaining_fraction": 0.94,
+      "quota_resets_at_ms": 1797698600000,
+      "verified_version": "0.178.0",
+      "version": "0.178.0",
+      "version_drifted": false
+    },
+    {
+      "active_in_routing": false,
+      "auth_present": false,
+      "harness": "claude",
+      "informational_only": true,
+      "installed": false,
+      "policy_role": "optional_opt_in_retired_from_default_routing",
+      "quota_remaining_fraction": null,
+      "quota_resets_at_ms": null,
+      "verified_version": null,
+      "version": null,
+      "version_drifted": false
+    }
+  ],
+  "routing_policy_version": "neon_astra_high_v2"
+}

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::rand::fill as random_fill;
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,9 @@ use tsf_adapters::gh_operator::{
 use tsf_adapters::ledger::LedgerError;
 use tsf_adapters::ledger_ui::DEFAULT_UI_INBOX_LIMIT;
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoRole, RunnerPool};
+use tsf_policy::console_contracts::{
+    CallerAuthority, ConsoleOperation, check_operation_authority,
+};
 use tsf_policy::id::RunId;
 use tsf_policy::implement::clarification_marker;
 use tsf_policy::inception::{
@@ -52,7 +55,7 @@ use tsf_workflows::workitem::{
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
 use crate::ui::UiConsoleState;
-use crate::ui::auth::current_unix_ms;
+use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 
 /// Orchestrator signal/start boundary for greenfield `Inception` write-through actions on `:7334`.
 ///
@@ -990,9 +993,28 @@ pub async fn handle_merge_pr(
 /// `tsf worker`.
 pub async fn handle_start_inception(
     State(state): State<Arc<UiConsoleState>>,
+    caller: Option<Extension<AuthenticatedCaller>>,
     Json(req): Json<NewProjectComposerRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
+
+    // Spec §3.1: remote paired clients may propose/inspect inception, but `auto_accept_first`
+    // writes `projects.toml` automatically and requires Local Mac UDS authority.
+    let authority = caller
+        .map(|Extension(c)| c.authority)
+        .unwrap_or(CallerAuthority::RemotePairedDevice);
+    if req.auto_accept_first
+        && let Err(err) =
+            check_operation_authority(authority, ConsoleOperation::InceptionEnrollProjectsToml)
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "error": err.to_string(),
+                "code": err.error_code(),
+            }),
+        );
+    }
 
     let idea = req.idea.trim().to_string();
     if idea.is_empty() {
@@ -1086,9 +1108,27 @@ pub async fn handle_start_inception(
 /// immediately without blocking on `tsf worker`.
 pub async fn handle_pick_inception_slug(
     State(state): State<Arc<UiConsoleState>>,
+    caller: Option<Extension<AuthenticatedCaller>>,
     Json(req): Json<PickInceptionSlugActionRequest>,
 ) -> Response {
     let now_ms = current_unix_ms();
+
+    // Spec §3.1: `inception/pick` triggers `projects.toml` enrollment and requires Local Mac UDS
+    // authority (`POST /local/v1/inception/{id}/authorize-enroll`).
+    let authority = caller
+        .map(|Extension(c)| c.authority)
+        .unwrap_or(CallerAuthority::RemotePairedDevice);
+    if let Err(err) =
+        check_operation_authority(authority, ConsoleOperation::InceptionEnrollProjectsToml)
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({
+                "error": err.to_string(),
+                "code": err.error_code(),
+            }),
+        );
+    }
 
     let workflow_id = req.workflow_id.trim().to_string();
     let raw_choice = req.choice.trim().to_string();

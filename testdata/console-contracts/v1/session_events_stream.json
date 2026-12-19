@@ -1,0 +1,282 @@
+{
+  "earliest_retained_seq": 1,
+  "events": [
+    {
+      "event_id": "evt_01jcontract000000000001",
+      "kind": "session.created",
+      "payload": {
+        "execution_mode": "disposable_runner",
+        "harness": "agy",
+        "profile": "project_assist",
+        "project_id": "temporal-sdk-zig"
+      },
+      "schema_version": 1,
+      "seq": 1,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000100,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000002",
+      "kind": "session.attached",
+      "payload": {
+        "attachment_id": "att_01",
+        "device_id": "dev_local_01",
+        "lease_expires_at_ms": 1797695060000,
+        "mode": "writer",
+        "session_id": "ses_01jcontract000000000001",
+        "writer_revision": 1
+      },
+      "schema_version": 1,
+      "seq": 2,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000200,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000003",
+      "kind": "turn.queued",
+      "payload": {
+        "priority": "P3",
+        "prompt_redacted": "Inspect perf guard baseline",
+        "turn_id": "trn_01",
+        "waiting_reason": "capacity_slot"
+      },
+      "schema_version": 1,
+      "seq": 3,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000300,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000004",
+      "kind": "turn.started",
+      "payload": {
+        "adapter_mode": "stream_json",
+        "harness": "agy",
+        "model": "gemini-4-neon-high",
+        "resumed_from_summary": false,
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 4,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000400,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000005",
+      "kind": "assistant.delta",
+      "payload": {
+        "channel": "text",
+        "chunk_index": 0,
+        "text": "Inspecting .tsf.toml...",
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 5,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000500,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000006",
+      "kind": "assistant.completed",
+      "payload": {
+        "message_redacted": "Inspection complete.",
+        "stop_reason": "end_turn",
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 6,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000600,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000007",
+      "kind": "tool.started",
+      "payload": {
+        "args_summary": "{\"project_id\":\"temporal-sdk-zig\"}",
+        "call_id": "call_01",
+        "source": "tsf_mcp",
+        "tool_name": "get_project_config",
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 7,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000700,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000008",
+      "kind": "tool.completed",
+      "payload": {
+        "call_id": "call_01",
+        "duration_ms": 14,
+        "result_summary": "Loaded project config",
+        "status": "ok",
+        "tool_name": "get_project_config",
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 8,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000800,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000009",
+      "kind": "question.requested",
+      "payload": {
+        "input_kind": "choice",
+        "instructions_md": "Select target regression budget.",
+        "request_id": "q_01",
+        "title": "Confirm perf guard threshold"
+      },
+      "schema_version": 1,
+      "seq": 9,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695000900,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000010",
+      "kind": "proposal.created",
+      "payload": {
+        "diff_preview": "+enabled = true",
+        "diff_sha256": "e50e15aec4de091d82d4c1a3052e8ee989c0ea4411088a82657ad25cbfdadca4",
+        "origin": "agent_turn",
+        "proposal_id": "prp_01jcontract000000000001",
+        "proposal_kind": "config_change",
+        "summary": "Enroll repository configuration",
+        "target": "host:projects.toml:mikeacjones/temporal-sdk-zig"
+      },
+      "schema_version": 1,
+      "seq": 10,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001000,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000011",
+      "kind": "approval.requested",
+      "payload": {
+        "approval_id": "apr_01jcontract000000000001",
+        "authorized_principal": "device:dev_local_01",
+        "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+        "diff_sha256": "e50e15aec4de091d82d4c1a3052e8ee989c0ea4411088a82657ad25cbfdadca4",
+        "expires_at_ms": 1797695900000,
+        "nonce": "nce_01jcontract000000000001",
+        "operation": "onboarding.enroll",
+        "payload_sha256": "cf576adfb29eb4866487ec6f758feeb31fc0e9a35c510fe005c666a560aa70da",
+        "policy_revision": "v3:neon_astra_high_v2",
+        "proposal_id": "prp_01jcontract000000000001",
+        "registry_revision": "sha256:3c9b00000000000000000000000000000000000000000000000000000000f12a",
+        "required_authority": "local_uds",
+        "session_id": "ses_01jcontract000000000001",
+        "status": "pending",
+        "target": "host:projects.toml:mikeacjones/temporal-sdk-zig",
+        "validation_evidence_sha256": "d7e403959d53e634f43bb838f75ef99bc92a07f83ee6f1541b3d7a613879681b"
+      },
+      "schema_version": 1,
+      "seq": 11,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001100,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000012",
+      "kind": "approval.resolved",
+      "payload": {
+        "approval_id": "apr_01jcontract000000000001",
+        "decided_by_device_id": "dev_local_01",
+        "decision": "approved",
+        "operation_id": "op_01jcontract000000000001",
+        "status": "executed"
+      },
+      "schema_version": 1,
+      "seq": 12,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001200,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000013",
+      "kind": "usage.updated",
+      "payload": {
+        "cached_tokens": 800,
+        "input_tokens": 1240,
+        "output_tokens": 310,
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 13,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001300,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000014",
+      "kind": "turn.completed",
+      "payload": {
+        "duration_ms": 4200,
+        "final_message_redacted": "Done.",
+        "status": "succeeded",
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 14,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001400,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000015",
+      "kind": "turn.interrupted",
+      "payload": {
+        "interrupted_by": "operator",
+        "turn_id": "trn_01",
+        "usage_recovered": true
+      },
+      "schema_version": 1,
+      "seq": 15,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001500,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000016",
+      "kind": "turn.failed",
+      "payload": {
+        "failure_bucket": "harness_timeout",
+        "fault_code": "HARNESS_TURN_TIMEOUT",
+        "message": "Turn exceeded deadline",
+        "resumable": true,
+        "turn_id": "trn_01"
+      },
+      "schema_version": 1,
+      "seq": 16,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001600,
+      "turn_id": "trn_01"
+    },
+    {
+      "event_id": "evt_01jcontract000000000017",
+      "kind": "session.closed",
+      "payload": {
+        "closed_by_device_id": "dev_local_01",
+        "expired_approval_ids": [],
+        "reason": "operator_closed"
+      },
+      "schema_version": 1,
+      "seq": 17,
+      "session_id": "ses_01jcontract000000000001",
+      "ts_ms": 1797695001700,
+      "turn_id": "trn_01"
+    }
+  ],
+  "latest_seq": 17,
+  "session_id": "ses_01jcontract000000000001"
+}

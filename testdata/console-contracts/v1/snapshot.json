@@ -1,0 +1,32 @@
+{
+  "channels": [
+    {
+      "last_cursor": 42,
+      "path": "temporal-sdk-zig/general",
+      "unread": 1
+    }
+  ],
+  "inbox": [
+    {
+      "actionable_event_count": 1,
+      "is_unread": true,
+      "project_id": "temporal-sdk-zig",
+      "thread_id": "workitem/temporal-sdk-zig/issue-101"
+    }
+  ],
+  "latest_cursor": 42,
+  "projects": [
+    "temporal-sdk-zig"
+  ],
+  "quota": {
+    "agy:gemini": {
+      "remaining_fraction": 0.88,
+      "resets_at_ms": 1797698600000
+    },
+    "codex:chatgpt": {
+      "remaining_fraction": 0.94,
+      "resets_at_ms": 1797698600000
+    }
+  },
+  "unread_count": 1
+}

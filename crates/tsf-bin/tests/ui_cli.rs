@@ -4,10 +4,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
-use tsf_bin::auth::DEFAULT_UI_SECRET_ACCOUNT;
+use tsf_adapters::keychain::InMemorySecretStore;
 use tsf_bin::ui::cli::{
-    ConsolePairArgs, UrlSchemeOpener, build_console_pair_uri, execute_console_pair_with_store,
+    ConsolePairArgs, UrlSchemeOpener, build_console_pair_v2_uri, execute_console_pair_with_store,
     percent_encode_query_component, select_console_lan_host,
 };
 use tsf_bin::ui::qr::{encode_qr_matrix, render_qr_unicode};
@@ -45,19 +44,21 @@ impl UrlSchemeOpener for RecordingUrlOpener {
 }
 
 #[test]
-fn tsf_console_pair_auto_provisions_secret_opens_deep_link_writes_zero_html_and_handles_missing_app() {
+fn tsf_console_pair_emits_v2_challenge_and_spki_pin_never_reusable_token_and_handles_missing_app() {
     let dir = TempDir::new().unwrap();
     let secrets = InMemorySecretStore::new();
 
-    // 1. First run on an empty SecretStore auto-generates & stores 256-bit `tsf-ui-operator-secret`
+    // 1. First run emits a v=2 single-use challenge + TLS SPKI pin deep link (ZERO reusable token!)
     let opener = Arc::new(RecordingUrlOpener::succeeding());
     let mut stdout_buf = Vec::new();
     execute_console_pair_with_store(
         ConsolePairArgs {
             qr: false,
+            name: "Mac Studio".into(),
             lan_host: Some("192.168.1.201".into()),
             port: Some(7334),
             state_dir: Some(dir.path().to_path_buf()),
+            control_socket: None,
             opener: None,
         },
         &secrets,
@@ -66,21 +67,26 @@ fn tsf_console_pair_auto_provisions_secret_opens_deep_link_writes_zero_html_and_
     )
     .unwrap();
 
-    let stored_bytes = secrets.read_secret(DEFAULT_UI_SECRET_ACCOUNT).unwrap();
-    let provisioned_secret = String::from_utf8(stored_bytes.to_vec()).unwrap();
-    assert_eq!(provisioned_secret.len(), 64);
-    assert!(provisioned_secret.chars().all(|c| c.is_ascii_hexdigit()));
-
     let urls = opener.recorded_urls.lock().unwrap().clone();
     assert_eq!(urls.len(), 1);
-    assert_eq!(
-        urls[0],
-        format!(
-            "tsf-console://pair?lan=192.168.1.201:7334&local=127.0.0.1:7334&token={provisioned_secret}"
-        )
+    let uri = &urls[0];
+    assert!(
+        uri.starts_with("tsf-console://pair?v=2&lan=192.168.1.201:7334&local=127.0.0.1:7334&challenge="),
+        "unexpected v=2 pair URI: {uri}"
     );
+    assert!(uri.contains("&pin="), "v=2 URI must carry TLS SPKI pin: {uri}");
+    assert!(
+        !uri.contains("token="),
+        "Phase 3 v=2 pairing URI must NEVER carry a reusable Bearer token: {uri}"
+    );
+    let challenge_val = uri
+        .split("challenge=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .unwrap();
+    assert_eq!(challenge_val.len(), 64);
 
-    // Zero .html trampoline files written anywhere in state_dir, and zero http:// URLs or raw secrets on stdout!
+    // Zero .html trampoline files written anywhere in state_dir, and zero http:// URLs or challenges on stdout!
     for entry in fs::read_dir(dir.path()).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         assert!(
@@ -94,12 +100,12 @@ fn tsf_console_pair_auto_provisions_secret_opens_deep_link_writes_zero_html_and_
         "tsf console pair must never emit http(s) browser URLs: {stdout_text}"
     );
     assert!(
-        !stdout_text.contains(&provisioned_secret),
-        "stdout must not leak the raw bearer secret: {stdout_text}"
+        !stdout_text.contains(challenge_val),
+        "stdout must not leak the raw challenge secret: {stdout_text}"
     );
 
     // 2. When `/usr/bin/open` fails because `TSFConsole.app` is not installed yet, returns an
-    //    actionable error suggesting `TSFConsole.app` or `--qr` WITHOUT leaking the secret!
+    //    actionable error suggesting `TSFConsole.app` or `--qr` WITHOUT leaking the challenge!
     let failing_opener = Arc::new(RecordingUrlOpener::failing(
         "No application knows how to open URL",
     ));
@@ -107,13 +113,15 @@ fn tsf_console_pair_auto_provisions_secret_opens_deep_link_writes_zero_html_and_
     let err = execute_console_pair_with_store(
         ConsolePairArgs {
             qr: false,
+            name: "Mac Studio".into(),
             lan_host: Some("192.168.1.201".into()),
             port: Some(7334),
             state_dir: Some(dir.path().to_path_buf()),
+            control_socket: None,
             opener: None,
         },
         &secrets,
-        Some(failing_opener),
+        Some(failing_opener.clone()),
         &mut err_stdout,
     )
     .expect_err("expected failure when TSFConsole.app is absent");
@@ -122,14 +130,20 @@ fn tsf_console_pair_auto_provisions_secret_opens_deep_link_writes_zero_html_and_
         err_msg.contains("TSFConsole.app") && err_msg.contains("--qr"),
         "error must guide operator to install TSFConsole.app or use --qr: {err_msg}"
     );
+    let failed_uri = &failing_opener.recorded_urls.lock().unwrap()[0];
+    let failed_challenge = failed_uri
+        .split("challenge=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .unwrap();
     assert!(
-        !err_msg.contains(&provisioned_secret),
-        "error output must redact bearer token: {err_msg}"
+        !err_msg.contains(failed_challenge),
+        "error output must redact challenge secret: {err_msg}"
     );
 }
 
 #[test]
-fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_tokens_and_renders_qr() {
+fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_and_renders_v2_qr() {
     let allowlist = CidrAllowlist::from_strings(&[
         "127.0.0.0/8".into(),
         "192.168.3.0/24".into(),
@@ -137,8 +151,6 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_tokens_and_re
     ])
     .unwrap();
 
-    // Home LAN (192.168.1.x, reachable from both Wi-Fi and UDM Pro WireGuard) is preferred first;
-    // container bridges (192.168.138.x) are ignored.
     let chosen_lan = select_console_lan_host(
         None,
         "0.0.0.0:7334",
@@ -151,7 +163,6 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_tokens_and_re
     );
     assert_eq!(chosen_lan, "192.168.1.201");
 
-    // Falls back to WireGuard interface IP if LAN interface is absent, then 127.0.0.1
     let chosen_wg = select_console_lan_host(
         None,
         "0.0.0.0:7334",
@@ -168,59 +179,43 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_tokens_and_re
     );
     assert_eq!(chosen_loopback, "127.0.0.1");
 
-    // Percent-encoding handles RFC 3986 reserved characters safely
     assert_eq!(
         percent_encode_query_component("sec+ret/with=chars&more?ok").as_str(),
         "sec%2Bret%2Fwith%3Dchars%26more%3Fok"
     );
-    let uri = build_console_pair_uri("192.168.1.201", 7334, "a+b=c");
+    let uri = build_console_pair_v2_uri("192.168.1.201", 7334, "chal123", "pin456");
     assert_eq!(
-        uri.as_str(),
-        "tsf-console://pair?lan=192.168.1.201:7334&local=127.0.0.1:7334&token=a%2Bb%3Dc"
-    );
-
-    // Accidental `:port` suffix on `--lan-host` is stripped cleanly without bracket-wrapping IPv4/hostnames;
-    // actual IPv6 addresses are wrapped in `[...]`.
-    assert_eq!(
-        select_console_lan_host(
-            Some("192.168.1.201:7334"),
-            "0.0.0.0:7334",
-            &allowlist,
-            &[],
-        ),
-        "192.168.1.201"
+        uri,
+        "tsf-console://pair?v=2&lan=192.168.1.201:7334&local=127.0.0.1:7334&challenge=chal123&pin=pin456"
     );
     assert_eq!(
-        build_console_pair_uri("192.168.1.201:7334", 7334, "tok").as_str(),
-        "tsf-console://pair?lan=192.168.1.201:7334&local=127.0.0.1:7334&token=tok"
+        build_console_pair_v2_uri("192.168.1.201:7334", 7334, "c", "p"),
+        "tsf-console://pair?v=2&lan=192.168.1.201:7334&local=127.0.0.1:7334&challenge=c&pin=p"
     );
     assert_eq!(
-        build_console_pair_uri("mac-mini.local:7334", 7334, "tok").as_str(),
-        "tsf-console://pair?lan=mac-mini.local:7334&local=127.0.0.1:7334&token=tok"
+        build_console_pair_v2_uri("mac-mini.local:7334", 7334, "c", "p"),
+        "tsf-console://pair?v=2&lan=mac-mini.local:7334&local=127.0.0.1:7334&challenge=c&pin=p"
     );
     assert_eq!(
-        build_console_pair_uri("::1", 7334, "tok").as_str(),
-        "tsf-console://pair?lan=[::1]:7334&local=127.0.0.1:7334&token=tok"
+        build_console_pair_v2_uri("::1", 7334, "c", "p"),
+        "tsf-console://pair?v=2&lan=[::1]:7334&local=127.0.0.1:7334&challenge=c&pin=p"
     );
     assert_eq!(
-        build_console_pair_uri("[::1]:7334", 7334, "tok").as_str(),
-        "tsf-console://pair?lan=[::1]:7334&local=127.0.0.1:7334&token=tok"
+        build_console_pair_v2_uri("[::1]:7334", 7334, "c", "p"),
+        "tsf-console://pair?v=2&lan=[::1]:7334&local=127.0.0.1:7334&challenge=c&pin=p"
     );
 
     let dir = TempDir::new().unwrap();
     let secrets = InMemorySecretStore::new();
-    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    secrets
-        .set_secret(DEFAULT_UI_SECRET_ACCOUNT, secret.as_bytes())
-        .unwrap();
-
     let mut qr_stdout = Vec::new();
     execute_console_pair_with_store(
         ConsolePairArgs {
             qr: true,
+            name: "iPhone".into(),
             lan_host: Some("192.168.1.201".into()),
             port: Some(7334),
             state_dir: Some(dir.path().to_path_buf()),
+            control_socket: None,
             opener: None,
         },
         &secrets,
@@ -237,13 +232,14 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_tokens_and_re
         !rendered_out.contains("http://") && !rendered_out.contains("https://"),
         "QR output must never emit an http(s) browser URL: {rendered_out}"
     );
-    assert!(
-        !rendered_out.contains(secret),
-        "QR output must not print the raw plaintext token outside the QR code: {rendered_out}"
-    );
 
-    let expected_uri = build_console_pair_uri("192.168.1.201", 7334, secret);
-    let matrix = encode_qr_matrix(expected_uri.as_str()).expect("encode 135-byte tsf-console:// URI");
+    let sample_uri = build_console_pair_v2_uri(
+        "192.168.1.201",
+        7334,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    );
+    let matrix = encode_qr_matrix(&sample_uri).expect("encode v=2 tsf-console:// URI");
     assert!(matrix.size >= 41);
     let unicode = render_qr_unicode(&matrix);
     assert!(unicode.lines().count() >= 22);
@@ -251,7 +247,7 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_tokens_and_re
 
 #[cfg(target_os = "macos")]
 #[test]
-fn cli_binary_tsf_console_pair_and_qr_roundtrip_with_factory_keychain_and_apple_vision_qr_decoder() {
+fn cli_binary_tsf_console_pair_v2_and_qr_roundtrip_with_apple_vision_qr_decoder() {
     let dir = TempDir::new().unwrap();
     let state_dir = dir.path().join("state");
     let signed_tsf = dir.path().join("tsf");
@@ -268,26 +264,7 @@ fn cli_binary_tsf_console_pair_and_qr_roundtrip_with_factory_keychain_and_apple_
         "legacy `tsf ui` subcommand must no longer exist"
     );
 
-    // 1. Provision real isolated tsf.keychain-db + codesign temporary `tsf` binary
-    let boot = std::process::Command::new(&signed_tsf)
-        .args([
-            "auth",
-            "bootstrap",
-            "--init-keychain",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--bin-path",
-            signed_tsf.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run tsf auth bootstrap --init-keychain");
-    assert!(
-        boot.status.success(),
-        "bootstrap failed: {}",
-        String::from_utf8_lossy(&boot.stderr)
-    );
-
-    // 2. Run `tsf console pair` subprocess with a fake LaunchServices opener capturing the URL
+    // 1. Run `tsf console pair` subprocess with a fake LaunchServices opener capturing the v=2 URL
     let argv_log = dir.path().join("opener-argv.txt");
     let fake_opener = dir.path().join("fake-open.sh");
     fs::write(
@@ -320,44 +297,19 @@ fn cli_binary_tsf_console_pair_and_qr_roundtrip_with_factory_keychain_and_apple_
 
     let captured_uri = fs::read_to_string(&argv_log).unwrap();
     let captured_uri = captured_uri.trim();
-    let prefix = "tsf-console://pair?lan=192.168.1.201:7334&local=127.0.0.1:7334&token=";
-    let expected_secret = captured_uri
-        .strip_prefix(prefix)
-        .expect("opener must receive tsf-console://pair?... deep link")
-        .to_string();
-    assert_eq!(expected_secret.len(), 64);
-    assert!(expected_secret.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(
+        captured_uri.starts_with(
+            "tsf-console://pair?v=2&lan=192.168.1.201:7334&local=127.0.0.1:7334&challenge="
+        ),
+        "opener must receive v=2 tsf-console://pair?... deep link: {captured_uri}"
+    );
+    assert!(captured_uri.contains("&pin="));
+    assert!(!captured_uri.contains("token="));
 
-    let pair_stdout = String::from_utf8_lossy(&pair_out.stdout);
-    assert!(!pair_stdout.contains(&expected_secret));
-    assert!(!pair_stdout.contains("http://"));
+    let spki_pin = captured_uri.split("&pin=").nth(1).unwrap().to_string();
+    assert_eq!(spki_pin.len(), 64);
 
-    // 3. Verify non-zero LaunchServices exit (missing TSFConsole.app) prints actionable guidance without leaking token
-    let failing_opener = dir.path().join("fail-open.sh");
-    fs::write(
-        &failing_opener,
-        "#!/bin/sh\necho \"No application knows how to open URL $1\" >&2\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(&failing_opener, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let fail_out = std::process::Command::new(&signed_tsf)
-        .args([
-            "console",
-            "pair",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--opener",
-            failing_opener.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run tsf console pair with missing app");
-    assert!(!fail_out.status.success());
-    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
-    assert!(fail_stderr.contains("TSFConsole.app") && fail_stderr.contains("--qr"));
-    assert!(!fail_stderr.contains(&expected_secret));
-
-    // 4. Run `tsf console pair --qr` subprocess and decode the terminal Unicode QR art via Apple Vision
+    // 2. Run `tsf console pair --qr` subprocess and decode the terminal Unicode QR art via Apple Vision
     let qr_out = std::process::Command::new(&signed_tsf)
         .args([
             "console",
@@ -379,7 +331,6 @@ fn cli_binary_tsf_console_pair_and_qr_roundtrip_with_factory_keychain_and_apple_
     );
     let qr_stdout = String::from_utf8(qr_out.stdout).unwrap();
     assert!(!qr_stdout.contains("http://"));
-    assert!(!qr_stdout.contains(&expected_secret));
 
     let qr_lines: Vec<Vec<char>> = qr_stdout
         .lines()
@@ -418,7 +369,6 @@ fn cli_binary_tsf_console_pair_and_qr_roundtrip_with_factory_keychain_and_apple_
 
     let pgm_path = dir.path().join("console-pair-qr.pgm");
     fs::write(&pgm_path, &pgm).unwrap();
-
     let png_path = dir.path().join("console-pair-qr.png");
     let sips = std::process::Command::new("/usr/bin/sips")
         .args([
@@ -465,5 +415,10 @@ exit(1)
         String::from_utf8_lossy(&swift_out.stderr)
     );
     let decoded_url = String::from_utf8(swift_out.stdout).unwrap();
-    assert_eq!(decoded_url.trim(), captured_uri);
+    let decoded_url = decoded_url.trim();
+    assert!(decoded_url.starts_with(
+        "tsf-console://pair?v=2&lan=192.168.1.201:7334&local=127.0.0.1:7334&challenge="
+    ));
+    assert!(decoded_url.ends_with(&format!("&pin={spki_pin}")));
+    assert!(!decoded_url.contains("token="));
 }

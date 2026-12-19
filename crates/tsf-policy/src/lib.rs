@@ -7,6 +7,7 @@ pub mod adversarial;
 pub mod capacity;
 pub mod climb;
 pub mod config;
+pub mod console_contracts;
 pub mod contract;
 pub mod decompose;
 pub mod evidence;

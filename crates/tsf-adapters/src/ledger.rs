@@ -13,7 +13,7 @@ use thiserror::Error;
 pub const MAX_RUN_FTS_BYTES: usize = 64 * 1024;
 
 /// Current SQLite schema version recorded via `PRAGMA user_version`.
-pub const LEDGER_SCHEMA_VERSION: i32 = 2;
+pub const LEDGER_SCHEMA_VERSION: i32 = 3;
 
 /// Errors returned by [`RunsLedger`] operations.
 #[derive(Debug, Error)]
@@ -389,6 +389,7 @@ pub struct RunsLedger {
     pub(crate) conn: Connection,
     pub(crate) ui_notify: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) ui_in_proc_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) session_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl RunsLedger {
@@ -432,6 +433,7 @@ impl RunsLedger {
             conn,
             ui_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             ui_in_proc_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            session_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
         ledger.migrate()?;
         Ok(ledger)
@@ -441,10 +443,22 @@ impl RunsLedger {
         let tx = ImmediateTx::begin(&self.conn)?;
         self.conn.execute_batch(SCHEMA_V1_SQL)?;
         self.conn.execute_batch(SCHEMA_V2_SQL)?;
+        self.conn.execute_batch(SCHEMA_V3_SQL)?;
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {LEDGER_SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Return the shared dataless wakeup handle notified AFTER every interactive session event commit.
+    pub fn session_event_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.session_notify)
+    }
+
+    /// Wake all interactive session SSE/long-poll subscribers after a durable SQLite commit.
+    pub(crate) fn notify_session_change(&self) {
+        self.session_notify.notify_waiters();
+        self.bump_ui_change();
     }
 
     /// Query the current SQLite `PRAGMA user_version`.
@@ -1971,13 +1985,13 @@ impl RunsLedger {
     }
 }
 
-struct ImmediateTx<'a> {
+pub(crate) struct ImmediateTx<'a> {
     conn: &'a Connection,
     committed: bool,
 }
 
 impl<'a> ImmediateTx<'a> {
-    fn begin(conn: &'a Connection) -> Result<Self, LedgerError> {
+    pub(crate) fn begin(conn: &'a Connection) -> Result<Self, LedgerError> {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         Ok(Self {
             conn,
@@ -1985,7 +1999,7 @@ impl<'a> ImmediateTx<'a> {
         })
     }
 
-    fn commit(mut self) -> Result<(), LedgerError> {
+    pub(crate) fn commit(mut self) -> Result<(), LedgerError> {
         self.conn.execute_batch("COMMIT;")?;
         self.committed = true;
         Ok(())
@@ -2511,4 +2525,213 @@ CREATE TABLE IF NOT EXISTS release_staging_records (
     updated_at_ms        INTEGER NOT NULL,
     UNIQUE (project_id, version, generation)
 );
+";
+
+const SCHEMA_V3_SQL: &str = "
+CREATE TABLE IF NOT EXISTS interactive_sessions (
+    session_id            TEXT PRIMARY KEY,
+    profile               TEXT NOT NULL CHECK (profile IN (
+                              'host_onboarding','repo_onboarding',
+                              'project_assist','pipeline_authoring'
+                          )),
+    state                 TEXT NOT NULL CHECK (state IN (
+                              'idle','queued','running',
+                              'waiting_approval','waiting_input','closed','failed'
+                          )),
+    project_id            TEXT,
+    repo                  TEXT,
+    workitem_id           TEXT,
+    pinned_sha            TEXT,
+    harness               TEXT CHECK (harness IS NULL OR harness IN ('claude','codex','agy')),
+    adapter_mode          TEXT NOT NULL,
+    cli_session_ref       TEXT,
+    continuation_sha256   TEXT,
+    execution_mode        TEXT NOT NULL CHECK (execution_mode IN (
+                              'deterministic_local','bootstrap_container','disposable_runner'
+                          )),
+    title                 TEXT NOT NULL,
+    writer_device_id      TEXT,
+    writer_revision       INTEGER NOT NULL DEFAULT 0,
+    writer_lease_exp_ms   INTEGER,
+    earliest_retained_seq INTEGER NOT NULL DEFAULT 1,
+    last_seq              INTEGER NOT NULL DEFAULT 0,
+    created_by_device     TEXT NOT NULL,
+    idempotency_key       TEXT UNIQUE,
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL,
+    closed_at_ms          INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_isess_project_state ON interactive_sessions(project_id, state, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS interactive_turns (
+    turn_id              TEXT PRIMARY KEY,
+    session_id           TEXT NOT NULL REFERENCES interactive_sessions(session_id) ON DELETE CASCADE,
+    turn_index           INTEGER NOT NULL,
+    workflow_id          TEXT,
+    idempotency_key      TEXT NOT NULL,
+    prompt_redacted      TEXT NOT NULL,
+    harness              TEXT NOT NULL,
+    model                TEXT,
+    state                TEXT NOT NULL CHECK (state IN ('queued','running','completed','interrupted','failed')),
+    resumed_from_summary INTEGER NOT NULL DEFAULT 0,
+    failure_bucket       TEXT,
+    fault_code           TEXT,
+    input_tokens         INTEGER,
+    output_tokens        INTEGER,
+    cached_tokens        INTEGER,
+    started_at_ms        INTEGER,
+    finished_at_ms       INTEGER,
+    created_at_ms        INTEGER NOT NULL,
+    UNIQUE (session_id, turn_index),
+    UNIQUE (session_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS interactive_events (
+    session_id          TEXT NOT NULL REFERENCES interactive_sessions(session_id) ON DELETE CASCADE,
+    seq                 INTEGER NOT NULL,
+    schema_version      INTEGER NOT NULL DEFAULT 1,
+    event_id            TEXT NOT NULL UNIQUE,
+    turn_id             TEXT,
+    kind                TEXT NOT NULL,
+    payload_json        TEXT NOT NULL,
+    created_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_ievents_created ON interactive_events(created_at_ms);
+
+CREATE TABLE IF NOT EXISTS interactive_proposals (
+    proposal_id                TEXT PRIMARY KEY,
+    session_id                 TEXT REFERENCES interactive_sessions(session_id) ON DELETE SET NULL,
+    session_id_audit           TEXT NOT NULL,
+    turn_id                    TEXT REFERENCES interactive_turns(turn_id) ON DELETE SET NULL,
+    origin                     TEXT NOT NULL CHECK (origin IN ('agent_turn','deterministic_wizard')),
+    proposal_kind              TEXT NOT NULL CHECK (proposal_kind IN ('config_change','host_operation','feature_checkpoint')),
+    operation                  TEXT NOT NULL,
+    target                     TEXT NOT NULL,
+    base_sha                   TEXT,
+    diff_sha256                TEXT NOT NULL,
+    payload_sha256             TEXT NOT NULL,
+    validation_evidence_sha256 TEXT,
+    registry_revision          TEXT,
+    policy_revision            TEXT,
+    summary                    TEXT NOT NULL,
+    canonical_payload          TEXT NOT NULL,
+    diff_text                  TEXT,
+    created_at_ms              INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_iprop_session_audit ON interactive_proposals(session_id_audit, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS interactive_approvals (
+    approval_id                TEXT PRIMARY KEY,
+    nonce                      TEXT NOT NULL UNIQUE,
+    authorized_principal       TEXT NOT NULL,
+    session_id                 TEXT NOT NULL,
+    proposal_id                TEXT NOT NULL REFERENCES interactive_proposals(proposal_id) ON DELETE RESTRICT,
+    operation                  TEXT NOT NULL,
+    target                     TEXT NOT NULL,
+    base_sha                   TEXT,
+    diff_sha256                TEXT NOT NULL,
+    payload_sha256             TEXT NOT NULL,
+    validation_evidence_sha256 TEXT,
+    registry_revision          TEXT,
+    policy_revision            TEXT,
+    required_authority         TEXT NOT NULL CHECK (required_authority IN ('local_uds','any_paired')),
+    operation_id               TEXT UNIQUE,
+    status                     TEXT NOT NULL CHECK (status IN (
+                                   'pending','approved_executing','executed',
+                                   'denied','expired','failed','uncertain_reconciling'
+                               )),
+    decided_by_device          TEXT,
+    decision_idemp_key         TEXT UNIQUE,
+    execution_result           TEXT,
+    expires_at_ms              INTEGER NOT NULL,
+    created_at_ms              INTEGER NOT NULL,
+    resolved_at_ms             INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_iapprovals_status ON interactive_approvals(status, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_iapprovals_created ON interactive_approvals(created_at_ms);
+
+CREATE TABLE IF NOT EXISTS interactive_attachments (
+    attachment_id       TEXT PRIMARY KEY,
+    session_id          TEXT NOT NULL REFERENCES interactive_sessions(session_id) ON DELETE CASCADE,
+    device_id           TEXT NOT NULL,
+    mode                TEXT NOT NULL CHECK (mode IN ('writer','observer')),
+    writer_revision     INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at_ms INTEGER,
+    connected_at_ms     INTEGER NOT NULL,
+    last_seen_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_iattach_session_device ON interactive_attachments(session_id, device_id);
+
+CREATE TABLE IF NOT EXISTS console_devices (
+    device_id           TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    platform            TEXT NOT NULL CHECK (platform IN ('macos_local','macos_lan','ios','ipados')),
+    authority_tier      TEXT NOT NULL CHECK (authority_tier IN ('local_uds','remote_paired')),
+    token_sha256        TEXT NOT NULL UNIQUE,
+    spki_pin_sha256     TEXT,
+    created_at_ms       INTEGER NOT NULL,
+    last_seen_at_ms     INTEGER,
+    revoked_at_ms       INTEGER,
+    revoked_reason      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS bootstrap_steps (
+    step_id             TEXT PRIMARY KEY,
+    stage               TEXT NOT NULL CHECK (stage IN ('B0','B1','B2','B3','B4','B5')),
+    op_kind             TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN (
+                            'pending','in_progress','waiting_human','verified','skipped','failed'
+                        )),
+    mode                TEXT NOT NULL CHECK (mode IN ('deterministic','agent_assisted')),
+    session_id          TEXT,
+    last_approval_id    TEXT,
+    plan_json           TEXT,
+    verify_json         TEXT,
+    error_message       TEXT,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feature_requests (
+    feature_id               TEXT PRIMARY KEY,
+    project_id               TEXT NOT NULL,
+    repo                     TEXT NOT NULL,
+    parent_issue_number      INTEGER NOT NULL,
+    workitem_id              TEXT NOT NULL UNIQUE,
+    involvement              TEXT NOT NULL CHECK (involvement IN ('hands_on','checkpoint','autonomous')),
+    request_body_sha256      TEXT NOT NULL,
+    planning_revision        INTEGER NOT NULL DEFAULT 1,
+    policy_revision          TEXT NOT NULL,
+    plan_authorization_state TEXT NOT NULL CHECK (plan_authorization_state IN (
+                                 'awaiting_operator','operator_approved','policy_authorized'
+                             )),
+    authorized_plan_sha256   TEXT,
+    limits_json              TEXT NOT NULL,
+    created_by_principal     TEXT NOT NULL,
+    created_at_ms            INTEGER NOT NULL,
+    updated_at_ms            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_features_project ON feature_requests(project_id, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS human_only_blockers (
+    blocker_id            TEXT PRIMARY KEY,
+    feature_id            TEXT NOT NULL REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+    workitem_id           TEXT NOT NULL,
+    kind                  TEXT NOT NULL CHECK (kind IN (
+                              'missing_credential','interactive_authentication',
+                              'privileged_host_operation','keychain_authorization',
+                              'external_dashboard_setup','billing_authorization',
+                              'physical_hardware_required','decision_round_cap_exceeded',
+                              'planning_turn_cap_exceeded','ticket_cap_exceeded','replan_cap_exceeded'
+                          )),
+    summary               TEXT NOT NULL,
+    required_action       TEXT NOT NULL,
+    verification_json     TEXT NOT NULL,
+    planning_revision     INTEGER NOT NULL,
+    status                TEXT NOT NULL CHECK (status IN ('open','verifying','resolved','cancelled')),
+    resolved_by_principal TEXT,
+    created_at_ms         INTEGER NOT NULL,
+    resolved_at_ms        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_blockers_status ON human_only_blockers(status, created_at_ms DESC);
 ";

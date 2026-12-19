@@ -1,0 +1,31 @@
+{
+  "cold_review_embedded_only": true,
+  "pack_version": "1.0.0",
+  "rejected_overrides": [],
+  "skills": [
+    {
+      "allowed_in_cold_review": true,
+      "category": "engineering",
+      "description": "Dual-axis standards and spec cold code review",
+      "id": "code-review",
+      "invocation": "model_and_user",
+      "protected": false,
+      "provenance": "vendored-upstream",
+      "sha256": "b2308f7f58a192217615cff34b78aebc817f6b74b1c57311abd5c277e6438fc0",
+      "source_layer": "embedded",
+      "tier": "runner_core"
+    },
+    {
+      "allowed_in_cold_review": false,
+      "category": "engineering",
+      "description": "Protected TSF PR proposal contract aligned to CodeChange",
+      "id": "pr",
+      "invocation": "model_and_user",
+      "protected": true,
+      "provenance": "tsf-native",
+      "sha256": "df03efd1754bcf433864ead0b45c8e7eb9298f44c92a8e382340164f839db8ae",
+      "source_layer": "embedded",
+      "tier": "runner_core"
+    }
+  ]
+}

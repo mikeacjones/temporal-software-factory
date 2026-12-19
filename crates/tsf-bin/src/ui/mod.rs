@@ -1,9 +1,14 @@
-//! Headless `:7334` `/api/v1/*` Keychain-Bearer JSON API for the **`TSFConsole`**
-//! **Operator console** and `tsf console pair [--qr]` CLI (`#56`, Spec §1.1, §1.2, §1.6, §3.1, ADR-0014).
+//! Headless `:7334` `/api/v1/*` per-device Bearer JSON + SSE API and `/local/v1/*`
+//! `console-local.sock` UDS helper for the **`TSFConsole`** **Operator console**
+//! (Spec §1.6, §2.2–§2.4, §3.1–§3.4, §5.3, §7.3, §8.1–§8.6, ADR-0014 amended, ADR-0017).
 
 pub mod actions;
 pub mod auth;
 pub mod cli;
+pub mod console_routes;
+pub mod contract_fixtures;
+pub mod helper_uds;
+pub mod ingress_control;
 pub mod ops_routes;
 pub mod qr;
 pub mod routes;
@@ -15,9 +20,10 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_activities::webhook::{ProjectsProvider, WebhookProcessor};
+use tsf_adapters::console_auth::PairingChallengeStore;
 use tsf_adapters::gh_operator::OperatorGitHubClient;
 use tsf_adapters::keychain::SecretStore;
 use tsf_adapters::ledger::RunsLedger;
@@ -26,6 +32,7 @@ use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::CidrAllowlist;
 
 pub use actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
+pub use auth::{AuthenticatedCaller, DeviceStreamRegistry};
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 
 /// Configuration inputs for [`UiConsoleState`].
@@ -39,7 +46,7 @@ pub struct UiConsoleConfig {
     pub default_long_poll_timeout_ms: u64,
 }
 
-/// Shared state backing the headless `:7334` `/api/v1/*` Operator console routes.
+/// Shared state backing `:7334` `/api/v1/*` and `console-local.sock` `/local/v1/*` Console routes.
 pub struct UiConsoleState {
     pub ledger: Arc<Mutex<RunsLedger>>,
     pub projects: Arc<dyn ProjectsProvider>,
@@ -56,6 +63,14 @@ pub struct UiConsoleState {
     pub ruleset_reconciler: Option<Arc<dyn RulesetProtectionReconciler>>,
     pub app_ids_by_owner: BTreeMap<String, u64>,
     pub schedules: Option<Arc<dyn UiScheduleClient>>,
+    /// Ingress-owned in-memory 120s single-use pairing challenges (never written to disk, Spec §3.2).
+    pub pairing_challenges: Arc<PairingChallengeStore>,
+    /// Ingress-owned active SSE / long-poll stream registry for immediate revocation teardown.
+    pub stream_registry: Arc<DeviceStreamRegistry>,
+    /// Lowercase SHA-256 hex SPKI pin of `:7334`'s ECDSA P-256 TLS leaf certificate.
+    pub tls_spki_pin: Option<String>,
+    /// Optional `ingress-control.sock` path used by `tsf console helper` to proxy pairing/revocation RPCs.
+    pub ingress_control_socket: Option<PathBuf>,
 }
 
 impl UiConsoleState {
@@ -76,6 +91,10 @@ impl UiConsoleState {
             ruleset_reconciler: None,
             app_ids_by_owner: BTreeMap::new(),
             schedules: None,
+            pairing_challenges: Arc::new(PairingChallengeStore::new()),
+            stream_registry: Arc::new(DeviceStreamRegistry::new()),
+            tls_spki_pin: None,
+            ingress_control_socket: None,
         }
     }
 
@@ -131,6 +150,18 @@ impl UiConsoleState {
         self.schedules = Some(schedules);
         self
     }
+
+    /// Attach the `:7334` TLS leaf certificate SPKI SHA-256 pin exposed in `/api/v1/meta` and pairing URIs.
+    pub fn with_tls_spki_pin(mut self, spki_pin_sha256: String) -> Self {
+        self.tls_spki_pin = Some(spki_pin_sha256);
+        self
+    }
+
+    /// Attach the `ingress-control.sock` path so `tsf console helper` proxies pairing & revocation RPCs.
+    pub fn with_ingress_control_socket(mut self, socket_path: PathBuf) -> Self {
+        self.ingress_control_socket = Some(socket_path);
+        self
+    }
 }
 
 async fn api_not_found() -> StatusCode {
@@ -138,12 +169,24 @@ async fn api_not_found() -> StatusCode {
 }
 
 /// Build the headless `:7334` `/api/v1/*` Operator console router (protected by anti-browser
-/// `Origin` / `Sec-Fetch-*` `403` guard, `Host` allowlist validation, and constant-time
-/// `Authorization: Bearer <secret>` verification; outer CIDR allowlisting, `GET /ui/health`, and
-/// `404` fallback on `/`, `/ui/app.*`, `/ui/api/*`, and `/webhooks/*` are wrapped by
-/// `ingress::build_ui_router_with_console`).
+/// `Origin` / `Sec-Fetch-*` `403` guard, `Host` allowlist validation, and clean-cutover
+/// per-device `Authorization: Bearer <token>` verification against `console_devices`;
+/// `POST /api/v1/devices/pair` & `/pair/exchange` authenticate via 120s single-use challenges).
 pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
-    let api_v1 = Router::new()
+    let pairing_exchange_routes = Router::new()
+        .route("/devices/pair", post(console_routes::handle_pair_exchange))
+        .route(
+            "/devices/pair/exchange",
+            post(console_routes::handle_pair_exchange),
+        )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::enforce_console_headers_only,
+        ))
+        .with_state(Arc::clone(&state));
+
+    let authed_v1 = Router::new()
+        // Phase 2 operational & board routes
         .route("/snapshot", get(routes::handle_get_snapshot))
         .route("/events", get(routes::handle_poll_events))
         .route("/channel", get(routes::handle_get_channel_events))
@@ -207,6 +250,14 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
             "/projects/{project_id}/demote-autonomy",
             post(ops_routes::handle_demote_project_autonomy),
         )
+        .route(
+            "/projects/{project_id}/settings",
+            patch(console_routes::handle_patch_project_settings),
+        )
+        .route(
+            "/projects/{project_id}/publish-public",
+            post(console_routes::handle_publish_public),
+        )
         .route("/schedules", get(ops_routes::handle_list_schedules))
         .route(
             "/schedules/{project_id}/{name}/trigger",
@@ -220,6 +271,91 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
             "/schedules/{project_id}/{name}/resume",
             post(ops_routes::handle_resume_schedule),
         )
+        .route(
+            "/schedules/reconcile",
+            post(console_routes::handle_reconcile_schedules),
+        )
+        // Phase 3 Console v3 routes (Spec §3.4)
+        .route("/meta", get(console_routes::handle_get_meta))
+        .route("/doctor", get(console_routes::handle_get_doctor))
+        .route("/doctor/run", post(console_routes::handle_get_doctor))
+        .route("/ops/status", get(console_routes::handle_get_ops_status))
+        .route("/clis", get(console_routes::handle_get_clis))
+        .route(
+            "/clis/{harness}/probe",
+            post(console_routes::handle_probe_cli),
+        )
+        .route("/watches", get(console_routes::handle_get_watches))
+        .route("/releases", get(console_routes::handle_get_releases))
+        .route(
+            "/releases/{project_id}/stage",
+            post(console_routes::handle_stage_release),
+        )
+        .route(
+            "/releases/{project_id}/{version}/restage",
+            post(console_routes::handle_restage_release),
+        )
+        .route(
+            "/features",
+            get(console_routes::handle_list_features).post(console_routes::handle_create_feature),
+        )
+        .route("/features/{id}", get(console_routes::handle_get_feature))
+        .route(
+            "/features/{id}/approve-plan",
+            post(console_routes::handle_approve_feature_plan),
+        )
+        .route(
+            "/features/{id}/checkpoint/approve",
+            post(console_routes::handle_approve_feature_plan),
+        )
+        .route(
+            "/features/{id}/blockers/{blocker_id}/resolve",
+            post(console_routes::handle_resolve_feature_blocker),
+        )
+        .route("/skills", get(console_routes::handle_get_skills))
+        .route("/skills/{name}", get(console_routes::handle_get_skill_detail))
+        .route("/devices", get(console_routes::handle_list_devices))
+        .route(
+            "/devices/{id}/revoke",
+            post(console_routes::handle_revoke_device),
+        )
+        .route(
+            "/sessions",
+            get(console_routes::handle_list_sessions).post(console_routes::handle_create_session),
+        )
+        .route("/sessions/{id}", get(console_routes::handle_get_session))
+        .route(
+            "/sessions/{id}/stream",
+            get(console_routes::handle_stream_session_events),
+        )
+        .route(
+            "/sessions/{id}/events",
+            get(console_routes::handle_get_session_events),
+        )
+        .route(
+            "/sessions/{id}/attach",
+            post(console_routes::handle_attach_session),
+        )
+        .route(
+            "/sessions/{id}/detach",
+            post(console_routes::handle_detach_session),
+        )
+        .route(
+            "/sessions/{id}/turns",
+            post(console_routes::handle_submit_turn),
+        )
+        .route(
+            "/sessions/{id}/interrupt",
+            post(console_routes::handle_interrupt_session),
+        )
+        .route(
+            "/sessions/{id}/approvals/{approval_id}",
+            post(console_routes::handle_resolve_approval),
+        )
+        .route(
+            "/sessions/{id}/close",
+            post(console_routes::handle_close_session),
+        )
         .method_not_allowed_fallback(api_not_found)
         .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
@@ -228,5 +364,6 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
         ))
         .with_state(state);
 
+    let api_v1 = pairing_exchange_routes.merge(authed_v1);
     Router::new().nest("/api/v1", api_v1)
 }

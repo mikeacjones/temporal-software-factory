@@ -37,6 +37,7 @@ use tsf_activities::webhook::{
     WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
+use tsf_adapters::console_auth::{ConsoleTlsIdentity, ensure_console_tls_identity};
 use tsf_adapters::crypto::matching_webhook_secret_owners;
 use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::github::GitHubAppClient;
@@ -49,6 +50,9 @@ use tsf_workflows::activities::ReplayMissedWebhooksInput;
 use zeroize::Zeroizing;
 
 use crate::temporal::connect_temporal_client;
+use crate::ui::ingress_control::{
+    IngressControlError, default_ingress_control_socket_path, spawn_ingress_control_server,
+};
 use crate::ui::{
     TemporalUiOrchestratorClient, TemporalUiScheduleClient, UiConsoleConfig, UiConsoleState,
     build_console_router,
@@ -90,6 +94,9 @@ pub enum IngressError {
 
     #[error("ingress HTTP server error: {0}")]
     Serve(String),
+
+    #[error("ingress control IPC error: {0}")]
+    ControlIpc(#[from] IngressControlError),
 }
 
 /// CLI arguments for `tsf ingress`.
@@ -148,10 +155,19 @@ pub struct IngressRuntimeConfig {
     pub startup_replay_lookback_minutes: u32,
 }
 
-/// Handle returned by [`run_ingress_servers`] once both TCP sockets are bound and serving.
+/// Optional TLS acceptor abstraction for `:7334` HTTPS termination (Spec §3.2).
+///
+/// Production hosts provision an ECDSA P-256 leaf certificate and RFC 7469 SPKI SHA-256 pin via
+/// [`ensure_console_tls_identity`]; callers with a configured TLS listener pass it here.
+pub trait ConsoleTlsAcceptor: Send + Sync {
+    fn tls_identity(&self) -> &ConsoleTlsIdentity;
+}
+
+/// Handle returned by [`run_ingress_servers`] once listeners are bound and serving.
 pub struct BoundIngressServers {
     pub webhook_addr: SocketAddr,
     pub ui_addr: SocketAddr,
+    pub control_socket_path: Option<PathBuf>,
     pub server_task: JoinHandle<Result<(), IngressError>>,
 }
 
@@ -194,10 +210,21 @@ pub async fn run_ingress_servers(
     run_ingress_servers_with_ui(cfg, None, shutdown_rx).await
 }
 
-/// Bind and serve both isolated listeners concurrently (`:7335` webhook + `:7334` **`tsf ui`** Board console).
+/// Bind and serve both isolated listeners concurrently (`:7335` webhook + `:7334` Operator console).
 pub async fn run_ingress_servers_with_ui(
     cfg: IngressRuntimeConfig,
     ui_console: Option<Arc<UiConsoleState>>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<BoundIngressServers, IngressError> {
+    run_ingress_servers_with_ui_and_control(cfg, ui_console, None, shutdown_rx).await
+}
+
+/// Bind and serve `:7335` webhook, `:7334` Operator console, and (optionally) `0600`
+/// `ingress-control.sock` IPC for cross-process pairing challenges and immediate SSE revocation.
+pub async fn run_ingress_servers_with_ui_and_control(
+    cfg: IngressRuntimeConfig,
+    ui_console: Option<Arc<UiConsoleState>>,
+    control_socket_path: Option<PathBuf>,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<BoundIngressServers, IngressError> {
     let ui_allowed_cidrs = CidrAllowlist::from_strings(&cfg.ui_allowed_cidrs)?;
@@ -234,8 +261,19 @@ pub async fn run_ingress_servers_with_ui(
         webhook_secrets: cfg.webhook_secrets,
         processor: cfg.processor,
     }));
-    let ui_router =
-        build_ui_router_with_console(Arc::new(UiListenerState { ui_allowed_cidrs }), ui_console);
+    let ui_router = build_ui_router_with_console(
+        Arc::new(UiListenerState { ui_allowed_cidrs }),
+        ui_console.clone(),
+    );
+
+    let (ctrl_tx, ctrl_rx) = oneshot::channel::<()>();
+    let bound_control = match (control_socket_path, ui_console) {
+        (Some(sock_path), Some(console_state)) => {
+            Some(spawn_ingress_control_server(sock_path, console_state, ctrl_rx)?)
+        }
+        _ => None,
+    };
+    let active_control_path = bound_control.as_ref().map(|c| c.socket_path.clone());
 
     if let Some(replayer) = cfg.startup_replayer {
         let lookback_minutes = cfg.startup_replay_lookback_minutes;
@@ -272,6 +310,7 @@ pub async fn run_ingress_servers_with_ui(
         let _ = shutdown_rx.await;
         let _ = wh_tx.send(());
         let _ = ui_tx.send(());
+        let _ = ctrl_tx.send(());
     });
 
     let server_task = tokio::spawn(async move {
@@ -292,6 +331,9 @@ pub async fn run_ingress_servers_with_ui(
         });
 
         let (wh_res, ui_res) = tokio::join!(wh_srv, ui_srv);
+        if let Some(ctrl) = bound_control {
+            let _ = ctrl.task.await;
+        }
         wh_res.map_err(|e| IngressError::Serve(format!("webhook listener: {e}")))?;
         ui_res.map_err(|e| IngressError::Serve(format!("ui listener: {e}")))?;
         Ok(())
@@ -300,6 +342,7 @@ pub async fn run_ingress_servers_with_ui(
     Ok(BoundIngressServers {
         webhook_addr,
         ui_addr,
+        control_socket_path: active_control_path,
         server_task,
     })
 }
@@ -403,6 +446,14 @@ pub async fn run_ingress_daemon(
     }
     let processor = Arc::new(processor_builder);
 
+    let tls_identity = ensure_console_tls_identity(
+        &state_dir.join("tls"),
+        &["127.0.0.1".to_string()],
+        &["localhost".to_string()],
+    )
+    .ok();
+    let control_socket_path = default_ingress_control_socket_path(&state_dir);
+
     let ui_allowed_cidrs_parsed = CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
     let mut ui_console_builder = UiConsoleState::new(UiConsoleConfig {
         ledger,
@@ -425,6 +476,9 @@ pub async fn run_ingress_daemon(
         temporal_client,
         state_dir,
     )));
+    if let Some(tls) = &tls_identity {
+        ui_console_builder = ui_console_builder.with_tls_spki_pin(tls.spki_pin_sha256.clone());
+    }
     if let Some(gh) = &gh_client {
         ui_console_builder = ui_console_builder.with_pr_github(
             Arc::clone(gh) as Arc<dyn tsf_adapters::pr_inspect::PrInspectionGitHubSource>
@@ -447,7 +501,7 @@ pub async fn run_ingress_daemon(
     let ui_bind = args.ui_bind.unwrap_or(host_cfg.ingress.ui_bind);
 
     let shutdown_rx = spawn_unix_shutdown_listener();
-    let bound = run_ingress_servers_with_ui(
+    let bound = run_ingress_servers_with_ui_and_control(
         IngressRuntimeConfig {
             webhook_bind,
             ui_bind,
@@ -459,6 +513,7 @@ pub async fn run_ingress_daemon(
             startup_replay_lookback_minutes: DEFAULT_STARTUP_REPLAY_LOOKBACK_MINUTES,
         },
         Some(ui_console),
+        Some(control_socket_path),
         shutdown_rx,
     )
     .await?;

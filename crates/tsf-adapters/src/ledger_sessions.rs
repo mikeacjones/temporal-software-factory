@@ -1,0 +1,2688 @@
+//! Schema v3 Interactive Agent Sessions, crash-safe two-phase approvals,
+//! sequential wakeup-driven event streaming, bootstrap steps, Feature Requests,
+//! and Human-Only Blockers persistence (`runs-ledger.db`, Spec §1.6, §2.2–§2.4, §8).
+
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tsf_policy::console_contracts::{
+    APPROVAL_MANIFEST_TTL_MS, ApprovalDecision, ApprovalDecisionRequest, ApprovalManifest,
+    ApprovalStatus, ApprovalVerificationError, AttachmentMode, CallerAuthority,
+    ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind,
+    ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState, FeatureSummaryDto,
+    HumanOnlyBlockerDto, ProposalKind, ProposalOrigin, RequiredAuthority, ResyncRequiredResponse,
+    SESSION_EVENT_SCHEMA_VERSION, SessionAttachmentDto, SessionEvent, SessionEventKind,
+    SessionExecutionMode, SessionProfile, SessionProposalDto, SessionState, SessionSummaryDto,
+    SessionTurnDto, SessionTurnState, WRITER_LEASE_TTL_MS,
+};
+
+use crate::crypto::sha256_hex;
+use crate::keychain::random_hex;
+use crate::ledger::{
+    ImmediateTx, LedgerError, ReleaseStagingRecordRow, RunsLedger, UpstreamWatchAssessmentRow,
+    UpstreamWatchCursorRow,
+};
+
+/// Errors returned by Schema v3 session, approval, feature, and blocker operations.
+#[derive(Debug, Error)]
+pub enum SessionLedgerError {
+    #[error("ledger error: {0}")]
+    Ledger(#[from] LedgerError),
+
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("entropy generation error: {0}")]
+    Entropy(String),
+
+    #[error("entity not found: {0}")]
+    NotFound(String),
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    #[error("local_uds authority required for this operation")]
+    LocalUdsRequired,
+
+    #[error("writer lease conflict (current_writer={current_writer_device_id:?}, writer_revision={writer_revision})")]
+    WriterConflict {
+        current_writer_device_id: Option<String>,
+        writer_revision: i64,
+        lease_expires_at_ms: Option<i64>,
+    },
+
+    #[error("turn conflict: {0}")]
+    TurnConflict(String),
+
+    #[error("approval verification failed: {0}")]
+    ApprovalVerification(#[from] ApprovalVerificationError),
+
+    #[error("approval state conflict: {0}")]
+    ApprovalConflict(String),
+
+    #[error("feature plan authorization conflict: {0}")]
+    PlanConflict(String),
+
+    #[error("event cursor out of retained range (resync_required)")]
+    ResyncRequired(ResyncRequiredResponse),
+}
+
+/// Parameters for creating an Interactive Agent Session.
+#[derive(Debug, Clone)]
+pub struct CreateSessionParams {
+    pub profile: SessionProfile,
+    pub project_id: Option<String>,
+    pub repo: Option<String>,
+    pub workitem_id: Option<String>,
+    pub pinned_sha: Option<String>,
+    pub harness: Option<String>,
+    pub adapter_mode: String,
+    pub execution_mode: SessionExecutionMode,
+    pub title: String,
+    pub created_by_device: String,
+    pub idempotency_key: Option<String>,
+    pub now_ms: i64,
+}
+
+/// Filter for listing Interactive Agent Sessions.
+#[derive(Debug, Clone, Default)]
+pub struct SessionListFilter {
+    pub profile: Option<SessionProfile>,
+    pub project_id: Option<String>,
+    pub state: Option<SessionState>,
+    pub limit: Option<usize>,
+}
+
+/// Parameters for attaching/renewing a writer lease or observer on a session.
+#[derive(Debug, Clone)]
+pub struct AttachSessionParams {
+    pub session_id: String,
+    pub device_id: String,
+    pub mode: AttachmentMode,
+    pub takeover: bool,
+    pub expected_writer_revision: Option<i64>,
+    pub caller_authority: CallerAuthority,
+    pub now_ms: i64,
+}
+
+/// Outcome of `detach_session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachSessionOutcome {
+    pub detached: bool,
+    pub writer_lease_released: bool,
+}
+
+/// Outcome of `close_interactive_session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseSessionOutcome {
+    pub session_id: String,
+    pub expired_approval_ids: Vec<String>,
+    pub closed_at_ms: i64,
+}
+
+/// Parameters for submitting an interactive Agent turn.
+#[derive(Debug, Clone)]
+pub struct SubmitTurnParams {
+    pub session_id: String,
+    pub idempotency_key: String,
+    pub prompt: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub writer_revision: i64,
+    pub now_ms: i64,
+}
+
+/// Page of sequential events returned by `list_events_after`.
+#[derive(Debug, Clone)]
+pub struct SessionEventsPage {
+    pub session_id: String,
+    pub earliest_retained_seq: i64,
+    pub latest_seq: i64,
+    pub events: Vec<SessionEvent>,
+}
+
+/// Parameters for creating an `interactive_proposals` row paired with a 15-minute `ApprovalManifest`.
+#[derive(Debug, Clone)]
+pub struct CreateProposalAndApprovalParams {
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub origin: ProposalOrigin,
+    pub proposal_kind: ProposalKind,
+    pub operation: String,
+    pub target: String,
+    pub base_sha: Option<String>,
+    pub diff_text: Option<String>,
+    pub canonical_payload: String,
+    pub validation_evidence_sha256: Option<String>,
+    pub registry_revision: Option<String>,
+    pub policy_revision: Option<String>,
+    pub summary: String,
+    pub authorized_principal: String,
+    pub required_authority: RequiredAuthority,
+    pub now_ms: i64,
+}
+
+/// Parameters for Phase-1 crash-safe approval claim (`claim_approval_for_execution`).
+#[derive(Debug, Clone)]
+pub struct ClaimApprovalParams {
+    pub session_id: String,
+    pub approval_id: String,
+    pub decision_idemp_key: String,
+    pub caller_device_id: String,
+    pub caller_principal: String,
+    pub caller_authority: CallerAuthority,
+    pub request: ApprovalDecisionRequest,
+    pub now_ms: i64,
+}
+
+/// Full persisted row from `interactive_approvals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub manifest: ApprovalManifest,
+    pub operation_id: Option<String>,
+    pub decided_by_device: Option<String>,
+    pub decision_idemp_key: Option<String>,
+    pub execution_result: Option<String>,
+    pub created_at_ms: i64,
+    pub resolved_at_ms: Option<i64>,
+}
+
+/// Result of Phase-1 approval claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimedApproval {
+    /// Phase-1 committed `approved_executing` with a durable `operation_id` BEFORE external side effect.
+    Executing {
+        record: ApprovalRecord,
+        operation_id: String,
+        canonical_payload: String,
+        already_claimed: bool,
+    },
+    /// Operator denied the approval (`pending -> denied`).
+    Denied { record: ApprovalRecord },
+}
+
+/// Report returned by `prune_closed_sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionPruneReport {
+    pub pruned_sessions: usize,
+    pub pruned_unreferenced_proposals: usize,
+    pub pruned_expired_approvals: usize,
+}
+
+/// Persisted row from `bootstrap_steps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapStepRow {
+    pub step_id: String,
+    pub stage: String,
+    pub op_kind: String,
+    pub status: String,
+    pub mode: String,
+    pub session_id: Option<String>,
+    pub last_approval_id: Option<String>,
+    pub plan_json: Option<String>,
+    pub verify_json: Option<String>,
+    pub error_message: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Parameters for inserting a new `feature_requests` row.
+#[derive(Debug, Clone)]
+pub struct CreateFeatureRequestParams {
+    pub project_id: String,
+    pub repo: String,
+    pub parent_issue_number: u64,
+    pub workitem_id: String,
+    pub involvement: ConsoleFeatureInvolvement,
+    pub request_body: String,
+    pub policy_revision: String,
+    pub limits: ConsoleFeaturePlanningLimits,
+    pub created_by_principal: String,
+    pub now_ms: i64,
+}
+
+/// Parameters for inserting a new `human_only_blockers` row.
+#[derive(Debug, Clone)]
+pub struct CreateHumanOnlyBlockerParams {
+    pub feature_id: String,
+    pub workitem_id: String,
+    pub kind: ConsoleHumanOnlyBlockerKind,
+    pub summary: String,
+    pub required_action: String,
+    pub verification: Value,
+    pub planning_revision: u64,
+    pub now_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Pre-persistence secret redaction (Spec §2.4)
+// ---------------------------------------------------------------------------
+
+/// Centralized secret scrubber run BEFORE any SQLite insert or SSE broadcast (Spec §2.4).
+///
+/// Strips:
+/// - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` .. `-----END ... PRIVATE KEY-----`),
+/// - `Authorization: Bearer <token>` / `Bearer <token>` values,
+/// - TSF per-device tokens (`tsf_dev_*`),
+/// - Anthropic/OpenAI keys (`sk-ant-*`, `sk-proj-*`),
+/// - GitHub tokens (`ghp_*`, `ghs_*`, `github_pat_*`, `gho_*`, `ghu_*`),
+/// - Compact JWTs (`eyJ<hdr>.eyJ<payload>.<sig>`).
+pub fn scrub_secrets(input: &str) -> String {
+    let mut s = scrub_pem_blocks(input);
+    s = scrub_bearer_tokens(&s);
+    for prefix in [
+        "tsf_dev_",
+        "sk-ant-",
+        "sk-proj-",
+        "ghp_",
+        "ghs_",
+        "gho_",
+        "ghu_",
+        "github_pat_",
+    ] {
+        s = scrub_prefixed_tokens(&s, prefix);
+    }
+    scrub_jwt_tokens(&s)
+}
+
+fn scrub_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[start..];
+        let Some(first_line_end) = after_begin.find('\n') else {
+            break;
+        };
+        if !after_begin[..first_line_end].contains("PRIVATE KEY") {
+            out.push_str(&rest[..start + first_line_end + 1]);
+            rest = &after_begin[first_line_end + 1..];
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        if let Some(end_marker) = after_begin.find("-----END ") {
+            let tail = &after_begin[end_marker..];
+            if let Some(end_close) = tail.find("-----") {
+                let after_tag = &tail[end_close + 5..];
+                if let Some(end_tail) = after_tag.find("-----") {
+                    rest = &after_tag[end_tail + 5..];
+                    continue;
+                }
+            }
+        }
+        rest = "";
+        break;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+            out.push_str(&input[i..i + 7]);
+            i += 7;
+            while i < bytes.len() && bytes[i] == b' ' {
+                out.push(' ');
+                i += 1;
+            }
+            let tok_start = i;
+            while i < bytes.len() && is_token_char(bytes[i]) {
+                i += 1;
+            }
+            if i > tok_start {
+                out.push_str("[REDACTED_TOKEN]");
+            }
+        } else {
+            let ch = input[i..].chars().next().expect("valid utf8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn scrub_prefixed_tokens(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(prefix) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let mut len = prefix.len();
+        for b in after.as_bytes().iter().skip(prefix.len()) {
+            if is_token_char(*b) {
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        if len > prefix.len() {
+            out.push_str("[REDACTED_SECRET]");
+            rest = &after[len..];
+        } else {
+            out.push_str(prefix);
+            rest = &after[prefix.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_jwt_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("eyJ") {
+        out.push_str(&rest[..idx]);
+        let cand = &rest[idx..];
+        let mut end = 0;
+        for b in cand.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.') {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let slice = &cand[..end];
+        let parts: Vec<&str> = slice.split('.').collect();
+        if parts.len() == 3
+            && parts[0].len() >= 10
+            && parts[1].starts_with("eyJ")
+            && parts[1].len() >= 10
+            && parts[2].len() >= 10
+        {
+            out.push_str("[REDACTED_JWT]");
+            rest = &cand[end..];
+        } else {
+            out.push_str("eyJ");
+            rest = &cand[3..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn mint_prefixed_id(prefix: &str) -> Result<String, SessionLedgerError> {
+    let hex = random_hex(12).map_err(|e| SessionLedgerError::Entropy(e.to_string()))?;
+    Ok(format!("{prefix}_{}", hex.as_str()))
+}
+
+// ---------------------------------------------------------------------------
+// RunsLedger Schema v3 implementation
+// ---------------------------------------------------------------------------
+
+impl RunsLedger {
+    /// Create a new Interactive Agent Session (idempotent on `idempotency_key`),
+    /// allocate initial writer attachment (60s TTL, `writer_revision = 1`), and
+    /// commit the initial `session.created` (`seq = 1`) event before waking listeners.
+    pub fn create_interactive_session(
+        &self,
+        params_in: &CreateSessionParams,
+    ) -> Result<(SessionSummaryDto, SessionAttachmentDto), SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+
+        if let Some(idemp) = params_in
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(existing_id) = self
+                .conn
+                .query_row(
+                    "SELECT session_id FROM interactive_sessions WHERE idempotency_key = ?1",
+                    params![idemp],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            let summary = load_session_summary_conn(&self.conn, &existing_id)?
+                .ok_or_else(|| SessionLedgerError::NotFound(existing_id.clone()))?;
+            let attachment = load_latest_writer_attachment_conn(&self.conn, &existing_id)?
+                .unwrap_or(SessionAttachmentDto {
+                    attachment_id: format!("att_existing_{existing_id}"),
+                    session_id: existing_id,
+                    device_id: params_in.created_by_device.clone(),
+                    mode: AttachmentMode::Writer,
+                    writer_revision: summary.writer_revision,
+                    lease_expires_at_ms: summary.writer_lease_exp_ms,
+                });
+            tx.commit()?;
+            return Ok((summary, attachment));
+        }
+
+        let session_id = mint_prefixed_id("ses")?;
+        let attachment_id = mint_prefixed_id("att")?;
+        let lease_exp = params_in.now_ms.saturating_add(WRITER_LEASE_TTL_MS);
+        let writer_revision = 1_i64;
+        let clean_title = scrub_secrets(&params_in.title);
+
+        self.conn.execute(
+            "INSERT INTO interactive_sessions (
+                session_id, profile, state, project_id, repo, workitem_id, pinned_sha,
+                harness, adapter_mode, cli_session_ref, continuation_sha256, execution_mode,
+                title, writer_device_id, writer_revision, writer_lease_exp_ms,
+                earliest_retained_seq, last_seq, created_by_device, idempotency_key,
+                created_at_ms, updated_at_ms, closed_at_ms
+             ) VALUES (
+                ?1, ?2, 'idle', ?3, ?4, ?5, ?6,
+                ?7, ?8, NULL, NULL, ?9,
+                ?10, ?11, ?12, ?13,
+                1, 0, ?11, ?14,
+                ?15, ?15, NULL
+             )",
+            params![
+                session_id,
+                params_in.profile.as_db_str(),
+                params_in.project_id,
+                params_in.repo,
+                params_in.workitem_id,
+                params_in.pinned_sha,
+                params_in.harness,
+                params_in.adapter_mode,
+                params_in.execution_mode.as_db_str(),
+                clean_title,
+                params_in.created_by_device,
+                writer_revision,
+                lease_exp,
+                params_in.idempotency_key,
+                params_in.now_ms,
+            ],
+        )?;
+
+        self.conn.execute(
+            "INSERT INTO interactive_attachments (
+                attachment_id, session_id, device_id, mode, writer_revision,
+                lease_expires_at_ms, connected_at_ms, last_seen_at_ms
+             ) VALUES (?1, ?2, ?3, 'writer', ?4, ?5, ?6, ?6)",
+            params![
+                attachment_id,
+                session_id,
+                params_in.created_by_device,
+                writer_revision,
+                lease_exp,
+                params_in.now_ms,
+            ],
+        )?;
+
+        let created_payload = json!({
+            "profile": params_in.profile,
+            "project_id": params_in.project_id,
+            "harness": params_in.harness,
+            "execution_mode": params_in.execution_mode,
+        });
+        append_event_in_tx(
+            &self.conn,
+            &session_id,
+            None,
+            SessionEventKind::SessionCreated,
+            &created_payload,
+            params_in.now_ms,
+        )?;
+
+        let summary = load_session_summary_conn(&self.conn, &session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(session_id.clone()))?;
+        let attachment = SessionAttachmentDto {
+            attachment_id,
+            session_id,
+            device_id: params_in.created_by_device.clone(),
+            mode: AttachmentMode::Writer,
+            writer_revision,
+            lease_expires_at_ms: Some(lease_exp),
+        };
+        tx.commit()?;
+        self.notify_session_change();
+        Ok((summary, attachment))
+    }
+
+    /// Fetch one Interactive Agent Session summary by ID.
+    pub fn get_interactive_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionSummaryDto>, SessionLedgerError> {
+        load_session_summary_conn(&self.conn, session_id)
+    }
+
+    /// List Interactive Agent Sessions ordered newest-updated first.
+    pub fn list_interactive_sessions(
+        &self,
+        filter: &SessionListFilter,
+    ) -> Result<Vec<SessionSummaryDto>, SessionLedgerError> {
+        let mut sql = String::from(
+            "SELECT s.session_id, s.profile, s.state, s.project_id, s.repo, s.workitem_id,
+                    s.pinned_sha, s.harness, s.adapter_mode, s.execution_mode, s.title,
+                    s.writer_device_id, s.writer_revision, s.writer_lease_exp_ms,
+                    s.earliest_retained_seq, s.last_seq,
+                    (SELECT COUNT(*) FROM interactive_approvals a
+                      WHERE a.session_id = s.session_id AND a.status = 'pending') AS pending_cnt,
+                    s.created_by_device, s.created_at_ms, s.updated_at_ms, s.closed_at_ms
+             FROM interactive_sessions s
+             WHERE 1 = 1",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(p) = filter.profile {
+            sql.push_str(" AND s.profile = ?");
+            binds.push(p.as_db_str().to_string().into());
+        }
+        if let Some(proj) = &filter.project_id {
+            sql.push_str(" AND s.project_id = ?");
+            binds.push(proj.clone().into());
+        }
+        if let Some(st) = filter.state {
+            sql.push_str(" AND s.state = ?");
+            binds.push(st.as_db_str().to_string().into());
+        }
+        let limit = filter.limit.unwrap_or(50).clamp(1, 200) as i64;
+        sql.push_str(" ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT ?");
+        binds.push(limit.into());
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), row_to_session_summary)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Acquire or renew a single-writer lease (60s TTL, fencing `writer_revision`) or register an observer.
+    /// Forced takeover (`takeover = true`) while another writer lease is unexpired requires `LocalMacUds`.
+    pub fn attach_session(
+        &self,
+        req: &AttachSessionParams,
+    ) -> Result<SessionAttachmentDto, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session = load_session_summary_conn(&self.conn, &req.session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(req.session_id.clone()))?;
+        if session.state == SessionState::Closed {
+            return Err(SessionLedgerError::TurnConflict(format!(
+                "session '{}' is closed",
+                req.session_id
+            )));
+        }
+
+        let (attachment_id, new_revision, lease_exp) = match req.mode {
+            AttachmentMode::Observer => {
+                let att_id = mint_prefixed_id("att")?;
+                self.conn.execute(
+                    "INSERT INTO interactive_attachments (
+                        attachment_id, session_id, device_id, mode, writer_revision,
+                        lease_expires_at_ms, connected_at_ms, last_seen_at_ms
+                     ) VALUES (?1, ?2, ?3, 'observer', ?4, NULL, ?5, ?5)",
+                    params![
+                        att_id,
+                        req.session_id,
+                        req.device_id,
+                        session.writer_revision,
+                        req.now_ms,
+                    ],
+                )?;
+                (att_id, session.writer_revision, None)
+            }
+            AttachmentMode::Writer => {
+                let active_writer = session
+                    .writer_device_id
+                    .as_deref()
+                    .filter(|_| session.writer_lease_exp_ms.unwrap_or(0) > req.now_ms);
+                let is_same_writer = active_writer == Some(req.device_id.as_str());
+
+                if let Some(expected) = req.expected_writer_revision
+                    && expected != session.writer_revision
+                {
+                    return Err(SessionLedgerError::WriterConflict {
+                        current_writer_device_id: session.writer_device_id,
+                        writer_revision: session.writer_revision,
+                        lease_expires_at_ms: session.writer_lease_exp_ms,
+                    });
+                }
+
+                let next_revision = if is_same_writer {
+                    session.writer_revision
+                } else if active_writer.is_some() {
+                    if !req.takeover {
+                        return Err(SessionLedgerError::WriterConflict {
+                            current_writer_device_id: session.writer_device_id,
+                            writer_revision: session.writer_revision,
+                            lease_expires_at_ms: session.writer_lease_exp_ms,
+                        });
+                    }
+                    if req.caller_authority != CallerAuthority::LocalMacUds {
+                        return Err(SessionLedgerError::LocalUdsRequired);
+                    }
+                    session.writer_revision.saturating_add(1)
+                } else {
+                    session.writer_revision.saturating_add(1)
+                };
+
+                let exp = req.now_ms.saturating_add(WRITER_LEASE_TTL_MS);
+                self.conn.execute(
+                    "UPDATE interactive_sessions
+                     SET writer_device_id = ?2,
+                         writer_revision = ?3,
+                         writer_lease_exp_ms = ?4,
+                         updated_at_ms = ?5
+                     WHERE session_id = ?1",
+                    params![req.session_id, req.device_id, next_revision, exp, req.now_ms],
+                )?;
+
+                // Replace any prior writer attachment rows for this session cleanly.
+                self.conn.execute(
+                    "DELETE FROM interactive_attachments WHERE session_id = ?1 AND mode = 'writer'",
+                    params![req.session_id],
+                )?;
+                let att_id = mint_prefixed_id("att")?;
+                self.conn.execute(
+                    "INSERT INTO interactive_attachments (
+                        attachment_id, session_id, device_id, mode, writer_revision,
+                        lease_expires_at_ms, connected_at_ms, last_seen_at_ms
+                     ) VALUES (?1, ?2, ?3, 'writer', ?4, ?5, ?6, ?6)",
+                    params![
+                        att_id,
+                        req.session_id,
+                        req.device_id,
+                        next_revision,
+                        exp,
+                        req.now_ms,
+                    ],
+                )?;
+                (att_id, next_revision, Some(exp))
+            }
+        };
+
+        let observer_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM interactive_attachments WHERE session_id = ?1 AND mode = 'observer'",
+            params![req.session_id],
+            |row| row.get(0),
+        )?;
+        let current_writer: Option<String> = self.conn.query_row(
+            "SELECT writer_device_id FROM interactive_sessions WHERE session_id = ?1",
+            params![req.session_id],
+            |row| row.get(0),
+        )?;
+
+        let payload = json!({
+            "attachment_id": attachment_id,
+            "device_id": req.device_id,
+            "mode": req.mode,
+            "writer_device_id": current_writer,
+            "writer_revision": new_revision,
+            "observer_count": observer_count,
+            "lease_expires_at_ms": lease_exp,
+        });
+        append_event_in_tx(
+            &self.conn,
+            &req.session_id,
+            None,
+            SessionEventKind::SessionAttached,
+            &payload,
+            req.now_ms,
+        )?;
+
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(SessionAttachmentDto {
+            attachment_id,
+            session_id: req.session_id.clone(),
+            device_id: req.device_id.clone(),
+            mode: req.mode,
+            writer_revision: new_revision,
+            lease_expires_at_ms: lease_exp,
+        })
+    }
+
+    /// Detach an observer or immediately release an active writer lease without waiting for 60s TTL.
+    pub fn detach_session(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        attachment_id: &str,
+        writer_revision: Option<i64>,
+        now_ms: i64,
+    ) -> Result<DetachSessionOutcome, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session = load_session_summary_conn(&self.conn, session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
+
+        let att_row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT device_id, mode FROM interactive_attachments
+                 WHERE attachment_id = ?1 AND session_id = ?2",
+                params![attachment_id, session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((att_device, att_mode)) = att_row else {
+            tx.commit()?;
+            return Ok(DetachSessionOutcome {
+                detached: false,
+                writer_lease_released: false,
+            });
+        };
+
+        if att_device != device_id {
+            return Err(SessionLedgerError::WriterConflict {
+                current_writer_device_id: session.writer_device_id,
+                writer_revision: session.writer_revision,
+                lease_expires_at_ms: session.writer_lease_exp_ms,
+            });
+        }
+
+        let mut writer_released = false;
+        if att_mode == "writer" {
+            if let Some(expected_rev) = writer_revision
+                && expected_rev != session.writer_revision
+            {
+                return Err(SessionLedgerError::WriterConflict {
+                    current_writer_device_id: session.writer_device_id,
+                    writer_revision: session.writer_revision,
+                    lease_expires_at_ms: session.writer_lease_exp_ms,
+                });
+            }
+            if session.writer_device_id.as_deref() == Some(device_id) {
+                self.conn.execute(
+                    "UPDATE interactive_sessions
+                     SET writer_device_id = NULL,
+                         writer_lease_exp_ms = NULL,
+                         updated_at_ms = ?2
+                     WHERE session_id = ?1",
+                    params![session_id, now_ms],
+                )?;
+                writer_released = true;
+            }
+        }
+
+        self.conn.execute(
+            "DELETE FROM interactive_attachments WHERE attachment_id = ?1",
+            params![attachment_id],
+        )?;
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(DetachSessionOutcome {
+            detached: true,
+            writer_lease_released: writer_released,
+        })
+    }
+
+    /// Release all writer leases and attachment rows held by a revoked device immediately.
+    pub fn release_device_writer_leases(
+        &self,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Result<u64, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let released = self.conn.execute(
+            "UPDATE interactive_sessions
+             SET writer_device_id = NULL,
+                 writer_lease_exp_ms = NULL,
+                 updated_at_ms = ?2
+             WHERE writer_device_id = ?1",
+            params![device_id, now_ms],
+        )? as u64;
+        self.conn.execute(
+            "DELETE FROM interactive_attachments WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        tx.commit()?;
+        if released > 0 {
+            self.notify_session_change();
+        }
+        Ok(released)
+    }
+
+    /// List active attachments for a session.
+    pub fn list_session_attachments(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionAttachmentDto>, SessionLedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT attachment_id, session_id, device_id, mode, writer_revision, lease_expires_at_ms
+             FROM interactive_attachments
+             WHERE session_id = ?1
+             ORDER BY connected_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let mode_str: String = row.get(3)?;
+            Ok(SessionAttachmentDto {
+                attachment_id: row.get(0)?,
+                session_id: row.get(1)?,
+                device_id: row.get(2)?,
+                mode: AttachmentMode::parse_db_str(&mode_str).unwrap_or(AttachmentMode::Observer),
+                writer_revision: row.get(4)?,
+                lease_expires_at_ms: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Submit a new Agent turn (fenced by `writer_revision`, idempotent on `(session_id, idempotency_key)`).
+    pub fn submit_interactive_turn(
+        &self,
+        req: &SubmitTurnParams,
+    ) -> Result<SessionTurnDto, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session = load_session_summary_conn(&self.conn, &req.session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(req.session_id.clone()))?;
+        if session.state == SessionState::Closed {
+            return Err(SessionLedgerError::TurnConflict(format!(
+                "session '{}' is closed",
+                req.session_id
+            )));
+        }
+        if req.writer_revision != session.writer_revision {
+            return Err(SessionLedgerError::WriterConflict {
+                current_writer_device_id: session.writer_device_id,
+                writer_revision: session.writer_revision,
+                lease_expires_at_ms: session.writer_lease_exp_ms,
+            });
+        }
+
+        if let Some(existing) = self
+            .conn
+            .query_row(
+                "SELECT turn_id, session_id, turn_index, workflow_id, prompt_redacted, harness,
+                        model, state, resumed_from_summary, failure_bucket, fault_code,
+                        input_tokens, output_tokens, cached_tokens, started_at_ms,
+                        finished_at_ms, created_at_ms
+                 FROM interactive_turns
+                 WHERE session_id = ?1 AND idempotency_key = ?2",
+                params![req.session_id, req.idempotency_key],
+                row_to_turn_dto,
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(existing);
+        }
+
+        let active_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM interactive_turns
+             WHERE session_id = ?1 AND state IN ('queued','running')",
+            params![req.session_id],
+            |row| row.get(0),
+        )?;
+        if active_count > 0 {
+            return Err(SessionLedgerError::TurnConflict(
+                "another turn is already active for this session".into(),
+            ));
+        }
+
+        let next_index: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(turn_index), 0) + 1 FROM interactive_turns WHERE session_id = ?1",
+            params![req.session_id],
+            |row| row.get(0),
+        )?;
+        let turn_id = mint_prefixed_id("trn")?;
+        let workflow_id = format!("session-turn/{}/{}", req.session_id, turn_id);
+        let prompt_redacted = scrub_secrets(&req.prompt);
+
+        self.conn.execute(
+            "INSERT INTO interactive_turns (
+                turn_id, session_id, turn_index, workflow_id, idempotency_key,
+                prompt_redacted, harness, model, state, resumed_from_summary,
+                created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', 0, ?9)",
+            params![
+                turn_id,
+                req.session_id,
+                next_index,
+                workflow_id,
+                req.idempotency_key,
+                prompt_redacted,
+                req.harness,
+                req.model,
+                req.now_ms,
+            ],
+        )?;
+
+        self.conn.execute(
+            "UPDATE interactive_sessions SET state = 'queued', updated_at_ms = ?2 WHERE session_id = ?1",
+            params![req.session_id, req.now_ms],
+        )?;
+
+        let waiting_reason = if session.execution_mode == SessionExecutionMode::DeterministicLocal {
+            "local_lock"
+        } else {
+            "capacity_slot"
+        };
+        let payload = json!({
+            "turn_id": turn_id,
+            "prompt_redacted": prompt_redacted,
+            "priority": "P3",
+            "waiting_reason": waiting_reason,
+        });
+        append_event_in_tx(
+            &self.conn,
+            &req.session_id,
+            Some(&turn_id),
+            SessionEventKind::TurnQueued,
+            &payload,
+            req.now_ms,
+        )?;
+
+        let turn = SessionTurnDto {
+            turn_id,
+            session_id: req.session_id.clone(),
+            turn_index: next_index,
+            workflow_id: Some(workflow_id),
+            prompt_redacted,
+            harness: req.harness.clone(),
+            model: req.model.clone(),
+            state: SessionTurnState::Queued,
+            resumed_from_summary: false,
+            failure_bucket: None,
+            fault_code: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            created_at_ms: req.now_ms,
+        };
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(turn)
+    }
+
+    /// Interrupt the currently active turn (`queued` or `running`) fenced by `writer_revision`.
+    pub fn interrupt_interactive_turn(
+        &self,
+        session_id: &str,
+        writer_revision: i64,
+        interrupted_by: &str,
+        now_ms: i64,
+    ) -> Result<Option<String>, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session = load_session_summary_conn(&self.conn, session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
+        if writer_revision != session.writer_revision {
+            return Err(SessionLedgerError::WriterConflict {
+                current_writer_device_id: session.writer_device_id,
+                writer_revision: session.writer_revision,
+                lease_expires_at_ms: session.writer_lease_exp_ms,
+            });
+        }
+
+        let active_turn_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT turn_id FROM interactive_turns
+                 WHERE session_id = ?1 AND state IN ('queued','running')
+                 ORDER BY turn_index DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(ref tid) = active_turn_id {
+            self.conn.execute(
+                "UPDATE interactive_turns
+                 SET state = 'interrupted', finished_at_ms = ?2
+                 WHERE turn_id = ?1",
+                params![tid, now_ms],
+            )?;
+            self.conn.execute(
+                "UPDATE interactive_sessions SET state = 'idle', updated_at_ms = ?2 WHERE session_id = ?1",
+                params![session_id, now_ms],
+            )?;
+            let payload = json!({
+                "turn_id": tid,
+                "interrupted_by": interrupted_by,
+                "usage_recovered": true,
+            });
+            append_event_in_tx(
+                &self.conn,
+                session_id,
+                Some(tid),
+                SessionEventKind::TurnInterrupted,
+                &payload,
+                now_ms,
+            )?;
+        }
+
+        tx.commit()?;
+        if active_turn_id.is_some() {
+            self.notify_session_change();
+        }
+        Ok(active_turn_id)
+    }
+
+    /// Return the currently active (`queued` or `running`) turn for a session, if any.
+    pub fn get_active_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionTurnDto>, SessionLedgerError> {
+        self.conn
+            .query_row(
+                "SELECT turn_id, session_id, turn_index, workflow_id, prompt_redacted, harness,
+                        model, state, resumed_from_summary, failure_bucket, fault_code,
+                        input_tokens, output_tokens, cached_tokens, started_at_ms,
+                        finished_at_ms, created_at_ms
+                 FROM interactive_turns
+                 WHERE session_id = ?1 AND state IN ('queued','running')
+                 ORDER BY turn_index DESC LIMIT 1",
+                params![session_id],
+                row_to_turn_dto,
+            )
+            .optional()
+            .map_err(SessionLedgerError::from)
+    }
+
+    /// Commit a sequential `SessionEvent` (`schema_version = 1`) into `interactive_events`
+    /// with secret redaction, committing BEFORE sending any dataless wakeup (Spec §2.2).
+    pub fn append_session_event(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+        kind: SessionEventKind,
+        payload: &Value,
+        now_ms: i64,
+    ) -> Result<SessionEvent, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let evt = append_event_in_tx(&self.conn, session_id, turn_id, kind, payload, now_ms)?;
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(evt)
+    }
+
+    /// Sequentially drain `interactive_events` where `seq > after_seq`.
+    /// Returns [`SessionLedgerError::ResyncRequired`] (`410 Gone`) when
+    /// `after_seq > 0 && after_seq < earliest_retained_seq` (Spec §2.2).
+    pub fn list_session_events_after(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<SessionEventsPage, SessionLedgerError> {
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT earliest_retained_seq, last_seq FROM interactive_sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((earliest_retained_seq, latest_seq)) = row else {
+            return Err(SessionLedgerError::NotFound(session_id.to_string()));
+        };
+
+        if after_seq > 0 && after_seq < earliest_retained_seq {
+            return Err(SessionLedgerError::ResyncRequired(
+                ResyncRequiredResponse::new(
+                    session_id,
+                    after_seq,
+                    earliest_retained_seq,
+                    latest_seq,
+                ),
+            ));
+        }
+
+        let limit = limit.clamp(1, 500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT schema_version, seq, event_id, session_id, turn_id, created_at_ms, kind, payload_json
+             FROM interactive_events
+             WHERE session_id = ?1 AND seq > ?2
+             ORDER BY seq ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![session_id, after_seq, limit], |r| {
+            let schema_version: u32 = r.get(0)?;
+            let seq: i64 = r.get(1)?;
+            let event_id: String = r.get(2)?;
+            let sid: String = r.get(3)?;
+            let turn_id: Option<String> = r.get(4)?;
+            let ts_ms: i64 = r.get(5)?;
+            let kind_str: String = r.get(6)?;
+            let payload_raw: String = r.get(7)?;
+            let kind = SessionEventKind::parse(&kind_str).unwrap_or(SessionEventKind::AssistantDelta);
+            let payload: Value =
+                serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({ "raw": payload_raw }));
+            Ok(SessionEvent {
+                schema_version,
+                seq,
+                event_id,
+                session_id: sid,
+                turn_id,
+                ts_ms,
+                kind,
+                payload,
+            })
+        })?;
+        let mut events = Vec::new();
+        for evt in rows {
+            events.push(evt?);
+        }
+        Ok(SessionEventsPage {
+            session_id: session_id.to_string(),
+            earliest_retained_seq,
+            latest_seq,
+            events,
+        })
+    }
+
+    /// Compact `assistant.delta` rows for closed sessions older than `cutoff_ms` (14d, Spec §2.4),
+    /// advancing `earliest_retained_seq` so stale cursors deterministically receive `410 Gone`.
+    pub fn compact_closed_session_deltas(&self, cutoff_ms: i64) -> Result<usize, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, last_seq FROM interactive_sessions
+             WHERE state = 'closed' AND closed_at_ms IS NOT NULL AND closed_at_ms <= ?1",
+        )?;
+        let sessions: Vec<(String, i64)> = stmt
+            .query_map(params![cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut deleted_total = 0_usize;
+        for (sid, last_seq) in sessions {
+            let deleted = self.conn.execute(
+                "DELETE FROM interactive_events WHERE session_id = ?1 AND kind = 'assistant.delta'",
+                params![sid],
+            )?;
+            if deleted > 0 {
+                deleted_total += deleted;
+                let next_earliest: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(MIN(seq), ?2) FROM interactive_events WHERE session_id = ?1",
+                        params![sid, last_seq.saturating_add(1)],
+                        |r| r.get(0),
+                    )?;
+                self.conn.execute(
+                    "UPDATE interactive_sessions
+                     SET earliest_retained_seq = MAX(earliest_retained_seq, ?2)
+                     WHERE session_id = ?1",
+                    params![sid, next_earliest],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted_total)
+    }
+
+    /// Persist a proposal (`agent_turn` requiring `turn_id`, or `deterministic_wizard` requiring
+    /// `turn_id == None`) together with an immutable 15-minute `ApprovalManifest` (Spec §1.6, §2.4).
+    pub fn create_proposal_with_approval(
+        &self,
+        p: &CreateProposalAndApprovalParams,
+    ) -> Result<(SessionProposalDto, ApprovalManifest), SessionLedgerError> {
+        match p.origin {
+            ProposalOrigin::AgentTurn if p.turn_id.is_none() => {
+                return Err(SessionLedgerError::InvalidInput(
+                    "proposal with origin='agent_turn' MUST provide turn_id".into(),
+                ));
+            }
+            ProposalOrigin::DeterministicWizard if p.turn_id.is_some() => {
+                return Err(SessionLedgerError::InvalidInput(
+                    "proposal with origin='deterministic_wizard' MUST have turn_id = None".into(),
+                ));
+            }
+            _ => {}
+        }
+
+        let tx = ImmediateTx::begin(&self.conn)?;
+        if load_session_summary_conn(&self.conn, &p.session_id)?.is_none() {
+            return Err(SessionLedgerError::NotFound(p.session_id.clone()));
+        }
+
+        let proposal_id = mint_prefixed_id("prp")?;
+        let approval_id = mint_prefixed_id("apr")?;
+        let nonce = mint_prefixed_id("nce")?;
+        let clean_payload = scrub_secrets(&p.canonical_payload);
+        let clean_diff = p.diff_text.as_deref().map(scrub_secrets);
+        let clean_summary = scrub_secrets(&p.summary);
+        let payload_sha256 = sha256_hex(clean_payload.as_bytes());
+        let diff_sha256 = sha256_hex(clean_diff.as_deref().unwrap_or("").as_bytes());
+        let expires_at_ms = ApprovalManifest::compute_expires_at_ms(p.now_ms);
+        debug_assert_eq!(expires_at_ms - p.now_ms, APPROVAL_MANIFEST_TTL_MS);
+
+        self.conn.execute(
+            "INSERT INTO interactive_proposals (
+                proposal_id, session_id, session_id_audit, turn_id, origin, proposal_kind,
+                operation, target, base_sha, diff_sha256, payload_sha256,
+                validation_evidence_sha256, registry_revision, policy_revision,
+                summary, canonical_payload, diff_text, created_at_ms
+             ) VALUES (
+                ?1, ?2, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17
+             )",
+            params![
+                proposal_id,
+                p.session_id,
+                p.turn_id,
+                p.origin.as_db_str(),
+                p.proposal_kind.as_db_str(),
+                p.operation,
+                p.target,
+                p.base_sha,
+                diff_sha256,
+                payload_sha256,
+                p.validation_evidence_sha256,
+                p.registry_revision,
+                p.policy_revision,
+                clean_summary,
+                clean_payload,
+                clean_diff,
+                p.now_ms,
+            ],
+        )?;
+
+        self.conn.execute(
+            "INSERT INTO interactive_approvals (
+                approval_id, nonce, authorized_principal, session_id, proposal_id,
+                operation, target, base_sha, diff_sha256, payload_sha256,
+                validation_evidence_sha256, registry_revision, policy_revision,
+                required_authority, operation_id, status, decided_by_device,
+                decision_idemp_key, execution_result, expires_at_ms, created_at_ms, resolved_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13,
+                ?14, NULL, 'pending', NULL,
+                NULL, NULL, ?15, ?16, NULL
+             )",
+            params![
+                approval_id,
+                nonce,
+                p.authorized_principal,
+                p.session_id,
+                proposal_id,
+                p.operation,
+                p.target,
+                p.base_sha,
+                diff_sha256,
+                payload_sha256,
+                p.validation_evidence_sha256,
+                p.registry_revision,
+                p.policy_revision,
+                p.required_authority.as_db_str(),
+                expires_at_ms,
+                p.now_ms,
+            ],
+        )?;
+
+        self.conn.execute(
+            "UPDATE interactive_sessions SET state = 'waiting_approval', updated_at_ms = ?2 WHERE session_id = ?1",
+            params![p.session_id, p.now_ms],
+        )?;
+
+        let proposal_dto = SessionProposalDto {
+            proposal_id: proposal_id.clone(),
+            session_id: Some(p.session_id.clone()),
+            session_id_audit: p.session_id.clone(),
+            turn_id: p.turn_id.clone(),
+            origin: p.origin,
+            proposal_kind: p.proposal_kind,
+            operation: p.operation.clone(),
+            target: p.target.clone(),
+            base_sha: p.base_sha.clone(),
+            diff_sha256: diff_sha256.clone(),
+            payload_sha256: payload_sha256.clone(),
+            validation_evidence_sha256: p.validation_evidence_sha256.clone(),
+            registry_revision: p.registry_revision.clone(),
+            policy_revision: p.policy_revision.clone(),
+            summary: clean_summary.clone(),
+            diff_text: clean_diff.clone(),
+            created_at_ms: p.now_ms,
+        };
+        let manifest = ApprovalManifest {
+            approval_id,
+            nonce,
+            authorized_principal: p.authorized_principal.clone(),
+            session_id: p.session_id.clone(),
+            proposal_id,
+            operation: p.operation.clone(),
+            target: p.target.clone(),
+            base_sha: p.base_sha.clone(),
+            diff_sha256: diff_sha256.clone(),
+            payload_sha256,
+            validation_evidence_sha256: p.validation_evidence_sha256.clone(),
+            registry_revision: p.registry_revision.clone(),
+            policy_revision: p.policy_revision.clone(),
+            required_authority: p.required_authority,
+            expires_at_ms,
+            status: ApprovalStatus::Pending,
+        };
+
+        let prop_evt = json!({
+            "proposal_id": proposal_dto.proposal_id,
+            "origin": proposal_dto.origin,
+            "proposal_kind": proposal_dto.proposal_kind,
+            "target": proposal_dto.target,
+            "summary": clean_summary,
+            "diff_preview": clean_diff.as_deref().unwrap_or(""),
+            "diff_sha256": diff_sha256,
+        });
+        append_event_in_tx(
+            &self.conn,
+            &p.session_id,
+            p.turn_id.as_deref(),
+            SessionEventKind::ProposalCreated,
+            &prop_evt,
+            p.now_ms,
+        )?;
+        let apr_evt = serde_json::to_value(&manifest).unwrap_or_else(|_| json!({}));
+        append_event_in_tx(
+            &self.conn,
+            &p.session_id,
+            p.turn_id.as_deref(),
+            SessionEventKind::ApprovalRequested,
+            &apr_evt,
+            p.now_ms,
+        )?;
+
+        tx.commit()?;
+        self.notify_session_change();
+        Ok((proposal_dto, manifest))
+    }
+
+    /// **Phase 1 of crash-safe two-phase approval consumption (Spec §1.6)**:
+    /// Inside an `IMMEDIATE` SQLite transaction, verifies writer revision, `pending` status,
+    /// strict 15-minute expiry (`expires_at_ms > now_ms`), caller authority, `authorized_principal`,
+    /// and every manifest echo field; mints a durable `operation_id`, transitions
+    /// `pending -> approved_executing` (or `denied`), and **COMMITS BEFORE any external side effect**.
+    pub fn claim_approval_for_execution(
+        &self,
+        req: &ClaimApprovalParams,
+    ) -> Result<ClaimedApproval, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+
+        let session = load_session_summary_conn(&self.conn, &req.session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(req.session_id.clone()))?;
+        if req.request.writer_revision != session.writer_revision {
+            return Err(SessionLedgerError::WriterConflict {
+                current_writer_device_id: session.writer_device_id,
+                writer_revision: session.writer_revision,
+                lease_expires_at_ms: session.writer_lease_exp_ms,
+            });
+        }
+
+        let mut record = load_approval_record_conn(&self.conn, &req.approval_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(req.approval_id.clone()))?;
+        if record.manifest.session_id != req.session_id {
+            return Err(SessionLedgerError::NotFound(req.approval_id.clone()));
+        }
+
+        // Idempotent retry by `decision_idemp_key` returns the already-claimed record cleanly.
+        if !req.decision_idemp_key.is_empty()
+            && record.decision_idemp_key.as_deref() == Some(req.decision_idemp_key.as_str())
+        {
+            let canonical_payload: String = self.conn.query_row(
+                "SELECT canonical_payload FROM interactive_proposals WHERE proposal_id = ?1",
+                params![record.manifest.proposal_id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            if record.manifest.status == ApprovalStatus::Denied {
+                return Ok(ClaimedApproval::Denied { record });
+            }
+            let op_id = record.operation_id.clone().unwrap_or_default();
+            return Ok(ClaimedApproval::Executing {
+                record,
+                operation_id: op_id,
+                canonical_payload,
+                already_claimed: true,
+            });
+        }
+
+        if let Err(err) = record.manifest.verify_decision_echo(
+            &req.request,
+            &req.caller_principal,
+            req.caller_authority,
+            req.now_ms,
+        ) {
+            if matches!(err, ApprovalVerificationError::Expired { .. })
+                && record.manifest.status == ApprovalStatus::Pending
+            {
+                self.conn.execute(
+                    "UPDATE interactive_approvals
+                     SET status = 'expired', resolved_at_ms = ?2
+                     WHERE approval_id = ?1 AND status = 'pending'",
+                    params![req.approval_id, req.now_ms],
+                )?;
+                let exp_evt = json!({
+                    "approval_id": req.approval_id,
+                    "decision": "expired",
+                    "status": "expired",
+                });
+                let _ = append_event_in_tx(
+                    &self.conn,
+                    &req.session_id,
+                    None,
+                    SessionEventKind::ApprovalResolved,
+                    &exp_evt,
+                    req.now_ms,
+                );
+                tx.commit()?;
+                self.notify_session_change();
+            }
+            return Err(SessionLedgerError::ApprovalVerification(err));
+        }
+
+        let canonical_payload: String = self.conn.query_row(
+            "SELECT canonical_payload FROM interactive_proposals WHERE proposal_id = ?1",
+            params![record.manifest.proposal_id],
+            |r| r.get(0),
+        )?;
+
+        match req.request.decision {
+            ApprovalDecision::Deny => {
+                self.conn.execute(
+                    "UPDATE interactive_approvals
+                     SET status = 'denied',
+                         decided_by_device = ?2,
+                         decision_idemp_key = ?3,
+                         resolved_at_ms = ?4
+                     WHERE approval_id = ?1 AND status = 'pending'",
+                    params![
+                        req.approval_id,
+                        req.caller_device_id,
+                        req.decision_idemp_key,
+                        req.now_ms,
+                    ],
+                )?;
+                self.conn.execute(
+                    "UPDATE interactive_sessions SET state = 'idle', updated_at_ms = ?2 WHERE session_id = ?1",
+                    params![req.session_id, req.now_ms],
+                )?;
+                let resolved_evt = json!({
+                    "approval_id": req.approval_id,
+                    "decision": "denied",
+                    "decided_by_device_id": req.caller_device_id,
+                    "status": "denied",
+                });
+                append_event_in_tx(
+                    &self.conn,
+                    &req.session_id,
+                    None,
+                    SessionEventKind::ApprovalResolved,
+                    &resolved_evt,
+                    req.now_ms,
+                )?;
+                record.manifest.status = ApprovalStatus::Denied;
+                record.decided_by_device = Some(req.caller_device_id.clone());
+                record.decision_idemp_key = Some(req.decision_idemp_key.clone());
+                record.resolved_at_ms = Some(req.now_ms);
+                tx.commit()?;
+                self.notify_session_change();
+                Ok(ClaimedApproval::Denied { record })
+            }
+            ApprovalDecision::Approve => {
+                let operation_id = mint_prefixed_id("op")?;
+                let updated = self.conn.execute(
+                    "UPDATE interactive_approvals
+                     SET status = 'approved_executing',
+                         operation_id = ?2,
+                         decided_by_device = ?3,
+                         decision_idemp_key = ?4
+                     WHERE approval_id = ?1 AND status = 'pending' AND expires_at_ms > ?5",
+                    params![
+                        req.approval_id,
+                        operation_id,
+                        req.caller_device_id,
+                        req.decision_idemp_key,
+                        req.now_ms,
+                    ],
+                )?;
+                if updated == 0 {
+                    return Err(SessionLedgerError::ApprovalConflict(
+                        "approval was concurrently claimed or expired".into(),
+                    ));
+                }
+                record.manifest.status = ApprovalStatus::ApprovedExecuting;
+                record.operation_id = Some(operation_id.clone());
+                record.decided_by_device = Some(req.caller_device_id.clone());
+                record.decision_idemp_key = Some(req.decision_idemp_key.clone());
+                tx.commit()?;
+                Ok(ClaimedApproval::Executing {
+                    record,
+                    operation_id,
+                    canonical_payload,
+                    already_claimed: false,
+                })
+            }
+        }
+    }
+
+    /// **Phase 3 of crash-safe two-phase approval consumption**:
+    /// Finalize `approved_executing` or `uncertain_reconciling` into `executed` or `failed`.
+    pub fn complete_approval_execution(
+        &self,
+        approval_id: &str,
+        operation_id: &str,
+        succeeded: bool,
+        execution_result: &str,
+        now_ms: i64,
+    ) -> Result<ApprovalRecord, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let target_status = if succeeded {
+            ApprovalStatus::Executed
+        } else {
+            ApprovalStatus::Failed
+        };
+        let scrubbed_result = scrub_secrets(execution_result);
+        let changed = self.conn.execute(
+            "UPDATE interactive_approvals
+             SET status = ?3,
+                 execution_result = ?4,
+                 resolved_at_ms = ?5
+             WHERE approval_id = ?1
+               AND operation_id = ?2
+               AND status IN ('approved_executing','uncertain_reconciling')",
+            params![
+                approval_id,
+                operation_id,
+                target_status.as_db_str(),
+                scrubbed_result,
+                now_ms,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::ApprovalConflict(format!(
+                "approval '{approval_id}' with operation_id '{operation_id}' is not in executing/reconciling state"
+            )));
+        }
+
+        let record = load_approval_record_conn(&self.conn, approval_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(approval_id.to_string()))?;
+
+        // Emit `approval.resolved` only if the parent session still exists (it may have been pruned after 30d).
+        if load_session_summary_conn(&self.conn, &record.manifest.session_id)?.is_some() {
+            self.conn.execute(
+                "UPDATE interactive_sessions SET state = 'idle', updated_at_ms = ?2 WHERE session_id = ?1 AND state != 'closed'",
+                params![record.manifest.session_id, now_ms],
+            )?;
+            let evt_payload = json!({
+                "approval_id": approval_id,
+                "operation_id": operation_id,
+                "decision": "approved",
+                "decided_by_device_id": record.decided_by_device,
+                "status": target_status,
+            });
+            append_event_in_tx(
+                &self.conn,
+                &record.manifest.session_id,
+                None,
+                SessionEventKind::ApprovalResolved,
+                &evt_payload,
+                now_ms,
+            )?;
+        }
+
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(record)
+    }
+
+    /// Transition an interrupted/ambiguous execution into `uncertain_reconciling` so crash
+    /// recovery probes external state by `operation_id` without double-executing (Spec §1.6).
+    pub fn mark_approval_uncertain(
+        &self,
+        approval_id: &str,
+        operation_id: &str,
+        diagnostic: &str,
+        now_ms: i64,
+    ) -> Result<ApprovalRecord, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let scrubbed = scrub_secrets(diagnostic);
+        let changed = self.conn.execute(
+            "UPDATE interactive_approvals
+             SET status = 'uncertain_reconciling',
+                 execution_result = ?3
+             WHERE approval_id = ?1
+               AND operation_id = ?2
+               AND status = 'approved_executing'",
+            params![approval_id, operation_id, scrubbed],
+        )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::ApprovalConflict(format!(
+                "approval '{approval_id}' with operation_id '{operation_id}' is not in approved_executing state"
+            )));
+        }
+        let record = load_approval_record_conn(&self.conn, approval_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(approval_id.to_string()))?;
+
+        if load_session_summary_conn(&self.conn, &record.manifest.session_id)?.is_some() {
+            let evt_payload = json!({
+                "approval_id": approval_id,
+                "operation_id": operation_id,
+                "decision": "approved",
+                "decided_by_device_id": record.decided_by_device,
+                "status": "uncertain_reconciling",
+            });
+            append_event_in_tx(
+                &self.conn,
+                &record.manifest.session_id,
+                None,
+                SessionEventKind::ApprovalResolved,
+                &evt_payload,
+                now_ms,
+            )?;
+        }
+
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(record)
+    }
+
+    /// Fetch an approval record by ID.
+    pub fn get_approval(&self, approval_id: &str) -> Result<Option<ApprovalRecord>, SessionLedgerError> {
+        load_approval_record_conn(&self.conn, approval_id)
+    }
+
+    /// List approvals in `approved_executing` or `uncertain_reconciling` for crash-recovery reconciliation.
+    pub fn list_uncertain_or_executing_approvals(
+        &self,
+    ) -> Result<Vec<ApprovalRecord>, SessionLedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT approval_id FROM interactive_approvals
+             WHERE status IN ('approved_executing','uncertain_reconciling')
+             ORDER BY created_at_ms ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(rec) = load_approval_record_conn(&self.conn, &id)? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// List proposals associated with a session (using `session_id_audit` so audit history stays intact).
+    pub fn list_session_proposals(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionProposalDto>, SessionLedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT proposal_id, session_id, session_id_audit, turn_id, origin, proposal_kind,
+                    operation, target, base_sha, diff_sha256, payload_sha256,
+                    validation_evidence_sha256, registry_revision, policy_revision,
+                    summary, diff_text, created_at_ms
+             FROM interactive_proposals
+             WHERE session_id_audit = ?1
+             ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], row_to_proposal_dto)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// List approval manifests for a session (optionally filtered to `pending` only).
+    pub fn list_session_approvals(
+        &self,
+        session_id: &str,
+        pending_only: bool,
+    ) -> Result<Vec<ApprovalManifest>, SessionLedgerError> {
+        let sql = if pending_only {
+            "SELECT approval_id FROM interactive_approvals
+             WHERE session_id = ?1 AND status = 'pending'
+             ORDER BY created_at_ms DESC"
+        } else {
+            "SELECT approval_id FROM interactive_approvals
+             WHERE session_id = ?1
+             ORDER BY created_at_ms DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let ids: Vec<String> = stmt
+            .query_map(params![session_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(rec) = load_approval_record_conn(&self.conn, &id)? {
+                out.push(rec.manifest);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Close a session cleanly: interrupts active turn, expires pending approvals, releases writer
+    /// lease, and commits `session.closed` event.
+    pub fn close_interactive_session(
+        &self,
+        session_id: &str,
+        closed_by_device_id: &str,
+        writer_revision: i64,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<CloseSessionOutcome, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session = load_session_summary_conn(&self.conn, session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
+        if writer_revision != session.writer_revision {
+            return Err(SessionLedgerError::WriterConflict {
+                current_writer_device_id: session.writer_device_id,
+                writer_revision: session.writer_revision,
+                lease_expires_at_ms: session.writer_lease_exp_ms,
+            });
+        }
+
+        // Interrupt any active turn.
+        self.conn.execute(
+            "UPDATE interactive_turns
+             SET state = 'interrupted', finished_at_ms = ?2
+             WHERE session_id = ?1 AND state IN ('queued','running')",
+            params![session_id, now_ms],
+        )?;
+
+        // Expire all pending approvals belonging to this session.
+        let mut stmt = self.conn.prepare(
+            "SELECT approval_id FROM interactive_approvals
+             WHERE session_id = ?1 AND status = 'pending'",
+        )?;
+        let expired_approval_ids: Vec<String> = stmt
+            .query_map(params![session_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if !expired_approval_ids.is_empty() {
+            self.conn.execute(
+                "UPDATE interactive_approvals
+                 SET status = 'expired', resolved_at_ms = ?2
+                 WHERE session_id = ?1 AND status = 'pending'",
+                params![session_id, now_ms],
+            )?;
+        }
+
+        self.conn.execute(
+            "DELETE FROM interactive_attachments WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        self.conn.execute(
+            "UPDATE interactive_sessions
+             SET state = 'closed',
+                 writer_device_id = NULL,
+                 writer_lease_exp_ms = NULL,
+                 updated_at_ms = ?2,
+                 closed_at_ms = ?2
+             WHERE session_id = ?1",
+            params![session_id, now_ms],
+        )?;
+
+        let closed_evt = json!({
+            "closed_by_device_id": closed_by_device_id,
+            "reason": reason,
+            "expired_approval_ids": expired_approval_ids,
+        });
+        append_event_in_tx(
+            &self.conn,
+            session_id,
+            None,
+            SessionEventKind::SessionClosed,
+            &closed_evt,
+            now_ms,
+        )?;
+
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(CloseSessionOutcome {
+            session_id: session_id.to_string(),
+            expired_approval_ids,
+            closed_at_ms: now_ms,
+        })
+    }
+
+    /// Prune closed sessions older than `session_cutoff_ms` (30d) while **NEVER** deleting
+    /// 365-day `interactive_approvals` or their referenced `interactive_proposals` (`ON DELETE RESTRICT`
+    /// and `ON DELETE SET NULL` on `interactive_proposals.{session_id, turn_id}`, Spec §2.4).
+    ///
+    /// Approvals older than `approval_audit_cutoff_ms` (365d) are pruned independently.
+    pub fn prune_closed_sessions(
+        &self,
+        session_cutoff_ms: i64,
+        approval_audit_cutoff_ms: i64,
+    ) -> Result<SessionPruneReport, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+
+        // 1. Delete closed sessions older than 30d. Foreign keys automatically CASCADE
+        //    interactive_turns, interactive_events, interactive_attachments, and SET NULL on
+        //    interactive_proposals.{session_id, turn_id}, leaving interactive_approvals intact.
+        let pruned_sessions = self.conn.execute(
+            "DELETE FROM interactive_sessions
+             WHERE state = 'closed' AND closed_at_ms IS NOT NULL AND closed_at_ms <= ?1",
+            params![session_cutoff_ms],
+        )?;
+
+        // 2. Independently prune 365-day terminal approvals older than approval_audit_cutoff_ms.
+        let pruned_expired_approvals = self.conn.execute(
+            "DELETE FROM interactive_approvals
+             WHERE created_at_ms <= ?1
+               AND status NOT IN ('pending','approved_executing','uncertain_reconciling')",
+            params![approval_audit_cutoff_ms],
+        )?;
+
+        // 3. Delete only proposals that are orphaned (session_id IS NULL) AND have zero
+        //    referencing interactive_approvals rows (respecting ON DELETE RESTRICT).
+        let pruned_unreferenced_proposals = self.conn.execute(
+            "DELETE FROM interactive_proposals
+             WHERE session_id IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM interactive_approvals a
+                   WHERE a.proposal_id = interactive_proposals.proposal_id
+               )",
+            [],
+        )?;
+
+        tx.commit()?;
+        Ok(SessionPruneReport {
+            pruned_sessions,
+            pruned_unreferenced_proposals,
+            pruned_expired_approvals,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Bootstrap steps (B0-B5)
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_bootstrap_step(&self, row: &BootstrapStepRow) -> Result<(), SessionLedgerError> {
+        let clean_plan = row.plan_json.as_deref().map(scrub_secrets);
+        let clean_verify = row.verify_json.as_deref().map(scrub_secrets);
+        let clean_err = row.error_message.as_deref().map(scrub_secrets);
+        self.conn.execute(
+            "INSERT INTO bootstrap_steps (
+                step_id, stage, op_kind, status, mode, session_id, last_approval_id,
+                plan_json, verify_json, error_message, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(step_id) DO UPDATE SET
+                stage = excluded.stage,
+                op_kind = excluded.op_kind,
+                status = excluded.status,
+                mode = excluded.mode,
+                session_id = excluded.session_id,
+                last_approval_id = excluded.last_approval_id,
+                plan_json = excluded.plan_json,
+                verify_json = excluded.verify_json,
+                error_message = excluded.error_message,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                row.step_id,
+                row.stage,
+                row.op_kind,
+                row.status,
+                row.mode,
+                row.session_id,
+                row.last_approval_id,
+                clean_plan,
+                clean_verify,
+                clean_err,
+                row.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_bootstrap_steps(&self) -> Result<Vec<BootstrapStepRow>, SessionLedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT step_id, stage, op_kind, status, mode, session_id, last_approval_id,
+                    plan_json, verify_json, error_message, updated_at_ms
+             FROM bootstrap_steps
+             ORDER BY stage ASC, step_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(BootstrapStepRow {
+                step_id: r.get(0)?,
+                stage: r.get(1)?,
+                op_kind: r.get(2)?,
+                status: r.get(3)?,
+                mode: r.get(4)?,
+                session_id: r.get(5)?,
+                last_approval_id: r.get(6)?,
+                plan_json: r.get(7)?,
+                verify_json: r.get(8)?,
+                error_message: r.get(9)?,
+                updated_at_ms: r.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Feature Requests & Human-Only Blockers (Spec §2.4, §8)
+    // -----------------------------------------------------------------------
+
+    pub fn create_feature_request(
+        &self,
+        p: &CreateFeatureRequestParams,
+    ) -> Result<FeatureSummaryDto, SessionLedgerError> {
+        let feature_id = mint_prefixed_id("ftr")?;
+        let request_body_sha256 = sha256_hex(p.request_body.as_bytes());
+        let plan_state = match p.involvement {
+            ConsoleFeatureInvolvement::Autonomous => ConsolePlanAuthorizationState::PolicyAuthorized,
+            ConsoleFeatureInvolvement::HandsOn | ConsoleFeatureInvolvement::Checkpoint => {
+                ConsolePlanAuthorizationState::AwaitingOperator
+            }
+        };
+        let limits_json = serde_json::to_string(&p.limits)
+            .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
+
+        self.conn.execute(
+            "INSERT INTO feature_requests (
+                feature_id, project_id, repo, parent_issue_number, workitem_id,
+                involvement, request_body_sha256, planning_revision, policy_revision,
+                plan_authorization_state, authorized_plan_sha256, limits_json,
+                created_by_principal, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, 1, ?8,
+                ?9, NULL, ?10,
+                ?11, ?12, ?12
+             )",
+            params![
+                feature_id,
+                p.project_id,
+                p.repo,
+                p.parent_issue_number as i64,
+                p.workitem_id,
+                p.involvement.as_db_str(),
+                request_body_sha256,
+                p.policy_revision,
+                plan_state.as_db_str(),
+                limits_json,
+                p.created_by_principal,
+                p.now_ms,
+            ],
+        )?;
+        self.bump_ui_change();
+
+        Ok(FeatureSummaryDto {
+            feature_id,
+            project_id: p.project_id.clone(),
+            repo: p.repo.clone(),
+            parent_issue_number: p.parent_issue_number,
+            workitem_id: p.workitem_id.clone(),
+            involvement: p.involvement,
+            request_body_sha256,
+            planning_revision: 1,
+            policy_revision: p.policy_revision.clone(),
+            plan_authorization_state: plan_state,
+            authorized_plan_sha256: None,
+            limits: p.limits.clone(),
+            open_blocker_count: 0,
+            created_by_principal: p.created_by_principal.clone(),
+            created_at_ms: p.now_ms,
+            updated_at_ms: p.now_ms,
+        })
+    }
+
+    pub fn get_feature_request(
+        &self,
+        feature_id: &str,
+    ) -> Result<Option<FeatureSummaryDto>, SessionLedgerError> {
+        self.conn
+            .query_row(
+                "SELECT f.feature_id, f.project_id, f.repo, f.parent_issue_number, f.workitem_id,
+                        f.involvement, f.request_body_sha256, f.planning_revision, f.policy_revision,
+                        f.plan_authorization_state, f.authorized_plan_sha256, f.limits_json,
+                        (SELECT COUNT(*) FROM human_only_blockers b
+                          WHERE b.feature_id = f.feature_id AND b.status IN ('open','verifying')) AS open_cnt,
+                        f.created_by_principal, f.created_at_ms, f.updated_at_ms
+                 FROM feature_requests f
+                 WHERE f.feature_id = ?1",
+                params![feature_id],
+                row_to_feature_summary,
+            )
+            .optional()
+            .map_err(SessionLedgerError::from)
+    }
+
+    pub fn list_feature_requests(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FeatureSummaryDto>, SessionLedgerError> {
+        let mut sql = String::from(
+            "SELECT f.feature_id, f.project_id, f.repo, f.parent_issue_number, f.workitem_id,
+                    f.involvement, f.request_body_sha256, f.planning_revision, f.policy_revision,
+                    f.plan_authorization_state, f.authorized_plan_sha256, f.limits_json,
+                    (SELECT COUNT(*) FROM human_only_blockers b
+                      WHERE b.feature_id = f.feature_id AND b.status IN ('open','verifying')) AS open_cnt,
+                    f.created_by_principal, f.created_at_ms, f.updated_at_ms
+             FROM feature_requests f
+             WHERE 1 = 1",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(proj) = project_id {
+            sql.push_str(" AND f.project_id = ?");
+            binds.push(proj.to_string().into());
+        }
+        let lim = limit.clamp(1, 200) as i64;
+        sql.push_str(" ORDER BY f.updated_at_ms DESC, f.feature_id DESC LIMIT ?");
+        binds.push(lim.into());
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), row_to_feature_summary)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Authorize a Feature Request plan bound to `(expected_planning_revision, expected_plan_sha256)`.
+    pub fn approve_feature_plan(
+        &self,
+        feature_id: &str,
+        expected_planning_revision: u64,
+        expected_plan_sha256: &str,
+        now_ms: i64,
+    ) -> Result<FeatureSummaryDto, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let existing = self
+            .get_feature_request(feature_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
+        if existing.planning_revision != expected_planning_revision {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "planning_revision mismatch: expected {}, current {}",
+                expected_planning_revision, existing.planning_revision
+            )));
+        }
+        if expected_plan_sha256.trim().is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "expected_plan_sha256 must be non-empty".into(),
+            ));
+        }
+
+        self.conn.execute(
+            "UPDATE feature_requests
+             SET plan_authorization_state = 'operator_approved',
+                 authorized_plan_sha256 = ?2,
+                 updated_at_ms = ?3
+             WHERE feature_id = ?1 AND planning_revision = ?4",
+            params![
+                feature_id,
+                expected_plan_sha256,
+                now_ms,
+                expected_planning_revision as i64,
+            ],
+        )?;
+        tx.commit()?;
+        self.bump_ui_change();
+        self.get_feature_request(feature_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))
+    }
+
+    pub fn create_human_only_blocker(
+        &self,
+        p: &CreateHumanOnlyBlockerParams,
+    ) -> Result<HumanOnlyBlockerDto, SessionLedgerError> {
+        let blocker_id = mint_prefixed_id("blk")?;
+        let verification_json = scrub_secrets(&p.verification.to_string());
+        let summary = scrub_secrets(&p.summary);
+        let required_action = scrub_secrets(&p.required_action);
+        self.conn.execute(
+            "INSERT INTO human_only_blockers (
+                blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                verification_json, planning_revision, status, resolved_by_principal,
+                created_at_ms, resolved_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', NULL, ?9, NULL)",
+            params![
+                blocker_id,
+                p.feature_id,
+                p.workitem_id,
+                p.kind.as_db_str(),
+                summary,
+                required_action,
+                verification_json,
+                p.planning_revision as i64,
+                p.now_ms,
+            ],
+        )?;
+        self.bump_ui_change();
+        let verification =
+            serde_json::from_str(&verification_json).unwrap_or_else(|_| json!({}));
+        Ok(HumanOnlyBlockerDto {
+            blocker_id,
+            feature_id: p.feature_id.clone(),
+            workitem_id: p.workitem_id.clone(),
+            kind: p.kind,
+            summary,
+            required_action,
+            verification,
+            planning_revision: p.planning_revision,
+            status: ConsoleHumanOnlyBlockerStatus::Open,
+            host_privileged: p.kind.is_host_privileged(),
+            resolved_by_principal: None,
+            created_at_ms: p.now_ms,
+            resolved_at_ms: None,
+        })
+    }
+
+    pub fn get_human_only_blocker(
+        &self,
+        blocker_id: &str,
+    ) -> Result<Option<HumanOnlyBlockerDto>, SessionLedgerError> {
+        self.conn
+            .query_row(
+                "SELECT blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                        verification_json, planning_revision, status, resolved_by_principal,
+                        created_at_ms, resolved_at_ms
+                 FROM human_only_blockers
+                 WHERE blocker_id = ?1",
+                params![blocker_id],
+                row_to_blocker_dto,
+            )
+            .optional()
+            .map_err(SessionLedgerError::from)
+    }
+
+    pub fn list_feature_blockers(
+        &self,
+        feature_id: &str,
+    ) -> Result<Vec<HumanOnlyBlockerDto>, SessionLedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT blocker_id, feature_id, workitem_id, kind, summary, required_action,
+                    verification_json, planning_revision, status, resolved_by_principal,
+                    created_at_ms, resolved_at_ms
+             FROM human_only_blockers
+             WHERE feature_id = ?1
+             ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![feature_id], row_to_blocker_dto)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_human_only_blocker(
+        &self,
+        feature_id: &str,
+        blocker_id: &str,
+        resolved_by_principal: &str,
+        now_ms: i64,
+    ) -> Result<HumanOnlyBlockerDto, SessionLedgerError> {
+        let changed = self.conn.execute(
+            "UPDATE human_only_blockers
+             SET status = 'resolved',
+                 resolved_by_principal = ?3,
+                 resolved_at_ms = ?4
+             WHERE blocker_id = ?1 AND feature_id = ?2 AND status IN ('open','verifying')",
+            params![blocker_id, feature_id, resolved_by_principal, now_ms],
+        )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::NotFound(blocker_id.to_string()));
+        }
+        self.bump_ui_change();
+        self.get_human_only_blocker(blocker_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))
+    }
+
+    // -----------------------------------------------------------------------
+    // Read queries for GET /api/v1/watches and GET /api/v1/releases
+    // -----------------------------------------------------------------------
+
+    pub fn list_upstream_watch_cursors(
+        &self,
+        project_filter: Option<&str>,
+    ) -> Result<Vec<UpstreamWatchCursorRow>, LedgerError> {
+        let mut sql = String::from(
+            "SELECT project_id, repo, schedule_name, source_fingerprint, baseline_release_id,
+                    last_seen_version, last_assessed_version, etag, last_modified,
+                    last_checked_at_ms, last_success_at_ms, consecutive_errors,
+                    backoff_until_ms, updated_at_ms
+             FROM upstream_watch_cursors",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(p) = project_filter {
+            sql.push_str(" WHERE project_id = ?");
+            binds.push(p.to_string().into());
+        }
+        sql.push_str(" ORDER BY updated_at_ms DESC, project_id ASC, schedule_name ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), |r| {
+            Ok(UpstreamWatchCursorRow {
+                project_id: r.get(0)?,
+                repo: r.get(1)?,
+                schedule_name: r.get(2)?,
+                source_fingerprint: r.get(3)?,
+                baseline_release_id: r.get(4)?,
+                last_seen_version: r.get(5)?,
+                last_assessed_version: r.get(6)?,
+                etag: r.get(7)?,
+                last_modified: r.get(8)?,
+                last_checked_at_ms: r.get(9)?,
+                last_success_at_ms: r.get(10)?,
+                consecutive_errors: r.get(11)?,
+                backoff_until_ms: r.get(12)?,
+                updated_at_ms: r.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_upstream_watch_assessments(
+        &self,
+        project_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UpstreamWatchAssessmentRow>, LedgerError> {
+        let mut sql = String::from(
+            "SELECT assessment_id, project_id, repo, schedule_name, source_fingerprint,
+                    release_identity, observed_version, covered_releases_json, evidence_sha256,
+                    evidence_path, base_sha, status, run_ulid, verdict_json, issue_number,
+                    attempts, updated_at_ms
+             FROM upstream_watch_assessments",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(p) = project_filter {
+            sql.push_str(" WHERE project_id = ?");
+            binds.push(p.to_string().into());
+        }
+        sql.push_str(" ORDER BY updated_at_ms DESC LIMIT ?");
+        binds.push((limit.clamp(1, 200) as i64).into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), |r| {
+            Ok(UpstreamWatchAssessmentRow {
+                assessment_id: r.get(0)?,
+                project_id: r.get(1)?,
+                repo: r.get(2)?,
+                schedule_name: r.get(3)?,
+                source_fingerprint: r.get(4)?,
+                release_identity: r.get(5)?,
+                observed_version: r.get(6)?,
+                covered_releases_json: r.get(7)?,
+                evidence_sha256: r.get(8)?,
+                evidence_path: r.get(9)?,
+                base_sha: r.get(10)?,
+                status: r.get(11)?,
+                run_ulid: r.get(12)?,
+                verdict_json: r.get(13)?,
+                issue_number: r.get(14)?,
+                attempts: r.get(15)?,
+                updated_at_ms: r.get(16)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_release_staging_records_filtered(
+        &self,
+        project_filter: Option<&str>,
+        version_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReleaseStagingRecordRow>, LedgerError> {
+        let mut sql = String::from(
+            "SELECT candidate_id, project_id, version, generation, source_sha,
+                    private_pr_number, private_pr_head_sha, public_pr_number,
+                    public_head_sha, public_tree_sha, build_number, asc_build_id,
+                    state, updated_at_ms
+             FROM release_staging_records
+             WHERE 1 = 1",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(p) = project_filter {
+            sql.push_str(" AND project_id = ?");
+            binds.push(p.to_string().into());
+        }
+        if let Some(v) = version_filter {
+            sql.push_str(" AND version = ?");
+            binds.push(v.to_string().into());
+        }
+        sql.push_str(" ORDER BY updated_at_ms DESC, generation DESC LIMIT ?");
+        binds.push((limit.clamp(1, 200) as i64).into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), |r| {
+            Ok(ReleaseStagingRecordRow {
+                candidate_id: r.get(0)?,
+                project_id: r.get(1)?,
+                version: r.get(2)?,
+                generation: r.get(3)?,
+                source_sha: r.get(4)?,
+                private_pr_number: r.get(5)?,
+                private_pr_head_sha: r.get(6)?,
+                public_pr_number: r.get(7)?,
+                public_head_sha: r.get(8)?,
+                public_tree_sha: r.get(9)?,
+                build_number: r.get(10)?,
+                asc_build_id: r.get(11)?,
+                state: r.get(12)?,
+                updated_at_ms: r.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Run `PRAGMA integrity_check` and `PRAGMA foreign_key_check` returning diagnostic errors if any.
+    pub fn check_integrity_and_foreign_keys(&self) -> Result<(String, Vec<String>), LedgerError> {
+        let integrity: String = self
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+        let mut stmt = self.conn.prepare("PRAGMA foreign_key_check;")?;
+        let fk_rows = stmt.query_map([], |r| {
+            let table: String = r.get(0)?;
+            let rowid: i64 = r.get(1)?;
+            let parent: String = r.get(2)?;
+            Ok(format!("{table}(rowid={rowid})->{parent}"))
+        })?;
+        let mut fk_errors = Vec::new();
+        for row in fk_rows {
+            fk_errors.push(row?);
+        }
+        Ok((integrity, fk_errors))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal SQL helpers
+// ---------------------------------------------------------------------------
+
+fn append_event_in_tx(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: Option<&str>,
+    kind: SessionEventKind,
+    payload: &Value,
+    now_ms: i64,
+) -> Result<SessionEvent, SessionLedgerError> {
+    let cur_seq: Option<i64> = conn
+        .query_row(
+            "SELECT last_seq FROM interactive_sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(last_seq) = cur_seq else {
+        return Err(SessionLedgerError::NotFound(session_id.to_string()));
+    };
+    let next_seq = last_seq.saturating_add(1);
+    let event_id = mint_prefixed_id("evt")?;
+    let raw_payload = serde_json::to_string(payload)
+        .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
+    let scrubbed_json = scrub_secrets(&raw_payload);
+    let scrubbed_value: Value =
+        serde_json::from_str(&scrubbed_json).unwrap_or_else(|_| json!({ "raw": scrubbed_json }));
+
+    conn.execute(
+        "INSERT INTO interactive_events (
+            session_id, seq, schema_version, event_id, turn_id, kind, payload_json, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            session_id,
+            next_seq,
+            SESSION_EVENT_SCHEMA_VERSION,
+            event_id,
+            turn_id,
+            kind.as_str(),
+            scrubbed_json,
+            now_ms,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE interactive_sessions SET last_seq = ?2, updated_at_ms = ?3 WHERE session_id = ?1",
+        params![session_id, next_seq, now_ms],
+    )?;
+
+    Ok(SessionEvent {
+        schema_version: SESSION_EVENT_SCHEMA_VERSION,
+        seq: next_seq,
+        event_id,
+        session_id: session_id.to_string(),
+        turn_id: turn_id.map(str::to_string),
+        ts_ms: now_ms,
+        kind,
+        payload: scrubbed_value,
+    })
+}
+
+fn load_session_summary_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<SessionSummaryDto>, SessionLedgerError> {
+    conn.query_row(
+        "SELECT s.session_id, s.profile, s.state, s.project_id, s.repo, s.workitem_id,
+                s.pinned_sha, s.harness, s.adapter_mode, s.execution_mode, s.title,
+                s.writer_device_id, s.writer_revision, s.writer_lease_exp_ms,
+                s.earliest_retained_seq, s.last_seq,
+                (SELECT COUNT(*) FROM interactive_approvals a
+                  WHERE a.session_id = s.session_id AND a.status = 'pending') AS pending_cnt,
+                s.created_by_device, s.created_at_ms, s.updated_at_ms, s.closed_at_ms
+         FROM interactive_sessions s
+         WHERE s.session_id = ?1",
+        params![session_id],
+        row_to_session_summary,
+    )
+    .optional()
+    .map_err(SessionLedgerError::from)
+}
+
+fn load_latest_writer_attachment_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<SessionAttachmentDto>, SessionLedgerError> {
+    conn.query_row(
+        "SELECT attachment_id, session_id, device_id, mode, writer_revision, lease_expires_at_ms
+         FROM interactive_attachments
+         WHERE session_id = ?1 AND mode = 'writer'
+         ORDER BY connected_at_ms DESC LIMIT 1",
+        params![session_id],
+        |row| {
+            let mode_str: String = row.get(3)?;
+            Ok(SessionAttachmentDto {
+                attachment_id: row.get(0)?,
+                session_id: row.get(1)?,
+                device_id: row.get(2)?,
+                mode: AttachmentMode::parse_db_str(&mode_str).unwrap_or(AttachmentMode::Writer),
+                writer_revision: row.get(4)?,
+                lease_expires_at_ms: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(SessionLedgerError::from)
+}
+
+fn load_approval_record_conn(
+    conn: &Connection,
+    approval_id: &str,
+) -> Result<Option<ApprovalRecord>, SessionLedgerError> {
+    conn.query_row(
+        "SELECT approval_id, nonce, authorized_principal, session_id, proposal_id,
+                operation, target, base_sha, diff_sha256, payload_sha256,
+                validation_evidence_sha256, registry_revision, policy_revision,
+                required_authority, operation_id, status, decided_by_device,
+                decision_idemp_key, execution_result, expires_at_ms, created_at_ms, resolved_at_ms
+         FROM interactive_approvals
+         WHERE approval_id = ?1",
+        params![approval_id],
+        |r| {
+            let req_auth_str: String = r.get(13)?;
+            let status_str: String = r.get(15)?;
+            Ok(ApprovalRecord {
+                manifest: ApprovalManifest {
+                    approval_id: r.get(0)?,
+                    nonce: r.get(1)?,
+                    authorized_principal: r.get(2)?,
+                    session_id: r.get(3)?,
+                    proposal_id: r.get(4)?,
+                    operation: r.get(5)?,
+                    target: r.get(6)?,
+                    base_sha: r.get(7)?,
+                    diff_sha256: r.get(8)?,
+                    payload_sha256: r.get(9)?,
+                    validation_evidence_sha256: r.get(10)?,
+                    registry_revision: r.get(11)?,
+                    policy_revision: r.get(12)?,
+                    required_authority: RequiredAuthority::parse_db_str(&req_auth_str)
+                        .unwrap_or(RequiredAuthority::LocalUds),
+                    expires_at_ms: r.get(19)?,
+                    status: ApprovalStatus::parse_db_str(&status_str)
+                        .unwrap_or(ApprovalStatus::Failed),
+                },
+                operation_id: r.get(14)?,
+                decided_by_device: r.get(16)?,
+                decision_idemp_key: r.get(17)?,
+                execution_result: r.get(18)?,
+                created_at_ms: r.get(20)?,
+                resolved_at_ms: r.get(21)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(SessionLedgerError::from)
+}
+
+fn row_to_session_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummaryDto> {
+    let profile_s: String = row.get(1)?;
+    let state_s: String = row.get(2)?;
+    let exec_s: String = row.get(9)?;
+    Ok(SessionSummaryDto {
+        session_id: row.get(0)?,
+        profile: SessionProfile::parse_db_str(&profile_s).unwrap_or(SessionProfile::ProjectAssist),
+        state: SessionState::parse_db_str(&state_s).unwrap_or(SessionState::Idle),
+        project_id: row.get(3)?,
+        repo: row.get(4)?,
+        workitem_id: row.get(5)?,
+        pinned_sha: row.get(6)?,
+        harness: row.get(7)?,
+        adapter_mode: row.get(8)?,
+        execution_mode: SessionExecutionMode::parse_db_str(&exec_s)
+            .unwrap_or(SessionExecutionMode::DisposableRunner),
+        title: row.get(10)?,
+        writer_device_id: row.get(11)?,
+        writer_revision: row.get(12)?,
+        writer_lease_exp_ms: row.get(13)?,
+        earliest_retained_seq: row.get(14)?,
+        last_seq: row.get(15)?,
+        pending_approval_count: row.get::<_, i64>(16)?.max(0) as u64,
+        created_by_device: row.get(17)?,
+        created_at_ms: row.get(18)?,
+        updated_at_ms: row.get(19)?,
+        closed_at_ms: row.get(20)?,
+    })
+}
+
+fn row_to_turn_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionTurnDto> {
+    let state_s: String = row.get(7)?;
+    Ok(SessionTurnDto {
+        turn_id: row.get(0)?,
+        session_id: row.get(1)?,
+        turn_index: row.get(2)?,
+        workflow_id: row.get(3)?,
+        prompt_redacted: row.get(4)?,
+        harness: row.get(5)?,
+        model: row.get(6)?,
+        state: SessionTurnState::parse_db_str(&state_s).unwrap_or(SessionTurnState::Queued),
+        resumed_from_summary: row.get::<_, i64>(8)? != 0,
+        failure_bucket: row.get(9)?,
+        fault_code: row.get(10)?,
+        input_tokens: row.get(11)?,
+        output_tokens: row.get(12)?,
+        cached_tokens: row.get(13)?,
+        started_at_ms: row.get(14)?,
+        finished_at_ms: row.get(15)?,
+        created_at_ms: row.get(16)?,
+    })
+}
+
+fn row_to_proposal_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionProposalDto> {
+    let origin_s: String = row.get(4)?;
+    let kind_s: String = row.get(5)?;
+    Ok(SessionProposalDto {
+        proposal_id: row.get(0)?,
+        session_id: row.get(1)?,
+        session_id_audit: row.get(2)?,
+        turn_id: row.get(3)?,
+        origin: ProposalOrigin::parse_db_str(&origin_s).unwrap_or(ProposalOrigin::AgentTurn),
+        proposal_kind: ProposalKind::parse_db_str(&kind_s).unwrap_or(ProposalKind::ConfigChange),
+        operation: row.get(6)?,
+        target: row.get(7)?,
+        base_sha: row.get(8)?,
+        diff_sha256: row.get(9)?,
+        payload_sha256: row.get(10)?,
+        validation_evidence_sha256: row.get(11)?,
+        registry_revision: row.get(12)?,
+        policy_revision: row.get(13)?,
+        summary: row.get(14)?,
+        diff_text: row.get(15)?,
+        created_at_ms: row.get(16)?,
+    })
+}
+
+fn row_to_feature_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeatureSummaryDto> {
+    let inv_s: String = row.get(5)?;
+    let auth_s: String = row.get(9)?;
+    let limits_raw: String = row.get(11)?;
+    let limits: ConsoleFeaturePlanningLimits =
+        serde_json::from_str(&limits_raw).unwrap_or_default();
+    Ok(FeatureSummaryDto {
+        feature_id: row.get(0)?,
+        project_id: row.get(1)?,
+        repo: row.get(2)?,
+        parent_issue_number: row.get::<_, i64>(3)?.max(0) as u64,
+        workitem_id: row.get(4)?,
+        involvement: ConsoleFeatureInvolvement::parse_db_str(&inv_s)
+            .unwrap_or(ConsoleFeatureInvolvement::Checkpoint),
+        request_body_sha256: row.get(6)?,
+        planning_revision: row.get::<_, i64>(7)?.max(1) as u64,
+        policy_revision: row.get(8)?,
+        plan_authorization_state: ConsolePlanAuthorizationState::parse_db_str(&auth_s)
+            .unwrap_or(ConsolePlanAuthorizationState::AwaitingOperator),
+        authorized_plan_sha256: row.get(10)?,
+        limits,
+        open_blocker_count: row.get::<_, i64>(12)?.max(0) as u64,
+        created_by_principal: row.get(13)?,
+        created_at_ms: row.get(14)?,
+        updated_at_ms: row.get(15)?,
+    })
+}
+
+fn row_to_blocker_dto(row: &rusqlite::Row<'_>) -> rusqlite::Result<HumanOnlyBlockerDto> {
+    let kind_s: String = row.get(3)?;
+    let kind = ConsoleHumanOnlyBlockerKind::parse_db_str(&kind_s)
+        .unwrap_or(ConsoleHumanOnlyBlockerKind::MissingCredential);
+    let ver_raw: String = row.get(6)?;
+    let verification = serde_json::from_str(&ver_raw).unwrap_or_else(|_| json!({}));
+    let status_s: String = row.get(8)?;
+    Ok(HumanOnlyBlockerDto {
+        blocker_id: row.get(0)?,
+        feature_id: row.get(1)?,
+        workitem_id: row.get(2)?,
+        kind,
+        summary: row.get(4)?,
+        required_action: row.get(5)?,
+        verification,
+        planning_revision: row.get::<_, i64>(7)?.max(1) as u64,
+        status: ConsoleHumanOnlyBlockerStatus::parse_db_str(&status_s)
+            .unwrap_or(ConsoleHumanOnlyBlockerStatus::Open),
+        host_privileged: kind.is_host_privileged(),
+        resolved_by_principal: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        resolved_at_ms: row.get(11)?,
+    })
+}

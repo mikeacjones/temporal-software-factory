@@ -1,0 +1,32 @@
+{
+  "active_capacity_slots": {
+    "agy": 1,
+    "codex": 0,
+    "linux_runners": 1,
+    "macos_runners": 0
+  },
+  "checked_at_ms": 1797695000000,
+  "disk_floor_gib": 80,
+  "disk_free_gib": 240,
+  "launch_agents": [
+    {
+      "label": "com.mikeacjones.tsf.temporal",
+      "loaded": true,
+      "pid": 1201
+    },
+    {
+      "label": "com.mikeacjones.tsf.ingress",
+      "loaded": true,
+      "pid": 1202
+    },
+    {
+      "label": "com.mikeacjones.tsf.worker",
+      "loaded": true,
+      "pid": 1203
+    }
+  ],
+  "service_healthy": true,
+  "temporal_healthy": true,
+  "worker_build_id": "0.1.0+console-contract-v1",
+  "worker_draining": false
+}

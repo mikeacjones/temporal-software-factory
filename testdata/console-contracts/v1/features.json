@@ -1,0 +1,29 @@
+{
+  "features": [
+    {
+      "authorized_plan_sha256": null,
+      "created_at_ms": 1797695000000,
+      "created_by_principal": "device:dev_local_01",
+      "feature_id": "ftr_01jcontract000000000001",
+      "involvement": "checkpoint",
+      "limits": {
+        "default_involvement": "checkpoint",
+        "max_decision_rounds": 3,
+        "max_delivery_tickets": 25,
+        "max_involvement": "autonomous",
+        "max_planning_turns": 30,
+        "max_replans": 2
+      },
+      "open_blocker_count": 1,
+      "parent_issue_number": 204,
+      "plan_authorization_state": "awaiting_operator",
+      "planning_revision": 1,
+      "policy_revision": "v3:neon_astra_high_v2",
+      "project_id": "temporal-sdk-zig",
+      "repo": "mikeacjones/temporal-sdk-zig",
+      "request_body_sha256": "5de7a8b752347e15000f8f2db97a7767a94e42afb8b313a39d910627ee752a3f",
+      "updated_at_ms": 1797695010000,
+      "workitem_id": "workitem/feature/temporal-sdk-zig/204"
+    }
+  ]
+}

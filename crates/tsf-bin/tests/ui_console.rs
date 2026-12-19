@@ -10,17 +10,17 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tower::ServiceExt as _;
 use tsf_activities::webhook::{StaticProjectsProvider, WebhookProcessor, WebhookTriggerClient};
-use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
+use tsf_adapters::keychain::InMemorySecretStore;
 use tsf_adapters::ledger::{
     CiHealthRow, DiscoveryRow, EventInsert, QuotaSnapshotRow, RunRecord, RunsLedger,
 };
-use tsf_bin::auth::DEFAULT_UI_SECRET_ACCOUNT;
 use tsf_bin::ingress::{
     IngressRuntimeConfig, UiListenerState, build_ui_router_with_console,
     run_ingress_servers_with_ui,
 };
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
 use tsf_policy::config::ProjectsConfig;
+use tsf_policy::console_contracts::{CallerAuthority, ConsoleDevicePlatform};
 use tsf_policy::evidence::DISCOVERY_TTL_MS;
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::ui::{
@@ -97,10 +97,19 @@ async fn headless_api_enforces_cidr_host_anti_browser_403_legacy_404_and_statele
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
     let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
     let secrets = Arc::new(InMemorySecretStore::new());
-    let operator_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-    secrets
-        .set_secret(DEFAULT_UI_SECRET_ACCOUNT, operator_secret.as_bytes())
-        .unwrap();
+    let operator_secret = ledger
+        .lock()
+        .unwrap()
+        .provision_console_device(
+            "Test Mac",
+            ConsoleDevicePlatform::MacosLan,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            1_797_695_000_000,
+        )
+        .unwrap()
+        .raw_token
+        .to_string();
 
     let console = Arc::new(UiConsoleState::new(UiConsoleConfig {
         ledger,
@@ -347,10 +356,20 @@ async fn live_long_polling_streams_monotonic_events_workitems_quotas_and_blackbo
 
     let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
     let secrets = Arc::new(InMemorySecretStore::new());
-    let token = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f";
-    secrets
-        .set_secret(DEFAULT_UI_SECRET_ACCOUNT, token.as_bytes())
-        .unwrap();
+    let token_owned = ingress_ledger
+        .lock()
+        .unwrap()
+        .provision_console_device(
+            "Test LongPoll",
+            ConsoleDevicePlatform::MacosLan,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            1_797_695_000_000,
+        )
+        .unwrap()
+        .raw_token
+        .to_string();
+    let token = token_owned.as_str();
 
     let cidrs = vec!["127.0.0.0/8".to_string()];
     let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
@@ -805,10 +824,20 @@ async fn ui_console_remains_subsecond_responsive_while_tsf_worker_is_mid_phased_
         // Start :7334 `tsf ingress` UI server while `tsf worker` is blocked mid-drain!
         let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
         let secrets = Arc::new(InMemorySecretStore::new());
-        let token = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
-        secrets
-            .set_secret(DEFAULT_UI_SECRET_ACCOUNT, token.as_bytes())
-            .unwrap();
+        let token_owned = driver_ledger
+            .lock()
+            .unwrap()
+            .provision_console_device(
+                "Test Drain",
+                ConsoleDevicePlatform::MacosLan,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_797_695_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string();
+        let token = token_owned.as_str();
         let cidrs = vec!["127.0.0.0/8".to_string()];
         let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
         let console = Arc::new(UiConsoleState::new(UiConsoleConfig {

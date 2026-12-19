@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod build_id;
 pub mod cli;
+pub mod ctl_contract;
 pub mod ctl_deploy;
 pub mod ctl_release;
 pub mod doctor;

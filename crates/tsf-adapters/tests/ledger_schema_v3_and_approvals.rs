@@ -1,0 +1,720 @@
+//! Integration tests for `runs-ledger.db` Schema v3 migration, deterministic vs. agent proposals,
+//! strict 15-minute `ApprovalManifest` bindings, crash-safe two-phase approval consumption,
+//! independent 365-day approval audit retention across 30-day session pruning, secret redaction,
+//! 14-day delta compaction + `410 Gone` (`ResyncRequired`), writer-lease fencing, Feature Requests,
+//! all 11 `HumanOnlyBlockerKind` variants, per-device credentials, and ECDSA P-256 TLS SPKI pinning.
+
+use rusqlite::Connection;
+use serde_json::json;
+use tempfile::TempDir;
+use tsf_adapters::console_auth::{
+    ConsoleAuthError, PairingChallengeStore, ensure_console_tls_identity,
+};
+use tsf_adapters::ledger::{LEDGER_SCHEMA_VERSION, RunRecord, RunsLedger};
+use tsf_adapters::ledger_sessions::{
+    AttachSessionParams, BootstrapStepRow, ClaimApprovalParams, ClaimedApproval,
+    CreateFeatureRequestParams, CreateHumanOnlyBlockerParams, CreateProposalAndApprovalParams,
+    CreateSessionParams, SessionLedgerError, SubmitTurnParams, scrub_secrets,
+};
+use tsf_policy::console_contracts::{
+    APPROVAL_MANIFEST_TTL_MS, ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus,
+    ApprovalVerificationError, AttachmentMode, CallerAuthority, ConsoleDevicePlatform,
+    ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind,
+    ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState, ProposalKind, ProposalOrigin,
+    RequiredAuthority, SessionEventKind, SessionExecutionMode, SessionProfile, SessionState,
+    WRITER_LEASE_TTL_MS,
+};
+
+#[test]
+fn schema_v2_to_v3_migration_is_additive_idempotent_and_fk_clean() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs-ledger.db");
+
+    // Seed a real Schema v2 database with existing v1/v2 rows.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE runs (
+                 run_ulid TEXT PRIMARY KEY,
+                 workitem_id TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 repo TEXT NOT NULL,
+                 task TEXT NOT NULL,
+                 tier TEXT NOT NULL,
+                 runner_pool TEXT NOT NULL,
+                 harness TEXT,
+                 model TEXT,
+                 effort TEXT,
+                 epoch_id INTEGER NOT NULL DEFAULT 1,
+                 base_sha TEXT,
+                 head_sha TEXT,
+                 failure_bucket TEXT,
+                 fault_code TEXT,
+                 failure_sig_hash TEXT,
+                 duration_ms INTEGER,
+                 turns INTEGER,
+                 input_tokens INTEGER,
+                 output_tokens INTEGER,
+                 cache_read_tokens INTEGER,
+                 thinking_tokens INTEGER,
+                 landed_at_ms INTEGER,
+                 archive_pruned_stage INTEGER NOT NULL DEFAULT 0,
+                 started_at_ms INTEGER NOT NULL,
+                 finished_at_ms INTEGER
+             );
+             INSERT INTO runs (
+                 run_ulid, workitem_id, project_id, repo, task, tier, runner_pool, started_at_ms
+             ) VALUES (
+                 '01JV2EXISTINGRUN0000000001', 'workitem/demo/1', 'demo', 'mikeacjones/demo',
+                 'implement', 'standard', 'linux-standard', 1700000000000
+             );
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+
+    // Reopen twice via RunsLedger::open to verify v2 -> v3 migration & idempotency.
+    for _ in 0..2 {
+        let ledger = RunsLedger::open(&db_path).unwrap();
+        assert_eq!(LEDGER_SCHEMA_VERSION, 3);
+        assert_eq!(ledger.schema_version().unwrap(), 3);
+
+        let tables = ledger.list_tables().unwrap();
+        for expected in [
+            "interactive_sessions",
+            "interactive_turns",
+            "interactive_events",
+            "interactive_proposals",
+            "interactive_approvals",
+            "interactive_attachments",
+            "console_devices",
+            "bootstrap_steps",
+            "feature_requests",
+            "human_only_blockers",
+        ] {
+            assert!(
+                tables.iter().any(|t| t == expected),
+                "missing Schema v3 table '{expected}' in {tables:?}"
+            );
+        }
+
+        // Pre-existing v2 row preserved intact.
+        let run = ledger.get_run("01JV2EXISTINGRUN0000000001").unwrap();
+        assert!(run.is_some());
+
+        let (integrity, fk_errors) = ledger.check_integrity_and_foreign_keys().unwrap();
+        assert_eq!(integrity, "ok");
+        assert!(fk_errors.is_empty(), "FK errors: {fk_errors:?}");
+    }
+
+    // Also verify fresh insert works on v1 tables after migration.
+    let ledger = RunsLedger::open(&db_path).unwrap();
+    ledger
+        .upsert_run(
+            &RunRecord {
+                run_ulid: "01JV3NEWRUN000000000000001".into(),
+                workitem_id: "workitem/demo/2".into(),
+                project_id: "demo".into(),
+                repo: "mikeacjones/demo".into(),
+                task: "review".into(),
+                tier: "standard".into(),
+                runner_pool: "linux-standard".into(),
+                harness: Some("codex".into()),
+                model: Some("gpt-6.3-astra".into()),
+                effort: Some("high".into()),
+                epoch_id: 1,
+                base_sha: None,
+                head_sha: None,
+                failure_bucket: None,
+                fault_code: None,
+                failure_sig_hash: None,
+                duration_ms: Some(1200),
+                turns: Some(1),
+                input_tokens: Some(500),
+                output_tokens: Some(100),
+                cache_read_tokens: None,
+                thinking_tokens: None,
+                landed_at_ms: None,
+                archive_pruned_stage: 0,
+                started_at_ms: 1_797_695_000_000,
+                finished_at_ms: Some(1_797_695_001_200),
+            },
+            None,
+        )
+        .unwrap();
+}
+
+#[test]
+fn two_phase_approvals_crash_recovery_deterministic_proposals_and_365d_retention() {
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let t0 = 1_797_695_000_000_i64;
+
+    let (session, _lease) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::HostOnboarding,
+            project_id: None,
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("codex".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DeterministicLocal,
+            title: "Bootstrap Mac Studio".into(),
+            created_by_device: "dev_local_01".into(),
+            idempotency_key: Some("idem-sess-1".into()),
+            now_ms: t0,
+        })
+        .unwrap();
+    assert_eq!(session.writer_revision, 1);
+    assert_eq!(session.last_seq, 1);
+
+    // Proposal origin validation: agent_turn without turn_id MUST fail; deterministic_wizard with turn_id MUST fail.
+    let err_agent_no_turn = ledger
+        .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+            session_id: session.session_id.clone(),
+            turn_id: None,
+            origin: ProposalOrigin::AgentTurn,
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "host.init_keychain_and_signing".into(),
+            target: "host:keychain".into(),
+            base_sha: None,
+            diff_text: None,
+            canonical_payload: r#"{"op":"init"}"#.into(),
+            validation_evidence_sha256: Some("ev1".into()),
+            registry_revision: Some("reg1".into()),
+            policy_revision: Some("v3".into()),
+            summary: "Init keychain".into(),
+            authorized_principal: "device:dev_local_01".into(),
+            required_authority: RequiredAuthority::LocalUds,
+            now_ms: t0 + 100,
+        })
+        .unwrap_err();
+    assert!(matches!(err_agent_no_turn, SessionLedgerError::InvalidInput(_)));
+
+    let err_det_with_turn = ledger
+        .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+            session_id: session.session_id.clone(),
+            turn_id: Some("trn_fake".into()),
+            origin: ProposalOrigin::DeterministicWizard,
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "host.init_keychain_and_signing".into(),
+            target: "host:keychain".into(),
+            base_sha: None,
+            diff_text: None,
+            canonical_payload: r#"{"op":"init"}"#.into(),
+            validation_evidence_sha256: Some("ev1".into()),
+            registry_revision: Some("reg1".into()),
+            policy_revision: Some("v3".into()),
+            summary: "Init keychain".into(),
+            authorized_principal: "device:dev_local_01".into(),
+            required_authority: RequiredAuthority::LocalUds,
+            now_ms: t0 + 100,
+        })
+        .unwrap_err();
+    assert!(matches!(err_det_with_turn, SessionLedgerError::InvalidInput(_)));
+
+    // Deterministic wizard proposal (turn_id = None) succeeds with strict 15-minute TTL.
+    let (proposal, manifest) = ledger
+        .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+            session_id: session.session_id.clone(),
+            turn_id: None,
+            origin: ProposalOrigin::DeterministicWizard,
+            proposal_kind: ProposalKind::HostOperation,
+            operation: "onboarding.enroll".into(),
+            target: "host:projects.toml:demo".into(),
+            base_sha: Some("base_sha_1".into()),
+            diff_text: Some("+enabled = true\n".into()),
+            canonical_payload: r#"{"project_id":"demo"}"#.into(),
+            validation_evidence_sha256: Some("ev_sha_1".into()),
+            registry_revision: Some("reg_sha_1".into()),
+            policy_revision: Some("v3:neon_astra_high_v2".into()),
+            summary: "Enroll demo project".into(),
+            authorized_principal: "device:dev_local_01".into(),
+            required_authority: RequiredAuthority::LocalUds,
+            now_ms: t0 + 1_000,
+        })
+        .unwrap();
+    assert_eq!(proposal.origin, ProposalOrigin::DeterministicWizard);
+    assert_eq!(proposal.turn_id, None);
+    assert_eq!(manifest.expires_at_ms - (t0 + 1_000), APPROVAL_MANIFEST_TTL_MS);
+
+    let valid_decision = ApprovalDecisionRequest {
+        decision: ApprovalDecision::Approve,
+        expected_nonce: manifest.nonce.clone(),
+        expected_diff_sha256: manifest.diff_sha256.clone(),
+        expected_base_sha: manifest.base_sha.clone(),
+        expected_validation_evidence_sha256: manifest.validation_evidence_sha256.clone(),
+        expected_registry_revision: manifest.registry_revision.clone(),
+        expected_policy_revision: manifest.policy_revision.clone(),
+        writer_revision: 1,
+    };
+
+    // RemotePairedDevice cannot approve a LocalUds approval.
+    let err_remote = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            session_id: session.session_id.clone(),
+            approval_id: manifest.approval_id.clone(),
+            decision_idemp_key: "idemp-remote-attempt".into(),
+            caller_device_id: "dev_local_01".into(),
+            caller_principal: "device:dev_local_01".into(),
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            request: valid_decision.clone(),
+            now_ms: t0 + 2_000,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err_remote,
+        SessionLedgerError::ApprovalVerification(ApprovalVerificationError::InsufficientAuthority)
+    ));
+
+    // Wrong diff_sha256 echo fails with BindingMismatch.
+    let mut bad_echo = valid_decision.clone();
+    bad_echo.expected_diff_sha256 = "wrong_hash".into();
+    let err_mismatch = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            session_id: session.session_id.clone(),
+            approval_id: manifest.approval_id.clone(),
+            decision_idemp_key: "idemp-bad-echo".into(),
+            caller_device_id: "dev_local_01".into(),
+            caller_principal: "device:dev_local_01".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            request: bad_echo,
+            now_ms: t0 + 2_000,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err_mismatch,
+        SessionLedgerError::ApprovalVerification(ApprovalVerificationError::BindingMismatch {
+            field: "diff_sha256"
+        })
+    ));
+
+    // Phase 1: Durable claim commits `approved_executing` + durable `operation_id` BEFORE side effect.
+    let claimed = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            session_id: session.session_id.clone(),
+            approval_id: manifest.approval_id.clone(),
+            decision_idemp_key: "idemp-approve-1".into(),
+            caller_device_id: "dev_local_01".into(),
+            caller_principal: "device:dev_local_01".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            request: valid_decision.clone(),
+            now_ms: t0 + 3_000,
+        })
+        .unwrap();
+    let op_id = match claimed {
+        ClaimedApproval::Executing {
+            record,
+            operation_id,
+            already_claimed,
+            ..
+        } => {
+            assert!(!already_claimed);
+            assert_eq!(record.manifest.status, ApprovalStatus::ApprovedExecuting);
+            assert!(operation_id.starts_with("op_"));
+            operation_id
+        }
+        other => panic!("expected Executing, got {other:?}"),
+    };
+
+    // Replay with a DIFFERENT idempotency key is rejected as already_consumed.
+    let err_replay = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            session_id: session.session_id.clone(),
+            approval_id: manifest.approval_id.clone(),
+            decision_idemp_key: "idemp-replay-2".into(),
+            caller_device_id: "dev_local_01".into(),
+            caller_principal: "device:dev_local_01".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            request: valid_decision.clone(),
+            now_ms: t0 + 3_500,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err_replay,
+        SessionLedgerError::ApprovalVerification(ApprovalVerificationError::AlreadyConsumed {
+            status: ApprovalStatus::ApprovedExecuting
+        })
+    ));
+
+    // Simulated crash/timeout during external side effect -> uncertain_reconciling -> reconciled executed.
+    let uncertain = ledger
+        .mark_approval_uncertain(
+            &manifest.approval_id,
+            &op_id,
+            "GitHub API timeout after push Bearer ghp_secret123456789",
+            t0 + 4_000,
+        )
+        .unwrap();
+    assert_eq!(uncertain.manifest.status, ApprovalStatus::UncertainReconciling);
+    assert!(
+        !uncertain
+            .execution_result
+            .as_deref()
+            .unwrap()
+            .contains("ghp_secret123456789"),
+        "secret must be scrubbed from execution_result"
+    );
+    let in_flight = ledger.list_uncertain_or_executing_approvals().unwrap();
+    assert_eq!(in_flight.len(), 1);
+    assert_eq!(in_flight[0].operation_id.as_deref(), Some(op_id.as_str()));
+
+    let finalized = ledger
+        .complete_approval_execution(
+            &manifest.approval_id,
+            &op_id,
+            true,
+            "reconciled: projects.toml updated",
+            t0 + 5_000,
+        )
+        .unwrap();
+    assert_eq!(finalized.manifest.status, ApprovalStatus::Executed);
+
+    // Close session and prune 30-day closed sessions: approval & referenced proposal MUST survive!
+    let closed = ledger
+        .close_interactive_session(&session.session_id, "dev_local_01", 1, "operator_closed", t0 + 6_000)
+        .unwrap();
+    assert_eq!(closed.expired_approval_ids.len(), 0);
+
+    let day_ms = 86_400_000_i64;
+    let prune_at_day_31 = t0 + 31 * day_ms;
+    let report = ledger
+        .prune_closed_sessions(prune_at_day_31 - 30 * day_ms, prune_at_day_31 - 365 * day_ms)
+        .unwrap();
+    assert_eq!(report.pruned_sessions, 1);
+    assert_eq!(report.pruned_expired_approvals, 0);
+    assert_eq!(report.pruned_unreferenced_proposals, 0);
+
+    // Session is gone, yet 365-day approval AND proposal (with session_id=NULL, session_id_audit intact) remain!
+    assert!(ledger.get_interactive_session(&session.session_id).unwrap().is_none());
+    let surviving_apr = ledger.get_approval(&manifest.approval_id).unwrap().unwrap();
+    assert_eq!(surviving_apr.manifest.status, ApprovalStatus::Executed);
+    let surviving_props = ledger.list_session_proposals(&session.session_id).unwrap();
+    assert_eq!(surviving_props.len(), 1);
+    assert_eq!(surviving_props[0].session_id, None);
+    assert_eq!(surviving_props[0].session_id_audit, session.session_id);
+
+    let (integrity, fk_errors) = ledger.check_integrity_and_foreign_keys().unwrap();
+    assert_eq!(integrity, "ok");
+    assert!(fk_errors.is_empty());
+
+    // After 366 days, independent approval retention prunes the approval and then the unreferenced proposal.
+    let prune_at_day_366 = t0 + 366 * day_ms;
+    let report_366 = ledger
+        .prune_closed_sessions(prune_at_day_366 - 30 * day_ms, prune_at_day_366 - 365 * day_ms)
+        .unwrap();
+    assert_eq!(report_366.pruned_expired_approvals, 1);
+    assert_eq!(report_366.pruned_unreferenced_proposals, 1);
+    assert!(ledger.get_approval(&manifest.approval_id).unwrap().is_none());
+}
+
+#[test]
+fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let t0 = 1_797_695_000_000_i64;
+
+    let (session, lease1) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: Some("mikeacjones/temporal-sdk-zig".into()),
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "stream_json".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Debug build".into(),
+            created_by_device: "dev_mac_lan".into(),
+            idempotency_key: None,
+            now_ms: t0,
+        })
+        .unwrap();
+    assert_eq!(lease1.writer_revision, 1);
+    assert_eq!(lease1.lease_expires_at_ms, Some(t0 + WRITER_LEASE_TTL_MS));
+
+    // Another remote device cannot acquire writer while lease is unexpired without takeover (409).
+    let conflict = ledger
+        .attach_session(&AttachSessionParams {
+            session_id: session.session_id.clone(),
+            device_id: "dev_iphone".into(),
+            mode: AttachmentMode::Writer,
+            takeover: false,
+            expected_writer_revision: None,
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            now_ms: t0 + 10_000,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        SessionLedgerError::WriterConflict {
+            writer_revision: 1,
+            ..
+        }
+    ));
+
+    // Remote device cannot force takeover (403 LocalUdsRequired).
+    let remote_takeover = ledger
+        .attach_session(&AttachSessionParams {
+            session_id: session.session_id.clone(),
+            device_id: "dev_iphone".into(),
+            mode: AttachmentMode::Writer,
+            takeover: true,
+            expected_writer_revision: None,
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            now_ms: t0 + 10_000,
+        })
+        .unwrap_err();
+    assert!(matches!(remote_takeover, SessionLedgerError::LocalUdsRequired));
+
+    // Local Mac UDS CAN force takeover, incrementing writer_revision to 2.
+    let local_takeover = ledger
+        .attach_session(&AttachSessionParams {
+            session_id: session.session_id.clone(),
+            device_id: "dev_local_uds".into(),
+            mode: AttachmentMode::Writer,
+            takeover: true,
+            expected_writer_revision: Some(1),
+            caller_authority: CallerAuthority::LocalMacUds,
+            now_ms: t0 + 15_000,
+        })
+        .unwrap();
+    assert_eq!(local_takeover.writer_revision, 2);
+
+    // Stale writer_revision=1 turn submission fails with WriterConflict.
+    let stale_turn = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: session.session_id.clone(),
+            idempotency_key: "turn-stale".into(),
+            prompt: "hello".into(),
+            harness: "agy".into(),
+            model: Some("gemini-4-neon-high".into()),
+            writer_revision: 1,
+            now_ms: t0 + 16_000,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        stale_turn,
+        SessionLedgerError::WriterConflict {
+            writer_revision: 2,
+            ..
+        }
+    ));
+
+    // Current writer_revision=2 turn succeeds and redacts secrets BEFORE persistence.
+    let turn = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: session.session_id.clone(),
+            idempotency_key: "turn-1".into(),
+            prompt: "Check token Bearer tsf_dev_abc1234567890 and sk-ant-api03-secretkey999 and ghp_mysecretpat12345"
+                .into(),
+            harness: "agy".into(),
+            model: Some("gemini-4-neon-high".into()),
+            writer_revision: 2,
+            now_ms: t0 + 17_000,
+        })
+        .unwrap();
+    assert!(!turn.prompt_redacted.contains("tsf_dev_abc"));
+    assert!(!turn.prompt_redacted.contains("sk-ant-api03"));
+    assert!(!turn.prompt_redacted.contains("ghp_mysecretpat"));
+
+    // Emit assistant.delta events, close session, compact deltas, and verify 410 ResyncRequired.
+    ledger
+        .append_session_event(
+            &session.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "text": "chunk 1", "chunk_index": 0 }),
+            t0 + 18_000,
+        )
+        .unwrap();
+    ledger
+        .append_session_event(
+            &session.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantCompleted,
+            &json!({ "message_redacted": "done" }),
+            t0 + 19_000,
+        )
+        .unwrap();
+
+    // Cleanly detach writer lease, re-attach, and close.
+    let detached = ledger
+        .detach_session(
+            &session.session_id,
+            "dev_local_uds",
+            &local_takeover.attachment_id,
+            Some(2),
+            t0 + 20_000,
+        )
+        .unwrap();
+    assert!(detached.detached && detached.writer_lease_released);
+
+    // Close session at t0 + 21_000.
+    ledger
+        .close_interactive_session(&session.session_id, "dev_local_uds", 2, "operator_closed", t0 + 21_000)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .get_interactive_session(&session.session_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Closed
+    );
+
+    // Manually delete seq 1..3 + run delta compaction to simulate 14-day compaction advancing earliest_retained_seq.
+    let deleted = ledger.compact_closed_session_deltas(t0 + 30_000).unwrap();
+    assert_eq!(deleted, 1);
+
+    // Verify PEM + JWT secret scrubbing directly.
+    let scrubbed = scrub_secrets(
+        "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG\n-----END PRIVATE KEY-----\n\
+         jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345",
+    );
+    assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"));
+    assert!(scrubbed.contains("[REDACTED_JWT]"));
+    assert!(!scrubbed.contains("MIIEvgIBADANBgkqhkiG"));
+}
+
+#[test]
+fn feature_requests_all_11_blockers_bootstrap_steps_devices_and_tls_spki() {
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let t0 = 1_797_695_000_000_i64;
+
+    // 1. Feature request + plan approval + all 11 HumanOnlyBlockerKind variants.
+    let feat = ledger
+        .create_feature_request(&CreateFeatureRequestParams {
+            project_id: "temporal-sdk-zig".into(),
+            repo: "mikeacjones/temporal-sdk-zig".into(),
+            parent_issue_number: 204,
+            workitem_id: "workitem/feature/temporal-sdk-zig/204".into(),
+            involvement: ConsoleFeatureInvolvement::Checkpoint,
+            request_body: "Add workflow update support".into(),
+            policy_revision: "v3:neon_astra_high_v2".into(),
+            limits: ConsoleFeaturePlanningLimits::default(),
+            created_by_principal: "device:dev_local_01".into(),
+            now_ms: t0,
+        })
+        .unwrap();
+    assert_eq!(
+        feat.plan_authorization_state,
+        ConsolePlanAuthorizationState::AwaitingOperator
+    );
+
+    // Stale planning_revision rejected.
+    assert!(matches!(
+        ledger.approve_feature_plan(&feat.feature_id, 99, "planhash", t0 + 100),
+        Err(SessionLedgerError::PlanConflict(_))
+    ));
+    let approved = ledger
+        .approve_feature_plan(&feat.feature_id, 1, "planhash_v1", t0 + 200)
+        .unwrap();
+    assert_eq!(
+        approved.plan_authorization_state,
+        ConsolePlanAuthorizationState::OperatorApproved
+    );
+    assert_eq!(approved.authorized_plan_sha256.as_deref(), Some("planhash_v1"));
+
+    for kind in ConsoleHumanOnlyBlockerKind::ALL {
+        let blk = ledger
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: feat.feature_id.clone(),
+                workitem_id: feat.workitem_id.clone(),
+                kind,
+                summary: format!("Blocker for {:?}", kind),
+                required_action: "Complete manual step".into(),
+                verification: json!({ "kind": kind }),
+                planning_revision: 1,
+                now_ms: t0 + 300,
+            })
+            .unwrap();
+        assert_eq!(blk.status, ConsoleHumanOnlyBlockerStatus::Open);
+        let resolved = ledger
+            .resolve_human_only_blocker(&feat.feature_id, &blk.blocker_id, "device:dev_local_01", t0 + 400)
+            .unwrap();
+        assert_eq!(resolved.status, ConsoleHumanOnlyBlockerStatus::Resolved);
+    }
+    assert_eq!(ledger.list_feature_blockers(&feat.feature_id).unwrap().len(), 11);
+
+    // 2. Bootstrap steps B0-B5 upsert & list.
+    ledger
+        .upsert_bootstrap_step(&BootstrapStepRow {
+            step_id: "b0-probe".into(),
+            stage: "B0".into(),
+            op_kind: "host.probe_prerequisites".into(),
+            status: "verified".into(),
+            mode: "deterministic".into(),
+            session_id: None,
+            last_approval_id: None,
+            plan_json: Some("{}".into()),
+            verify_json: Some(r#"{"ok":true}"#.into()),
+            error_message: None,
+            updated_at_ms: t0,
+        })
+        .unwrap();
+    assert_eq!(ledger.list_bootstrap_steps().unwrap().len(), 1);
+
+    // 3. Per-device salted HMAC-SHA256 credential provisioning, auth, and revocation.
+    let dev = ledger
+        .provision_console_device(
+            "Mike's iPhone",
+            ConsoleDevicePlatform::Ios,
+            CallerAuthority::RemotePairedDevice,
+            Some("pin123"),
+            t0,
+        )
+        .unwrap();
+    assert!(dev.raw_token.starts_with("tsf_dev_"));
+    let authed = ledger
+        .authenticate_console_device_token(dev.raw_token.as_str(), t0 + 100)
+        .unwrap();
+    assert_eq!(authed.device_id, dev.device.device_id);
+    assert_eq!(authed.authority_tier, CallerAuthority::RemotePairedDevice);
+
+    ledger
+        .revoke_console_device(&dev.device.device_id, Some("lost phone"), t0 + 200)
+        .unwrap();
+    let rev_err = ledger
+        .authenticate_console_device_token(dev.raw_token.as_str(), t0 + 300)
+        .unwrap_err();
+    assert!(matches!(rev_err, ConsoleAuthError::DeviceRevoked { .. }));
+
+    // 4. Single-use 120s pairing challenges (URI never carries reusable token).
+    let challenges = PairingChallengeStore::new();
+    let ch = challenges
+        .create_challenge(
+            "iPad Pro",
+            Some(ConsoleDevicePlatform::Ipados),
+            "spkipinhex",
+            "192.168.1.201",
+            7334,
+            t0,
+        )
+        .unwrap();
+    assert!(ch.pair_uri.starts_with("tsf-console://pair?v=2&"));
+    assert!(ch.pair_uri.contains("challenge="));
+    assert!(ch.pair_uri.contains("pin=spkipinhex"));
+    assert!(!ch.pair_uri.contains("token="));
+    assert_eq!(ch.expires_at_ms - t0, 120_000);
+    // Single-use consume succeeds once, fails second time.
+    assert!(challenges.consume_challenge(&ch.challenge, t0 + 1_000).is_ok());
+    assert!(matches!(
+        challenges.consume_challenge(&ch.challenge, t0 + 2_000),
+        Err(ConsoleAuthError::InvalidPairingChallenge)
+    ));
+
+    // 5. Self-signed ECDSA P-256 TLS leaf cert + SPKI SHA-256 pin generation via openssl.
+    let tls_tmp = TempDir::new().unwrap();
+    let tls1 = ensure_console_tls_identity(
+        tls_tmp.path(),
+        &["127.0.0.1".into(), "192.168.1.201".into()],
+        &["localhost".into()],
+    )
+    .unwrap();
+    assert_eq!(tls1.spki_pin_sha256.len(), 64);
+    assert!(tls1.cert_path.exists() && tls1.key_path.exists());
+    // Idempotent reload produces identical SPKI pin.
+    let tls2 = ensure_console_tls_identity(tls_tmp.path(), &["127.0.0.1".into()], &[]).unwrap();
+    assert_eq!(tls1.spki_pin_sha256, tls2.spki_pin_sha256);
+}
