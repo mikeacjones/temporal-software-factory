@@ -43,7 +43,8 @@ use tsf_policy::triage::{BaseCheckResult, RunnerFailureKind};
 use tsf_workflows::activities::{
     ApplyJudgementCallDispositionsInput, ApplyJudgementCallDispositionsOutput,
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, ArchiveAndUploadTestFlightInput,
-    ArchiveAndUploadTestFlightOutput, ClimbBaseScoreSnapshot, ExecuteAdversarialStage1Input,
+    ArchiveAndUploadTestFlightOutput, ClimbBaseScoreSnapshot, EnsureFeatureParentIssueInput,
+    EnsureFeatureParentIssueOutput, ExecuteAdversarialStage1Input,
     ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
     ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput, ExecuteCheckRunInput,
     ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
@@ -76,7 +77,8 @@ use tsf_workflows::activities::{
     ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput, ReportOpsFaultInput,
     RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
     StageAndScanPublicReleaseOutput, StageReleaseMetadataInput, StageReleaseMetadataOutput,
-    StageSpokenShelfDraftPrInput, StageSpokenShelfDraftPrOutput, UpsertTestFlightWhatToTestInput,
+    StageSpokenShelfDraftPrInput, StageSpokenShelfDraftPrOutput, SyncFeatureLedgerStateInput,
+    SyncFeatureLedgerStateOutput, UpsertTestFlightWhatToTestInput,
     UpsertTestFlightWhatToTestOutput, VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
 };
 
@@ -1178,6 +1180,41 @@ impl OrchestratorActivitiesImpl {
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable(
                 "HumanBlockerVerifier / DecomposeExecutor not configured on this worker",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::SyncFeatureLedgerState)]
+    pub async fn sync_feature_ledger_state(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: SyncFeatureLedgerStateInput,
+    ) -> Result<SyncFeatureLedgerStateOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.sync_feature_ledger_state(input).await;
+        }
+        if let Some(ledger) = &self.ledger {
+            return crate::decompose::sync_feature_ledger_state_with_ledger(ledger, None, input);
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "RunsLedger / DecomposeExecutor not configured on this worker for SyncFeatureLedgerState",
+            ),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::EnsureFeatureParentIssue)]
+    pub async fn ensure_feature_parent_issue(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: EnsureFeatureParentIssueInput,
+    ) -> Result<EnsureFeatureParentIssueOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.ensure_feature_parent_issue(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "DecomposeExecutor not configured on this worker for EnsureFeatureParentIssue",
             ),
         )))
     }

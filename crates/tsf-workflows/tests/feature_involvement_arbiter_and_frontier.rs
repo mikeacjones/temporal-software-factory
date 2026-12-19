@@ -35,10 +35,12 @@ use tsf_policy::mcp::{
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::activities::{
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, BrokerContextSnapshot,
-    DecomposeEffectKind, ExecuteAgentRunInput, ExecuteAgentRunOutput, FetchDecomposeContextInput,
+    DecomposeEffectKind, EnsureFeatureParentIssueInput, EnsureFeatureParentIssueOutput,
+    ExecuteAgentRunInput, ExecuteAgentRunOutput, FetchDecomposeContextInput,
     FetchDecomposeContextOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
     ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileFeatureFrontierInput,
-    ReconcileFeatureFrontierOutput, VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
+    ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput, SyncFeatureLedgerStateOutput,
+    VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -146,6 +148,9 @@ struct FeatureTestState {
     approve_plan_calls: Vec<ApproveDecomposePlanInput>,
     reconcile_calls: Vec<ReconcileFeatureFrontierInput>,
     verify_blocker_calls: Vec<VerifyHumanBlockerInput>,
+    ledger_sync_calls: Vec<SyncFeatureLedgerStateInput>,
+    ensure_parent_calls: Vec<EnsureFeatureParentIssueInput>,
+    fetched_parent_issues: Vec<u64>,
     arbiter_call_count: u32,
     wayfinder_call_count: u32,
     blocker_verification_passes: bool,
@@ -168,6 +173,15 @@ impl FeatureTestActivities {
         _ctx: ActivityContext,
         input: FetchDecomposeContextInput,
     ) -> Result<FetchDecomposeContextOutput, ActivityError> {
+        self.state
+            .lock()
+            .unwrap()
+            .fetched_parent_issues
+            .push(input.parent_issue_number);
+        assert!(
+            input.parent_issue_number > 0,
+            "fetch_decompose_context must NEVER be called with parent_issue_number == 0"
+        );
         Ok(FetchDecomposeContextOutput {
             parent_issue_number: input.parent_issue_number,
             parent_issue_title: format!("Feature Parent #{}", input.parent_issue_number),
@@ -757,6 +771,42 @@ impl FeatureTestActivities {
             failure_kind: tsf_policy::triage::RunnerFailureKind::RunnerReaped,
             container_removed: true,
             detail: input.error_detail,
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::SyncFeatureLedgerState)]
+    async fn sync_feature_ledger_state(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: SyncFeatureLedgerStateInput,
+    ) -> Result<SyncFeatureLedgerStateOutput, ActivityError> {
+        let ledger_blocker_id = match &input {
+            SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker { blocker, .. } => {
+                Some(blocker.blocker_id.clone())
+            }
+            SyncFeatureLedgerStateInput::MarkBlockerResolved { blocker_id, .. } => {
+                Some(blocker_id.clone())
+            }
+            _ => None,
+        };
+        self.state.lock().unwrap().ledger_sync_calls.push(input);
+        Ok(SyncFeatureLedgerStateOutput {
+            synced: true,
+            ledger_blocker_id,
+            detail: "mock synced".into(),
+        })
+    }
+
+    #[activity(definition = tsf_workflows::activities::EnsureFeatureParentIssue)]
+    async fn ensure_feature_parent_issue(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: EnsureFeatureParentIssueInput,
+    ) -> Result<EnsureFeatureParentIssueOutput, ActivityError> {
+        self.state.lock().unwrap().ensure_parent_calls.push(input);
+        Ok(EnsureFeatureParentIssueOutput {
+            parent_issue_number: 777,
+            base_branch: Some("develop".into()),
         })
     }
 }
@@ -2329,5 +2379,173 @@ async fn failed_or_empty_planning_runs_halt_fail_closed_without_placeholder_adva
             .expect("close");
         let _ = handle.get_result(Default::default()).await.expect("result");
     })
+    .await;
+}
+
+/// P3E Part 2: Verify:
+/// 1. Empty `approved_child_issue_numbers` in `ApproveFeaturePlanSignal` is rejected fail-closed.
+/// 2. `SyncFeatureLedgerState` is invoked for pending Checkpoints, parked `HumanOnlyBlocker`s,
+///    and verified blocker resolutions.
+/// 3. Starting a feature workflow with `parent_issue_number == 0` invokes `EnsureFeatureParentIssue`
+///    and NEVER calls `fetch_decompose_context` with `#0` (and preserves resolved `base_branch`).
+#[tokio::test]
+async fn p3e_part2_empty_approval_rejected_ledger_synced_and_parent_issue_provisioned() {
+    run_with_local_env(
+        ArbiterScriptMode::RaiseMissingCredentialBlocker,
+        |client, state| async move {
+            let wf_id = "workitem/feature/demo-project/zero-parent-test".to_string();
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-part2-e2e",
+                            0,
+                            FeatureInvolvement::Checkpoint,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "Build payment webhook integration".into(),
+                        decision_topics: vec!["Stripe webhook signing".into()],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start feature without parent issue");
+
+            // 1. Workflow must provision parent issue #777 via EnsureFeatureParentIssue (never fetch #0!)
+            //    and park on the MissingCredential blocker, syncing it to RunsLedger.
+            let parked = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                    && !st.active_blockers.is_empty()
+            })
+            .await;
+            assert_eq!(parked.parent_issue_number, 777);
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.ensure_parent_calls.len(), 1);
+                assert!(
+                    st.fetched_parent_issues.iter().all(|&n| n == 777),
+                    "must never fetch #0, got {:?}",
+                    st.fetched_parent_issues
+                );
+                assert!(
+                    st.ledger_sync_calls
+                        .iter()
+                        .any(|op| matches!(op, SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker { .. })),
+                    "parked blocker must sync to RunsLedger via SyncFeatureLedgerState"
+                );
+            }
+
+            // 2. Resolve blocker -> SyncFeatureLedgerState(MarkBlockerResolved) runs, then
+            //    workflow compiles Checkpoint and calls SyncFeatureLedgerState(RecordPendingCheckpoint).
+            state.lock().unwrap().blocker_verification_passes = true;
+            let blocker_id = parked.active_blockers[0].blocker_id.clone();
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: blocker_id.clone(),
+                        resolution_note: "added stripe-api-key to keychain".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("resolve blocker");
+
+            let awaiting = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && st.checkpoint_package.is_some()
+            })
+            .await;
+            let pkg = awaiting.checkpoint_package.clone().expect("checkpoint package");
+            {
+                let st = state.lock().unwrap();
+                assert!(
+                    st.ledger_sync_calls.iter().any(|op| matches!(
+                        op,
+                        SyncFeatureLedgerStateInput::MarkBlockerResolved { blocker_id: bid, .. }
+                            if bid == &blocker_id
+                    )),
+                    "verified blocker resolution must sync MarkBlockerResolved"
+                );
+                assert!(
+                    st.ledger_sync_calls.iter().any(|op| matches!(
+                        op,
+                        SyncFeatureLedgerStateInput::RecordPendingCheckpoint { .. }
+                    )),
+                    "compiled Checkpoint must sync RecordPendingCheckpoint"
+                );
+            }
+
+            // 3. Empty `approved_child_issue_numbers` MUST fail closed (NEVER expand to full DAG!).
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_plan,
+                    ApproveFeaturePlanSignal {
+                        planning_revision: pkg.planning_revision,
+                        plan_sha256: pkg.plan_sha256.clone(),
+                        approved_child_issue_numbers: vec![],
+                        operator_login: Some("mikeacjones".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("send empty approval");
+
+            let rejected = poll_feature_status(&client, &wf_id, Duration::from_secs(10), |st| {
+                st.last_plan_rejection_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("must not be empty"))
+            })
+            .await;
+            assert_eq!(rejected.stage, FeaturePlanningStage::AwaitingPlanApproval);
+            assert_eq!(rejected.plan_authorization, PlanAuthorization::AwaitingOperator);
+            assert!(state.lock().unwrap().approve_plan_calls.is_empty());
+
+            // 4. Valid explicit approval succeeds and passes resolved base_branch ("develop")!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_plan,
+                    ApproveFeaturePlanSignal {
+                        planning_revision: pkg.planning_revision,
+                        plan_sha256: pkg.plan_sha256.clone(),
+                        approved_child_issue_numbers: vec![101, 102],
+                        operator_login: Some("mikeacjones".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("send valid approval");
+
+            let active = poll_feature_status(&client, &wf_id, Duration::from_secs(10), |st| {
+                st.stage == FeaturePlanningStage::FrontierActive
+            })
+            .await;
+            assert!(matches!(
+                active.plan_authorization,
+                PlanAuthorization::OperatorApproved { .. }
+            ));
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.approve_plan_calls.len(), 1);
+                assert_eq!(st.approve_plan_calls[0].base_branch, "develop");
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
     .await;
 }

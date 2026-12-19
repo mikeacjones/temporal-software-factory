@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::AutonomyMode;
-use tsf_policy::decompose::build_decompose_system_prompt;
+use tsf_policy::decompose::{build_decompose_system_prompt, compute_decompose_plan_sha256};
 use tsf_policy::fault::FaultCode;
 use tsf_policy::feature::{
     CheckpointReviewPackage, CheckpointTicketNode, DecisionArbiterOutcome,
@@ -30,10 +30,11 @@ use tsf_policy::review::infer_coding_model_family;
 
 use crate::ORCHESTRATOR_TASK_QUEUE;
 use crate::activities::{
-    ApproveDecomposePlanInput, BrokerContextSnapshot, DecomposeEffectKind, ExecuteAgentRunOutput,
+    ApproveDecomposePlanInput, BrokerContextSnapshot, DecomposeEffectKind,
+    EnsureFeatureParentIssueInput, EnsureFeatureParentIssueOutput, ExecuteAgentRunOutput,
     FetchDecomposeContextInput, OrchestratorActivities, PublishDecomposeEffectsInput,
-    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput, VerifyHumanBlockerInput,
-    VerifyHumanBlockerOutput,
+    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput,
+    SyncFeatureLedgerStateOutput, VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
 };
 use crate::run::{CODEX_ASTRA_HIGH_ROUTING_PATCH, RunAgentTaskInput};
 
@@ -47,6 +48,20 @@ use super::{
 /// Temporal patch ID guarding the Phase 3 Feature Involvement planning state machine inside
 /// [`WorkItemWorkflow`] so legacy non-feature workflow histories replay 100% deterministically.
 pub const FEATURE_INVOLVEMENT_PATCH: &str = "feature-involvement-v1";
+
+/// Temporal patch ID guarding two-step autonomous plan publication (`PublishDecomposeEffects`
+/// followed by `ApproveDecomposePlan` with concrete `approved_child_issue_numbers`) so existing
+/// `feature-involvement-v1` autonomous histories replay cleanly without emitting markers on
+/// non-feature or non-autonomous histories.
+pub const FEATURE_AUTONOMOUS_APPROVE_V2_PATCH: &str = "feature-autonomous-approve-v2";
+
+/// Temporal patch ID guarding `SyncFeatureLedgerState` activity calls syncing checkpoints,
+/// active `HumanOnlyBlocker`s, resolved blockers, and frozen plan snapshots into `RunsLedger`.
+pub const FEATURE_LEDGER_SYNC_PATCH: &str = "feature-ledger-sync-v1";
+
+/// Temporal patch ID guarding `EnsureFeatureParentIssue` activity provisioning when a feature
+/// workflow starts with `parent_issue_number == 0`.
+pub const FEATURE_PARENT_ISSUE_PROVISION_PATCH: &str = "feature-parent-issue-provision-v1";
 
 /// Signal payload starting Feature Request planning on an extended parent `WorkItemWorkflow`
 /// (Spec §8.1–§8.3, ADR-0019).
@@ -244,6 +259,12 @@ pub struct FeaturePlanningState {
     pub(crate) pending_child_merges: Vec<NotifyChildMergedSignal>,
     #[serde(default)]
     pub(crate) pending_frontier_reconcile: bool,
+    /// Blockers parked via synchronous `#[signal]` awaiting durable `RunsLedger` synchronization.
+    #[serde(default)]
+    pub(crate) pending_ledger_blocker_syncs: Vec<HumanOnlyBlocker>,
+    /// Primary repository default branch resolved when provisioning a parent issue dynamically.
+    #[serde(default)]
+    pub resolved_base_branch: Option<String>,
 }
 
 impl FeaturePlanningState {
@@ -306,13 +327,16 @@ impl FeaturePlanningState {
             pending_blocker_resolutions: Vec::new(),
             pending_child_merges: Vec::new(),
             pending_frontier_reconcile: false,
+            pending_ledger_blocker_syncs: Vec::new(),
+            resolved_base_branch: None,
         }
     }
 
     /// Return `true` when the Feature Planning state machine has active work or queued signals
     /// to process immediately without waiting.
     pub fn has_pending_work(&self) -> bool {
-        if !self.pending_blocker_resolutions.is_empty()
+        if !self.pending_ledger_blocker_syncs.is_empty()
+            || !self.pending_blocker_resolutions.is_empty()
             || !self.pending_child_merges.is_empty()
             || self.pending_frontier_reconcile
             || !self.pending_stage_decisions.is_empty()
@@ -432,6 +456,85 @@ async fn reconcile_feature_frontier_activity(
         .execute_activity(OrchestratorActivities::reconcile_feature_frontier, req, opts)
         .await?;
     Ok(res)
+}
+
+async fn sync_feature_ledger_state_activity(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: SyncFeatureLedgerStateInput,
+) -> WorkflowResult<SyncFeatureLedgerStateOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(OrchestratorActivities::sync_feature_ledger_state, req, opts)
+        .await?;
+    Ok(res)
+}
+
+async fn ensure_feature_parent_issue_activity(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: EnsureFeatureParentIssueInput,
+) -> WorkflowResult<EnsureFeatureParentIssueOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(
+            OrchestratorActivities::ensure_feature_parent_issue,
+            req,
+            opts,
+        )
+        .await?;
+    Ok(res)
+}
+
+async fn maybe_sync_feature_ledger_state(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: SyncFeatureLedgerStateInput,
+) -> WorkflowResult<Option<SyncFeatureLedgerStateOutput>> {
+    if !ctx.patched(FEATURE_LEDGER_SYNC_PATCH) {
+        return Ok(None);
+    }
+    let out = sync_feature_ledger_state_activity(ctx, req).await?;
+    Ok(Some(out))
+}
+
+async fn sync_recorded_blocker_to_ledger(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    feature_id: String,
+    workitem_id: String,
+    planning_revision: u64,
+    blocker: HumanOnlyBlocker,
+) -> WorkflowResult<()> {
+    let original_id = blocker.blocker_id.clone();
+    if let Some(out) = maybe_sync_feature_ledger_state(
+        ctx,
+        SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker {
+            feature_id,
+            workitem_id,
+            planning_revision,
+            blocker,
+        },
+    )
+    .await?
+        && let Some(ledger_id) = out.ledger_blocker_id.filter(|id| !id.trim().is_empty() && id != &original_id)
+    {
+        ctx.state_mut(|s| {
+            if let Some(fp) = &mut s.feature_planning {
+                for b in &mut fp.active_blockers {
+                    if b.blocker_id == original_id {
+                        b.blocker_id = ledger_id.clone();
+                    }
+                }
+                for p in &mut fp.parked_branches {
+                    if p.blocker_id == original_id {
+                        p.blocker_id = ledger_id.clone();
+                    }
+                }
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Execute bounded cross-model `DecisionArbiter` proposal/challenge rounds (`1..=max_rounds`,
@@ -918,6 +1021,30 @@ pub(crate) async fn advance_feature_planning_step(
         return Ok(false);
     }
 
+    // 0. Drain any branch-scoped `HumanOnlyBlocker`s queued by synchronous `#[signal]` handlers
+    //    and sync them durably into `RunsLedger`.
+    if let Some((feature_id, planning_revision, blocker)) = ctx.state_mut(|s| {
+        s.feature_planning.as_mut().and_then(|fp| {
+            (!fp.pending_ledger_blocker_syncs.is_empty()).then(|| {
+                (
+                    fp.feature_request.feature_id.clone(),
+                    fp.planning_revision,
+                    fp.pending_ledger_blocker_syncs.remove(0),
+                )
+            })
+        })
+    }) {
+        sync_recorded_blocker_to_ledger(
+            ctx,
+            feature_id,
+            input.workitem_id.clone(),
+            planning_revision,
+            blocker,
+        )
+        .await?;
+        return Ok(true);
+    }
+
     // 1. Drain `resolve_human_blocker` signals and verify `VerificationRequirement` before resuming.
     if let Some(res_sig) = ctx.state_mut(|s| {
         s.feature_planning
@@ -944,6 +1071,8 @@ pub(crate) async fn advance_feature_planning_step(
             return Ok(true);
         };
 
+        let resolution_note_for_sync = res_sig.resolution_note.clone();
+        let resolved_by_for_sync = res_sig.resolved_by_principal.clone();
         let verify_out = verify_human_blocker_activity(
             ctx,
             VerifyHumanBlockerInput {
@@ -958,9 +1087,9 @@ pub(crate) async fn advance_feature_planning_step(
         )
         .await?;
 
-        ctx.state_mut(|s| {
+        let verified_sync_target = ctx.state_mut(|s| {
             let Some(fp) = &mut s.feature_planning else {
-                return;
+                return None;
             };
             if verify_out.verified {
                 fp.active_blockers
@@ -988,11 +1117,33 @@ pub(crate) async fn advance_feature_planning_step(
                     fp.stage = next;
                     s.phase_label = format!("feature_{}", next.as_str());
                 }
+                Some((
+                    fp.feature_request.feature_id.clone(),
+                    verify_out.blocker_id.clone(),
+                    if resolution_note_for_sync.trim().is_empty() {
+                        verify_out.detail.clone()
+                    } else {
+                        resolution_note_for_sync
+                    },
+                ))
             } else {
                 // Keep parked at 0 leases when VerificationRequirement check fails!
                 fp.last_blocker_verification_error = Some(verify_out.detail);
+                None
             }
         });
+        if let Some((feature_id, blocker_id, resolution_note)) = verified_sync_target {
+            let _ = maybe_sync_feature_ledger_state(
+                ctx,
+                SyncFeatureLedgerStateInput::MarkBlockerResolved {
+                    feature_id,
+                    blocker_id,
+                    resolved_by_principal: resolved_by_for_sync,
+                    resolution_note,
+                },
+            )
+            .await?;
+        }
         return Ok(true);
     }
 
@@ -1024,6 +1175,9 @@ pub(crate) async fn advance_feature_planning_step(
                 fp.merged_child_issues.clone(),
                 fp.max_parallel_tickets.or(Some(input.max_project_workitems)),
                 s.operator_login.clone(),
+                fp.resolved_base_branch
+                    .clone()
+                    .unwrap_or_else(|| input.base_branch.clone()),
             ))
         });
 
@@ -1035,6 +1189,7 @@ pub(crate) async fn advance_feature_planning_step(
             verified_merged,
             max_parallel,
             operator_login,
+            effective_base_branch,
         )) = req_opt
         {
             let run_id = allocate_deterministic_run_id(ctx);
@@ -1059,7 +1214,7 @@ pub(crate) async fn advance_feature_planning_step(
                     max_project_workitems: input.max_project_workitems,
                     max_parallel_tickets: max_parallel,
                     default_pool: input.default_pool,
-                    base_branch: input.base_branch.clone(),
+                    base_branch: effective_base_branch,
                     branch_prefix: input.branch_prefix.clone(),
                     operator_login,
                     already_dispatched_issue_numbers: already_dispatched,
@@ -1185,16 +1340,14 @@ pub(crate) async fn advance_feature_planning_step(
     }) {
         let now_ms = deterministic_workflow_time_ms(ctx) as i64;
         let run_id = allocate_deterministic_run_id(ctx);
-        ctx.state_mut(|s| {
-            let Some(fp) = &mut s.feature_planning else {
-                return;
-            };
+        let parked_cap_blocker = ctx.state_mut(|s| {
+            let fp = s.feature_planning.as_mut()?;
             if change_req.planning_revision != fp.planning_revision {
                 fp.last_plan_rejection_reason = Some(format!(
                     "stale replan request revision {} (current {})",
                     change_req.planning_revision, fp.planning_revision
                 ));
-                return;
+                return None;
             }
             if fp.replan_count >= fp.feature_request.limits.max_replans {
                 let blocker = build_cap_exceeded_blocker(
@@ -1211,11 +1364,16 @@ pub(crate) async fn advance_feature_planning_step(
                     fp.planning_revision,
                     now_ms,
                 );
+                let sync_tuple = (
+                    fp.feature_request.feature_id.clone(),
+                    fp.planning_revision,
+                    blocker.clone(),
+                );
                 fp.active_blockers.push(blocker);
                 fp.resume_stage_after_blocker = Some(FeaturePlanningStage::AwaitingPlanApproval);
                 fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
                 s.phase_label = "feature_parked_human_blocker".into();
-                return;
+                return Some(sync_tuple);
             }
 
             fp.replan_count = fp.replan_count.saturating_add(1);
@@ -1228,7 +1386,18 @@ pub(crate) async fn advance_feature_planning_step(
             fp.operator_feedback_history.push(change_req.feedback);
             fp.stage = FeaturePlanningStage::SpecAuthoring;
             s.phase_label = "feature_replanning_spec".into();
+            None
         });
+        if let Some((feature_id, planning_revision, blocker)) = parked_cap_blocker {
+            sync_recorded_blocker_to_ledger(
+                ctx,
+                feature_id,
+                input.workitem_id.clone(),
+                planning_revision,
+                blocker,
+            )
+            .await?;
+        }
         return Ok(true);
     }
 
@@ -1262,20 +1431,29 @@ pub(crate) async fn advance_feature_planning_step(
                 ));
                 return None;
             }
+            // Fail closed (Spec §8.3, ADR-0019): NEVER expand an empty approval set into the full DAG!
+            if approval.approved_child_issue_numbers.is_empty() {
+                fp.last_plan_rejection_reason = Some(
+                    "approve_feature_plan rejected: approved_child_issue_numbers must not be empty"
+                        .into(),
+                );
+                return None;
+            }
             let dag_numbers: BTreeSet<u64> = fp.ticket_dag.iter().map(|n| n.issue_number).collect();
-            let approved_children = if approval.approved_child_issue_numbers.is_empty() {
-                dag_numbers.iter().copied().collect()
-            } else {
-                for n in &approval.approved_child_issue_numbers {
-                    if !dag_numbers.contains(n) {
-                        fp.last_plan_rejection_reason = Some(format!(
-                            "approved_child_issue_numbers contains unknown child #{n}"
-                        ));
-                        return None;
-                    }
+            let mut approved_children =
+                Vec::with_capacity(approval.approved_child_issue_numbers.len());
+            let mut seen = BTreeSet::new();
+            for &n in &approval.approved_child_issue_numbers {
+                if !dag_numbers.contains(&n) {
+                    fp.last_plan_rejection_reason = Some(format!(
+                        "approved_child_issue_numbers contains unknown child #{n}"
+                    ));
+                    return None;
                 }
-                approval.approved_child_issue_numbers.clone()
-            };
+                if seen.insert(n) {
+                    approved_children.push(n);
+                }
+            }
             let auth = PlanAuthorization::OperatorApproved {
                 planning_revision: fp.planning_revision,
                 plan_sha256: expected_sha.to_string(),
@@ -1291,6 +1469,11 @@ pub(crate) async fn advance_feature_planning_step(
                 auth,
                 fp.max_parallel_tickets.or(Some(input.max_project_workitems)),
                 fp.dispatched_child_issues.clone(),
+                fp.parked_branch_issue_numbers(),
+                fp.merged_child_issues.clone(),
+                fp.resolved_base_branch
+                    .clone()
+                    .unwrap_or_else(|| input.base_branch.clone()),
                 approval
                     .operator_login
                     .unwrap_or_else(|| s.operator_login.clone()),
@@ -1302,6 +1485,9 @@ pub(crate) async fn advance_feature_planning_step(
             auth,
             max_parallel_tickets,
             already_dispatched,
+            parked_branches,
+            verified_merged,
+            effective_base_branch,
             operator_login,
         )) = verified_auth
         {
@@ -1319,12 +1505,14 @@ pub(crate) async fn advance_feature_planning_step(
                     autonomy_mode: input.autonomy_mode,
                     max_project_workitems: input.max_project_workitems,
                     default_pool: input.default_pool,
-                    base_branch: input.base_branch.clone(),
+                    base_branch: effective_base_branch,
                     branch_prefix: input.branch_prefix.clone(),
                     operator_login,
                     plan_authorization: Some(auth),
                     max_parallel_tickets,
                     already_dispatched_issue_numbers: already_dispatched,
+                    parked_branch_issue_numbers: parked_branches,
+                    verified_merged_issue_numbers: verified_merged,
                 },
             )
             .await?;
@@ -1378,11 +1566,11 @@ pub(crate) async fn advance_feature_planning_step(
     }
 }
 
-fn check_and_increment_planning_turn(
+async fn check_and_increment_planning_turn(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
     resume_stage: FeaturePlanningStage,
-) -> bool {
+) -> WorkflowResult<bool> {
     let now_ms = deterministic_workflow_time_ms(ctx) as i64;
     let exceeded = ctx.state(|s| {
         s.feature_planning
@@ -1391,42 +1579,57 @@ fn check_and_increment_planning_turn(
     });
     if exceeded {
         let run_id = allocate_deterministic_run_id(ctx);
-        ctx.state_mut(|s| {
-            if let Some(fp) = &mut s.feature_planning {
-                let blocker = build_cap_exceeded_blocker(
-                    format!("blk-turn-cap-{run_id}"),
-                    fp.feature_request.feature_id.clone(),
-                    input.workitem_id.clone(),
-                    HumanOnlyBlockerKind::PlanningTurnCapExceeded,
-                    format!(
-                        "Feature '{}' reached max_planning_turns={} ceiling",
-                        fp.feature_request.feature_id,
-                        fp.feature_request.limits.max_planning_turns
-                    ),
-                    "Approve a planning turn cap override via TSFConsole or CLI.".into(),
-                    fp.planning_revision,
-                    now_ms,
-                );
-                fp.active_blockers.push(blocker);
-                fp.resume_stage_after_blocker = Some(resume_stage);
-                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
-                s.phase_label = "feature_parked_human_blocker".into();
-            }
+        let created = ctx.state_mut(|s| {
+            let fp = s.feature_planning.as_mut()?;
+            let blocker = build_cap_exceeded_blocker(
+                format!("blk-turn-cap-{run_id}"),
+                fp.feature_request.feature_id.clone(),
+                input.workitem_id.clone(),
+                HumanOnlyBlockerKind::PlanningTurnCapExceeded,
+                format!(
+                    "Feature '{}' reached max_planning_turns={} ceiling",
+                    fp.feature_request.feature_id,
+                    fp.feature_request.limits.max_planning_turns
+                ),
+                "Approve a planning turn cap override via TSFConsole or CLI.".into(),
+                fp.planning_revision,
+                now_ms,
+            );
+            let tuple = (
+                fp.feature_request.feature_id.clone(),
+                fp.planning_revision,
+                blocker.clone(),
+            );
+            fp.active_blockers.push(blocker);
+            fp.resume_stage_after_blocker = Some(resume_stage);
+            fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
+            s.phase_label = "feature_parked_human_blocker".into();
+            Some(tuple)
         });
-        return false;
+        if let Some((feature_id, planning_revision, blocker)) = created {
+            sync_recorded_blocker_to_ledger(
+                ctx,
+                feature_id,
+                input.workitem_id.clone(),
+                planning_revision,
+                blocker,
+            )
+            .await?;
+        }
+        return Ok(false);
     }
     ctx.state_mut(|s| {
         if let Some(fp) = &mut s.feature_planning {
             fp.planning_turns_used = fp.planning_turns_used.saturating_add(1);
         }
     });
-    true
+    Ok(true)
 }
 
 async fn ensure_feature_context(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
-) -> WorkflowResult<(u64, String, String)> {
+) -> WorkflowResult<Option<(u64, String, String)>> {
     let existing = ctx.state(|s| {
         s.feature_planning.as_ref().and_then(|fp| {
             fp.base_sha.clone().map(|sha| {
@@ -1439,14 +1642,71 @@ async fn ensure_feature_context(
         })
     });
     if let Some(tuple) = existing {
-        return Ok(tuple);
+        return Ok(Some(tuple));
     }
-    let parent_issue_number = ctx.state(|s| {
-        s.feature_planning
-            .as_ref()
-            .map(|fp| fp.feature_request.parent_issue_number)
-            .unwrap_or(0)
-    });
+    let (mut parent_issue_number, feature_id, request_prompt, mut effective_base_branch) =
+        ctx.state(|s| {
+            s.feature_planning
+                .as_ref()
+                .map(|fp| {
+                    (
+                        fp.feature_request.parent_issue_number,
+                        fp.feature_request.feature_id.clone(),
+                        fp.request_prompt.clone(),
+                        fp.resolved_base_branch
+                            .clone()
+                            .unwrap_or_else(|| input.base_branch.clone()),
+                    )
+                })
+                .unwrap_or_else(|| (0, String::new(), String::new(), input.base_branch.clone()))
+        });
+    if parent_issue_number == 0 {
+        if ctx.patched(FEATURE_PARENT_ISSUE_PROVISION_PATCH) {
+            let provisioned = ensure_feature_parent_issue_activity(
+                ctx,
+                EnsureFeatureParentIssueInput {
+                    feature_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    request_prompt,
+                },
+            )
+            .await?;
+            if provisioned.parent_issue_number == 0 {
+                halt_feature_planning_invalid_proposal(
+                    ctx,
+                    "ParentIssueProvision",
+                    "ensure_feature_parent_issue returned parent_issue_number == 0; refusing to fetch GitHub issue #0".into(),
+                );
+                return Ok(None);
+            }
+            parent_issue_number = provisioned.parent_issue_number;
+            if let Some(branch) = provisioned
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                effective_base_branch = branch.to_string();
+            }
+            ctx.state_mut(|s| {
+                s.last_issue_number = Some(parent_issue_number);
+                if let Some(fp) = &mut s.feature_planning {
+                    fp.feature_request.parent_issue_number = parent_issue_number;
+                    fp.resolved_base_branch = Some(effective_base_branch.clone());
+                }
+            });
+        } else {
+            halt_feature_planning_invalid_proposal(
+                ctx,
+                "ParentIssueProvision",
+                "parent_issue_number == 0 cannot be fetched from GitHub".into(),
+            );
+            return Ok(None);
+        }
+    }
     let fetched = fetch_decompose_context(
         ctx,
         FetchDecomposeContextInput {
@@ -1455,7 +1715,7 @@ async fn ensure_feature_context(
             owner: input.owner.clone(),
             repo: input.repo.clone(),
             parent_issue_number,
-            base_branch: input.base_branch.clone(),
+            base_branch: effective_base_branch,
         },
     )
     .await?;
@@ -1468,7 +1728,11 @@ async fn ensure_feature_context(
             fp.context_packet_md = fetched.prompt_packet_md.clone();
         }
     });
-    Ok((parent_issue_number, fetched.base_sha, fetched.prompt_packet_md))
+    Ok(Some((
+        parent_issue_number,
+        fetched.base_sha,
+        fetched.prompt_packet_md,
+    )))
 }
 
 fn pause_or_halt_on_feature_quota(
@@ -1557,10 +1821,14 @@ async fn execute_feature_wayfinder_stage(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
 ) -> WorkflowResult<()> {
-    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::Wayfinder) {
+    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::Wayfinder).await? {
         return Ok(());
     }
-    let (parent_issue_number, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let Some((parent_issue_number, base_sha, context_md)) =
+        ensure_feature_context(ctx, input).await?
+    else {
+        return Ok(());
+    };
     let (feature_id, request_prompt, involvement, feedback) = ctx.state(|s| {
         let fp = s.feature_planning.as_ref().expect("feature_planning active");
         (
@@ -1685,7 +1953,9 @@ async fn execute_feature_arbiter_stage(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
 ) -> WorkflowResult<()> {
-    let (_, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let Some((_, base_sha, context_md)) = ensure_feature_context(ctx, input).await? else {
+        return Ok(());
+    };
     let (feature_id, topics, max_rounds, involvement, planning_revision) = ctx.state(|s| {
         let fp = s.feature_planning.as_ref().expect("feature_planning active");
         (
@@ -1717,6 +1987,7 @@ async fn execute_feature_arbiter_stage(
                 input,
                 FeaturePlanningStage::DecisionArbitration,
             )
+            .await?
         {
             return Ok(());
         }
@@ -1783,6 +2054,7 @@ async fn execute_feature_arbiter_stage(
                 match outcome {
                     DecisionArbiterOutcome::Converged => {}
                     DecisionArbiterOutcome::HumanBlockerRaised { blocker } => {
+                        let sync_blocker = blocker.clone();
                         ctx.state_mut(|s| {
                             if let Some(fp) = &mut s.feature_planning {
                                 fp.active_blockers.push(blocker);
@@ -1791,10 +2063,19 @@ async fn execute_feature_arbiter_stage(
                                 s.phase_label = "feature_parked_human_blocker".into();
                             }
                         });
+                        sync_recorded_blocker_to_ledger(
+                            ctx,
+                            feature_id.clone(),
+                            input.workitem_id.clone(),
+                            planning_revision,
+                            sync_blocker,
+                        )
+                        .await?;
                         return Ok(());
                     }
                     DecisionArbiterOutcome::ImpasseEscalated { blocker } => {
                         if involvement == FeatureInvolvement::Autonomous {
+                            let sync_blocker = blocker.clone();
                             ctx.state_mut(|s| {
                                 if let Some(fp) = &mut s.feature_planning {
                                     fp.active_blockers.push(blocker);
@@ -1803,6 +2084,14 @@ async fn execute_feature_arbiter_stage(
                                     s.phase_label = "feature_parked_human_blocker".into();
                                 }
                             });
+                            sync_recorded_blocker_to_ledger(
+                                ctx,
+                                feature_id.clone(),
+                                input.workitem_id.clone(),
+                                planning_revision,
+                                sync_blocker,
+                            )
+                            .await?;
                             return Ok(());
                         } else {
                             // In `checkpoint` mode, include the impasse directly in the
@@ -1832,10 +2121,14 @@ async fn execute_feature_spec_stage(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
 ) -> WorkflowResult<()> {
-    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::SpecAuthoring) {
+    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::SpecAuthoring).await? {
         return Ok(());
     }
-    let (parent_issue_number, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let Some((parent_issue_number, base_sha, context_md)) =
+        ensure_feature_context(ctx, input).await?
+    else {
+        return Ok(());
+    };
     let (feature_id, planning_revision, involvement, decisions, arbiter_notes, feedback) =
         ctx.state(|s| {
             let fp = s.feature_planning.as_ref().expect("feature_planning active");
@@ -1971,10 +2264,14 @@ async fn execute_feature_decompose_stage(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     input: &WorkItemWorkflowInput,
 ) -> WorkflowResult<()> {
-    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::Decompose) {
+    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::Decompose).await? {
         return Ok(());
     }
-    let (parent_issue_number, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let Some((parent_issue_number, base_sha, context_md)) =
+        ensure_feature_context(ctx, input).await?
+    else {
+        return Ok(());
+    };
     let (
         feature_id,
         planning_revision,
@@ -1987,6 +2284,9 @@ async fn execute_feature_decompose_stage(
         issue_body_sha256,
         max_parallel_tickets,
         already_dispatched,
+        parked_branches,
+        verified_merged,
+        effective_base_branch,
     ) = ctx.state(|s| {
         let fp = s.feature_planning.as_ref().expect("feature_planning active");
         (
@@ -2001,6 +2301,11 @@ async fn execute_feature_decompose_stage(
             s.issue_body_sha256.clone().unwrap_or_default(),
             fp.max_parallel_tickets.or(Some(input.max_project_workitems)),
             fp.dispatched_child_issues.clone(),
+            fp.parked_branch_issue_numbers(),
+            fp.merged_child_issues.clone(),
+            fp.resolved_base_branch
+                .clone()
+                .unwrap_or_else(|| input.base_branch.clone()),
         )
     });
     ctx.state_mut(|s| {
@@ -2111,6 +2416,7 @@ async fn execute_feature_decompose_stage(
             planning_revision,
             now_ms,
         );
+        let sync_blocker = blocker.clone();
         ctx.state_mut(|s| {
             if let Some(fp) = &mut s.feature_planning {
                 fp.active_blockers.push(blocker);
@@ -2119,13 +2425,38 @@ async fn execute_feature_decompose_stage(
                 s.phase_label = "feature_parked_human_blocker".into();
             }
         });
+        sync_recorded_blocker_to_ledger(
+            ctx,
+            feature_id,
+            input.workitem_id.clone(),
+            planning_revision,
+            sync_blocker,
+        )
+        .await?;
         return Ok(());
     }
 
+    // Replay gate (Finding 1): evaluate `FEATURE_AUTONOMOUS_APPROVE_V2_PATCH` strictly inside the
+    // autonomous branch so legacy non-feature and non-autonomous histories emit ZERO extra patch
+    // markers while existing `feature-involvement-v1` autonomous histories replay cleanly!
+    let autonomous_two_step = involvement == FeatureInvolvement::Autonomous
+        && ctx.patched(FEATURE_AUTONOMOUS_APPROVE_V2_PATCH);
+    let publish_plan_auth = match involvement {
+        FeatureInvolvement::Autonomous if !autonomous_two_step => {
+            PlanAuthorization::PolicyAuthorized {
+                planning_revision,
+                plan_sha256: compute_decompose_plan_sha256(&plan),
+                approved_child_issue_numbers: Vec::new(),
+            }
+        }
+        FeatureInvolvement::Autonomous
+        | FeatureInvolvement::Checkpoint
+        | FeatureInvolvement::HandsOn => PlanAuthorization::AwaitingOperator,
+    };
+
     // Step 1: Materialize all sub-issues & `blocked_by` edges as `tsf:proposed` (`AwaitingOperator`)
-    // FIRST so every child receives its concrete GitHub issue number before we freeze an immutable
-    // `PlanAuthorization` bound to `(planning_revision, plan_sha256, approved_child_issue_numbers)`.
-    // Never pass an empty `approved_child_issue_numbers` slice!
+    // FIRST under v2 so every child receives its concrete GitHub issue number before we freeze an
+    // immutable `PlanAuthorization` bound to `(planning_revision, plan_sha256, approved_child_issue_numbers)`.
     let pub_out = publish_decompose_effects(
         ctx,
         PublishDecomposeEffectsInput {
@@ -2149,12 +2480,12 @@ async fn execute_feature_decompose_stage(
                 autonomy_mode: input.autonomy_mode,
                 max_project_workitems: input.max_project_workitems,
                 default_pool: input.default_pool,
-                base_branch: input.base_branch.clone(),
+                base_branch: effective_base_branch.clone(),
                 branch_prefix: input.branch_prefix.clone(),
                 operator_login: operator_login.clone(),
                 prompt_rev,
                 issue_body_sha256,
-                plan_authorization: Some(PlanAuthorization::AwaitingOperator),
+                plan_authorization: Some(publish_plan_auth),
             },
         },
     )
@@ -2201,80 +2532,122 @@ async fn execute_feature_decompose_stage(
 
     match involvement {
         FeatureInvolvement::Autonomous => {
-            // Step 2 (Autonomous): Freeze exact `PolicyAuthorized` with the concrete created
-            // `child_issue_numbers` and `plan_sha256`, then promote strictly the unblocked
-            // frontier via `approve_decompose_plan` while preserving Project `autonomy_mode`.
             let policy_auth = PlanAuthorization::PolicyAuthorized {
                 planning_revision,
                 plan_sha256: plan_sha256.clone(),
                 approved_child_issue_numbers: child_issue_numbers.clone(),
             };
-            let approve_run_id = allocate_deterministic_run_id(ctx);
-            let approve_out = approve_decompose_plan(
-                ctx,
-                ApproveDecomposePlanInput {
-                    run_id: approve_run_id,
-                    workitem_id: input.workitem_id.clone(),
-                    project_id: input.project_id.clone(),
-                    owner: input.owner.clone(),
-                    repo: input.repo.clone(),
-                    parent_issue_number,
-                    // NON-NEGOTIABLE: preserve Project's real `autonomy_mode`!
-                    autonomy_mode: input.autonomy_mode,
-                    max_project_workitems: input.max_project_workitems,
-                    default_pool: input.default_pool,
-                    base_branch: input.base_branch.clone(),
-                    branch_prefix: input.branch_prefix.clone(),
-                    operator_login,
-                    plan_authorization: Some(policy_auth.clone()),
-                    max_parallel_tickets,
-                    already_dispatched_issue_numbers: already_dispatched,
-                },
-            )
-            .await?;
+            if autonomous_two_step {
+                // Persist frozen plan snapshot bound to `(planning_revision, plan_sha256)` BEFORE
+                // initial promotion so both `approve_decompose_plan` and `reconcile_feature_frontier`
+                // can detect any post-approval GitHub DAG mutation fail-closed.
+                let _ = maybe_sync_feature_ledger_state(
+                    ctx,
+                    SyncFeatureLedgerStateInput::RecordApprovedPlanSnapshot {
+                        feature_id: feature_id.clone(),
+                        workitem_id: input.workitem_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        parent_issue_number,
+                        planning_revision,
+                        plan_sha256: plan_sha256.clone(),
+                        spec_summary_md: spec_summary_md.clone(),
+                        ticket_dag: ticket_dag.clone(),
+                    },
+                )
+                .await?;
 
-            ctx.state_mut(|s| {
-                s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
-                s.decomposed_child_issues = child_issue_numbers;
-                let Some(fp) = &mut s.feature_planning else {
-                    return;
-                };
-                fp.ticket_dag = ticket_dag;
-                fp.current_plan_sha256 = Some(plan_sha256);
-                fp.plan_authorization = policy_auth;
-                for started in &approve_out.started_frontier_issue_numbers {
-                    if !fp.dispatched_child_issues.contains(started) {
-                        fp.dispatched_child_issues.push(*started);
+                // Step 2 (Autonomous v2): Promote strictly the unblocked frontier via
+                // `approve_decompose_plan` with concrete `approved_child_issue_numbers`, preserving
+                // Project `autonomy_mode`.
+                let approve_run_id = allocate_deterministic_run_id(ctx);
+                let approve_out = approve_decompose_plan(
+                    ctx,
+                    ApproveDecomposePlanInput {
+                        run_id: approve_run_id,
+                        workitem_id: input.workitem_id.clone(),
+                        project_id: input.project_id.clone(),
+                        owner: input.owner.clone(),
+                        repo: input.repo.clone(),
+                        parent_issue_number,
+                        // NON-NEGOTIABLE: preserve Project's real `autonomy_mode`!
+                        autonomy_mode: input.autonomy_mode,
+                        max_project_workitems: input.max_project_workitems,
+                        default_pool: input.default_pool,
+                        base_branch: effective_base_branch,
+                        branch_prefix: input.branch_prefix.clone(),
+                        operator_login,
+                        plan_authorization: Some(policy_auth.clone()),
+                        max_parallel_tickets,
+                        already_dispatched_issue_numbers: already_dispatched,
+                        parked_branch_issue_numbers: parked_branches,
+                        verified_merged_issue_numbers: verified_merged,
+                    },
+                )
+                .await?;
+
+                ctx.state_mut(|s| {
+                    s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
+                    s.decomposed_child_issues = child_issue_numbers;
+                    let Some(fp) = &mut s.feature_planning else {
+                        return;
+                    };
+                    fp.ticket_dag = ticket_dag;
+                    fp.current_plan_sha256 = Some(plan_sha256);
+                    fp.plan_authorization = policy_auth;
+                    for started in &approve_out.started_frontier_issue_numbers {
+                        if !fp.dispatched_child_issues.contains(started) {
+                            fp.dispatched_child_issues.push(*started);
+                        }
                     }
-                }
-                fp.blocked_child_issues = if approve_out.blocked_issue_numbers.is_empty() {
-                    blocked_children
-                } else {
-                    approve_out.blocked_issue_numbers
-                };
-                fp.stage = FeaturePlanningStage::FrontierActive;
-                s.phase_label = "feature_frontier_active".into();
-            });
+                    fp.blocked_child_issues = if approve_out.blocked_issue_numbers.is_empty() {
+                        blocked_children
+                    } else {
+                        approve_out.blocked_issue_numbers
+                    };
+                    fp.stage = FeaturePlanningStage::FrontierActive;
+                    s.phase_label = "feature_frontier_active".into();
+                });
+            } else {
+                // Legacy `feature-involvement-v1` replay branch: frontier was promoted inside
+                // `publish_decompose_effects` without a separate `approve_decompose_plan` call.
+                ctx.state_mut(|s| {
+                    s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
+                    s.decomposed_child_issues = child_issue_numbers;
+                    let Some(fp) = &mut s.feature_planning else {
+                        return;
+                    };
+                    fp.ticket_dag = ticket_dag;
+                    fp.current_plan_sha256 = Some(plan_sha256);
+                    fp.plan_authorization = policy_auth;
+                    for started in &pub_out.frontier_started {
+                        if !fp.dispatched_child_issues.contains(started) {
+                            fp.dispatched_child_issues.push(*started);
+                        }
+                    }
+                    fp.blocked_child_issues = blocked_children;
+                    fp.stage = FeaturePlanningStage::FrontierActive;
+                    s.phase_label = "feature_frontier_active".into();
+                });
+            }
         }
         FeatureInvolvement::Checkpoint | FeatureInvolvement::HandsOn => {
-            ctx.state_mut(|s| {
+            let compiled_pkg = ctx.state_mut(|s| {
                 s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
                 s.decomposed_child_issues = child_issue_numbers;
-                let Some(fp) = &mut s.feature_planning else {
-                    return;
-                };
+                let fp = s.feature_planning.as_mut()?;
                 fp.ticket_dag = ticket_dag.clone();
                 fp.current_plan_sha256 = Some(plan_sha256.clone());
                 fp.blocked_child_issues = blocked_children;
                 fp.plan_authorization = PlanAuthorization::AwaitingOperator;
-                fp.checkpoint_package = Some(CheckpointReviewPackage {
+                let pkg = CheckpointReviewPackage {
                     feature_id: fp.feature_request.feature_id.clone(),
                     planning_revision,
-                    plan_sha256,
+                    plan_sha256: plan_sha256.clone(),
                     spec_summary_md: fp.spec_summary_md.clone(),
                     wayfinder_decisions: fp.wayfinder_decisions.clone(),
                     arbiter_summaries: fp.arbiter_summaries.clone(),
-                    ticket_dag,
+                    ticket_dag: ticket_dag.clone(),
                     setup_prerequisites: fp
                         .active_blockers
                         .iter()
@@ -2284,10 +2657,23 @@ async fn execute_feature_decompose_stage(
                     limits: fp.feature_request.limits.clone(),
                     plan_authorization: PlanAuthorization::AwaitingOperator,
                     pending_impasse_blockers: fp.pending_impasse_blockers.clone(),
-                });
+                };
+                fp.checkpoint_package = Some(pkg.clone());
                 fp.stage = FeaturePlanningStage::AwaitingPlanApproval;
                 s.phase_label = "feature_awaiting_plan_approval".into();
+                Some(pkg)
             });
+            if let Some(pkg) = compiled_pkg {
+                let _ = maybe_sync_feature_ledger_state(
+                    ctx,
+                    SyncFeatureLedgerStateInput::RecordPendingCheckpoint {
+                        feature_id,
+                        planning_revision,
+                        package: Box::new(pkg),
+                    },
+                )
+                .await?;
+            }
         }
     }
     Ok(())

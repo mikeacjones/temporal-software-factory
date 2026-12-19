@@ -748,6 +748,151 @@ fn resolve_project_feature_limits(
     (policy_to_console_involvement(effective), console_limits)
 }
 
+async fn resolve_primary_default_branch(
+    state: &UiConsoleState,
+    owner: &str,
+    repo: &str,
+) -> String {
+    if !owner.is_empty()
+        && !repo.is_empty()
+        && let Some(state_dir) = state.state_dir.clone()
+    {
+        let owner_cl = owner.to_string();
+        let repo_cl = repo.to_string();
+        if let Ok(Some(branch)) = tokio::task::spawn_blocking(move || {
+            let mirror = tsf_adapters::git_mirror::BareMirrorStore::in_state_dir(&state_dir)
+                .repo_mirror_path(&owner_cl, &repo_cl)
+                .ok()?;
+            if !mirror.exists() {
+                return None;
+            }
+            let out = Command::new("git")
+                .arg("--git-dir")
+                .arg(&mirror)
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let branch = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (!branch.is_empty()).then_some(branch)
+        })
+        .await
+        {
+            return branch;
+        }
+    }
+
+    if state.gh_operator.is_some() && !owner.is_empty() && !repo.is_empty() {
+        let owner_cl = owner.to_string();
+        let repo_cl = repo.to_string();
+        if let Ok(Some(branch)) = tokio::task::spawn_blocking(move || {
+            let gh_bin = if Path::new(tsf_adapters::host_checks::DEFAULT_GH_BIN).exists() {
+                tsf_adapters::host_checks::DEFAULT_GH_BIN
+            } else {
+                "gh"
+            };
+            let out = Command::new(gh_bin)
+                .args([
+                    "api",
+                    &format!("repos/{owner_cl}/{repo_cl}"),
+                    "--jq",
+                    ".default_branch",
+                ])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let branch = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (!branch.is_empty() && branch != "null").then_some(branch)
+        })
+        .await
+        {
+            return branch;
+        }
+    }
+
+    "main".to_string()
+}
+
+async fn create_github_feature_parent_issue(
+    gh_operator: Arc<dyn tsf_adapters::gh_operator::OperatorGitHubClient>,
+    owner: String,
+    repo: String,
+    request_body: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        gh_operator
+            .verify_operator_identity()
+            .map_err(|e| format!("operator GitHub identity verification failed: {e}"))?;
+        let first_line = request_body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("Feature Request");
+        let truncated = if first_line.len() > 80 {
+            format!("{}...", &first_line[..first_line.floor_char_boundary(80)])
+        } else {
+            first_line.to_string()
+        };
+        let payload = json!({
+            "title": format!("Feature: {truncated}"),
+            "body": format!("<!-- tsf-feature-request -->\n\n{request_body}"),
+            "labels": ["tsf:feature"],
+        });
+        let payload_bytes =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize issue payload: {e}"))?;
+        let gh_bin = if Path::new(tsf_adapters::host_checks::DEFAULT_GH_BIN).exists() {
+            tsf_adapters::host_checks::DEFAULT_GH_BIN
+        } else {
+            "gh"
+        };
+        let mut child = Command::new(gh_bin)
+            .args([
+                "api",
+                "--method",
+                "POST",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28",
+                &format!("repos/{owner}/{repo}/issues"),
+                "--input",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to invoke gh CLI to create parent issue: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&payload_bytes)
+                .map_err(|e| format!("write gh api stdin: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait for gh api create issue: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "gh api create parent issue failed (exit {:?}): {stderr}",
+                out.status.code()
+            ));
+        }
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("invalid JSON from gh api create parent issue: {e}"))?;
+        val.get("number")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| "gh api create parent issue response missing positive 'number'".into())
+    })
+    .await
+    .map_err(|e| format!("parent issue creation task join failed: {e}"))?
+}
+
 pub async fn handle_create_feature(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -784,7 +929,9 @@ pub async fn handle_create_feature(
     };
     let (primary_owner, primary_repo) = project
         .repos
-        .first()
+        .iter()
+        .find(|r| r.role == RepoRole::Primary)
+        .or_else(|| project.repos.first())
         .map(|r| (r.owner.clone(), r.name.clone()))
         .unwrap_or_else(|| (String::new(), project_id.clone()));
     let repo = if primary_owner.is_empty() {
@@ -796,8 +943,42 @@ pub async fn handle_create_feature(
     let (involvement, limits) =
         resolve_project_feature_limits(project.feature_planning.as_ref(), req.involvement);
     let now_ms = current_unix_ms();
-    let parent_issue_number = req.parent_issue_number.unwrap_or(0);
-    let workitem_id = format!("workitem/feature/{project_id}/{now_ms}");
+    let mut parent_issue_number = req.parent_issue_number.unwrap_or(0);
+    if parent_issue_number == 0
+        && !primary_owner.is_empty()
+        && let Some(gh) = &state.gh_operator
+    {
+        match create_github_feature_parent_issue(
+            Arc::clone(gh),
+            primary_owner.clone(),
+            primary_repo.clone(),
+            request_body.clone(),
+        )
+        .await
+        {
+            Ok(created_num) => parent_issue_number = created_num,
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({
+                        "error": format!("failed to create GitHub feature parent issue: {err}"),
+                        "code": "github_parent_issue_creation_failed",
+                    }),
+                );
+            }
+        }
+    }
+    let workitem_id = if parent_issue_number > 0 && !primary_owner.is_empty() {
+        tsf_policy::webhook::workitem_issue_workflow_id(
+            &primary_owner,
+            &primary_repo,
+            parent_issue_number,
+        )
+    } else if parent_issue_number > 0 {
+        format!("workitem/{project_id}/issue/{parent_issue_number}")
+    } else {
+        format!("workitem/feature/{project_id}/{now_ms}")
+    };
 
     let created = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -823,6 +1004,8 @@ pub async fn handle_create_feature(
     };
 
     if let Some(orch) = &state.orchestrator {
+        let base_branch =
+            resolve_primary_default_branch(&state, &primary_owner, &primary_repo).await;
         let policy_limits = FeaturePlanningLimits {
             default_involvement: console_to_policy_involvement(summary.limits.default_involvement),
             max_involvement: console_to_policy_involvement(summary.limits.max_involvement),
@@ -846,7 +1029,7 @@ pub async fn handle_create_feature(
             default_pool: RunnerPool::LinuxStandard,
             max_project_workitems: project.max_concurrent_workitems,
             operator_login: DEFAULT_OPERATOR_LOGIN.to_string(),
-            base_branch: "main".to_string(),
+            base_branch,
             branch_prefix: "tsf/".to_string(),
             continue_as_new_event_threshold: None,
             carried_state: None,
@@ -1061,25 +1244,33 @@ async fn verify_human_only_blocker_requirement(
             }
             Ok(format!("verified operator_confirmation:{expected}"))
         }
-        VerificationRequirement::CommandProbe { probe_id, .. } => match probe_id.trim() {
-            "state_dir_exists" => {
-                if state.state_dir.as_ref().is_some_and(|d| d.is_dir()) {
-                    Ok("verified command_probe:state_dir_exists".into())
-                } else {
-                    Err("command_probe 'state_dir_exists' failed: state_dir is not present".into())
-                }
+        VerificationRequirement::CommandProbe {
+            description,
+            probe_id,
+        } => {
+            let probe_id_cl = probe_id.clone();
+            let desc_cl = description.clone();
+            let state_dir = state.state_dir.clone();
+            let projects = Arc::clone(&state.projects);
+            let res = tokio::task::spawn_blocking(move || {
+                tsf_activities::decompose::verify_host_command_probe(
+                    &probe_id_cl,
+                    &desc_cl,
+                    state_dir.as_deref(),
+                    Some(projects.as_ref()),
+                )
+            })
+            .await
+            .map_err(|err| format!("command_probe '{probe_id}' task join failed: {err}"))?;
+            if res.status == CheckStatus::Pass {
+                Ok(format!("verified command_probe:{}: {}", res.name, res.detail))
+            } else {
+                Err(format!(
+                    "command_probe '{}' failed ({:?}): {}",
+                    res.name, res.status, res.detail
+                ))
             }
-            "projects_toml_valid" => {
-                state
-                    .projects
-                    .load_projects()
-                    .map_err(|e| format!("command_probe 'projects_toml_valid' failed: {e}"))?;
-                Ok("verified command_probe:projects_toml_valid".into())
-            }
-            other => Err(format!(
-                "command_probe '{other}' has no registered deterministic verifier"
-            )),
-        },
+        }
     }
 }
 

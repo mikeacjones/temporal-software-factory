@@ -113,6 +113,8 @@ pub(crate) async fn run_approve_plan_task(
             plan_authorization: None,
             max_parallel_tickets: None,
             already_dispatched_issue_numbers: Vec::new(),
+            parked_branch_issue_numbers: Vec::new(),
+            verified_merged_issue_numbers: Vec::new(),
         },
     )
     .await?;

@@ -20,7 +20,10 @@ use tsf_policy::contract::VerificationContract;
 use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
-use tsf_policy::feature::{HumanOnlyBlocker, PlanAuthorization, VerificationRequirement};
+use tsf_policy::feature::{
+    CheckpointReviewPackage, CheckpointTicketNode, HumanOnlyBlocker, PlanAuthorization,
+    VerificationRequirement,
+};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
@@ -1546,6 +1549,25 @@ impl OrchestratorActivities {
     pub fn verify_human_blocker(input: VerifyHumanBlockerInput) -> VerifyHumanBlockerOutput {
         unimplemented!()
     }
+
+    /// Synchronize Temporal feature checkpoint packages, active `HumanOnlyBlocker`s, resolved
+    /// blocker status, and frozen plan snapshots into `RunsLedger` so TSFConsole and workers
+    /// stay 100% consistent (Spec §8.5–§8.6, ADR-0019).
+    #[activity(name = "sync_feature_ledger_state")]
+    pub fn sync_feature_ledger_state(
+        input: SyncFeatureLedgerStateInput,
+    ) -> SyncFeatureLedgerStateOutput {
+        unimplemented!()
+    }
+
+    /// Provision a real GitHub parent issue (`tsf:feature`) when a Feature Request workflow starts
+    /// with `parent_issue_number == 0`, guaranteeing planning never attempts to fetch issue `#0`.
+    #[activity(name = "ensure_feature_parent_issue")]
+    pub fn ensure_feature_parent_issue(
+        input: EnsureFeatureParentIssueInput,
+    ) -> EnsureFeatureParentIssueOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -2291,6 +2313,12 @@ pub struct ApproveDecomposePlanInput {
     /// Child issue numbers already dispatched by the parent workflow (for idempotency).
     #[serde(default)]
     pub already_dispatched_issue_numbers: Vec<u64>,
+    /// Child issue numbers currently parked on branch-scoped `HumanOnlyBlocker`s (excluded from launch).
+    #[serde(default)]
+    pub parked_branch_issue_numbers: Vec<u64>,
+    /// Child issues already proven merged onto `base_branch` via verified merged PRs.
+    #[serde(default)]
+    pub verified_merged_issue_numbers: Vec<u64>,
 }
 
 /// Output from `OrchestratorActivities::approve_decompose_plan` (`#49`).
@@ -2393,6 +2421,73 @@ pub struct VerifyHumanBlockerOutput {
     pub blocker_id: String,
     pub verified: bool,
     pub detail: String,
+}
+
+/// Input to `OrchestratorActivities::sync_feature_ledger_state` syncing Temporal checkpoints,
+/// `HumanOnlyBlocker`s, verified blocker resolutions, and frozen plan snapshots into `RunsLedger`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SyncFeatureLedgerStateInput {
+    RecordPendingCheckpoint {
+        feature_id: String,
+        planning_revision: u64,
+        package: Box<CheckpointReviewPackage>,
+    },
+    RecordApprovedPlanSnapshot {
+        feature_id: String,
+        workitem_id: String,
+        owner: String,
+        repo: String,
+        parent_issue_number: u64,
+        planning_revision: u64,
+        plan_sha256: String,
+        spec_summary_md: String,
+        ticket_dag: Vec<CheckpointTicketNode>,
+    },
+    RecordHumanOnlyBlocker {
+        feature_id: String,
+        workitem_id: String,
+        planning_revision: u64,
+        blocker: HumanOnlyBlocker,
+    },
+    MarkBlockerResolved {
+        #[serde(default)]
+        feature_id: String,
+        blocker_id: String,
+        #[serde(default)]
+        resolved_by_principal: Option<String>,
+        #[serde(default)]
+        resolution_note: String,
+    },
+}
+
+/// Output from `OrchestratorActivities::sync_feature_ledger_state`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFeatureLedgerStateOutput {
+    pub synced: bool,
+    #[serde(default)]
+    pub ledger_blocker_id: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Input to `OrchestratorActivities::ensure_feature_parent_issue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureFeatureParentIssueInput {
+    pub feature_id: String,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub request_prompt: String,
+}
+
+/// Output from `OrchestratorActivities::ensure_feature_parent_issue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureFeatureParentIssueOutput {
+    pub parent_issue_number: u64,
+    #[serde(default)]
+    pub base_branch: Option<String>,
 }
 
 // --- #48: Stateless per-turn Wayfinder planning (`wayfinder:{map,grilling,research}`) ---

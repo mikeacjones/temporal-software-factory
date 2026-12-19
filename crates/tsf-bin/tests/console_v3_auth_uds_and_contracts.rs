@@ -4661,6 +4661,11 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     assert_eq!(st_create, StatusCode::CREATED, "body: {created}");
     let feature_id = created["feature_id"].as_str().unwrap().to_string();
     let workitem_id = created["workitem_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        workitem_id,
+        tsf_policy::webhook::workitem_issue_workflow_id("mikeacjones", "temporal-sdk-zig", 505),
+        "feature with parent_issue_number > 0 must use canonical issue-keyed workflow ID"
+    );
 
     {
         let started = orch.started.lock().unwrap();
@@ -4897,16 +4902,83 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
         matches!(outcome, WebhookProcessOutcome::Dispatched { .. }),
         "expected Dispatched outcome when parent feature workflow was signaled, got {outcome:?}"
     );
-    let merges = merge_trigger.child_merges.lock().unwrap();
-    assert_eq!(merges.len(), 1);
-    assert_eq!(merges[0].0, workitem_id);
-    assert_eq!(
-        merges[0].1,
-        NotifyChildMergedSignal {
-            child_issue_number: 101,
-            pr_number: 213,
-            merged_commit_sha: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
-            target_branch: Some("main".into()),
-        }
-    );
+    {
+        let merges = merge_trigger.child_merges.lock().unwrap();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].0, workitem_id);
+        assert_eq!(
+            merges[0].1,
+            NotifyChildMergedSignal {
+                child_issue_number: 101,
+                pr_number: 213,
+                merged_commit_sha: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
+                target_branch: Some("main".into()),
+            }
+        );
+    }
+
+    // 5. Unified CommandProbe verification via HTTP (shares canonical `CommandProbeKind` with Worker):
+    //    `projects_toml_valid` passes; unknown probes fail closed with 409 `blocker_verification_failed`.
+    let probe_ok_blk = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: feature_id.clone(),
+                workitem_id: workitem_id.clone(),
+                kind: ConsoleHumanOnlyBlockerKind::ExternalDashboardSetup,
+                summary: "Verify projects.toml".into(),
+                required_action: "Ensure projects.toml parses".into(),
+                verification: serde_json::to_value(VerificationRequirement::CommandProbe {
+                    description: "Validate projects.toml".into(),
+                    probe_id: "projects_toml_valid".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_700_000_000_500,
+            })
+            .unwrap()
+    };
+    let (st_probe_ok, body_probe_ok) = post_api(
+        &router,
+        &remote_token,
+        &format!(
+            "/api/v1/features/{feature_id}/blockers/{}/resolve",
+            probe_ok_blk.blocker_id
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_probe_ok, StatusCode::OK, "body: {body_probe_ok}");
+
+    let probe_bad_blk = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: feature_id.clone(),
+                workitem_id: workitem_id.clone(),
+                kind: ConsoleHumanOnlyBlockerKind::ExternalDashboardSetup,
+                summary: "Unregistered probe".into(),
+                required_action: "Must fail closed".into(),
+                verification: serde_json::to_value(VerificationRequirement::CommandProbe {
+                    description: "Unknown probe".into(),
+                    probe_id: "not_in_allowlist".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_700_000_000_600,
+            })
+            .unwrap()
+    };
+    let (st_probe_bad, body_probe_bad) = post_api(
+        &router,
+        &remote_token,
+        &format!(
+            "/api/v1/features/{feature_id}/blockers/{}/resolve",
+            probe_bad_blk.blocker_id
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_probe_bad, StatusCode::CONFLICT, "body: {body_probe_bad}");
+    assert_eq!(body_probe_bad["code"], "blocker_verification_failed");
 }

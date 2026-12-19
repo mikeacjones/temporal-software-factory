@@ -15,7 +15,7 @@ use crate::contract::{
     strip_untrusted_public_issue_spans,
 };
 use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
-use crate::feature::PlanAuthorization;
+use crate::feature::{CheckpointTicketNode, PlanAuthorization};
 use crate::triage::sha256_hex;
 use crate::implement::{
     MAX_PROMPT_PACKET_BYTES, PromptCommentInput, PromptDiscoveryInput, compute_issue_body_sha256,
@@ -288,6 +288,142 @@ pub fn compute_decompose_plan_sha256(plan: &DecomposePlanProposal) -> String {
     });
     let canonical = serde_json::to_vec(&payload).unwrap_or_default();
     sha256_hex(&canonical)
+}
+
+/// Canonical frozen snapshot of one materialized decomposed child issue used to detect
+/// post-approval GitHub mutations (title, body, VerificationContract, or `blocked_by` edges)
+/// during both initial frontier promotion (`approve_decompose_plan`) and incremental
+/// reconciliation (`reconcile_feature_frontier`, Spec §8.3, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveDecomposeChildSnapshot {
+    pub issue_number: u64,
+    pub node_slug: String,
+    pub title: String,
+    pub issue_body_sha256: String,
+    pub contract_sha256: String,
+    #[serde(default)]
+    pub blocked_by_issue_numbers: Vec<u64>,
+}
+
+/// Persisted parent-level reconciled child DAG snapshot used to verify live GitHub child
+/// titles, bodies, VerificationContracts, and `blocked_by` edges after plan approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenParentDagSnapshot {
+    pub parent_issue_number: u64,
+    pub live_dag_sha256: String,
+    #[serde(default)]
+    pub children: Vec<LiveDecomposeChildSnapshot>,
+}
+
+/// Persisted plan-authorization snapshot binding `(planning_revision, plan_sha256, spec_summary_md,
+/// ticket_dag)` so live GitHub child contracts and edges can be hashed and verified against
+/// `PlanAuthorization::plan_sha256`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenPlanAuthSnapshot {
+    pub planning_revision: u64,
+    pub plan_sha256: String,
+    pub spec_summary_md: String,
+    #[serde(default)]
+    pub ticket_dag: Vec<CheckpointTicketNode>,
+}
+
+/// Deterministically compute a canonical SHA-256 digest over materialized live child issue
+/// contracts and dependency edges so post-approval GitHub edits fail closed.
+pub fn compute_live_decompose_dag_sha256(children: &[LiveDecomposeChildSnapshot]) -> String {
+    let mut sorted = children.to_vec();
+    sorted.sort_by(|a, b| {
+        a.issue_number
+            .cmp(&b.issue_number)
+            .then_with(|| a.node_slug.cmp(&b.node_slug))
+    });
+    for child in &mut sorted {
+        child.blocked_by_issue_numbers.sort_unstable();
+        child.blocked_by_issue_numbers.dedup();
+    }
+    let canonical = serde_json::to_vec(&sorted).unwrap_or_default();
+    sha256_hex(&canonical)
+}
+
+/// Fail-closed verification comparing live GitHub child issue titles, bodies, VerificationContracts,
+/// and `blocked_by` dependency edges against the frozen snapshot captured at decomposition/approval.
+pub fn verify_live_decompose_dag_integrity(
+    approved_issue_numbers: &[u64],
+    expected: &[LiveDecomposeChildSnapshot],
+    live: &[LiveDecomposeChildSnapshot],
+) -> Result<(), String> {
+    if approved_issue_numbers.is_empty() {
+        return Err("approved_child_issue_numbers must not be empty".into());
+    }
+    let expected_map: BTreeMap<u64, &LiveDecomposeChildSnapshot> =
+        expected.iter().map(|c| (c.issue_number, c)).collect();
+    let live_map: BTreeMap<u64, &LiveDecomposeChildSnapshot> =
+        live.iter().map(|c| (c.issue_number, c)).collect();
+
+    let mut approved_sorted: Vec<u64> = approved_issue_numbers.to_vec();
+    approved_sorted.sort_unstable();
+    approved_sorted.dedup();
+
+    let mut expected_subset = Vec::with_capacity(approved_sorted.len());
+    let mut live_subset = Vec::with_capacity(approved_sorted.len());
+
+    for num in approved_sorted {
+        let Some(&exp) = expected_map.get(&num) else {
+            return Err(format!(
+                "approved child issue #{num} is missing from frozen approved plan snapshot"
+            ));
+        };
+        let Some(&cur) = live_map.get(&num) else {
+            return Err(format!(
+                "approved child issue #{num} is missing from live GitHub sub-issues"
+            ));
+        };
+        if cur.node_slug != exp.node_slug {
+            return Err(format!(
+                "post-approval DAG mutation on #{num}: node_slug changed from '{}' to '{}'",
+                exp.node_slug, cur.node_slug
+            ));
+        }
+        if cur.title != exp.title {
+            return Err(format!(
+                "post-approval DAG mutation on #{num}: title changed from '{}' to '{}'",
+                exp.title, cur.title
+            ));
+        }
+        if !exp.issue_body_sha256.is_empty() && cur.issue_body_sha256 != exp.issue_body_sha256 {
+            return Err(format!(
+                "post-approval DAG mutation on #{num}: issue body SHA-256 changed from '{}' to '{}'",
+                exp.issue_body_sha256, cur.issue_body_sha256
+            ));
+        }
+        if !exp.contract_sha256.is_empty() && cur.contract_sha256 != exp.contract_sha256 {
+            return Err(format!(
+                "post-approval DAG mutation on #{num}: VerificationContract SHA-256 changed from '{}' to '{}'",
+                exp.contract_sha256, cur.contract_sha256
+            ));
+        }
+        let mut exp_deps = exp.blocked_by_issue_numbers.clone();
+        exp_deps.sort_unstable();
+        exp_deps.dedup();
+        let mut cur_deps = cur.blocked_by_issue_numbers.clone();
+        cur_deps.sort_unstable();
+        cur_deps.dedup();
+        if cur_deps != exp_deps {
+            return Err(format!(
+                "post-approval DAG mutation on #{num}: blocked_by dependencies changed from {exp_deps:?} to {cur_deps:?}"
+            ));
+        }
+        expected_subset.push(exp.clone());
+        live_subset.push(cur.clone());
+    }
+
+    let exp_sha = compute_live_decompose_dag_sha256(&expected_subset);
+    let cur_sha = compute_live_decompose_dag_sha256(&live_subset);
+    if cur_sha != exp_sha {
+        return Err(format!(
+            "post-approval DAG digest mismatch: expected '{exp_sha}', live '{cur_sha}'"
+        ));
+    }
+    Ok(())
 }
 
 fn strip_comment_blocks_with_prefix(input: &str, prefix: &str) -> String {
@@ -960,5 +1096,47 @@ mod plan_auth_tests {
             assert!(zero.blocked_issue_numbers.is_empty());
             assert!(zero.add_ready_issue_numbers.is_empty());
         }
+    }
+
+    #[test]
+    fn verify_live_decompose_dag_integrity_rejects_post_approval_mutations() {
+        let base = vec![
+            LiveDecomposeChildSnapshot {
+                issue_number: 101,
+                node_slug: "root-a".into(),
+                title: "Root A".into(),
+                issue_body_sha256: "body-101".into(),
+                contract_sha256: "contract-101".into(),
+                blocked_by_issue_numbers: vec![],
+            },
+            LiveDecomposeChildSnapshot {
+                issue_number: 102,
+                node_slug: "dep-b".into(),
+                title: "Dep B".into(),
+                issue_body_sha256: "body-102".into(),
+                contract_sha256: "contract-102".into(),
+                blocked_by_issue_numbers: vec![101],
+            },
+        ];
+
+        assert!(verify_live_decompose_dag_integrity(&[101, 102], &base, &base).is_ok());
+
+        // Title edit fails closed
+        let mut mutated_title = base.clone();
+        mutated_title[0].title = "Root A (tampered)".into();
+        assert!(verify_live_decompose_dag_integrity(&[101, 102], &base, &mutated_title).is_err());
+
+        // Body/contract edit fails closed
+        let mut mutated_body = base.clone();
+        mutated_body[1].issue_body_sha256 = "body-102-tampered".into();
+        assert!(verify_live_decompose_dag_integrity(&[101, 102], &base, &mutated_body).is_err());
+
+        // Dependency edge removal fails closed
+        let mut mutated_edge = base.clone();
+        mutated_edge[1].blocked_by_issue_numbers.clear();
+        assert!(verify_live_decompose_dag_integrity(&[101, 102], &base, &mutated_edge).is_err());
+
+        // Empty approved set fails closed
+        assert!(verify_live_decompose_dag_integrity(&[], &base, &base).is_err());
     }
 }

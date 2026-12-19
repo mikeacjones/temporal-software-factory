@@ -62,7 +62,8 @@ use decompose::{run_approve_plan_task, run_decompose_task};
 use explore::run_explore_task;
 pub use feature_planning::{
     ApproveFeaturePlanSignal, ApproveFeatureStageSignal, ArbiterRoundsOutcome,
-    FEATURE_INVOLVEMENT_PATCH, FeaturePlanningState, FeaturePlanningStatus,
+    FEATURE_AUTONOMOUS_APPROVE_V2_PATCH, FEATURE_INVOLVEMENT_PATCH, FEATURE_LEDGER_SYNC_PATCH,
+    FEATURE_PARENT_ISSUE_PROVISION_PATCH, FeaturePlanningState, FeaturePlanningStatus,
     NotifyChildMergedSignal, ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal,
     RequestFeatureStageChangesSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
     run_decision_arbiter_rounds,
@@ -2352,6 +2353,7 @@ impl WorkItemWorkflow {
         {
             let blocker_id = signal.blocker.blocker_id.clone();
             if !fp.active_blockers.iter().any(|b| b.blocker_id == blocker_id) {
+                fp.pending_ledger_blocker_syncs.push(signal.blocker.clone());
                 fp.active_blockers.push(signal.blocker);
             }
             if !fp

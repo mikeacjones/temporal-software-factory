@@ -394,6 +394,85 @@ impl fmt::Display for HumanOnlyBlockerKind {
     }
 }
 
+/// Canonical allowlisted host command probes shared identically across Console HTTP
+/// (`POST /api/v1/features/{id}/blockers/{bid}/resolve`) and the Temporal Worker
+/// (`VerifyHumanBlocker`, Spec §8.5, ADR-0019).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandProbeKind {
+    StateDirExists,
+    ProjectsTomlValid,
+    AgyAuthValid,
+    CodexAuthValid,
+    GhAuthValid,
+    XcodeInstalled,
+    TartBaseImagePresent,
+}
+
+impl CommandProbeKind {
+    pub const ALL: [Self; 7] = [
+        Self::StateDirExists,
+        Self::ProjectsTomlValid,
+        Self::AgyAuthValid,
+        Self::CodexAuthValid,
+        Self::GhAuthValid,
+        Self::XcodeInstalled,
+        Self::TartBaseImagePresent,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StateDirExists => "state_dir_exists",
+            Self::ProjectsTomlValid => "projects_toml_valid",
+            Self::AgyAuthValid => "agy_auth_valid",
+            Self::CodexAuthValid => "codex_auth_valid",
+            Self::GhAuthValid => "gh_auth_valid",
+            Self::XcodeInstalled => "xcode_installed",
+            Self::TartBaseImagePresent => "tart_base_image_present",
+        }
+    }
+
+    /// Resolve a canonical allowlisted `probe_id` string (case-insensitive, trimmed).
+    /// Returns `None` for any unregistered probe so arbitrary command execution is refused fail-closed.
+    pub fn parse(probe_id: &str) -> Option<Self> {
+        match probe_id.trim().to_ascii_lowercase().as_str() {
+            "state_dir_exists" => Some(Self::StateDirExists),
+            "projects_toml_valid" => Some(Self::ProjectsTomlValid),
+            "agy_auth_valid" => Some(Self::AgyAuthValid),
+            "codex_auth_valid" => Some(Self::CodexAuthValid),
+            "gh_auth_valid" => Some(Self::GhAuthValid),
+            "xcode_installed" => Some(Self::XcodeInstalled),
+            "tart_base_image_present" => Some(Self::TartBaseImagePresent),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CommandProbeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CommandProbeKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!(
+                "unsupported command_probe '{s}'; expected one of: {}",
+                Self::ALL
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+    }
+}
+
 /// Machine-verifiable completion requirement checked by TSF before resuming a parked
 /// `HumanOnlyBlocker` branch (Spec §8.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1091,5 +1170,19 @@ mod tests {
         let h2 = compute_feature_plan_sha256(1, "spec v1", &[n2, n1]);
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn command_probe_kind_catalog_covers_exact_allowlist_and_rejects_unknown() {
+        assert_eq!(CommandProbeKind::ALL.len(), 7);
+        for kind in CommandProbeKind::ALL {
+            let s = kind.as_str();
+            assert_eq!(CommandProbeKind::parse(s), Some(kind));
+            assert_eq!(CommandProbeKind::parse(&format!("  {}  ", s.to_ascii_uppercase())), Some(kind));
+            assert_eq!(s.parse::<CommandProbeKind>().unwrap(), kind);
+        }
+        assert_eq!(CommandProbeKind::parse("rm -rf /"), None);
+        assert_eq!(CommandProbeKind::parse("unknown_probe"), None);
+        assert_eq!(CommandProbeKind::parse(""), None);
     }
 }
