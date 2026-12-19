@@ -110,7 +110,7 @@ pub fn compute_console_schema_sha256() -> String {
     sha256_hex(rendered.as_bytes())
 }
 
-fn json_no_store<T: serde::Serialize>(status: StatusCode, body: &T) -> Response {
+pub(crate) fn json_no_store<T: serde::Serialize>(status: StatusCode, body: &T) -> Response {
     let mut resp = (status, Json(body)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -147,7 +147,10 @@ fn conflict_response(
     )
 }
 
-fn require_authority(caller: &AuthenticatedCaller, op: ConsoleOperation) -> Result<(), Response> {
+pub(crate) fn require_authority(
+    caller: &AuthenticatedCaller,
+    op: ConsoleOperation,
+) -> Result<(), Response> {
     check_operation_authority(caller.authority, op)
         .map_err(|err| forbidden_response(err.to_string(), err.error_code()))
 }
@@ -161,7 +164,7 @@ fn extract_idempotency_key(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn map_session_ledger_err(err: SessionLedgerError) -> Response {
+pub(crate) fn map_session_ledger_err(err: SessionLedgerError) -> Response {
     match err {
         SessionLedgerError::NotFound(msg) => {
             json_no_store(StatusCode::NOT_FOUND, &json!({ "error": msg }))
@@ -3592,7 +3595,7 @@ fn is_valid_40_hex_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn read_projects_toml_raw_and_rev(
+pub(crate) fn read_projects_toml_raw_and_rev(
     state_dir: &Path,
 ) -> Result<(ProjectsConfig, String, String), (StatusCode, String)> {
     let path = state_dir.join("projects.toml");
@@ -3623,19 +3626,19 @@ fn read_projects_toml_raw_and_rev(
 /// `projects.toml` mutations so crash recovery deterministically reconciles `uncertain_reconciling`
 /// approvals ONLY when exact `(operation_id, approval_id, operation, target, payload_sha256, diff_sha256)` match.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ApprovalExecutionEvidence {
-    operation_id: String,
-    approval_id: String,
-    operation: String,
-    target: String,
-    payload_sha256: String,
-    diff_sha256: String,
-    project_id: String,
-    previous_registry_revision: String,
-    resulting_registry_revision: String,
+pub(crate) struct ApprovalExecutionEvidence {
+    pub(crate) operation_id: String,
+    pub(crate) approval_id: String,
+    pub(crate) operation: String,
+    pub(crate) target: String,
+    pub(crate) payload_sha256: String,
+    pub(crate) diff_sha256: String,
+    pub(crate) project_id: String,
+    pub(crate) previous_registry_revision: String,
+    pub(crate) resulting_registry_revision: String,
     #[serde(default)]
-    reconciled_repos: Vec<String>,
-    recorded_at_ms: i64,
+    pub(crate) reconciled_repos: Vec<String>,
+    pub(crate) recorded_at_ms: i64,
 }
 
 fn approval_evidence_path(state_dir: &Path, operation_id: &str) -> Result<PathBuf, String> {
@@ -3654,6 +3657,13 @@ fn approval_evidence_path(state_dir: &Path, operation_id: &str) -> Result<PathBu
 }
 
 fn write_approval_evidence_atomic(
+    state_dir: &Path,
+    evidence: &ApprovalExecutionEvidence,
+) -> Result<(), String> {
+    write_approval_evidence_standalone(state_dir, evidence)
+}
+
+pub(crate) fn write_approval_evidence_standalone(
     state_dir: &Path,
     evidence: &ApprovalExecutionEvidence,
 ) -> Result<(), String> {
@@ -3690,7 +3700,7 @@ fn write_approval_evidence_atomic(
     Ok(())
 }
 
-fn write_approval_evidence_unlocked(
+pub(crate) fn write_approval_evidence_unlocked(
     state_dir: &Path,
     evidence: &ApprovalExecutionEvidence,
     _lock: &RegistryFlockGuard,
@@ -4072,6 +4082,9 @@ pub trait ApprovalOperationExecutor: Send + Sync {
 }
 
 fn required_console_operation_for_approval(operation: &str) -> Option<ConsoleOperation> {
+    if crate::ui::bootstrap_ops::BootstrapHostOpKind::parse(operation).is_some() {
+        return Some(ConsoleOperation::HostOperation);
+    }
     match operation {
         "projects.settings.patch" | "project.settings.patch" => {
             Some(ConsoleOperation::ProjectSettingsPatch)
@@ -4244,16 +4257,21 @@ impl DefaultApprovalOperationExecutor {
         _canonical_payload: &str,
         state_dir: Option<&Path>,
     ) -> ApprovalReconciliationOutcome {
-        if !matches!(
-            manifest.operation.as_str(),
-            "projects.settings.patch"
-                | "project.settings.patch"
-                | "onboarding.open_config_pr"
-                | "config.open_pr"
-                | "pipeline.open_pr"
-                | "onboarding.enroll"
-                | "projects.enroll"
-        ) {
+        let is_bootstrap_host_op =
+            crate::ui::bootstrap_ops::BootstrapHostOpKind::parse(manifest.operation.as_str())
+                .is_some();
+        if !is_bootstrap_host_op
+            && !matches!(
+                manifest.operation.as_str(),
+                "projects.settings.patch"
+                    | "project.settings.patch"
+                    | "onboarding.open_config_pr"
+                    | "config.open_pr"
+                    | "pipeline.open_pr"
+                    | "onboarding.enroll"
+                    | "projects.enroll"
+            )
+        {
             return ApprovalReconciliationOutcome::StillUncertain {
                 diagnostic: format!(
                     "operation '{}' cannot be conclusively probed on startup",
@@ -5151,6 +5169,11 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         },
                     }
+                }
+                other
+                    if crate::ui::bootstrap_ops::BootstrapHostOpKind::parse(other).is_some() =>
+                {
+                    crate::ui::bootstrap_ops::execute_bootstrap_host_operation(ctx).await
                 }
                 other => ApprovalExecutionOutcome::Unsupported {
                     operation: other.to_string(),
@@ -6638,6 +6661,17 @@ pub async fn handle_resolve_approval(
     headers: HeaderMap,
     AxumPath((session_id, approval_id)): AxumPath<(String, String)>,
     Json(req): Json<ApprovalDecisionRequest>,
+) -> Response {
+    resolve_approval_core(state, caller, headers, session_id, approval_id, req).await
+}
+
+pub(crate) async fn resolve_approval_core(
+    state: Arc<UiConsoleState>,
+    caller: AuthenticatedCaller,
+    headers: HeaderMap,
+    session_id: String,
+    approval_id: String,
+    req: ApprovalDecisionRequest,
 ) -> Response {
     if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
         return resp;

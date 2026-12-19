@@ -4,6 +4,7 @@
 
 pub mod actions;
 pub mod auth;
+pub mod bootstrap_ops;
 pub mod cli;
 pub mod console_routes;
 pub mod contract_fixtures;
@@ -225,6 +226,8 @@ pub struct UiConsoleState {
     pub lan_host_override: Option<(String, u16)>,
     /// Optional interactive session turn dispatcher launching turns asynchronously and handling `/interrupt`.
     pub session_dispatcher: Option<Arc<dyn SessionTurnDispatcher>>,
+    /// Injectable backend for Clean-Host Bootstrap (B0–B5) and the 12 typed host/release operations.
+    pub bootstrap_backend: Arc<dyn bootstrap_ops::BootstrapHostOpBackend>,
 }
 
 impl UiConsoleState {
@@ -264,6 +267,7 @@ impl UiConsoleState {
             ingress_control_socket: None,
             lan_host_override: None,
             session_dispatcher: None,
+            bootstrap_backend: Arc::new(bootstrap_ops::LiveHostOpBackend),
         }
     }
 
@@ -659,6 +663,16 @@ impl UiConsoleState {
         session_dispatcher: Arc<dyn SessionTurnDispatcher>,
     ) -> Self {
         self.session_dispatcher = Some(session_dispatcher);
+        self
+    }
+
+    /// Override the Clean-Host Bootstrap & 12 typed host operations backend
+    /// (defaults to [`bootstrap_ops::LiveHostOpBackend`]).
+    pub fn with_bootstrap_backend(
+        mut self,
+        bootstrap_backend: Arc<dyn bootstrap_ops::BootstrapHostOpBackend>,
+    ) -> Self {
+        self.bootstrap_backend = bootstrap_backend;
         self
     }
 }

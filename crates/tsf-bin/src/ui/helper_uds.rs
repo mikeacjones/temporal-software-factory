@@ -32,7 +32,7 @@ use tsf_adapters::keychain::random_hex;
 use zeroize::Zeroizing;
 
 use crate::ui::auth::{LOCAL_CAPABILITY_HEADER, enforce_local_uds_capability};
-use crate::ui::{UiConsoleState, actions, console_routes, onboarding_routes};
+use crate::ui::{UiConsoleState, actions, bootstrap_ops, console_routes, onboarding_routes};
 
 /// Default UDS socket filename inside `<state_dir>/run/`.
 pub const CONSOLE_LOCAL_SOCKET_NAME: &str = "console-local.sock";
@@ -242,6 +242,20 @@ pub fn build_local_helper_router(
         .route(
             "/devices/{id}/revoke",
             post(console_routes::handle_revoke_device),
+        )
+        .route("/bootstrap/status", get(bootstrap_ops::handle_bootstrap_status))
+        .route("/bootstrap/probe", post(bootstrap_ops::handle_bootstrap_probe))
+        .route(
+            "/bootstrap/steps/skip",
+            post(bootstrap_ops::handle_bootstrap_step_skip),
+        )
+        .route(
+            "/bootstrap/proposals",
+            post(bootstrap_ops::handle_create_bootstrap_proposal),
+        )
+        .route(
+            "/bootstrap/approvals/{approval_id}",
+            post(bootstrap_ops::handle_resolve_bootstrap_approval),
         )
         .route("/bootstrap/pair-local", post(console_routes::handle_pair_local))
         .route(
