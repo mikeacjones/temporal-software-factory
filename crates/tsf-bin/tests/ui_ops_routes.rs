@@ -474,6 +474,45 @@ impl UiScheduleClient for MockUiScheduleClient {
         })
     }
 
+    fn reassess_schedule<'a>(
+        &'a self,
+        project_id: String,
+        name: String,
+        _target_version: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ScheduleMutationReport, ScheduleCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("reassess".into(), project_id.clone(), name.clone()));
+            Ok(ScheduleMutationReport {
+                schedule_id: format!("tsf-sched/{project_id}/temporal-sdk-zig/{name}"),
+                action: "reassess_started".into(),
+                paused: None,
+            })
+        })
+    }
+
+    fn retry_schedule<'a>(
+        &'a self,
+        project_id: String,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<ScheduleMutationReport, ScheduleCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("retry".into(), project_id.clone(), name.clone()));
+            Ok(ScheduleMutationReport {
+                schedule_id: format!("tsf-sched/{project_id}/temporal-sdk-zig/{name}"),
+                action: "retry_started".into(),
+                paused: None,
+            })
+        })
+    }
+
     fn sync_project_schedules(
         &self,
         project_id: String,

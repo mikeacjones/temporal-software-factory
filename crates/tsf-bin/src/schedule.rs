@@ -1154,6 +1154,18 @@ pub fn build_upstream_watch_oneshot_input(
     schedule_id: &str,
     mode: UpstreamWatchOneshotMode,
 ) -> Result<(DesiredProjectSchedule, ScheduledTriggerInput), ScheduleCliError> {
+    build_upstream_watch_oneshot_input_with_policy(state_dir, schedule_id, mode, true)
+}
+
+/// Build a one-shot `ScheduledTriggerInput` for upstream watch `reassess`/`retry` with explicit
+/// `manual_trigger` policy control (HTTP console routes set `manual_trigger = false` so backoff
+/// and policy gates remain enforced per Spec §3.4).
+pub fn build_upstream_watch_oneshot_input_with_policy(
+    state_dir: &Path,
+    schedule_id: &str,
+    mode: UpstreamWatchOneshotMode,
+    manual_trigger: bool,
+) -> Result<(DesiredProjectSchedule, ScheduledTriggerInput), ScheduleCliError> {
     let Some((item, mut trigger_input)) =
         load_project_schedule_trigger_input(state_dir, schedule_id)?
     else {
@@ -1161,7 +1173,7 @@ pub fn build_upstream_watch_oneshot_input(
     };
     match &mut trigger_input.task_kind {
         ScheduledTaskKind::UpstreamWatch(watch) => {
-            watch.manual_trigger = true;
+            watch.manual_trigger = manual_trigger;
             match mode {
                 UpstreamWatchOneshotMode::Reassess { target_version } => {
                     watch.force_reassess = true;
@@ -1182,7 +1194,7 @@ pub fn build_upstream_watch_oneshot_input(
     }
 }
 
-async fn start_oneshot_scheduled_workflow(
+pub(crate) async fn start_oneshot_scheduled_workflow(
     client: &Client,
     schedule_id: &str,
     workflow_id: &str,

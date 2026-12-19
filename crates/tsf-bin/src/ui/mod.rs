@@ -718,6 +718,14 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
             post(ops_routes::handle_resume_schedule),
         )
         .route(
+            "/schedules/{project_id}/{name}/reassess",
+            post(ops_routes::handle_reassess_schedule),
+        )
+        .route(
+            "/schedules/{project_id}/{name}/retry",
+            post(ops_routes::handle_retry_schedule),
+        )
+        .route(
             "/schedules/reconcile",
             post(console_routes::handle_reconcile_schedules),
         )

@@ -55,8 +55,10 @@ use crate::project_readiness::{
     evaluate_project_readiness_with_flags, inspect_project_repo_readiness_flags,
 };
 use crate::schedule::{
-    ListedScheduleEntry, ScheduleCliError, ScheduleMutationReport, list_schedules_entries,
-    map_schedule_rpc_error, resolve_schedule_target, verify_project_allows_schedule_resume,
+    ListedScheduleEntry, ScheduleCliError, ScheduleMutationReport, UpstreamWatchOneshotMode,
+    build_upstream_watch_oneshot_input_with_policy, list_schedules_entries,
+    map_schedule_rpc_error, resolve_schedule_target, start_oneshot_scheduled_workflow,
+    verify_project_allows_schedule_resume,
 };
 use crate::ui::UiConsoleState;
 
@@ -86,6 +88,19 @@ pub trait UiScheduleClient: Send + Sync {
     ) -> BoxScheduleFuture<'a, Result<ScheduleMutationReport, ScheduleCliError>>;
 
     fn resume_schedule<'a>(
+        &'a self,
+        project_id: String,
+        name: String,
+    ) -> BoxScheduleFuture<'a, Result<ScheduleMutationReport, ScheduleCliError>>;
+
+    fn reassess_schedule<'a>(
+        &'a self,
+        project_id: String,
+        name: String,
+        target_version: Option<String>,
+    ) -> BoxScheduleFuture<'a, Result<ScheduleMutationReport, ScheduleCliError>>;
+
+    fn retry_schedule<'a>(
         &'a self,
         project_id: String,
         name: String,
@@ -201,6 +216,105 @@ impl UiScheduleClient for TemporalUiScheduleClient {
                 schedule_id,
                 action: "resumed".into(),
                 paused: Some(false),
+            })
+        })
+    }
+
+    fn reassess_schedule<'a>(
+        &'a self,
+        project_id: String,
+        name: String,
+        target_version: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ScheduleMutationReport, ScheduleCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let schedule_id = resolve_schedule_target(
+                &self.client,
+                &self.state_dir,
+                &[project_id.clone(), name],
+            )
+            .await?;
+            if let Some(parsed) = parse_project_schedule_id(&schedule_id) {
+                verify_project_allows_schedule_resume(
+                    &self.state_dir,
+                    &parsed.project_id,
+                    &schedule_id,
+                )?;
+            } else if project_id != "_factory" {
+                verify_project_allows_schedule_resume(&self.state_dir, &project_id, &schedule_id)?;
+            }
+            // Spec §3.4: HTTP reassess respects backoff & policy (`manual_trigger = false`).
+            let (item, trigger_input) = build_upstream_watch_oneshot_input_with_policy(
+                &self.state_dir,
+                &schedule_id,
+                UpstreamWatchOneshotMode::Reassess { target_version },
+                false,
+            )?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let workflow_id = format!("{}-reassess-{now_ms}", item.workflow_id_prefix);
+            start_oneshot_scheduled_workflow(
+                &self.client,
+                &schedule_id,
+                &workflow_id,
+                trigger_input,
+            )
+            .await?;
+            Ok(ScheduleMutationReport {
+                schedule_id,
+                action: format!("reassess_started (workflow_id={workflow_id})"),
+                paused: None,
+            })
+        })
+    }
+
+    fn retry_schedule<'a>(
+        &'a self,
+        project_id: String,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<ScheduleMutationReport, ScheduleCliError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let schedule_id = resolve_schedule_target(
+                &self.client,
+                &self.state_dir,
+                &[project_id.clone(), name],
+            )
+            .await?;
+            if let Some(parsed) = parse_project_schedule_id(&schedule_id) {
+                verify_project_allows_schedule_resume(
+                    &self.state_dir,
+                    &parsed.project_id,
+                    &schedule_id,
+                )?;
+            } else if project_id != "_factory" {
+                verify_project_allows_schedule_resume(&self.state_dir, &project_id, &schedule_id)?;
+            }
+            // Spec §3.4: HTTP retry respects backoff & policy (`manual_trigger = false`).
+            let (item, trigger_input) = build_upstream_watch_oneshot_input_with_policy(
+                &self.state_dir,
+                &schedule_id,
+                UpstreamWatchOneshotMode::RetryOnly,
+                false,
+            )?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let workflow_id = format!("{}-retry-{now_ms}", item.workflow_id_prefix);
+            start_oneshot_scheduled_workflow(
+                &self.client,
+                &schedule_id,
+                &workflow_id,
+                trigger_input,
+            )
+            .await?;
+            Ok(ScheduleMutationReport {
+                schedule_id,
+                action: format!("retry_started (workflow_id={workflow_id})"),
+                paused: None,
             })
         })
     }
@@ -1161,6 +1275,85 @@ pub async fn handle_resume_schedule(
         return schedules_unconfigured_response();
     };
     match schedules.resume_schedule(project_id, name).await {
+        Ok(report) => json_no_store(StatusCode::OK, &report),
+        Err(err) => schedule_err_response(err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReassessScheduleRequest {
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// `POST /api/v1/schedules/{project_id}/{name}/reassess` (Spec §3.4) — mirrors
+/// `tsf ctl schedule reassess` while strictly enforcing Rung-1 readiness and backoff policy.
+pub async fn handle_reassess_schedule(
+    State(state): State<Arc<UiConsoleState>>,
+    AxumPath((project_id, name)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let (project_id, name) = match validate_schedule_path_parts(&project_id, &name) {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    let target_version = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<ReassessScheduleRequest>(&body) {
+            Ok(req) => trim_non_empty(req.version),
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": format!("invalid reassess request JSON: {err}") }),
+                );
+            }
+        }
+    };
+    if project_id != "_factory"
+        && let Some(state_dir) = &state.state_dir
+    {
+        let display_id = format!("{project_id}/{name}");
+        if let Err(err) = verify_project_allows_schedule_resume(state_dir, &project_id, &display_id)
+        {
+            return schedule_err_response(err);
+        }
+    }
+    let Some(schedules) = state.schedules.as_ref() else {
+        return schedules_unconfigured_response();
+    };
+    match schedules
+        .reassess_schedule(project_id, name, target_version)
+        .await
+    {
+        Ok(report) => json_no_store(StatusCode::OK, &report),
+        Err(err) => schedule_err_response(err),
+    }
+}
+
+/// `POST /api/v1/schedules/{project_id}/{name}/retry` (Spec §3.4) — mirrors
+/// `tsf ctl schedule retry` while strictly enforcing Rung-1 readiness and backoff policy.
+pub async fn handle_retry_schedule(
+    State(state): State<Arc<UiConsoleState>>,
+    AxumPath((project_id, name)): AxumPath<(String, String)>,
+) -> Response {
+    let (project_id, name) = match validate_schedule_path_parts(&project_id, &name) {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    if project_id != "_factory"
+        && let Some(state_dir) = &state.state_dir
+    {
+        let display_id = format!("{project_id}/{name}");
+        if let Err(err) = verify_project_allows_schedule_resume(state_dir, &project_id, &display_id)
+        {
+            return schedule_err_response(err);
+        }
+    }
+    let Some(schedules) = state.schedules.as_ref() else {
+        return schedules_unconfigured_response();
+    };
+    match schedules.retry_schedule(project_id, name).await {
         Ok(report) => json_no_store(StatusCode::OK, &report),
         Err(err) => schedule_err_response(err),
     }
