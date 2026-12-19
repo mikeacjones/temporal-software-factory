@@ -4527,6 +4527,17 @@ impl DefaultApprovalOperationExecutor {
             }
         }
 
+        // 4. P1 #12: If durable evidence is missing for a bootstrap host operation, delegate to
+        //    bootstrap host-state reconciliation (checkpoint / rendered host.toml / projects.toml).
+        if is_bootstrap_host_op {
+            return crate::ui::bootstrap_ops::reconcile_bootstrap_operation_blocking(
+                operation_id,
+                manifest,
+                canonical_payload,
+                state_dir,
+            );
+        }
+
         ApprovalReconciliationOutcome::StillUncertain {
             diagnostic: format!(
                 "no durable operation evidence found for op={operation_id}; keeping approval in uncertain_reconciling until operator reconciliation"
