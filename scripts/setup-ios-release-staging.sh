@@ -299,13 +299,22 @@ if confirm "Run '$TSF_SIGNING_USER'-owned isolated signing keychain creation & .
   sudo -u "$TSF_SIGNING_USER" security set-keychain-settings "$SIGNING_KEYCHAIN_PATH"
   sudo -u "$TSF_SIGNING_USER" security unlock-keychain -p "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
 
-  # Stage a short-lived signer-owned copy of the .p12 for import, then shred/remove immediately.
+  # Stage a short-lived signer-owned copy of the .p12 for import, then zero-shred and remove immediately.
   STAGED_P12=$(mktemp "/tmp/tsf-p12-import.XXXXXX.p12")
   cp "$DIST_P12_PATH" "$STAGED_P12"
   sudo chown "$TSF_SIGNING_USER" "$STAGED_P12"
   sudo chmod 0600 "$STAGED_P12"
-  sudo -u "$TSF_SIGNING_USER" security import "$STAGED_P12" -k "$SIGNING_KEYCHAIN_PATH" -P "$DIST_P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
+  IMPORT_RC=0
+  sudo -u "$TSF_SIGNING_USER" security import "$STAGED_P12" -k "$SIGNING_KEYCHAIN_PATH" -P "$DIST_P12_PASS" -T /usr/bin/codesign -T /usr/bin/security || IMPORT_RC=$?
+  # Zero-overwrite temporary .p12 in place before unlinking (Spec §5.4, §5.6; matches auth.rs zero-shred).
+  STAGED_P12_SIZE=$(sudo stat -f%z "$STAGED_P12" 2>/dev/null || echo 0)
+  if [[ "$STAGED_P12_SIZE" -gt 0 ]]; then
+    sudo dd if=/dev/zero of="$STAGED_P12" bs=1 count="$STAGED_P12_SIZE" conv=notrunc status=none 2>/dev/null || true
+  fi
   sudo rm -f "$STAGED_P12"
+  if [[ "$IMPORT_RC" -ne 0 ]]; then
+    return "$IMPORT_RC"
+  fi
   sudo -u "$TSF_SIGNING_USER" security set-key-partition-list -S "apple-tool:,apple:,codesign:" -s -k "$SIGNING_KC_PASS" "$SIGNING_KEYCHAIN_PATH"
   unset SIGNING_KC_PASS DIST_P12_PASS
 
@@ -393,9 +402,17 @@ fi
 
 # ── Stage 9: Verify Branch/Tag Protection, projects.toml & Smoke Test ─────
 stage "Branch/Tag Protection, projects.toml Snippet & Verification"
-say "Verify main branch & v* tag protection on both private primary and public SpokenShelf repos."
-open_url "https://github.com/mikeacjones/audiobookshelf-ios/settings/rules"
-open_url "https://github.com/mikeacjones/SpokenShelf/settings/rules"
+say "Verify main branch & v* tag protection on your primary (and optional public release) GitHub repositories."
+ask PRIMARY_GITHUB_REPO "Primary GitHub repo slug (<owner>/<repo>, leave blank to skip browser open):"
+if [[ -n "$PRIMARY_GITHUB_REPO" ]]; then
+  write_env PRIMARY_GITHUB_REPO "$PRIMARY_GITHUB_REPO"
+  open_url "https://github.com/${PRIMARY_GITHUB_REPO}/settings/rules"
+fi
+ask PUBLIC_GITHUB_REPO "Optional public release GitHub repo slug (<owner>/<repo>, leave blank if none):"
+if [[ -n "$PUBLIC_GITHUB_REPO" ]]; then
+  write_env PUBLIC_GITHUB_REPO "$PUBLIC_GITHUB_REPO"
+  open_url "https://github.com/${PUBLIC_GITHUB_REPO}/settings/rules"
+fi
 step "Confirm 'main' requires PRs and 'v*' tags are protected from non-operator pushes."
 say ""
 say "Paste this block under your [[projects]] entry in $TSF_STATE_DIR/projects.toml:"
@@ -419,10 +436,10 @@ processing_timeout_minutes = 45
 build_number_floor = 1
 
 [projects.testflight.profiles]
-${APPLE_SCHEME} = "${PROFILE_MAIN}"
-${APPLE_SCHEME}Watch = "${PROFILE_WATCH}"
-${APPLE_SCHEME}Widgets = "${PROFILE_WIDGETS}"
-${APPLE_SCHEME}WatchWidgets = "${PROFILE_WATCH_WIDGETS}"
+"${APPLE_BUNDLE_ID}" = "${PROFILE_MAIN}"
+"${APPLE_BUNDLE_ID}.watchkitapp" = "${PROFILE_WATCH}"
+"${APPLE_BUNDLE_ID}.widgets" = "${PROFILE_WIDGETS}"
+"${APPLE_BUNDLE_ID}.watchkitapp.widgets" = "${PROFILE_WATCH_WIDGETS}"
 EOF
 say ""
 step "1. Run: security find-identity -v -p codesigning \"$SIGNING_KEYCHAIN_PATH\""

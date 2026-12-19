@@ -122,6 +122,9 @@ pub struct RunnerConfig {
     pub caches: Vec<RunnerCache>,
     #[serde(default)]
     pub task_pools: BTreeMap<String, RunnerPool>,
+    /// Explicit opt-in `lspServers`-only plugin allowlist (Spec §4.5, ADR-0018).
+    #[serde(default)]
+    pub lsp_plugins: Option<crate::skills::LspPluginsConfig>,
 }
 
 /// GitHub pull request merge strategy (`#76`).
@@ -542,6 +545,10 @@ impl RepoConfig {
                 "runner.timeout_minutes={} must be within 1..={}",
                 self.runner.timeout_minutes, HOST_MAX_TIMEOUT_MINUTES
             )));
+        }
+
+        if let Some(lsp) = &self.runner.lsp_plugins {
+            lsp.validate().map_err(ConfigError::validation)?;
         }
 
         if self.git.base_branch.trim().is_empty() {

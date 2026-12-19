@@ -961,12 +961,18 @@ pub fn check_release_staging_signing(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let legacy_profile_warnings = tf.profile_bundle_id_warnings(project_id);
+    let warning_suffix = if legacy_profile_warnings.is_empty() {
+        String::new()
+    } else {
+        format!(" [WARN: {}]", legacy_profile_warnings.join("; "))
+    };
     match evaluate_codesign_identity_output(&stdout, &tf.signing_identity, &tf.team_id) {
         Ok(count) => HostCheckResult {
             name,
             status: CheckStatus::Pass,
             detail: format!(
-                "found {count} valid '{}' signing identity(ies) for team '{}' with {} configured profile(s)",
+                "found {count} valid '{}' signing identity(ies) for team '{}' with {} configured profile(s){warning_suffix}",
                 tf.signing_identity,
                 tf.team_id,
                 tf.profiles.len()
@@ -976,11 +982,46 @@ pub fn check_release_staging_signing(
             name,
             status: CheckStatus::Fail,
             detail: format!(
-                "{reason} (signing_user='{}', profiles={})",
+                "{reason} (signing_user='{}', profiles={}){warning_suffix}",
                 tf.signing_user,
                 tf.profiles.len()
             ),
         },
+    }
+}
+
+/// Verify that every `[projects.testflight.profiles]` key for `project_id` uses reverse-DNS
+/// `CFBundleIdentifier` format rather than legacy Xcode target/scheme names (Spec §5.6).
+pub fn check_release_staging_profile_bundle_ids(
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+) -> HostCheckResult {
+    let name = format!("release_staging_profile_bundle_ids:{project_id}");
+    if tf.profiles.is_empty() {
+        return HostCheckResult {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "project '{project_id}' testflight.profiles is empty; manual signing requires CFBundleIdentifier profile mappings"
+            ),
+        };
+    }
+    let warnings = tf.profile_bundle_id_warnings(project_id);
+    if warnings.is_empty() {
+        HostCheckResult {
+            name,
+            status: CheckStatus::Pass,
+            detail: format!(
+                "all {} [projects.testflight.profiles] key(s) use valid reverse-DNS CFBundleIdentifier format",
+                tf.profiles.len()
+            ),
+        }
+    } else {
+        HostCheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail: warnings.join("; "),
+        }
     }
 }
 

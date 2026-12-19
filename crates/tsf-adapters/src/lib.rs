@@ -32,6 +32,7 @@ pub mod prune;
 pub mod reaper;
 pub mod runner;
 pub mod signing;
+pub mod skills_pack;
 pub mod stage_home;
 pub mod tart_runner;
 pub mod telemetry;

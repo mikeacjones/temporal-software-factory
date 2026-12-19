@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::RepoConfig;
 use crate::contract::VerificationContract;
+use crate::feature::{DecisionVerdict, DecisionVerdictProposal};
 use crate::wayfinder::WayfinderChildKind;
 
 /// Maximum UTF-8 byte length of a `record_discovery` summary (`1 KiB`, Spec §1.5).
@@ -55,6 +56,7 @@ pub enum AgentTaskRole {
     UpstreamAssess,
     Optimize,
     ReleasePrep,
+    DecisionArbiter,
 }
 
 impl AgentTaskRole {
@@ -77,6 +79,7 @@ impl AgentTaskRole {
             Self::UpstreamAssess => "upstream_assess",
             Self::Optimize => "optimize",
             Self::ReleasePrep => "release_prep",
+            Self::DecisionArbiter => "decision_arbiter",
         }
     }
 
@@ -198,6 +201,7 @@ pub const fn can_read_context_stream(role: AgentTaskRole, stream: ContextStreamK
                 | AgentTaskRole::Ratchet
                 | AgentTaskRole::Retro
                 | AgentTaskRole::ReleasePrep
+                | AgentTaskRole::DecisionArbiter
         ),
 
         ContextStreamKind::CiHealth => matches!(
@@ -358,6 +362,7 @@ fn allowed_proposal_kinds_for_role(role: AgentTaskRole) -> &'static [&'static st
         AgentTaskRole::Retro => &["code_change", "climb_outcome", "scout_report"],
         AgentTaskRole::Inception => &["inception_slugs"],
         AgentTaskRole::Wayfinder => &[],
+        AgentTaskRole::DecisionArbiter => &["decision_verdict"],
     }
 }
 
@@ -904,6 +909,7 @@ pub enum RunProposal {
     WayfinderTurn(WayfinderTurnProposal),
     UpstreamAssessment(UpstreamAssessmentProposal),
     OptimizeOutcome(OptimizeOutcomeProposal),
+    DecisionVerdict(DecisionVerdictProposal),
 }
 
 impl RunProposal {
@@ -923,6 +929,7 @@ impl RunProposal {
             Self::WayfinderTurn(_) => "wayfinder_turn",
             Self::UpstreamAssessment(_) => "upstream_assessment",
             Self::OptimizeOutcome(_) => "optimize_outcome",
+            Self::DecisionVerdict(_) => "decision_verdict",
         }
     }
 
@@ -977,6 +984,7 @@ pub const fn is_proposal_allowed_for_role(role: AgentTaskRole, proposal: &RunPro
         ),
         AgentTaskRole::Inception => matches!(proposal, RunProposal::InceptionSlugs(_)),
         AgentTaskRole::Wayfinder => matches!(proposal, RunProposal::WayfinderTurn(_)),
+        AgentTaskRole::DecisionArbiter => matches!(proposal, RunProposal::DecisionVerdict(_)),
     }
 }
 
@@ -1486,6 +1494,55 @@ pub fn validate_proposal_structure(
                             "OptimizeOutcome with status=optimized requires finite before_value and after_value measurements"
                                 .into(),
                         );
+                    }
+                }
+            }
+        }
+        RunProposal::DecisionVerdict(prop) => {
+            if prop.summary.trim().is_empty() {
+                errors.push("DecisionVerdict.summary must not be empty".into());
+            }
+            match &prop.verdict {
+                DecisionVerdict::Accept => {}
+                DecisionVerdict::Revise { objections } => {
+                    if objections.is_empty() {
+                        errors.push(
+                            "DecisionVerdict with verdict=revise requires at least 1 objection"
+                                .into(),
+                        );
+                    }
+                    let mut seen_ids = BTreeSet::new();
+                    for (idx, obj) in objections.iter().enumerate() {
+                        let oid = obj.id.trim();
+                        if oid.is_empty() {
+                            errors.push(format!(
+                                "DecisionVerdict.objections[{idx}].id must not be empty"
+                            ));
+                        } else if !seen_ids.insert(oid.to_string()) {
+                            errors.push(format!(
+                                "DecisionVerdict.objections[{idx}] has duplicate id '{oid}'"
+                            ));
+                        }
+                        if obj.category.trim().is_empty() {
+                            errors.push(format!(
+                                "DecisionVerdict.objections[{idx}].category must not be empty"
+                            ));
+                        }
+                        if obj.summary.trim().is_empty() {
+                            errors.push(format!(
+                                "DecisionVerdict.objections[{idx}].summary must not be empty"
+                            ));
+                        }
+                        if obj.required_resolution.trim().is_empty() {
+                            errors.push(format!(
+                                "DecisionVerdict.objections[{idx}].required_resolution must not be empty"
+                            ));
+                        }
+                    }
+                }
+                DecisionVerdict::HumanOnlyBlocker { blocker } => {
+                    if let Err(b_errs) = blocker.validate() {
+                        errors.extend(b_errs);
                     }
                 }
             }

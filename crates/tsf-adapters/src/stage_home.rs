@@ -21,15 +21,26 @@ use tsf_policy::adversarial::{
     READ_ONLY_PLAYWRIGHT_MCP_TOOLS, READ_ONLY_SIMULATOR_MCP_TOOLS, Stage2UiRuntimeToolGrant,
 };
 use tsf_policy::config::RunnerPool;
-use tsf_policy::harness::{HarnessKind, QuotaPool, QuotaSnapshot};
+use tsf_policy::harness::{CommandSpec, HarnessKind, QuotaPool, QuotaSnapshot};
 use tsf_policy::id::RunId;
 use tsf_policy::macos::mobilebuildmcp_telemetry_disabled_env;
+use tsf_policy::skills::{
+    LspPluginsConfig, ResolvedSkillPack, SkillBundle, SkillCliTarget, SkillFile,
+    SkillManifestEntry, SkillOrigin, SkillResolutionProfile, SkillTier, is_valid_skill_id,
+    validate_skill_rel_path,
+};
 use zeroize::Zeroizing;
 
+use crate::git_mirror::BareMirrorStore;
 use crate::harness::parse_agy_usage_json;
 use crate::keychain::{KeychainError, SecretStore};
 use crate::ledger::{LedgerError, QuotaSnapshotRow, RunsLedger};
 use crate::mcp_broker::{GUEST_RELAY_BIN_PATH, GUEST_RELAY_SOCK_PATH};
+use crate::skills_pack::{
+    SkillPackError, SkillPackResolver, canonical_skill_files_sha256,
+    project_skills_to_isolated_home, stage_allowlisted_lsp_plugins,
+    stage_capability_safe_plugins_legacy,
+};
 
 /// Canonical Keychain account name storing the 1-year `claude setup-token` OAuth token.
 pub const CLAUDE_OAUTH_KEYCHAIN_ACCOUNT: &str = "claude-code-oauth-token";
@@ -87,6 +98,9 @@ pub enum StageHomeError {
 
     #[error("tar archive creation failed: {0}")]
     TarFailed(String),
+
+    #[error("skills pack projection failed: {0}")]
+    SkillsPack(#[from] SkillPackError),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -256,7 +270,7 @@ pub async fn preflight_agy_quota(
     Ok(by_pool)
 }
 
-/// Request parameters for [`stage_runner_home`].
+/// Request parameters for [`stage_runner_home`] and [`stage_runner_home_with_options`].
 pub struct StageRunnerHomeRequest<'a> {
     pub run_id: RunId,
     pub harness: HarnessKind,
@@ -267,6 +281,49 @@ pub struct StageRunnerHomeRequest<'a> {
     pub system_prompt: String,
 }
 
+/// Phase 3 skill resolution, cold-review isolation, and `[runner.lsp_plugins]` staging options
+/// (Spec §4.3–§4.5, ADR-0018).
+#[derive(Debug, Clone)]
+pub struct StageRunnerHomeOptions {
+    pub profile: SkillResolutionProfile,
+    /// Repository-local `.tsf/skills/` bundles read strictly from `base_sha` (ignored in `ColdBrake`).
+    pub repo_base_skills: Vec<SkillBundle>,
+    /// Explicit `[runner.lsp_plugins]` `lspServers`-only allowlist (empty by default; ignored in `ColdBrake`).
+    pub lsp_plugins: LspPluginsConfig,
+    /// Authoritative `base_sha`-pinned repo instructions staged into `$CODEX_HOME/AGENTS.override.md`
+    /// during cold Brakes instead of ambient host rules.
+    pub base_instructions_md: Option<String>,
+    /// Whether to mirror host `~/.claude/rules` / `~/.gemini/config/rules` (always forced `false` in `ColdBrake`).
+    pub mirror_host_rules: bool,
+}
+
+impl Default for StageRunnerHomeOptions {
+    fn default() -> Self {
+        Self {
+            profile: SkillResolutionProfile::AutonomousRun,
+            repo_base_skills: Vec::new(),
+            lsp_plugins: LspPluginsConfig::default(),
+            base_instructions_md: None,
+            mirror_host_rules: false,
+        }
+    }
+}
+
+impl StageRunnerHomeOptions {
+    /// Build strict embedded-only options for cold Brakes (`AutomatedReview`, `AdversarialVerify`,
+    /// `JudgementCallArbiter`) with zero host overrides, zero repo overrides, zero host rules,
+    /// and zero host plugins (Spec §4.3–§4.4).
+    pub fn cold_brake(base_instructions_md: Option<String>) -> Self {
+        Self {
+            profile: SkillResolutionProfile::ColdBrake,
+            repo_base_skills: Vec::new(),
+            lsp_plugins: LspPluginsConfig::default(),
+            base_instructions_md,
+            mirror_host_rules: false,
+        }
+    }
+}
+
 /// Ephemeral staged home & credentials under `<cache_dir>/active-runs/<ulid>/home/`.
 ///
 /// Automatically wipes its staging directory on `Drop` (or explicit [`StagedRunnerHome::wipe`])
@@ -275,6 +332,8 @@ pub struct StagedRunnerHome {
     staging_root: PathBuf,
     home_dir: PathBuf,
     claude_plugin_dirs: Vec<String>,
+    rejected_plugins: Vec<String>,
+    resolved_skills: ResolvedSkillPack,
     claude_oauth_token: Option<Zeroizing<String>>,
     system_prompt: String,
     wiped: bool,
@@ -287,6 +346,16 @@ impl StagedRunnerHome {
 
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    /// Resolved embedded/layered skill pack projected into this staged isolated home.
+    pub fn resolved_skills(&self) -> &ResolvedSkillPack {
+        &self.resolved_skills
+    }
+
+    /// Diagnostics for any host plugins rejected by `[runner.lsp_plugins]` capability checks.
+    pub fn rejected_plugins(&self) -> &[String] {
+        &self.rejected_plugins
     }
 
     /// Guest plugin directories (`/home/runner/.claude/plugins/cache/...`) to pass via
@@ -361,10 +430,42 @@ impl Drop for StagedRunnerHome {
     }
 }
 
-/// Stage dereferenced operator skills, rules, agents, commands, plugins, synthesized configs,
-/// and subscription CLI credentials under `<cache_dir>/active-runs/<ulid>/staged-home/` (`0700`).
+/// Stage an isolated Runner home from the compile-time embedded Engineering Skills Pack
+/// (`SkillResolutionProfile::AutonomousRun`) and subscription CLI credentials under
+/// `<cache_dir>/active-runs/<ulid>/staged-home/` (`0700`).
+///
+/// Retires implicit wholesale copying of `~/.gemini/config/skills`, `~/.claude/skills`,
+/// `~/.agents/skills`, and capability-bearing `~/.claude/plugins/cache` plugins (ADR-0018).
 pub fn stage_runner_home(
     req: &StageRunnerHomeRequest<'_>,
+) -> Result<StagedRunnerHome, StageHomeError> {
+    stage_runner_home_inner(
+        req,
+        &StageRunnerHomeOptions {
+            profile: SkillResolutionProfile::AutonomousRun,
+            repo_base_skills: Vec::new(),
+            lsp_plugins: LspPluginsConfig::default(),
+            base_instructions_md: None,
+            mirror_host_rules: true,
+        },
+        true,
+    )
+}
+
+/// Stage an isolated Runner home with explicit Phase 3 [`StageRunnerHomeOptions`]
+/// (`SkillResolutionProfile`, base-pinned repo skills, `[runner.lsp_plugins]` allowlist,
+/// and embedded-only cold-Brake isolation — Spec §4.3–§4.5, ADR-0018).
+pub fn stage_runner_home_with_options(
+    req: &StageRunnerHomeRequest<'_>,
+    opts: &StageRunnerHomeOptions,
+) -> Result<StagedRunnerHome, StageHomeError> {
+    stage_runner_home_inner(req, opts, false)
+}
+
+fn stage_runner_home_inner(
+    req: &StageRunnerHomeRequest<'_>,
+    opts: &StageRunnerHomeOptions,
+    legacy_plugin_compat: bool,
 ) -> Result<StagedRunnerHome, StageHomeError> {
     let staging_root = req
         .cache_dir
@@ -379,7 +480,13 @@ pub fn stage_runner_home(
     let _ = fs::set_permissions(&staging_root, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o700));
 
+    let resolver = SkillPackResolver::new(&req.state_dir);
+    let resolved_skills = resolver.resolve(opts.profile, &opts.repo_base_skills);
+    let is_cold = opts.profile.is_embedded_only();
+    let allow_host_rules = !is_cold && opts.mirror_host_rules;
+
     let mut claude_plugin_dirs = Vec::new();
+    let mut rejected_plugins = Vec::new();
     let mut claude_oauth_token: Option<Zeroizing<String>> = None;
 
     match req.harness {
@@ -388,20 +495,29 @@ pub fn stage_runner_home(
             let staged_claude = home_dir.join(".claude");
             fs::create_dir_all(&staged_claude)?;
 
-            for subdir in ["skills", "rules", "agents", "commands"] {
-                let src = host_claude.join(subdir);
-                if src.exists() {
-                    deref_copy_dir(&src, &staged_claude.join(subdir))?;
-                }
-            }
+            // Project skills strictly from the resolved Engineering Skills Pack (ZERO host ~/.claude/skills scraping!).
+            project_skills_to_isolated_home(&resolved_skills, SkillCliTarget::Claude, &home_dir)?;
 
-            // Copy ONLY `plugins/cache` (NEVER host-path-hardcoded `installed_plugins.json`,
-            // `known_marketplaces.json`, or huge `plugins/marketplaces` clones!).
-            let host_plugin_cache = host_claude.join("plugins").join("cache");
-            let staged_plugin_cache = staged_claude.join("plugins").join("cache");
-            if host_plugin_cache.exists() {
-                deref_copy_dir(&host_plugin_cache, &staged_plugin_cache)?;
-                claude_plugin_dirs = discover_guest_plugin_dirs(&staged_plugin_cache);
+            // Stage ONLY manifest-verified `lspServers`-only plugins (zero plugins in ColdBrake!).
+            if !is_cold {
+                let host_plugin_cache = host_claude.join("plugins").join("cache");
+                let staged_plugin_cache = staged_claude.join("plugins").join("cache");
+                let (dirs, rej) = if legacy_plugin_compat {
+                    stage_capability_safe_plugins_legacy(
+                        &host_plugin_cache,
+                        &staged_plugin_cache,
+                        GUEST_RUNNER_HOME,
+                    )?
+                } else {
+                    stage_allowlisted_lsp_plugins(
+                        &host_plugin_cache,
+                        &staged_plugin_cache,
+                        GUEST_RUNNER_HOME,
+                        &opts.lsp_plugins,
+                    )?
+                };
+                claude_plugin_dirs = dirs;
+                rejected_plugins = rej;
             }
 
             // Synthesize onboarding completion flag so headless `claude -p` never stalls on prompts.
@@ -422,31 +538,28 @@ pub fn stage_runner_home(
         }
 
         HarnessKind::Agy => {
-            let host_skills = req
-                .host_home_dir
-                .join(".gemini")
-                .join("config")
-                .join("skills");
             let staged_gemini_cfg = home_dir.join(".gemini").join("config");
             fs::create_dir_all(&staged_gemini_cfg)?;
-            if host_skills.exists() {
-                deref_copy_dir(&host_skills, &staged_gemini_cfg.join("skills"))?;
-            }
 
-            // Mirror host `~/.claude/rules` (such as `commit-pr-style.md`) and any host
-            // `~/.gemini/config/rules` into `agy`'s staged `~/.gemini/config/rules` (#87).
-            let staged_rules = staged_gemini_cfg.join("rules");
-            let host_claude_rules = req.host_home_dir.join(".claude").join("rules");
-            if host_claude_rules.exists() {
-                deref_copy_dir(&host_claude_rules, &staged_rules)?;
-            }
-            let host_gemini_rules = req
-                .host_home_dir
-                .join(".gemini")
-                .join("config")
-                .join("rules");
-            if host_gemini_rules.exists() {
-                deref_copy_dir(&host_gemini_rules, &staged_rules)?;
+            // Project skills strictly from the resolved Engineering Skills Pack (ZERO host ~/.gemini/config/skills scraping!).
+            project_skills_to_isolated_home(&resolved_skills, SkillCliTarget::Agy, &home_dir)?;
+
+            // Only mirror host rules when explicitly requested in non-cold compatibility mode;
+            // cold Brakes NEVER inherit ambient host rules.
+            if allow_host_rules {
+                let staged_rules = staged_gemini_cfg.join("rules");
+                let host_claude_rules = req.host_home_dir.join(".claude").join("rules");
+                if host_claude_rules.exists() {
+                    deref_copy_dir(&host_claude_rules, &staged_rules)?;
+                }
+                let host_gemini_rules = req
+                    .host_home_dir
+                    .join(".gemini")
+                    .join("config")
+                    .join("rules");
+                if host_gemini_rules.exists() {
+                    deref_copy_dir(&host_gemini_rules, &staged_rules)?;
+                }
             }
 
             // Write empty global mcp_config.json so host MCP servers never leak into Runners.
@@ -498,31 +611,35 @@ pub fn stage_runner_home(
         }
 
         HarnessKind::Codex => {
-            // Stage dereferenced user skills into `<guest_home>/.agents/skills/` (`#94`),
-            // preferring host `~/.agents/skills/` with fallback to `~/.claude/skills/`.
-            let host_agents_skills = req.host_home_dir.join(".agents").join("skills");
-            let host_claude_skills = req.host_home_dir.join(".claude").join("skills");
-            let staged_skills = home_dir.join(".agents").join("skills");
-            if host_agents_skills.exists() {
-                deref_copy_dir(&host_agents_skills, &staged_skills)?;
-            } else if host_claude_skills.exists() {
-                deref_copy_dir(&host_claude_skills, &staged_skills)?;
-            }
+            // Project skills strictly from the resolved Engineering Skills Pack into
+            // `$ISOLATED_HOME/.agents/skills/<id>/` (explicitly `$HOME`, NOT `$CODEX_HOME`, Spec §4.3).
+            project_skills_to_isolated_home(&resolved_skills, SkillCliTarget::Codex, &home_dir)?;
 
             let staged_codex = home_dir.join(".codex");
             fs::create_dir_all(&staged_codex)?;
             let _ = fs::set_permissions(&staged_codex, fs::Permissions::from_mode(0o700));
 
-            // Concatenate host `~/.claude/rules/*.md` and `~/.gemini/config/rules/*.md`
-            // (deduplicated by filename) into `$CODEX_HOME/AGENTS.override.md` so repo-level
-            // `AGENTS.md` still loads cleanly right after host rules with zero workspace leakage (`#94`).
-            let combined_rules = collect_host_rules_markdown(&req.host_home_dir);
-            if !combined_rules.trim().is_empty() {
-                write_file_mode(
-                    &staged_codex.join("AGENTS.override.md"),
-                    combined_rules.as_bytes(),
-                    0o600,
-                )?;
+            // In ColdBrake, stage ONLY `base_sha`-pinned authoritative repo instructions into
+            // `$CODEX_HOME/AGENTS.override.md` (NEVER ambient host rules, Spec §4.4).
+            if is_cold {
+                if let Some(base_md) = opts.base_instructions_md.as_deref()
+                    && !base_md.trim().is_empty()
+                {
+                    write_file_mode(
+                        &staged_codex.join("AGENTS.override.md"),
+                        base_md.as_bytes(),
+                        0o600,
+                    )?;
+                }
+            } else if allow_host_rules {
+                let combined_rules = collect_host_rules_markdown(&req.host_home_dir);
+                if !combined_rules.trim().is_empty() {
+                    write_file_mode(
+                        &staged_codex.join("AGENTS.override.md"),
+                        combined_rules.as_bytes(),
+                        0o600,
+                    )?;
+                }
             }
 
             // Stage refreshless `auth_mode: "chatgptAuthTokens"` (`"refresh_token": ""`) so
@@ -551,6 +668,8 @@ pub fn stage_runner_home(
         staging_root,
         home_dir,
         claude_plugin_dirs,
+        rejected_plugins,
+        resolved_skills,
         claude_oauth_token,
         system_prompt: req.system_prompt.clone(),
         wiped: false,
@@ -911,6 +1030,26 @@ pub fn build_codex_config_toml(
     pool: RunnerPool,
     stage2_ui: Option<(Stage2UiRuntimeToolGrant, bool)>,
 ) -> String {
+    build_codex_config_toml_for_profile(
+        model,
+        effort,
+        developer_instructions,
+        pool,
+        stage2_ui,
+        false,
+    )
+}
+
+/// Build synthesized `$CODEX_HOME/config.toml` with optional cold-Brake discovery lock
+/// (`project_root_markers = []` and `[skills.bundled] enabled = false`, Spec §4.4, ADR-0018).
+pub fn build_codex_config_toml_for_profile(
+    model: &str,
+    effort: tsf_policy::harness::ReasoningEffort,
+    developer_instructions: &str,
+    pool: RunnerPool,
+    stage2_ui: Option<(Stage2UiRuntimeToolGrant, bool)>,
+    cold_brake: bool,
+) -> String {
     fn toml_quote(s: &str) -> String {
         serde_json::to_string(s).expect("TOML basic string escaping")
     }
@@ -934,11 +1073,22 @@ pub fn build_codex_config_toml(
     out.push_str("check_for_update_on_startup = false\n");
     out.push_str("suppress_unstable_features_warning = true\n");
     out.push_str("web_search = \"disabled\"\n");
+    if cold_brake {
+        out.push_str("project_root_markers = []\n");
+    }
     if !developer_instructions.trim().is_empty() {
         out.push_str(&format!(
             "developer_instructions = {}\n",
             toml_quote(developer_instructions)
         ));
+    }
+    if cold_brake {
+        out.push_str(
+            r#"
+[skills.bundled]
+enabled = false
+"#,
+        );
     }
     out.push_str(
         r#"
@@ -1107,6 +1257,232 @@ pub fn build_codex_hooks_json_for_hooks_path(hooks_path: &str) -> String {
     .expect("codex hooks JSON serialization cannot fail")
 }
 
+/// Relative paths quarantined inside candidate-branch checkouts during cold Brakes so
+/// PR-HEAD instructions, settings, and skills cannot poison cold reviewers (Spec §4.4, ADR-0018).
+///
+/// Git commit objects (`base_sha` and `head_sha`) remain untouched so `git diff --merge-base`
+/// continues to expose any PR modifications to these files strictly as inert diff evidence.
+pub const COLD_CHECKOUT_QUARANTINE_PATHS: &[&str] = &[
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".claude",
+    ".agents/skills",
+    ".agents/skills.json",
+    ".agents/plugins",
+    ".agents/plugins.json",
+    ".agents/rules",
+    ".agent",
+    "_agents",
+    "_agent",
+    ".tsf/skills",
+];
+
+/// POSIX shell command executed inside a cold-Brake checkout before CLI launch (and before
+/// TSF synthesizes `.agents/{mcp_config.json,hooks.json}` for `agy`) to quarantine all
+/// candidate-branch instruction and discovery roots (Spec §4.4).
+pub const COLD_CHECKOUT_QUARANTINE_SHELL_CMD: &str = "rm -rf \
+    AGENTS.md AGENTS.override.md CLAUDE.md GEMINI.md \
+    .claude \
+    .agents/skills .agents/skills.json .agents/plugins .agents/plugins.json .agents/rules \
+    .agent _agents _agent \
+    .tsf/skills";
+
+/// Quarantine all candidate-branch instruction and discovery roots in a local checkout directory
+/// (preserving git history so `git diff --merge-base` exposes PR edits strictly as inert diff evidence).
+pub fn quarantine_cold_checkout_tree(checkout_dir: &Path) -> Result<Vec<String>, std::io::Error> {
+    let mut removed = Vec::new();
+    for rel in COLD_CHECKOUT_QUARANTINE_PATHS {
+        let target = checkout_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(&target)?;
+        } else {
+            fs::remove_file(&target)?;
+        }
+        removed.push((*rel).to_string());
+    }
+    Ok(removed)
+}
+
+/// Apply mandatory cold-Brake CLI isolation flags to a [`CommandSpec`] across all 3 CLIs
+/// (Spec §4.4, ADR-0018):
+/// - `Claude`: rewrite `--setting-sources ...` to `--setting-sources ""` (never `project,local`)
+///   and strip any `--plugin-dir` arguments.
+/// - `Agy`: ensure `--no-server` is present before other flags.
+/// - `Codex`: ensure `CODEX_HOME` is isolated (never inheriting ambient host config).
+pub fn harden_command_spec_for_cold_brake(harness: HarnessKind, cmd: &mut CommandSpec) {
+    match harness {
+        HarnessKind::Claude => {
+            let mut new_args = Vec::with_capacity(cmd.args.len());
+            let mut found_setting_sources = false;
+            let mut i = 0;
+            while i < cmd.args.len() {
+                if cmd.args[i] == "--setting-sources" {
+                    found_setting_sources = true;
+                    new_args.push("--setting-sources".to_string());
+                    new_args.push(String::new());
+                    i += 2;
+                    continue;
+                }
+                if cmd.args[i] == "--plugin-dir" {
+                    i += 2;
+                    continue;
+                }
+                new_args.push(cmd.args[i].clone());
+                i += 1;
+            }
+            if !found_setting_sources {
+                new_args.insert(0, String::new());
+                new_args.insert(0, "--setting-sources".to_string());
+            }
+            cmd.args = new_args;
+        }
+        HarnessKind::Agy => {
+            if !cmd.args.iter().any(|a| a == "--no-server") {
+                cmd.args.insert(0, "--no-server".to_string());
+            }
+        }
+        HarnessKind::Codex => {
+            // `CodexInvocationSpec` already sets isolated `CODEX_HOME` when provided;
+            // ensure `project_root_markers = []` is enforced via `build_codex_config_toml_for_profile`.
+        }
+    }
+}
+
+/// Authoritative repository instruction files extracted strictly from trusted `base_sha`
+/// for cold-Brake execution (Spec §4.4, ADR-0018).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BasePinnedInstructions {
+    /// Ordered `(repo_relative_path, utf8_contents)` files extracted from `base_sha`.
+    pub files: Vec<(String, String)>,
+}
+
+impl BasePinnedInstructions {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Render a single Markdown packet combining all `base_sha`-pinned instruction files.
+    pub fn combined_markdown(&self, base_sha: &str) -> String {
+        if self.files.is_empty() {
+            return String::new();
+        }
+        let mut out = format!(
+            "# Authoritative Base-Pinned Repository Standards (`base_sha = {base_sha}`)\n\n\
+             These files were extracted strictly from trusted `base_sha` (`{base_sha}`). \
+             Candidate-branch instruction files (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, \
+             `GEMINI.md`, `.claude/`, `.agents/`, `.tsf/skills/`) are quarantined from the checkout \
+             and any PR edits to them appear solely as inert diff evidence.\n\n"
+        );
+        for (rel, body) in &self.files {
+            out.push_str(&format!("## `{rel}` (at `{base_sha}`)\n\n"));
+            out.push_str(body.trim_end());
+            out.push_str("\n\n");
+        }
+        out
+    }
+}
+
+/// Extract authoritative repository instruction files (`AGENTS.md`, `AGENTS.override.md`,
+/// `CLAUDE.md`, `GEMINI.md`, and `docs/agents/**/*.md`) strictly from trusted `base_sha`
+/// in the bare mirror without touching PR `head_sha` (Spec §4.4).
+pub fn extract_base_pinned_instructions_from_mirror(
+    mirrors: &BareMirrorStore,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> BasePinnedInstructions {
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for path in ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "GEMINI.md"] {
+        if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, base_sha, path)
+            && let Ok(text) = String::from_utf8(bytes)
+            && !text.trim().is_empty()
+            && seen.insert(path.to_string())
+        {
+            files.push((path.to_string(), text));
+        }
+    }
+
+    if let Ok(agent_docs) = mirrors.list_tree_paths(owner, repo, base_sha, "docs/agents") {
+        for path in agent_docs {
+            if !path.ends_with(".md") || !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Ok(Some(bytes)) = mirrors.read_blob(owner, repo, base_sha, &path)
+                && let Ok(text) = String::from_utf8(bytes)
+                && !text.trim().is_empty()
+            {
+                files.push((path, text));
+            }
+        }
+    }
+
+    BasePinnedInstructions { files }
+}
+
+/// Extract repository-local `.tsf/skills/<skill_id>/**` bundles strictly from trusted `base_sha`
+/// for non-cold execution profiles (Spec §4.3).
+pub fn extract_repo_base_skills_from_mirror(
+    mirrors: &BareMirrorStore,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> Vec<SkillBundle> {
+    let Ok(paths) = mirrors.list_tree_paths(owner, repo, base_sha, ".tsf/skills") else {
+        return Vec::new();
+    };
+    let mut by_skill: BTreeMap<String, Vec<SkillFile>> = BTreeMap::new();
+    for full_path in paths {
+        let Some(rest) = full_path.strip_prefix(".tsf/skills/") else {
+            continue;
+        };
+        let Some((skill_id, rel_path)) = rest.split_once('/') else {
+            continue;
+        };
+        if !is_valid_skill_id(skill_id) || validate_skill_rel_path(skill_id, rel_path).is_err() {
+            continue;
+        }
+        if let Ok(Some(contents)) = mirrors.read_blob(owner, repo, base_sha, &full_path) {
+            by_skill
+                .entry(skill_id.to_string())
+                .or_default()
+                .push(SkillFile {
+                    rel_path: rel_path.to_string(),
+                    contents,
+                });
+        }
+    }
+
+    let mut bundles = Vec::with_capacity(by_skill.len());
+    for (id, mut files) in by_skill {
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let digest = canonical_skill_files_sha256(&files);
+        bundles.push(SkillBundle {
+            entry: SkillManifestEntry {
+                id: id.clone(),
+                path: format!(".tsf/skills/{id}"),
+                tier: SkillTier::RunnerCore,
+                version: "repo-base".into(),
+                origin: SkillOrigin::TsfNative,
+                revision: base_sha.to_string(),
+                license: "repo-local".into(),
+                content_sha256: digest,
+                protected: false,
+                model_invocable: true,
+                allowed_in_cold_review: false,
+            },
+            files,
+        });
+    }
+    bundles
+}
+
 fn collect_host_rules_markdown(host_home_dir: &Path) -> String {
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
     for dir in [
@@ -1138,45 +1514,6 @@ fn collect_host_rules_markdown(host_home_dir: &Path) -> String {
     by_name.into_values().collect::<Vec<_>>().join("\n\n")
 }
 
-/// Discover staged plugin leaf directories under `staged_plugin_cache` and map them to
-/// guest `/home/runner/.claude/plugins/cache/...` paths for repeatable `--plugin-dir`.
-fn discover_guest_plugin_dirs(staged_plugin_cache: &Path) -> Vec<String> {
-    let mut found = BTreeSet::new();
-    collect_plugin_dirs_recursive(staged_plugin_cache, staged_plugin_cache, &mut found);
-    found.into_iter().collect()
-}
-
-fn collect_plugin_dirs_recursive(root: &Path, current: &Path, out: &mut BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(current) else {
-        return;
-    };
-    let has_plugin_manifest = current.join(".claude-plugin").join("plugin.json").is_file()
-        || current.join("plugin.json").is_file();
-    if has_plugin_manifest {
-        if let Ok(rel) = current.strip_prefix(root) {
-            let rel_posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            if !rel_posix.is_empty() {
-                out.insert(format!(
-                    "{GUEST_RUNNER_HOME}/.claude/plugins/cache/{rel_posix}"
-                ));
-            }
-        }
-        return;
-    }
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_plugin_dirs_recursive(root, &p, out);
-        }
-    }
-}
-
-/// Recursively copy `src` to `dst`, dereferencing all symlinks while skipping `.git`,
-/// `node_modules`, `.DS_Store`, broken symlinks, and cyclic directory symlinks.
 fn deref_copy_dir(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     let mut visited = BTreeSet::new();
     deref_copy_dir_inner(src, dst, &mut visited)

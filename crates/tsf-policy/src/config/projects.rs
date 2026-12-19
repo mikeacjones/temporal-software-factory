@@ -597,3 +597,82 @@ fn validate_project_testflight_config(
     }
     Ok(())
 }
+
+/// Return `true` if `key` is a valid reverse-DNS Apple `CFBundleIdentifier` (e.g.
+/// `"com.example.SpokenShelf"` or `"com.example.SpokenShelf.watchkitapp"`).
+///
+/// Requires at least two dot-separated non-empty segments containing only ASCII alphanumerics
+/// or `-` (starting/ending with alphanumeric), matching Apple `ExportOptions.plist`
+/// `<key>provisioningProfiles</key>` requirements (Spec §5.6).
+pub fn is_valid_reverse_dns_bundle_id(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed != key {
+        return false;
+    }
+    let segments: Vec<&str> = trimmed.split('.').collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    segments.iter().all(|seg| {
+        !seg.is_empty()
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && seg.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && seg.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+impl ProjectTestFlightConfig {
+    /// Return `true` if `key` is a valid reverse-DNS Apple `CFBundleIdentifier` (Spec §5.6).
+    pub fn is_valid_reverse_dns_bundle_id(key: &str) -> bool {
+        is_valid_reverse_dns_bundle_id(key)
+    }
+
+    /// Return any `[projects.testflight.profiles]` keys that do not match reverse-DNS
+    /// `CFBundleIdentifier` format (e.g. legacy Xcode scheme/target names like `"SpokenShelf"`).
+    pub fn legacy_non_bundle_id_profile_keys(&self) -> Vec<String> {
+        self.profiles
+            .keys()
+            .filter(|k| !is_valid_reverse_dns_bundle_id(k))
+            .cloned()
+            .collect()
+    }
+
+    /// Strictly validate that every `[projects.testflight.profiles]` key is a reverse-DNS
+    /// `CFBundleIdentifier` (Spec §5.6).
+    pub fn validate_profile_bundle_ids(&self, project_id: &str) -> Result<(), ConfigError> {
+        let bad = self.legacy_non_bundle_id_profile_keys();
+        if bad.is_empty() {
+            return Ok(());
+        }
+        Err(ConfigError::validation(format!(
+            "project '{project_id}' testflight.profiles contains non-bundle-ID key(s) [{}]; \
+             xcodebuild ExportOptions.plist requires quoted reverse-DNS CFBundleIdentifier keys \
+             (e.g. \"{}\")",
+            bad.join(", "),
+            if self.bundle_id.trim().is_empty() {
+                "com.example.App"
+            } else {
+                self.bundle_id.trim()
+            }
+        )))
+    }
+
+    /// Emit actionable diagnostics for any legacy target-name keys in `[projects.testflight.profiles]`.
+    pub fn profile_bundle_id_warnings(&self, project_id: &str) -> Vec<String> {
+        let bad = self.legacy_non_bundle_id_profile_keys();
+        if bad.is_empty() {
+            return Vec::new();
+        }
+        let example_id = if self.bundle_id.trim().is_empty() {
+            "com.example.App"
+        } else {
+            self.bundle_id.trim()
+        };
+        vec![format!(
+            "project '{project_id}' [projects.testflight.profiles] uses legacy non-bundle-ID key(s) \
+             [{}]; replace with quoted reverse-DNS CFBundleIdentifier keys (e.g. \"{example_id}\") \
+             so xcodebuild ExportOptions.plist maps provisioningProfiles cleanly (Spec §5.6)",
+            bad.join(", ")
+        )]
+    }
+}

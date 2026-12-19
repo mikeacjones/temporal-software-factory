@@ -1,0 +1,288 @@
+# Compile-time embedded TSF Engineering Skills Pack manifest (Spec §4.1, ADR-0018).
+pack_version = "1.0.0"
+
+[[skills]]
+id = "tdd"
+path = "skills/runner-core/tdd"
+tier = "runner_core"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "6c51acecd140395a3628f718c2525bfe1639681d499469435bf47ada7e24368a"
+protected = false
+model_invocable = true
+allowed_in_cold_review = true
+
+[[skills]]
+id = "codebase-design"
+path = "skills/runner-core/codebase-design"
+tier = "runner_core"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "5010978e4e62cb5abb901f337519588381b22dbbf822d121b3ee200e2d2d1669"
+protected = false
+model_invocable = true
+allowed_in_cold_review = true
+
+[[skills]]
+id = "domain-modeling"
+path = "skills/runner-core/domain-modeling"
+tier = "runner_core"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "910287d77356c1303d1b487d590149b2eae083ca77ef10233d687fabbb8bdca8"
+protected = false
+model_invocable = true
+allowed_in_cold_review = true
+
+[[skills]]
+id = "diagnosing-bugs"
+path = "skills/runner-core/diagnosing-bugs"
+tier = "runner_core"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "3acd9bab269a5dc799981ece001c1941b86299c3e2f0f083ff0f50ec903b7999"
+protected = false
+model_invocable = true
+allowed_in_cold_review = true
+
+[[skills]]
+id = "code-review"
+path = "skills/runner-core/code-review"
+tier = "runner_core"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "4e991dec002ead88859faebe4c9b3d5305a3f7275f0bf7842bc6edb7c389ecc1"
+protected = false
+model_invocable = true
+allowed_in_cold_review = true
+
+[[skills]]
+id = "pr"
+path = "skills/runner-core/pr"
+tier = "runner_core"
+version = "1.0.0"
+origin = "tsf-native"
+revision = "tsf-v1.0.0"
+license = "MIT"
+content_sha256 = "fc1f2c255252b8ecc415bd7897e52eea54d3acb9e40d6599bbaf4267729f1b9a"
+protected = true
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "grilling"
+path = "skills/runner-core/grilling"
+tier = "runner_core"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "a8435ce8ddf7372c59881088ac433036e4b4d5ece22b02da21e6fc2e4c880636"
+protected = false
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "research"
+path = "skills/runner-core/research"
+tier = "runner_core"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "b0d3a6b2cd28f4e039d9c8358a0c04368b814986d6da74e09786bb3ce249d644"
+protected = false
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "prototype"
+path = "skills/interactive-engineering/prototype"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "8da595c12dcd8b4e029507f835a654a1770483f5891bc9c9c361b592b18fbb16"
+protected = false
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "writing-for-agents"
+path = "skills/interactive-engineering/writing-for-agents"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "455a3530246743c8ae3af6f9d1af260b0acd42e37c7c5c28c14a596f50bc864a"
+protected = false
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "wizard"
+path = "skills/interactive-engineering/wizard"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "faadcf684116c0292609e33b944ae740cde9738356944ee5425efabd38604ad3"
+protected = false
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "wayfinder"
+path = "skills/interactive-engineering/wayfinder"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "7317210f14e2dea5c41b77faefdbb160513f03bf2d7c4f9354aec4d8598fc7f8"
+protected = false
+model_invocable = false
+allowed_in_cold_review = false
+
+[[skills]]
+id = "to-spec"
+path = "skills/interactive-engineering/to-spec"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "ac581866a4e4c687f129060d9dd7e071bc87bf9057aa1724cbf5332887c9d48d"
+protected = false
+model_invocable = false
+allowed_in_cold_review = false
+
+[[skills]]
+id = "to-tickets"
+path = "skills/interactive-engineering/to-tickets"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "dc6898177feb644855ab0f447b71bd7cf6d4cb55d2a43b16d6e4c5c9fe621cb4"
+protected = false
+model_invocable = false
+allowed_in_cold_review = false
+
+[[skills]]
+id = "retro"
+path = "skills/interactive-engineering/retro"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "9c98a186fe521170d3479d2ea725c91b84064192ec6c8cb9f7333d6c166a7c29"
+protected = false
+model_invocable = false
+allowed_in_cold_review = false
+
+[[skills]]
+id = "grill-me"
+path = "skills/interactive-engineering/grill-me"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "c27ad8398f8a485e61eee2ce4583ea9db6c0da4872db9b6c216d78e55d0c1b73"
+protected = false
+model_invocable = false
+allowed_in_cold_review = false
+
+[[skills]]
+id = "improve-codebase-architecture"
+path = "skills/interactive-engineering/improve-codebase-architecture"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "4cc26f0efeadafe21637bfed67c730854929b372fef73af83d2c530ce29b03cf"
+protected = false
+model_invocable = false
+allowed_in_cold_review = false
+
+[[skills]]
+id = "triage"
+path = "skills/interactive-engineering/triage"
+tier = "interactive_engineering"
+version = "1.0.0"
+origin = "vendored-upstream"
+revision = "3e16bfa"
+license = "MIT"
+content_sha256 = "f2ae689b162f6370353e95a966ad0816b25c23603649dae0e513867c67692fdd"
+protected = false
+model_invocable = false
+allowed_in_cold_review = false
+
+[[skills]]
+id = "tsf-host-onboarding"
+path = "skills/operations/tsf-host-onboarding"
+tier = "protected_ops"
+version = "1.0.0"
+origin = "tsf-native"
+revision = "tsf-v1.0.0"
+license = "MIT"
+content_sha256 = "ff059c0b50479e94a5167da44393e1eb7d18ad21d39d15c45ee5e333dbfce06c"
+protected = true
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "tsf-repo-onboarding"
+path = "skills/operations/tsf-repo-onboarding"
+tier = "protected_ops"
+version = "1.0.0"
+origin = "tsf-native"
+revision = "tsf-v1.0.0"
+license = "MIT"
+content_sha256 = "ef41bc5a109421e82b14fe8e21e96af59b059b60c777b3e69a6bf224c17f87bc"
+protected = true
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "tsf-pipeline-authoring"
+path = "skills/operations/tsf-pipeline-authoring"
+tier = "protected_ops"
+version = "1.0.0"
+origin = "tsf-native"
+revision = "tsf-v1.0.0"
+license = "MIT"
+content_sha256 = "e9e6b5a4b56292f591a0c3e17422f23e7aa7d030a56914ace7fad5db5224f4e1"
+protected = true
+model_invocable = true
+allowed_in_cold_review = false
+
+[[skills]]
+id = "tsf-troubleshooting"
+path = "skills/operations/tsf-troubleshooting"
+tier = "protected_ops"
+version = "1.0.0"
+origin = "tsf-native"
+revision = "tsf-v1.0.0"
+license = "MIT"
+content_sha256 = "150bdea530264c5ffd70d24d740be3088a9a5ee871e0a8f51e5cf68053fcdbbd"
+protected = true
+model_invocable = true
+allowed_in_cold_review = false

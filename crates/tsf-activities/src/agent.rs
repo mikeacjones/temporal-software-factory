@@ -38,12 +38,14 @@ use tsf_adapters::runner::{
     RunnerError, decode_zstd_bytes, write_agent_archive_atomic,
 };
 use tsf_adapters::stage_home::{
-    AgyUsageRunner, HostAgyUsageRunner, StageRunnerHomeRequest, StagedRunnerHome,
+    AgyUsageRunner, BasePinnedInstructions, COLD_CHECKOUT_QUARANTINE_SHELL_CMD, HostAgyUsageRunner,
+    StageRunnerHomeOptions, StageRunnerHomeRequest, StagedRunnerHome,
     build_agy_workspace_hooks_json_for_hooks_path, build_agy_workspace_mcp_json_for_pool,
     build_agy_workspace_mcp_json_for_stage2, build_claude_mcp_json_for_pool,
     build_claude_mcp_json_for_stage2, build_claude_settings_json_for_hooks_path,
-    build_codex_config_toml, build_codex_hooks_json_for_hooks_path, preflight_agy_quota,
-    stage_runner_home,
+    build_codex_config_toml_for_profile, build_codex_hooks_json_for_hooks_path,
+    extract_base_pinned_instructions_from_mirror, extract_repo_base_skills_from_mirror,
+    harden_command_spec_for_cold_brake, preflight_agy_quota, stage_runner_home_with_options,
 };
 use tsf_adapters::tart_runner::{provision_and_boot_simulators, verify_macos_zero_apple_certs};
 use tsf_adapters::time::{current_unix_ms, current_unix_secs};
@@ -68,6 +70,7 @@ use tsf_policy::mcp::{
     validate_changed_paths, validate_proposal_structure, validate_required_screenshots,
     validate_tsf_toml_update,
 };
+use tsf_policy::skills::{LspPluginsConfig, SkillResolutionProfile};
 use tsf_policy::triage::RunnerFailureKind;
 use tsf_policy::wayfinder::{
     WayfinderTicketMode, infer_wayfinder_mode_from_prompt, validate_wayfinder_committed_paths,
@@ -232,6 +235,7 @@ struct ContainerRunContext<'a> {
     simulator_devices: &'a [SimulatorDeviceConfig],
     require_pr_screenshots_on_globs: &'a [String],
     base_repo_cfg: Option<&'a RepoConfig>,
+    base_instructions: &'a BasePinnedInstructions,
     home_tar: &'a [u8],
     relay_bin_bytes: &'a [u8],
     max_screenshots: usize,
@@ -606,6 +610,8 @@ impl RunnerAgentRunExecutor {
             simulator_devices,
             require_pr_screenshots_on_globs,
             base_repo_cfg,
+            base_instructions,
+            repo_base_skills,
         ) = if input.role == AgentTaskRole::Inception {
             (
                 Vec::new(),
@@ -615,6 +621,8 @@ impl RunnerAgentRunExecutor {
                 Vec::new(),
                 Vec::new(),
                 None,
+                BasePinnedInstructions::default(),
+                Vec::new(),
             )
         } else {
             let checkout_sha = input
@@ -907,6 +915,29 @@ impl RunnerAgentRunExecutor {
                 });
             }
 
+            // Extract authoritative repository instructions strictly from trusted `base_sha`
+            // for cold Brakes, and base-pinned `.tsf/skills/` strictly for non-cold profiles (Spec §4.3–§4.4).
+            let base_instructions = if input.role.is_cold_brake() {
+                extract_base_pinned_instructions_from_mirror(
+                    &mirrors,
+                    &input.owner,
+                    &input.repo,
+                    &input.base_sha,
+                )
+            } else {
+                BasePinnedInstructions::default()
+            };
+            let repo_base_skills = if input.role.is_cold_brake() {
+                Vec::new()
+            } else {
+                extract_repo_base_skills_from_mirror(
+                    &mirrors,
+                    &input.owner,
+                    &input.repo,
+                    &input.base_sha,
+                )
+            };
+
             (
                 caches,
                 max_screenshots,
@@ -915,6 +946,8 @@ impl RunnerAgentRunExecutor {
                 simulator_devices,
                 require_pr_screenshots_on_globs,
                 base_repo_cfg,
+                base_instructions,
+                repo_base_skills,
             )
         };
 
@@ -931,16 +964,38 @@ impl RunnerAgentRunExecutor {
             }
         };
 
-        // 6. Stage dereferenced operator home & credentials (`StagedRunnerHome` wipes on Drop!).
-        let staged_home = match stage_runner_home(&StageRunnerHomeRequest {
-            run_id: input.run_id,
-            harness: selected.harness,
-            host_home_dir: self.cfg.host_home_dir.clone(),
-            state_dir: self.cfg.state_dir.clone(),
-            cache_dir: self.cfg.cache_dir.clone(),
-            secret_store: self.cfg.secret_store.as_deref(),
-            system_prompt: input.system_prompt.clone(),
-        }) {
+        // 6. Stage isolated Runner home from compile-time Embedded Skills Pack (`StagedRunnerHome` wipes on Drop!).
+        //    Cold Brakes strictly use `SkillResolutionProfile::ColdBrake` (embedded-only, zero host/repo overrides,
+        //    zero host rules, zero host plugins, and base-pinned instructions for Codex).
+        let stage_profile = SkillResolutionProfile::from_agent_task_role(input.role);
+        let stage_opts = if stage_profile.is_embedded_only() {
+            let base_md = base_instructions.combined_markdown(&input.base_sha);
+            StageRunnerHomeOptions::cold_brake((!base_md.is_empty()).then_some(base_md))
+        } else {
+            let lsp_plugins = base_repo_cfg
+                .as_ref()
+                .and_then(|c| c.runner.lsp_plugins.clone())
+                .unwrap_or_else(LspPluginsConfig::default);
+            StageRunnerHomeOptions {
+                profile: stage_profile,
+                repo_base_skills,
+                lsp_plugins,
+                base_instructions_md: None,
+                mirror_host_rules: false,
+            }
+        };
+        let staged_home = match stage_runner_home_with_options(
+            &StageRunnerHomeRequest {
+                run_id: input.run_id,
+                harness: selected.harness,
+                host_home_dir: self.cfg.host_home_dir.clone(),
+                state_dir: self.cfg.state_dir.clone(),
+                cache_dir: self.cfg.cache_dir.clone(),
+                secret_store: self.cfg.secret_store.as_deref(),
+                system_prompt: input.system_prompt.clone(),
+            },
+            &stage_opts,
+        ) {
             Ok(s) => s,
             Err(err) => {
                 let _ = wipe_active_run_dir(&self.cfg.cache_dir, input.run_id);
@@ -1040,6 +1095,7 @@ impl RunnerAgentRunExecutor {
                 simulator_devices: &simulator_devices,
                 require_pr_screenshots_on_globs: &require_pr_screenshots_on_globs,
                 base_repo_cfg: base_repo_cfg.as_ref(),
+                base_instructions: &base_instructions,
                 home_tar: &home_tar_bytes,
                 relay_bin_bytes: &relay_bin_bytes,
                 max_screenshots,
@@ -1075,6 +1131,7 @@ impl RunnerAgentRunExecutor {
             simulator_devices,
             require_pr_screenshots_on_globs,
             base_repo_cfg,
+            base_instructions,
             home_tar,
             relay_bin_bytes,
             max_screenshots,
@@ -1134,6 +1191,37 @@ impl RunnerAgentRunExecutor {
                         "stream_tar_to_workspace ({}) failed: {err}",
                         comp.repo
                     ));
+                }
+            }
+
+            // Cold-Brake quarantine: remove all candidate-branch instruction and discovery roots
+            // from the checkout BEFORE staging TSF configs or launching any CLI (Spec §4.4, ADR-0018).
+            // Git commit objects (`base_sha` and `head_sha`) remain untouched so `git diff --merge-base`
+            // exposes PR edits to those files strictly as inert diff evidence.
+            if input.role.is_cold_brake() {
+                if let Err(err) = self
+                    .cfg
+                    .runner
+                    .exec_shell(
+                        container_name,
+                        Some(workdir),
+                        COLD_CHECKOUT_QUARANTINE_SHELL_CMD,
+                    )
+                    .await
+                {
+                    return start_fail(format!("cold-review checkout quarantine failed: {err}"));
+                }
+                for comp in companion_checkouts {
+                    let comp_wd = format!("{workspace_root}/{}", comp.repo);
+                    let _ = self
+                        .cfg
+                        .runner
+                        .exec_shell(
+                            container_name,
+                            Some(&comp_wd),
+                            COLD_CHECKOUT_QUARANTINE_SHELL_CMD,
+                        )
+                        .await;
                 }
             }
         }
@@ -1346,6 +1434,40 @@ impl RunnerAgentRunExecutor {
             }
         }
 
+        // For cold Brakes, stage authoritative `base_sha`-pinned repository instruction files into
+        // read-only `<guest_run_dir>/context/base-instructions/` (Spec §4.4, ADR-0018).
+        if input.role.is_cold_brake() && !base_instructions.is_empty() {
+            for (rel_path, body) in &base_instructions.files {
+                let dst = format!("{guest_run_dir}/context/base-instructions/{rel_path}");
+                if let Err(err) = self
+                    .cfg
+                    .runner
+                    .stream_file_to_guest(container_name, &dst, body.as_bytes(), "0444", guest_chown)
+                    .await
+                {
+                    return start_fail(format!("stream base-pinned instruction {dst} failed: {err}"));
+                }
+            }
+            let combined_path = format!("{guest_run_dir}/context/base-instructions/COMBINED.md");
+            let combined_md = base_instructions.combined_markdown(&input.base_sha);
+            if let Err(err) = self
+                .cfg
+                .runner
+                .stream_file_to_guest(
+                    container_name,
+                    &combined_path,
+                    combined_md.as_bytes(),
+                    "0444",
+                    guest_chown,
+                )
+                .await
+            {
+                return start_fail(format!(
+                    "stream combined base-pinned instructions {combined_path} failed: {err}"
+                ));
+            }
+        }
+
         if selected.harness == HarnessKind::Codex {
             let codex_home = format!("{guest_home}/.codex");
             let codex_config_path = format!("{codex_home}/config.toml");
@@ -1360,12 +1482,13 @@ impl RunnerAgentRunExecutor {
                  `mcp__tsf__submit_proposal`.",
                 input.system_prompt
             );
-            let codex_config_toml = build_codex_config_toml(
+            let codex_config_toml = build_codex_config_toml_for_profile(
                 &selected.model,
                 selected.effort,
                 &dev_instructions,
                 input.pool,
                 stage2_ui_grant,
+                input.role.is_cold_brake(),
             );
             let codex_hooks_json = build_codex_hooks_json_for_hooks_path(&hooks_ndjson_path);
             for (path, content, mode) in [
@@ -1575,7 +1698,7 @@ impl RunnerAgentRunExecutor {
         let budget_secs = u64::from(timeout_mins) * 60;
         let deadline_epoch = current_unix_secs().saturating_add(budget_secs);
 
-        let cmd_spec = match selected.harness {
+        let mut cmd_spec = match selected.harness {
             HarnessKind::Claude => {
                 let mut spec =
                     ClaudeInvocationSpec::new(selected.model.clone(), input.prompt.clone());
@@ -1628,6 +1751,9 @@ impl RunnerAgentRunExecutor {
                 build_codex_command(&spec)
             }
         };
+        if input.role.is_cold_brake() {
+            harden_command_spec_for_cold_brake(selected.harness, &mut cmd_spec);
+        }
 
         // 5. Execute CLI inside Runner in an isolated host process group
         //    (`CommandExt::process_group(0)`) with two-stage deadline yield (`SIGINT` + `10s` -> `SIGTERM`).
