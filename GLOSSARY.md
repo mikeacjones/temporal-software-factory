@@ -29,6 +29,38 @@ The event that starts a **Run**: a change in the **Ticket tracker** or **Git hos
 One execution of a **Task** on one **Runner**, from its **Trigger** to its finish, treated as a black box. A **Run** never waits for a human; it ends, and a human's later change to the **Ticket tracker** or **Git host** starts a new **Run**.
 _Avoid_: session
 
+**Interactive Agent Session**:
+A durable, multi-turn, operator-steered conversation scoped to one of four trust profiles (`host_onboarding`, `repo_onboarding`, `project_assist`, `pipeline_authoring`) that executes strictly inside isolated disposable containers or **Runners** (zero bare-host model execution), streams structured events (`schema_version = 1`, 17 canonical kinds), proposes schema-validated host or configuration changes behind immutable 15-minute **Approval cards**, and executes each active **Agent turn** under capacity control while holding zero CLI slots or **Runner** leases when idle (see [ADR 0017](./docs/adr/0017-interactive-agent-sessions-typed-host-ops-and-local-bootstrap.md)).
+_Avoid_: run, chat, terminal, PTY
+
+**Agent turn**:
+One operator-initiated step inside an **Interactive Agent Session** executed as an atomic `InteractiveTurnWorkflow` (`session-turn/<session_id>/<turn_id>`) inside a disposable container or **Runner** under `CapacityCoordinatorWorkflow` (`P3`, `maximum_attempts = 1`, owning-workflow-ID fenced against orphan reaping), persisting sanitized continuation artifacts across turns and releasing all leases immediately on completion, interruption, or yield (see [ADR 0017](./docs/adr/0017-interactive-agent-sessions-typed-host-ops-and-local-bootstrap.md)).
+_Avoid_: message, chat turn, prompt step
+
+**Approval card**:
+The native `TSFConsole` / CLI review unit backed by an immutable, single-use `ApprovalManifest` (`approval_id`, `nonce`, `authorized_principal`, `session_id`, `proposal_id`, `operation`, `target`, `base_sha`, `diff_sha256`, `validation_evidence_sha256`, `registry_revision`, `policy_revision`, strict 15-minute TTL), created identically by **Agent turns** or deterministic agent-free wizards, consumed via crash-safe two-phase execution (`approved_executing` committed with a durable `operation_id` before external side effects), and retained in a 365-day independent audit trail (see [ADR 0017](./docs/adr/0017-interactive-agent-sessions-typed-host-ops-and-local-bootstrap.md)).
+_Avoid_: confirmation dialog, popup, prompt
+
+**Feature Request**:
+An operator-authorized description of a desired capability tracked through a parent **Work item** whose **Feature Involvement** level governs how planning decisions, specification approval, and ticket-DAG promotion (`PlanAuthorization`) are handled, strictly independent of Project merge autonomy (see [ADR 0019](./docs/adr/0019-feature-involvement-cross-model-decision-arbitration-and-merge-independence.md)).
+_Avoid_: epic, initiative, autonomous goal
+
+**Feature Involvement**:
+The operator-selected degree of human participation required during **Feature Request** planning and delivery preparation—`hands_on`, `checkpoint` (default), or `autonomous`—clamped by host-owned `projects.toml` limits and completely independent of Project `AutonomyMode` (`human_merge` vs. `autonomous_squash`) (see [ADR 0019](./docs/adr/0019-feature-involvement-cross-model-decision-arbitration-and-merge-independence.md)).
+_Avoid_: merge autonomy, auto-merge mode, autopilot
+
+**DecisionArbiter**:
+The cross-model planning role (`AgentTaskRole::DecisionArbiter`, distinct from PR-oriented `JudgementCallArbiter`) in which Gemini Neon High proposes an evidence-backed planning decision and Codex Astra 6.3 High independently cross-examines it across separate atomic **Runs** (capped at 3 rounds, returning `Accept`, `Revise`, or `HumanOnlyBlocker`, with zero self-approval and zero consensus override of ADRs, security boundaries, or merge policy) (see [ADR 0019](./docs/adr/0019-feature-involvement-cross-model-decision-arbitration-and-merge-independence.md), [ADR 0006](./docs/adr/0006-dual-cli-harness-gemini-first-routing-and-atomic-run-boundary.md)).
+_Avoid_: self-review, auto-approver, PR arbiter
+
+**HumanOnlyBlocker**:
+A typed, durable exception (one of 11 explicit `HumanOnlyBlockerKind` variants covering missing credentials, interactive auth, privileged host ops, Keychain/external dashboard/billing/hardware prerequisites, or exceeded planning caps) surfaced in the Attention Inbox with a concrete operator action and verifiable completion condition that parks only the affected dependency branch at zero Runner/CLI leases and never solicits secrets in chat (see [ADR 0019](./docs/adr/0019-feature-involvement-cross-model-decision-arbitration-and-merge-independence.md)).
+_Avoid_: generic error, stall, chat question
+
+**Engineering Skills Pack**:
+The compile-time embedded, checksum-verified collection of 22 portable engineering and protected TSF operational `SKILL.md` skills (including protected TSF-native `pr` and 4 `tsf-*` skills) resolved with embedded-only isolation in cold **Brakes** (zero host/repo overrides, `base_sha`-pinned repo instructions, inert candidate diffs) and deterministic three-tier precedence (`embedded < host overrides < base_sha-pinned repo`) in non-cold **Runs** and **Interactive Agent Sessions**, projected uniformly across CLIs without scraping personal host dotfiles (see [ADR 0018](./docs/adr/0018-embedded-engineering-skills-pack-and-cold-review-isolation.md)).
+_Avoid_: plugin cache, dotfiles, prompt bundle
+
 **Runner**:
 The disposable execution environment on which a **Run** executes, leaving no durable state behind once the **Run** finishes. A **Run**'s only durable memory of earlier **Runs** lives in the **Ticket tracker**, the **Git host**, and the **Orchestrator**.
 _Avoid_: server, host, box, compute, sandbox
@@ -73,6 +105,10 @@ _Avoid_: dispatcher, scheduler, control plane
 **Operator console**:
 A stateless client over the **Orchestrator**, **Ticket tracker**, and **Git host** where the operator triages **Work items** awaiting human input, inspects **Runs** and the **Evidence blackboard**, and executes human decisions without owning authoritative state of its own.
 _Avoid_: dashboard, web UI, portal, control panel
+
+**Local Bootstrap Helper**:
+The local-only `tsf console helper` process bound to a `0600` Unix domain socket (`console-local.sock`, authenticated via kernel `LOCAL_PEERCRED` and a per-launch capability token, never TCP or root) that drives clean-host setup Stages B0–B5 (100% deterministic agent-free fallback plus optional isolated Codex Astra High bootstrap container with zero bare-host model execution), typed host operations, and privileged local approvals before `:7334` ingress or Temporal are running and hands off seamlessly via `ingress-control.sock` to the **Operator console** (see [ADR 0017](./docs/adr/0017-interactive-agent-sessions-typed-host-ops-and-local-bootstrap.md), [ADR 0014](./docs/adr/0014-headless-operator-api-and-native-swiftui-console.md)).
+_Avoid_: daemon, root agent, setup script, local proxy
 
 **Observability platform**:
 The optional service where logs, agent traces, and status from **Runs** are sent so the operator can inspect what happened inside each **Run**.
