@@ -1225,6 +1225,19 @@ impl RunsLedger {
         after_seq: i64,
         limit: usize,
     ) -> Result<SessionEventsPage, SessionLedgerError> {
+        self.list_session_events_after_with_resync(session_id, after_seq, limit, false)
+    }
+
+    /// Deterministic pagination variant of [`Self::list_session_events_after`] used when a client is
+    /// performing authoritative `410 Gone` recovery (`resync=true`) and must page across >200
+    /// surviving pre-boundary events without re-triggering `410 Gone` mid-resync.
+    pub fn list_session_events_after_with_resync(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+        limit: usize,
+        allow_resync_pagination: bool,
+    ) -> Result<SessionEventsPage, SessionLedgerError> {
         let row: Option<(i64, i64)> = self
             .conn
             .query_row(
@@ -1237,7 +1250,7 @@ impl RunsLedger {
             return Err(SessionLedgerError::NotFound(session_id.to_string()));
         };
 
-        if after_seq > 0 && after_seq < earliest_retained_seq {
+        if !allow_resync_pagination && after_seq > 0 && after_seq < earliest_retained_seq {
             return Err(SessionLedgerError::ResyncRequired(
                 ResyncRequiredResponse::new(
                     session_id,

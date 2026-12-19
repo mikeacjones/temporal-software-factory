@@ -4526,6 +4526,10 @@ pub struct SessionEventsQuery {
     pub after: Option<i64>,
     pub limit: Option<usize>,
     pub wait_ms: Option<u64>,
+    /// Set `resync=true` during authoritative `410 Gone` recovery pagination so multi-page catch-up
+    /// across >200 surviving pre-boundary events does not re-trigger `410 Gone` mid-resync.
+    #[serde(default)]
+    pub resync: Option<bool>,
 }
 
 /// `GET /sessions/{id}/events` — Deterministic JSON catch-up & long-poll fallback with `410 Gone`
@@ -4543,6 +4547,7 @@ pub async fn handle_get_session_events(
     let after = query.after.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
     let wait_ms = query.wait_ms.unwrap_or(0).min(25_000);
+    let allow_resync_pagination = query.resync.unwrap_or(false);
 
     let notifier = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -4570,7 +4575,12 @@ pub async fn handle_get_session_events(
         let notified = notifier.notified();
         let page_res = {
             let guard = state.ledger.lock().expect("runs-ledger mutex");
-            guard.list_session_events_after(&session_id, after, limit)
+            guard.list_session_events_after_with_resync(
+                &session_id,
+                after,
+                limit,
+                allow_resync_pagination,
+            )
         };
         match page_res {
             Err(err) => return map_session_ledger_err(err),
