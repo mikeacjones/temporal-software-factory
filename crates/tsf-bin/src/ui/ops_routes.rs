@@ -29,7 +29,8 @@ use temporalio_client::Client;
 use temporalio_client::schedules::ScheduleOverlapPolicy;
 use tsf_adapters::archive_inspect::{
     ArchiveInspectError, CheckLogSliceQuery, DEFAULT_CHECK_LOG_MAX_LINES, DEFAULT_TRANSCRIPT_LIMIT,
-    inspect_check_log_zst, inspect_run_archive_summary, inspect_transcript_zst, validate_run_ulid,
+    RunArchiveSummary, inspect_check_log_zst, inspect_run_archive_summary, inspect_transcript_zst,
+    validate_run_ulid,
 };
 use tsf_adapters::gh_rulesets::ReconcileRepoProtectionsRequest;
 use tsf_adapters::git_mirror::BareMirrorStore;
@@ -37,7 +38,8 @@ use tsf_adapters::github::GitHubError;
 use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::github_review::ReviewPullRequestDetail;
 use tsf_adapters::ledger::{
-    LedgerError, ProjectRollupRow, RunListFilter, RunRecord, RunSearchFilter,
+    LedgerError, ProjectRollupRow, RunDetail, RunListFilter, RunRecord, RunSearchFilter,
+    RunSearchHit,
 };
 use tsf_adapters::pr_inspect::{
     BoxGitHubFuture, LoadedArtifactImage, PrCheckRunSummary, PrDiffFileEntry, PrInspectError,
@@ -274,11 +276,38 @@ pub struct DemoteAutonomyRequest {
 }
 
 /// Enrolled **Project** status entry returned by `GET /api/v1/projects`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiProjectStatusEntry {
     pub project: ProjectEntry,
     pub readiness: ProjectReadinessReport,
     pub rollup: Option<ProjectRollupRow>,
+}
+
+/// Response envelope returned by `GET /api/v1/projects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiProjectsListResponse {
+    pub projects: Vec<UiProjectStatusEntry>,
+}
+
+/// Response envelope returned by `GET /api/v1/runs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiRunsListResponse {
+    pub query: Option<String>,
+    pub runs: Vec<RunRecord>,
+    pub hits: Vec<RunSearchHit>,
+}
+
+/// Response envelope returned by `GET /api/v1/runs/{ulid}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiRunDetailResponse {
+    pub run: Option<RunDetail>,
+    pub archive: Option<RunArchiveSummary>,
+}
+
+/// Response envelope returned by `GET /api/v1/schedules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiSchedulesListResponse {
+    pub schedules: Vec<ListedScheduleEntry>,
 }
 
 /// `GET /api/v1/runs` (`?project=<id>&task=<task>&q=<fts5>&limit=<n>`).
@@ -334,11 +363,11 @@ pub async fn handle_list_runs(
                 let runs: Vec<RunRecord> = hits.iter().map(|hit| hit.run.clone()).collect();
                 json_no_store(
                     StatusCode::OK,
-                    &json!({
-                        "query": q,
-                        "runs": runs,
-                        "hits": hits,
-                    }),
+                    &UiRunsListResponse {
+                        query: Some(q),
+                        runs,
+                        hits,
+                    },
                 )
             }
             Err(LedgerError::Sqlite(err))
@@ -371,11 +400,11 @@ pub async fn handle_list_runs(
         match runs_res {
             Ok(runs) => json_no_store(
                 StatusCode::OK,
-                &json!({
-                    "query": Option::<String>::None,
-                    "runs": runs,
-                    "hits": Vec::<serde_json::Value>::new(),
-                }),
+                &UiRunsListResponse {
+                    query: None,
+                    runs,
+                    hits: Vec::new(),
+                },
             ),
             Err(err) => ledger_err_response(err),
         }
@@ -426,13 +455,7 @@ pub async fn handle_get_run(
         );
     }
 
-    json_no_store(
-        StatusCode::OK,
-        &json!({
-            "run": run,
-            "archive": archive,
-        }),
-    )
+    json_no_store(StatusCode::OK, &UiRunDetailResponse { run, archive })
 }
 
 /// `GET /api/v1/runs/{ulid}/log` — bounded `zstd`-decompressed slice of `check.log.zst`.
@@ -682,7 +705,7 @@ pub async fn handle_list_projects(State(state): State<Arc<UiConsoleState>>) -> R
     };
 
     match entries_res {
-        Ok(entries) => json_no_store(StatusCode::OK, &json!({ "projects": entries })),
+        Ok(projects) => json_no_store(StatusCode::OK, &UiProjectsListResponse { projects }),
         Err(resp) => resp,
     }
 }
@@ -967,7 +990,7 @@ pub async fn handle_list_schedules(
     };
     let project_filter = trim_non_empty(query.project);
     match schedules.list_schedules(project_filter).await {
-        Ok(entries) => json_no_store(StatusCode::OK, &json!({ "schedules": entries })),
+        Ok(schedules) => json_no_store(StatusCode::OK, &UiSchedulesListResponse { schedules }),
         Err(err) => schedule_err_response(err),
     }
 }

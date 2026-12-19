@@ -1,8 +1,16 @@
 {
+  "has_more": false,
   "lines": [
-    "zig build test",
-    "All 142 tests passed."
+    {
+      "line_number": 1,
+      "text": "zig build test"
+    },
+    {
+      "line_number": 2,
+      "text": "All 142 tests passed."
+    }
   ],
+  "matched_total": 2,
   "run_ulid": "01JEXAMPLE0000000000000001",
   "start_line": 1,
   "total_lines": 2

@@ -1,14 +1,22 @@
 {
+  "hits": [],
+  "query": null,
   "runs": [
     {
+      "archive_pruned_stage": 0,
       "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+      "cache_read_tokens": 9600,
       "duration_ms": 48210,
       "effort": "high",
       "epoch_id": 1,
+      "failure_bucket": null,
+      "failure_sig_hash": null,
+      "fault_code": null,
       "finished_at_ms": 1797695048210,
       "harness": "agy",
       "head_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
       "input_tokens": 18240,
+      "landed_at_ms": null,
       "model": "gemini-4-neon-high",
       "output_tokens": 4120,
       "project_id": "temporal-sdk-zig",
@@ -17,6 +25,7 @@
       "runner_pool": "linux-standard",
       "started_at_ms": 1797695000000,
       "task": "implement",
+      "thinking_tokens": 1280,
       "tier": "standard",
       "turns": 6,
       "workitem_id": "workitem/temporal-sdk-zig/issue-101"

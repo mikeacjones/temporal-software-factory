@@ -1,24 +1,184 @@
 {
   "projects": [
     {
-      "autonomy_mode": "human_merge",
-      "enabled": true,
-      "max_concurrent_workitems": 2,
-      "max_timeout_minutes": 30,
-      "project_id": "temporal-sdk-zig",
-      "readiness": {
-        "rung1_ready": true,
-        "rung2_ready": true,
-        "rung3_eligible": false
+      "project": {
+        "autonomy_mode": "human_merge",
+        "enabled": true,
+        "explore_auto_ready": false,
+        "feature_planning": {
+          "default_involvement": "checkpoint",
+          "max_decision_rounds": 3,
+          "max_delivery_tickets": 25,
+          "max_involvement": "autonomous",
+          "max_planning_turns": 30,
+          "max_replans": 2
+        },
+        "max_concurrent_workitems": 2,
+        "max_scheduled_runs_per_day": 4,
+        "max_timeout_minutes": 30,
+        "project_id": "temporal-sdk-zig",
+        "public_sanitization": null,
+        "repos": [
+          {
+            "name": "temporal-sdk-zig",
+            "owner": "mikeacjones",
+            "role": "primary"
+          }
+        ],
+        "scheduled_ticket_policy": "intake",
+        "schedules_enabled": true,
+        "testflight": null
       },
-      "repos": [
-        {
-          "name": "temporal-sdk-zig",
-          "owner": "mikeacjones",
-          "role": "primary"
+      "readiness": {
+        "max_eligible_rung": 2,
+        "metrics": {
+          "accepted_triaged_scheduled_tickets": 11,
+          "adversarial_stage1_enabled": true,
+          "adversarial_stage2_enabled": false,
+          "ci_refused_or_runner_fault_runs": 1,
+          "clean_human_merge_accepted_prs": 13,
+          "consecutive_triaged_scheduled_tickets": 12,
+          "duplicate_escapes": 0,
+          "flaky_rerun_sightings": 2,
+          "has_non_empty_checks": true,
+          "human_reverts": 0,
+          "merged_delivery_prs": 14,
+          "post_merge_base_branch_breaks": 0,
+          "project_id": "temporal-sdk-zig",
+          "total_check_evaluations": 140,
+          "total_runs": 42,
+          "trailing_20_human_reverts": 0,
+          "trailing_20_post_merge_breaks": 0,
+          "trailing_adversarial_pass_streak": 4,
+          "trailing_ready_for_review_prs": 14
+        },
+        "project_id": "temporal-sdk-zig",
+        "rung1": {
+          "criteria": [
+            {
+              "name": "merged_delivery_prs",
+              "observed": "14",
+              "passed": true,
+              "required": ">= 10"
+            },
+            {
+              "name": "post_merge_base_branch_breaks",
+              "observed": "0",
+              "passed": true,
+              "required": "== 0"
+            },
+            {
+              "name": "human_reverts",
+              "observed": "0",
+              "passed": true,
+              "required": "== 0"
+            },
+            {
+              "name": "ci_refused_or_runner_fault_rate",
+              "observed": "1/42 (2.4%)",
+              "passed": true,
+              "required": "< 10.0%"
+            },
+            {
+              "name": "non_empty_checks",
+              "observed": "true",
+              "passed": true,
+              "required": "true"
+            }
+          ],
+          "passed": true,
+          "rung": 1,
+          "title": "Rung 1 (schedules_enabled = true, scheduled_ticket_policy = \"intake\")"
+        },
+        "rung2": {
+          "criteria": [
+            {
+              "name": "rung1_prerequisite",
+              "observed": "true",
+              "passed": true,
+              "required": "true"
+            },
+            {
+              "name": "triaged_scheduled_tickets",
+              "observed": "12",
+              "passed": true,
+              "required": ">= 10 consecutive"
+            },
+            {
+              "name": "scheduled_ticket_precision",
+              "observed": "11/12 (91.7%)",
+              "passed": true,
+              "required": ">= 80.0%"
+            },
+            {
+              "name": "duplicate_escapes",
+              "observed": "0",
+              "passed": true,
+              "required": "== 0"
+            },
+            {
+              "name": "adversarial_stage1_active",
+              "observed": "true",
+              "passed": true,
+              "required": "true"
+            }
+          ],
+          "passed": true,
+          "rung": 2,
+          "title": "Rung 2 (scheduled_ticket_policy = \"auto_ready\", human_merge PRs)"
+        },
+        "rung3": {
+          "criteria": [
+            {
+              "name": "non_empty_checks_and_low_fault_rate",
+              "observed": "checks=true, fault_rate_ok=true",
+              "passed": true,
+              "required": "checks=true && fault_rate < 10.0%"
+            },
+            {
+              "name": "merged_delivery_prs",
+              "observed": "14",
+              "passed": false,
+              "required": ">= 25"
+            },
+            {
+              "name": "trailing_20_post_merge_breaks_and_reverts",
+              "observed": "breaks=0, reverts=0",
+              "passed": true,
+              "required": "breaks == 0 && reverts == 0 across trailing 20 merges"
+            },
+            {
+              "name": "clean_human_merge_acceptance",
+              "observed": "13/14 (92.9%)",
+              "passed": false,
+              "required": ">= 85.0% across trailing 20 Ready-for-Review PRs"
+            },
+            {
+              "name": "flaky_rerun_rate",
+              "observed": "2/140 (1.4%)",
+              "passed": true,
+              "required": "<= 5.0%"
+            },
+            {
+              "name": "adversarial_stage1_stage2_streak",
+              "observed": "stage1=true, stage2=false, streak=4",
+              "passed": false,
+              "required": "stage1=true && stage2=true && streak >= 10 consecutive PRs"
+            }
+          ],
+          "passed": false,
+          "rung": 3,
+          "title": "Rung 3 (autonomy_mode = \"autonomous_squash\")"
         }
-      ],
-      "schedules_enabled": true
+      },
+      "rollup": {
+        "last_human_revert_at_ms": null,
+        "last_post_merge_break_at_ms": null,
+        "merged_delivery_prs": 14,
+        "project_id": "temporal-sdk-zig",
+        "retro_watermark_pr_count": 10,
+        "rolling_outcomes_json": "[\"clean_merge\",\"clean_merge\"]"
+      }
     }
   ]
 }

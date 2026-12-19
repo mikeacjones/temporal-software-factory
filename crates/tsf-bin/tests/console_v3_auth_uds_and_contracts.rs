@@ -31,6 +31,7 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
 use tower::ServiceExt as _;
 use tsf_activities::webhook::{StaticProjectsProvider, WebhookProcessor, WebhookTriggerClient};
+use tsf_adapters::archive_inspect::{CheckLogSlice, TranscriptSlice};
 use tsf_adapters::console_auth::{
     compute_der_cert_spki_sha256_hex, ensure_console_tls_identity,
 };
@@ -40,6 +41,7 @@ use tsf_adapters::ledger_sessions::{
     AttachSessionParams, CreateHumanOnlyBlockerParams, CreateProposalAndApprovalParams,
 };
 use tsf_adapters::ledger_ui::UiConsoleSnapshot;
+use tsf_adapters::pr_inspect::PrInspectionDetail;
 use tsf_adapters::skills_pack::embedded_skills_pack;
 use tsf_bin::auth::DEFAULT_UI_SECRET_ACCOUNT;
 use tsf_bin::ctl_contract::{SchemaTarget, render_schema_json};
@@ -59,6 +61,10 @@ use tsf_bin::ui::helper_uds::{
 use tsf_bin::ui::ingress_control::{
     IngressControlRequest, IngressControlResponse, send_ingress_control_request,
     spawn_ingress_control_server,
+};
+use tsf_bin::ui::ops_routes::{
+    UiProjectStatusEntry, UiProjectsListResponse, UiRunDetailResponse, UiRunsListResponse,
+    UiSchedulesListResponse,
 };
 use tsf_bin::ui::routes::UiEventsPollResponse;
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
@@ -1044,6 +1050,51 @@ fn golden_console_contract_fixtures_match_rust_serializers_byte_for_byte_and_rou
     let _: FeatureDetailResponse = serde_json::from_str(&load("feature_detail")).unwrap();
     let _: CheckpointPackageDto = serde_json::from_str(&load("checkpoint_package")).unwrap();
     let _: HumanOnlyBlockerDto = serde_json::from_str(&load("human_only_blocker")).unwrap();
+    let projects_resp: UiProjectsListResponse = serde_json::from_str(&load("projects")).unwrap();
+    assert_eq!(projects_resp.projects.len(), 1);
+    assert_eq!(projects_resp.projects[0].project.project_id, "temporal-sdk-zig");
+    assert_eq!(projects_resp.projects[0].readiness.max_eligible_rung, 2);
+    assert!(projects_resp.projects[0].readiness.rung1.passed);
+    assert!(projects_resp.projects[0].readiness.rung2.passed);
+    assert!(!projects_resp.projects[0].readiness.rung3.passed);
+    assert!(projects_resp.projects[0].rollup.is_some());
+    let project_detail: UiProjectStatusEntry =
+        serde_json::from_str(&load("project_detail")).unwrap();
+    assert_eq!(project_detail, projects_resp.projects[0]);
+    let runs_resp: UiRunsListResponse = serde_json::from_str(&load("runs")).unwrap();
+    assert_eq!(runs_resp.query, None);
+    assert_eq!(runs_resp.runs.len(), 1);
+    assert!(runs_resp.hits.is_empty());
+    let run_detail: UiRunDetailResponse = serde_json::from_str(&load("run_detail")).unwrap();
+    assert_eq!(
+        run_detail.run.as_ref().unwrap().run.run_ulid,
+        runs_resp.runs[0].run_ulid
+    );
+    assert!(run_detail.run.as_ref().unwrap().fts.is_some());
+    assert_eq!(run_detail.run.as_ref().unwrap().events.len(), 1);
+    assert!(run_detail.archive.as_ref().unwrap().run_dir_exists);
+    let run_log: CheckLogSlice = serde_json::from_str(&load("run_log")).unwrap();
+    assert_eq!(run_log.lines.len(), 2);
+    assert_eq!(run_log.matched_total, 2);
+    assert!(!run_log.has_more);
+    let run_transcript: TranscriptSlice = serde_json::from_str(&load("run_transcript")).unwrap();
+    assert_eq!(run_transcript.cards.len(), 1);
+    assert_eq!(run_transcript.total_cards, 1);
+    assert!(!run_transcript.has_more);
+    let pr_detail: PrInspectionDetail = serde_json::from_str(&load("pr_detail")).unwrap();
+    assert_eq!(pr_detail.number, 12);
+    assert_eq!(pr_detail.files.len(), 1);
+    assert_eq!(pr_detail.check_runs.len(), 1);
+    assert_eq!(pr_detail.reviews.len(), 1);
+    assert_eq!(pr_detail.review_comments.len(), 1);
+    assert_eq!(pr_detail.artifacts.len(), 1);
+    let schedules_resp: UiSchedulesListResponse =
+        serde_json::from_str(&load("schedules")).unwrap();
+    assert_eq!(schedules_resp.schedules.len(), 1);
+    assert_eq!(
+        schedules_resp.schedules[0].project_id.as_deref(),
+        Some("temporal-sdk-zig")
+    );
     let _: SkillsResponse = serde_json::from_str(&load("skills")).unwrap();
     let _: SessionsListResponse = serde_json::from_str(&load("sessions")).unwrap();
     let _: ApprovalManifest = serde_json::from_str(&load("approval_manifest")).unwrap();

@@ -1,23 +1,68 @@
 {
-  "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
-  "checks": [
+  "artifacts": [
     {
-      "conclusion": "success",
-      "name": "tsf/check"
+      "api_path": "/api/v1/artifacts/repo/mikeacjones/temporal-sdk-zig/pr/12/ui-check.png",
+      "filename": "ui-check.png",
+      "source_url": "tsf-artifact://ui-check.png"
     }
   ],
-  "draft": false,
+  "author_login": "tsf-bot[bot]",
+  "base_ref": "main",
+  "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "body": "Implements protocol v2 workflow update framing with full SDK tests.",
+  "check_runs": [
+    {
+      "conclusion": "success",
+      "details_url": "https://github.com/mikeacjones/temporal-sdk-zig/runs/9001",
+      "id": 9001,
+      "name": "tsf/check",
+      "output_summary": "zig build test passed (142 tests)",
+      "output_title": "All cold checks green",
+      "status": "completed"
+    }
+  ],
+  "diff_source": "local_mirror",
+  "diff_truncated": false,
   "files": [
     {
       "additions": 128,
       "deletions": 4,
-      "path": "src/update.zig"
+      "filename": "src/update.zig",
+      "patch": "@@ -1,3 +1,5 @@\n+pub fn frameUpdateMessage() void {}\n",
+      "patch_truncated": false,
+      "status": "modified"
     }
   ],
+  "head_ref": "tsf/issue-101-update",
   "head_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+  "html_url": "https://github.com/mikeacjones/temporal-sdk-zig/pull/12",
+  "is_draft": false,
+  "mergeable": true,
   "number": 12,
-  "owner": "mikeacjones",
-  "repo": "temporal-sdk-zig",
+  "review_comments": [
+    {
+      "author_login": "tsf-reviewer[bot]",
+      "body": "Deterministic sequence ordering verified.",
+      "created_at": "2026-12-19T18:00:00Z",
+      "diff_hunk": "@@ -40,4 +40,8 @@ pub fn frameUpdateMessage()",
+      "id": 8001,
+      "in_reply_to_id": null,
+      "line": 42,
+      "path": "src/update.zig",
+      "review_id": 7001
+    }
+  ],
+  "reviews": [
+    {
+      "author_is_bot": true,
+      "author_login": "tsf-reviewer[bot]",
+      "body": "Cold review passed with zero findings.",
+      "commit_id": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+      "id": 7001,
+      "state": "APPROVED",
+      "submitted_at": "2026-12-19T18:00:00Z"
+    }
+  ],
   "state": "open",
   "title": "Add durable workflow update support"
 }

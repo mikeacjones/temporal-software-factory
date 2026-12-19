@@ -4,7 +4,11 @@
       "note": "Active upstream watch",
       "paused": false,
       "project_id": "temporal-sdk-zig",
-      "schedule_id": "tsf-sched-temporal-sdk-zig-upstream-watch"
+      "recent_actions": 3,
+      "repo_name": "temporal-sdk-zig",
+      "schedule_id": "tsf-sched/temporal-sdk-zig/temporal-sdk-zig/upstream-watch",
+      "schedule_name": "upstream-watch",
+      "workflow_type": "UpstreamWatchWorkflow"
     }
   ]
 }

@@ -7,13 +7,27 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::{Value, json};
+use tsf_adapters::archive_inspect::{
+    ArchiveFileInfo, CheckLogLine, CheckLogSlice, RunArchiveSummary, TranscriptCard,
+    TranscriptCardKind, TranscriptSlice,
+};
 use tsf_adapters::crypto::sha256_hex;
-use tsf_adapters::ledger::{CiHealthRow, DiscoveryRow};
+use tsf_adapters::ledger::{
+    CiHealthRow, DiscoveryRow, EventRow, ProjectRollupRow, RunDetail, RunFtsEntry, RunRecord,
+};
 use tsf_adapters::ledger_ui::{
     UiAttentionItem, UiConsoleSnapshot, UiEventBlock, UiProjectBlackboardView, UiQuotaGauge,
     UiWorkItemSnapshot,
 };
-use tsf_policy::config::AutonomyMode;
+use tsf_adapters::pr_inspect::{
+    PrArtifactLink, PrCheckRunSummary, PrDiffFile, PrDiffSource, PrInspectionDetail,
+    PrReviewCommentSummary, PrReviewSummary,
+};
+use tsf_policy::config::{
+    AutonomyMode, ProjectEntry, ProjectRepoEntry, RepoRole, ScheduledTicketPolicy,
+};
+use tsf_policy::feature::FeaturePlanningLimits;
+use tsf_policy::readiness::{ProjectReadinessMetrics, evaluate_project_readiness};
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, APPROVAL_MANIFEST_TTL_MS, ApprovalManifest, ApprovalStatus,
     AttachmentMode, CONSOLE_CONTRACT_VERSION, CallerAuthority, CheckpointPackageDto,
@@ -36,7 +50,12 @@ use tsf_policy::ui::{
     canonical_ui_channel_path,
 };
 
+use crate::schedule::ListedScheduleEntry;
 use crate::ui::console_routes::compute_console_schema_sha256;
+use crate::ui::ops_routes::{
+    UiProjectStatusEntry, UiProjectsListResponse, UiRunDetailResponse, UiRunsListResponse,
+    UiSchedulesListResponse,
+};
 use crate::ui::routes::UiEventsPollResponse;
 
 /// Deterministic build identifier stamped into exported golden fixtures so byte-for-byte
@@ -367,115 +386,290 @@ pub fn build_golden_console_fixtures() -> BTreeMap<String, Value> {
         .expect("serialize feature_detail"),
     );
 
-    // 8-9. projects, project_detail
-    let project_entry = json!({
-        "project_id": "temporal-sdk-zig",
-        "enabled": true,
-        "autonomy_mode": "human_merge",
-        "schedules_enabled": true,
-        "max_timeout_minutes": 30,
-        "max_concurrent_workitems": 2,
-        "repos": [
-            { "owner": "mikeacjones", "name": "temporal-sdk-zig", "role": "primary" }
-        ],
-        "readiness": {
-            "rung1_ready": true,
-            "rung2_ready": true,
-            "rung3_eligible": false
-        }
+    // 8-9. projects, project_detail (serialized directly from live UiProjectsListResponse / UiProjectStatusEntry)
+    let project_entry = ProjectEntry {
+        project_id: "temporal-sdk-zig".to_string(),
+        enabled: true,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        max_timeout_minutes: 30,
+        max_concurrent_workitems: 2,
+        explore_auto_ready: false,
+        schedules_enabled: true,
+        max_scheduled_runs_per_day: 4,
+        scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+        repos: vec![ProjectRepoEntry {
+            owner: "mikeacjones".to_string(),
+            name: "temporal-sdk-zig".to_string(),
+            role: RepoRole::Primary,
+        }],
+        public_sanitization: None,
+        testflight: None,
+        feature_planning: Some(FeaturePlanningLimits::default()),
+    };
+    let readiness_report = evaluate_project_readiness(&ProjectReadinessMetrics {
+        project_id: "temporal-sdk-zig".to_string(),
+        has_non_empty_checks: true,
+        adversarial_stage1_enabled: true,
+        adversarial_stage2_enabled: false,
+        merged_delivery_prs: 14,
+        post_merge_base_branch_breaks: 0,
+        trailing_20_post_merge_breaks: 0,
+        human_reverts: 0,
+        trailing_20_human_reverts: 0,
+        total_runs: 42,
+        ci_refused_or_runner_fault_runs: 1,
+        consecutive_triaged_scheduled_tickets: 12,
+        accepted_triaged_scheduled_tickets: 11,
+        duplicate_escapes: 0,
+        trailing_ready_for_review_prs: 14,
+        clean_human_merge_accepted_prs: 13,
+        total_check_evaluations: 140,
+        flaky_rerun_sightings: 2,
+        trailing_adversarial_pass_streak: 4,
     });
-    map.insert("projects".to_string(), json!({ "projects": [project_entry.clone()] }));
+    let project_status_entry = UiProjectStatusEntry {
+        project: project_entry,
+        readiness: readiness_report,
+        rollup: Some(ProjectRollupRow {
+            project_id: "temporal-sdk-zig".to_string(),
+            merged_delivery_prs: 14,
+            retro_watermark_pr_count: 10,
+            last_post_merge_break_at_ms: None,
+            last_human_revert_at_ms: None,
+            rolling_outcomes_json: "[\"clean_merge\",\"clean_merge\"]".to_string(),
+        }),
+    };
+    map.insert(
+        "projects".to_string(),
+        serde_json::to_value(UiProjectsListResponse {
+            projects: vec![project_status_entry.clone()],
+        })
+        .expect("serialize projects"),
+    );
     map.insert(
         "project_detail".to_string(),
-        json!({
-            "project": project_entry,
-            "mirror_head_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
-            "feature_planning": ConsoleFeaturePlanningLimits::default()
-        }),
+        serde_json::to_value(&project_status_entry).expect("serialize project_detail"),
     );
 
-    // 10-13. runs, run_detail, run_log, run_transcript
-    let run_summary = json!({
-        "run_ulid": "01JEXAMPLE0000000000000001",
-        "workitem_id": "workitem/temporal-sdk-zig/issue-101",
-        "project_id": "temporal-sdk-zig",
-        "repo": "mikeacjones/temporal-sdk-zig",
-        "task": "implement",
-        "tier": "standard",
-        "runner_pool": "linux-standard",
-        "harness": "agy",
-        "model": "gemini-4-neon-high",
-        "effort": "high",
-        "epoch_id": 1,
-        "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
-        "head_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
-        "duration_ms": 48210,
-        "turns": 6,
-        "input_tokens": 18240,
-        "output_tokens": 4120,
-        "started_at_ms": BASE_TS_MS,
-        "finished_at_ms": BASE_TS_MS + 48_210
-    });
-    map.insert("runs".to_string(), json!({ "runs": [run_summary.clone()] }));
+    // 10-13. runs, run_detail, run_log, run_transcript (serialized directly from live ops_routes DTOs)
+    let run_record = RunRecord {
+        run_ulid: "01JEXAMPLE0000000000000001".to_string(),
+        workitem_id: "workitem/temporal-sdk-zig/issue-101".to_string(),
+        project_id: "temporal-sdk-zig".to_string(),
+        repo: "mikeacjones/temporal-sdk-zig".to_string(),
+        task: "implement".to_string(),
+        tier: "standard".to_string(),
+        runner_pool: "linux-standard".to_string(),
+        harness: Some("agy".to_string()),
+        model: Some("gemini-4-neon-high".to_string()),
+        effort: Some("high".to_string()),
+        epoch_id: 1,
+        base_sha: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string()),
+        head_sha: Some("4b227777d4dd1fc61c6f884f48641d02b4d121d3".to_string()),
+        failure_bucket: None,
+        fault_code: None,
+        failure_sig_hash: None,
+        duration_ms: Some(48_210),
+        turns: Some(6),
+        input_tokens: Some(18_240),
+        output_tokens: Some(4_120),
+        cache_read_tokens: Some(9_600),
+        thinking_tokens: Some(1_280),
+        landed_at_ms: None,
+        archive_pruned_stage: 0,
+        started_at_ms: BASE_TS_MS,
+        finished_at_ms: Some(BASE_TS_MS + 48_210),
+    };
+    map.insert(
+        "runs".to_string(),
+        serde_json::to_value(UiRunsListResponse {
+            query: None,
+            runs: vec![run_record.clone()],
+            hits: Vec::new(),
+        })
+        .expect("serialize runs"),
+    );
     map.insert(
         "run_detail".to_string(),
-        json!({ "run": run_summary, "fts": { "summary_text": "Implemented update handler" }, "events": [] }),
+        serde_json::to_value(UiRunDetailResponse {
+            run: Some(RunDetail {
+                run: run_record,
+                fts: Some(RunFtsEntry {
+                    summary_text: "Implemented update handler".to_string(),
+                    findings_text: "All cold checks green".to_string(),
+                    check_excerpt: "zig build test: All 142 tests passed.".to_string(),
+                    tool_signatures: "read_file edit_file run_command".to_string(),
+                }),
+                events: vec![EventRow {
+                    cursor_id: 42,
+                    project_id: "temporal-sdk-zig".to_string(),
+                    channel_path: "temporal-sdk-zig/pr/12".to_string(),
+                    thread_id: "workitem/temporal-sdk-zig/issue-101".to_string(),
+                    workitem_id: Some("workitem/temporal-sdk-zig/issue-101".to_string()),
+                    run_ulid: Some("01JEXAMPLE0000000000000001".to_string()),
+                    block_schema: "review-finding@1".to_string(),
+                    actionable: false,
+                    prompt_rev: None,
+                    issue_body_sha256: None,
+                    payload_json: "{\"verdict\":\"approve\",\"summary\":\"All cold checks green\"}"
+                        .to_string(),
+                    created_at_ms: BASE_TS_MS,
+                }],
+            }),
+            archive: Some(RunArchiveSummary {
+                run_ulid: "01JEXAMPLE0000000000000001".to_string(),
+                run_dir_exists: true,
+                check_log: ArchiveFileInfo {
+                    exists: true,
+                    size_bytes: Some(1_024),
+                },
+                transcript: ArchiveFileInfo {
+                    exists: true,
+                    size_bytes: Some(2_048),
+                },
+                proposal: ArchiveFileInfo {
+                    exists: true,
+                    size_bytes: Some(512),
+                },
+                manifest_file: ArchiveFileInfo {
+                    exists: true,
+                    size_bytes: Some(256),
+                },
+                manifest: Some(json!({
+                    "run_ulid": "01JEXAMPLE0000000000000001",
+                    "schema_version": 1
+                })),
+                artifacts: vec!["ui-check.png".to_string()],
+            }),
+        })
+        .expect("serialize run_detail"),
     );
     map.insert(
         "run_log".to_string(),
-        json!({
-            "run_ulid": "01JEXAMPLE0000000000000001",
-            "start_line": 1,
-            "total_lines": 2,
-            "lines": ["zig build test", "All 142 tests passed."]
-        }),
+        serde_json::to_value(CheckLogSlice {
+            run_ulid: "01JEXAMPLE0000000000000001".to_string(),
+            total_lines: 2,
+            matched_total: 2,
+            start_line: 1,
+            lines: vec![
+                CheckLogLine {
+                    line_number: 1,
+                    text: "zig build test".to_string(),
+                },
+                CheckLogLine {
+                    line_number: 2,
+                    text: "All 142 tests passed.".to_string(),
+                },
+            ],
+            has_more: false,
+        })
+        .expect("serialize run_log"),
     );
     map.insert(
         "run_transcript".to_string(),
-        json!({
-            "run_ulid": "01JEXAMPLE0000000000000001",
-            "offset": 0,
-            "total_items": 1,
-            "items": [
-                { "kind": "assistant_message", "text": "Implemented workflow update framing and verified tests." }
-            ]
-        }),
+        serde_json::to_value(TranscriptSlice {
+            run_ulid: "01JEXAMPLE0000000000000001".to_string(),
+            total_cards: 1,
+            offset: 0,
+            limit: 50,
+            cards: vec![TranscriptCard {
+                index: 0,
+                kind: TranscriptCardKind::Assistant,
+                title: "Assistant".to_string(),
+                body: "Implemented workflow update framing and verified tests.".to_string(),
+                truncated: false,
+            }],
+            has_more: false,
+        })
+        .expect("serialize run_transcript"),
     );
 
-    // 14. pr_detail
+    // 14. pr_detail (serialized directly from live PrInspectionDetail)
     map.insert(
         "pr_detail".to_string(),
-        json!({
-            "owner": "mikeacjones",
-            "repo": "temporal-sdk-zig",
-            "number": 12,
-            "title": "Add durable workflow update support",
-            "state": "open",
-            "draft": false,
-            "base_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
-            "head_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
-            "files": [
-                { "path": "src/update.zig", "additions": 128, "deletions": 4 }
-            ],
-            "checks": [
-                { "name": "tsf/check", "conclusion": "success" }
-            ]
-        }),
+        serde_json::to_value(PrInspectionDetail {
+            number: 12,
+            title: "Add durable workflow update support".to_string(),
+            body: "Implements protocol v2 workflow update framing with full SDK tests.".to_string(),
+            state: "open".to_string(),
+            is_draft: false,
+            mergeable: Some(true),
+            head_sha: "4b227777d4dd1fc61c6f884f48641d02b4d121d3".to_string(),
+            base_sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".to_string(),
+            head_ref: "tsf/issue-101-update".to_string(),
+            base_ref: "main".to_string(),
+            author_login: "tsf-bot[bot]".to_string(),
+            html_url: Some("https://github.com/mikeacjones/temporal-sdk-zig/pull/12".to_string()),
+            check_runs: vec![PrCheckRunSummary {
+                id: 9001,
+                name: "tsf/check".to_string(),
+                status: "completed".to_string(),
+                conclusion: Some("success".to_string()),
+                details_url: Some(
+                    "https://github.com/mikeacjones/temporal-sdk-zig/runs/9001".to_string(),
+                ),
+                output_title: Some("All cold checks green".to_string()),
+                output_summary: Some("zig build test passed (142 tests)".to_string()),
+            }],
+            reviews: vec![PrReviewSummary {
+                id: 7001,
+                state: "APPROVED".to_string(),
+                body: "Cold review passed with zero findings.".to_string(),
+                commit_id: Some("4b227777d4dd1fc61c6f884f48641d02b4d121d3".to_string()),
+                author_login: "tsf-reviewer[bot]".to_string(),
+                author_is_bot: true,
+                submitted_at: Some("2026-12-19T18:00:00Z".to_string()),
+            }],
+            review_comments: vec![PrReviewCommentSummary {
+                id: 8001,
+                review_id: Some(7001),
+                path: "src/update.zig".to_string(),
+                line: Some(42),
+                diff_hunk: "@@ -40,4 +40,8 @@ pub fn frameUpdateMessage()".to_string(),
+                body: "Deterministic sequence ordering verified.".to_string(),
+                author_login: "tsf-reviewer[bot]".to_string(),
+                in_reply_to_id: None,
+                created_at: Some("2026-12-19T18:00:00Z".to_string()),
+            }],
+            files: vec![PrDiffFile {
+                filename: "src/update.zig".to_string(),
+                status: "modified".to_string(),
+                additions: 128,
+                deletions: 4,
+                patch: Some(
+                    "@@ -1,3 +1,5 @@\n+pub fn frameUpdateMessage() void {}\n".to_string(),
+                ),
+                patch_truncated: false,
+            }],
+            diff_source: PrDiffSource::LocalMirror,
+            diff_truncated: false,
+            artifacts: vec![PrArtifactLink {
+                filename: "ui-check.png".to_string(),
+                source_url: "tsf-artifact://ui-check.png".to_string(),
+                api_path: "/api/v1/artifacts/repo/mikeacjones/temporal-sdk-zig/pr/12/ui-check.png"
+                    .to_string(),
+            }],
+        })
+        .expect("serialize pr_detail"),
     );
 
-    // 15. schedules
+    // 15. schedules (serialized directly from live UiSchedulesListResponse / ListedScheduleEntry)
     map.insert(
         "schedules".to_string(),
-        json!({
-            "schedules": [
-                {
-                    "schedule_id": "tsf-sched-temporal-sdk-zig-upstream-watch",
-                    "project_id": "temporal-sdk-zig",
-                    "paused": false,
-                    "note": "Active upstream watch"
-                }
-            ]
-        }),
+        serde_json::to_value(UiSchedulesListResponse {
+            schedules: vec![ListedScheduleEntry {
+                schedule_id: "tsf-sched/temporal-sdk-zig/temporal-sdk-zig/upstream-watch"
+                    .to_string(),
+                project_id: Some("temporal-sdk-zig".to_string()),
+                repo_name: Some("temporal-sdk-zig".to_string()),
+                schedule_name: Some("upstream-watch".to_string()),
+                workflow_type: Some("UpstreamWatchWorkflow".to_string()),
+                paused: false,
+                note: Some("Active upstream watch".to_string()),
+                recent_actions: 3,
+            }],
+        })
+        .expect("serialize schedules"),
     );
 
     // 16. watches

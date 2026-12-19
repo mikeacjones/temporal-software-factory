@@ -1,11 +1,16 @@
 {
-  "items": [
+  "cards": [
     {
-      "kind": "assistant_message",
-      "text": "Implemented workflow update framing and verified tests."
+      "body": "Implemented workflow update framing and verified tests.",
+      "index": 0,
+      "kind": "assistant",
+      "title": "Assistant",
+      "truncated": false
     }
   ],
+  "has_more": false,
+  "limit": 50,
   "offset": 0,
   "run_ulid": "01JEXAMPLE0000000000000001",
-  "total_items": 1
+  "total_cards": 1
 }
