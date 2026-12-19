@@ -3653,10 +3653,9 @@ fn approval_evidence_path(state_dir: &Path, operation_id: &str) -> Result<PathBu
         .join(format!("{trimmed}.json")))
 }
 
-fn write_approval_evidence_unlocked(
+fn write_approval_evidence_atomic(
     state_dir: &Path,
     evidence: &ApprovalExecutionEvidence,
-    _lock: &RegistryFlockGuard,
 ) -> Result<(), String> {
     static NEXT_EVIDENCE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -3689,6 +3688,14 @@ fn write_approval_evidence_unlocked(
     let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     fs::rename(&tmp_path, &path).map_err(|e| format!("rename approval evidence: {e}"))?;
     Ok(())
+}
+
+fn write_approval_evidence_unlocked(
+    state_dir: &Path,
+    evidence: &ApprovalExecutionEvidence,
+    _lock: &RegistryFlockGuard,
+) -> Result<(), String> {
+    write_approval_evidence_atomic(state_dir, evidence)
 }
 
 fn read_approval_evidence(
@@ -4069,9 +4076,11 @@ fn required_console_operation_for_approval(operation: &str) -> Option<ConsoleOpe
         "projects.settings.patch" | "project.settings.patch" => {
             Some(ConsoleOperation::ProjectSettingsPatch)
         }
-        "onboarding.enroll" | "projects.enroll" => {
-            Some(ConsoleOperation::RepoOnboardingPreEnrollment)
-        }
+        "onboarding.open_config_pr"
+        | "config.open_pr"
+        | "pipeline.open_pr"
+        | "onboarding.enroll"
+        | "projects.enroll" => Some(ConsoleOperation::RepoOnboardingPreEnrollment),
         _ => None,
     }
 }
@@ -4239,6 +4248,9 @@ impl DefaultApprovalOperationExecutor {
             manifest.operation.as_str(),
             "projects.settings.patch"
                 | "project.settings.patch"
+                | "onboarding.open_config_pr"
+                | "config.open_pr"
+                | "pipeline.open_pr"
                 | "onboarding.enroll"
                 | "projects.enroll"
         ) {
@@ -4886,6 +4898,255 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         Err(err) => ApprovalExecutionOutcome::Uncertain {
                             reason: format!(
                                 "op={}: executor task join failed (commit state uncertain): {err}",
+                                ctx.operation_id
+                            ),
+                        },
+                    }
+                }
+                "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr" => {
+                    let expected_base_sha = match ctx
+                        .manifest
+                        .base_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_valid_40_hex_sha(s))
+                    {
+                        Some(sha) => sha.to_ascii_lowercase(),
+                        None => {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: {} requires a valid 40-hex manifest.base_sha",
+                                    ctx.operation_id, ctx.manifest.operation
+                                ),
+                            };
+                        }
+                    };
+                    let payload: crate::ui::onboarding_routes::OpenConfigPrPayload =
+                        match serde_json::from_str(ctx.canonical_payload) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: invalid {} JSON payload: {err}",
+                                        ctx.operation_id, ctx.manifest.operation
+                                    ),
+                                };
+                            }
+                        };
+                    let parsed_repo = match tsf_policy::config::ProjectRepoEntry::parse_slug(
+                        &payload.repo,
+                        RepoRole::Primary,
+                    ) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: invalid payload repo: {err}", ctx.operation_id),
+                            };
+                        }
+                    };
+                    if !crate::ui::onboarding_routes::is_safe_git_branch_name(
+                        &payload.default_branch,
+                    ) || !crate::ui::onboarding_routes::is_safe_git_branch_name(
+                        &payload.branch_name,
+                    ) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: unsafe branch name in {} payload",
+                                ctx.operation_id, ctx.manifest.operation
+                            ),
+                        };
+                    }
+                    if !payload.base_sha.trim().eq_ignore_ascii_case(&expected_base_sha) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: payload base_sha '{}' does not match manifest.base_sha '{expected_base_sha}'",
+                                ctx.operation_id, payload.base_sha
+                            ),
+                        };
+                    }
+                    let full_slug = parsed_repo.full_name();
+                    if !crate::ui::onboarding_routes::manifest_target_matches_config_pr(
+                        &ctx.manifest.target,
+                        &full_slug,
+                        &payload.default_branch,
+                    ) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: manifest target '{}' does not match payload repo '{full_slug}@{}'",
+                                ctx.operation_id, ctx.manifest.target, payload.default_branch
+                            ),
+                        };
+                    }
+                    for rel_path in payload.extra_files.keys() {
+                        if let Err(err) =
+                            crate::ui::onboarding_routes::validate_config_pr_rel_path(rel_path)
+                        {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: {err}", ctx.operation_id),
+                            };
+                        }
+                    }
+
+                    let is_onboarding_pr = ctx.manifest.operation == "onboarding.open_config_pr";
+                    if is_onboarding_pr && payload.tsf_toml.is_none() {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: onboarding.open_config_pr requires payload.tsf_toml",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
+                    if payload.tsf_toml.is_none() && payload.extra_files.is_empty() {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: {} payload has no files to commit",
+                                ctx.operation_id, ctx.manifest.operation
+                            ),
+                        };
+                    }
+
+                    if let Some(ref tsf_toml_raw) = payload.tsf_toml {
+                        let repo_cfg = match RepoConfig::from_toml_str(tsf_toml_raw) {
+                            Ok(cfg) => cfg,
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: candidate .tsf.toml failed validation: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        };
+                        let computed_sha = sha256_hex(tsf_toml_raw.as_bytes());
+                        if let Some(ref declared) = payload.tsf_toml_sha256
+                            && !declared.trim().eq_ignore_ascii_case(&computed_sha)
+                        {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: payload tsf_toml_sha256 '{}' does not match computed '{computed_sha}'",
+                                    ctx.operation_id, declared
+                                ),
+                            };
+                        }
+                        if is_onboarding_pr {
+                            let Some(state_dir) = ctx.state.state_dir.clone() else {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: host state_dir not configured for dry-run receipt verification",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            };
+                            let verifier = Arc::clone(&ctx.state.dry_run_check_verifier);
+                            let owner_v = parsed_repo.owner.clone();
+                            let repo_v = parsed_repo.name.clone();
+                            let sha_v = expected_base_sha.clone();
+                            let toml_sha_v = computed_sha.clone();
+                            let verify_res = tokio::task::spawn_blocking(move || {
+                                verifier.verify_dry_run_checks(
+                                    &state_dir,
+                                    &owner_v,
+                                    &repo_v,
+                                    &sha_v,
+                                    &toml_sha_v,
+                                    &repo_cfg,
+                                )
+                            })
+                            .await;
+                            match verify_res {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(reason)) => {
+                                    return ApprovalExecutionOutcome::Failed {
+                                        reason: format!(
+                                            "op={}: disposable Runner dry-run receipt verification failed before opening config PR: {reason}",
+                                            ctx.operation_id
+                                        ),
+                                    };
+                                }
+                                Err(err) => {
+                                    return ApprovalExecutionOutcome::Failed {
+                                        reason: format!(
+                                            "op={}: dry-run receipt verification task failed: {err}",
+                                            ctx.operation_id
+                                        ),
+                                    };
+                                }
+                            }
+                        }
+                    }
+
+                    let title = payload.title.clone().unwrap_or_else(|| {
+                        format!("chore(tsf): update configuration for {full_slug}")
+                    });
+                    let body = payload.body.clone().unwrap_or_else(|| {
+                        format!(
+                            "Opened via TSF Local Mac UDS approval `{}` (`{}`).",
+                            ctx.manifest.approval_id, ctx.manifest.operation
+                        )
+                    });
+                    let open_req = crate::ui::onboarding_routes::OpenConfigPrExecutionRequest {
+                        operation_id: ctx.operation_id.to_string(),
+                        owner: parsed_repo.owner.clone(),
+                        repo: parsed_repo.name.clone(),
+                        default_branch: payload.default_branch.clone(),
+                        base_sha: expected_base_sha,
+                        branch_name: payload.branch_name.clone(),
+                        tsf_toml: payload.tsf_toml.clone(),
+                        extra_files: payload.extra_files.clone(),
+                        title,
+                        body,
+                        state_dir: ctx.state.state_dir.clone(),
+                    };
+
+                    match ctx.state.onboarding_pr_opener.open_config_pr(open_req).await {
+                        Ok(opened) => {
+                            if let Some(state_dir) = ctx.state.state_dir.clone() {
+                                let ev = ApprovalExecutionEvidence {
+                                    operation_id: ctx.operation_id.to_string(),
+                                    approval_id: ctx.manifest.approval_id.clone(),
+                                    operation: ctx.manifest.operation.clone(),
+                                    target: ctx.manifest.target.clone(),
+                                    payload_sha256: ctx.manifest.payload_sha256.clone(),
+                                    diff_sha256: ctx.manifest.diff_sha256.clone(),
+                                    project_id: parsed_repo.name.clone(),
+                                    previous_registry_revision: String::new(),
+                                    resulting_registry_revision: format!(
+                                        "pr#{}@{}",
+                                        opened.pr_number, opened.head_sha
+                                    ),
+                                    reconciled_repos: vec![full_slug.clone()],
+                                    recorded_at_ms: current_unix_ms(),
+                                };
+                                let write_ev = tokio::task::spawn_blocking(move || {
+                                    write_approval_evidence_atomic(&state_dir, &ev)
+                                })
+                                .await;
+                                if !matches!(write_ev, Ok(Ok(()))) {
+                                    return ApprovalExecutionOutcome::Uncertain {
+                                        reason: format!(
+                                            "op={} opened PR #{} ({}) on '{}' but failed to persist durable approval evidence",
+                                            ctx.operation_id,
+                                            opened.pr_number,
+                                            opened.pr_url,
+                                            opened.branch_name
+                                        ),
+                                    };
+                                }
+                            }
+                            ApprovalExecutionOutcome::Executed {
+                                summary: format!(
+                                    "op={} opened PR #{} ({}) on branch '{}' for '{full_slug}' (head {})",
+                                    ctx.operation_id,
+                                    opened.pr_number,
+                                    opened.pr_url,
+                                    opened.branch_name,
+                                    opened.head_sha
+                                ),
+                            }
+                        }
+                        Err(err) => ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: failed to open config PR for '{full_slug}': {err}",
                                 ctx.operation_id
                             ),
                         },

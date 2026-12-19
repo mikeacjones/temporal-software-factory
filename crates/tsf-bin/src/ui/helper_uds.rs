@@ -32,7 +32,7 @@ use tsf_adapters::keychain::random_hex;
 use zeroize::Zeroizing;
 
 use crate::ui::auth::{LOCAL_CAPABILITY_HEADER, enforce_local_uds_capability};
-use crate::ui::{UiConsoleState, actions, console_routes};
+use crate::ui::{UiConsoleState, actions, console_routes, onboarding_routes};
 
 /// Default UDS socket filename inside `<state_dir>/run/`.
 pub const CONSOLE_LOCAL_SOCKET_NAME: &str = "console-local.sock";
@@ -245,8 +245,32 @@ pub fn build_local_helper_router(
         )
         .route("/bootstrap/pair-local", post(console_routes::handle_pair_local))
         .route(
+            "/onboarding/inspect",
+            post(onboarding_routes::handle_onboarding_inspect),
+        )
+        .route(
             "/onboarding/validate",
             post(console_routes::handle_onboarding_validate),
+        )
+        .route(
+            "/onboarding/dry-run",
+            post(onboarding_routes::handle_onboarding_dry_run),
+        )
+        .route(
+            "/onboarding/open-config-pr",
+            post(onboarding_routes::handle_onboarding_open_config_pr),
+        )
+        .route(
+            "/onboarding/pr-status",
+            post(onboarding_routes::handle_onboarding_pr_status),
+        )
+        .route(
+            "/onboarding/enroll",
+            post(onboarding_routes::handle_onboarding_enroll),
+        )
+        .route(
+            "/onboarding/approvals/{approval_id}",
+            post(onboarding_routes::handle_resolve_onboarding_approval),
         )
         .route(
             "/inception/{id}/authorize-enroll",

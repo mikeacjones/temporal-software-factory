@@ -9,6 +9,7 @@ pub mod console_routes;
 pub mod contract_fixtures;
 pub mod helper_uds;
 pub mod ingress_control;
+pub mod onboarding_routes;
 pub mod ops_routes;
 pub mod qr;
 pub mod routes;
@@ -52,6 +53,13 @@ pub use console_routes::{
     LiveGhOnboardingRepoHeadVerifier, LiveSessionTurnDispatcher, OnboardingDryRunCheckVerifier,
     OnboardingRepoHeadVerifier, SessionTurnDispatchError, SessionTurnDispatcher,
     TemporalInteractiveTurnClient, VerifiedRepoHead, render_projects_toml_canonical_diff,
+};
+pub use onboarding_routes::{
+    InspectedRepoSnapshot, LiveDisposableOnboardingDryRunExecutor, LiveGhOnboardingPrOpener,
+    LiveGhOnboardingPrStatusChecker, LiveOnboardingInspector, OnboardingDryRunCheckResult,
+    OnboardingDryRunExecutionInput, OnboardingDryRunExecutionOutput, OnboardingDryRunExecutor,
+    OnboardingInspector, OnboardingPrOpener, OnboardingPrStatusChecker, OnboardingPrStatusResult,
+    OpenConfigPrExecutionRequest, OpenConfigPrPayload, OpenedConfigPrResult,
 };
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 
@@ -197,6 +205,14 @@ pub struct UiConsoleState {
     pub repo_head_verifier: Arc<dyn OnboardingRepoHeadVerifier>,
     /// Isolated disposable Runner `[preflight]` + `[[checks]]` receipt verifier enforced fail-closed for `onboarding.enroll`.
     pub dry_run_check_verifier: Arc<dyn OnboardingDryRunCheckVerifier>,
+    /// Injectable read-only repository inspector for Step 1 (`POST /local/v1/onboarding/inspect`).
+    pub onboarding_inspector: Arc<dyn OnboardingInspector>,
+    /// Injectable disposable Runner executor for Step 3 (`POST /local/v1/onboarding/dry-run`).
+    pub onboarding_dry_run_executor: Arc<dyn OnboardingDryRunExecutor>,
+    /// Injectable config PR opener for Step 4 (`onboarding.open_config_pr` / `config.open_pr`).
+    pub onboarding_pr_opener: Arc<dyn OnboardingPrOpener>,
+    /// Injectable PR merge-status & post-merge `HEAD` checker for Step 5 (`POST /local/v1/onboarding/pr-status`).
+    pub onboarding_pr_status_checker: Arc<dyn OnboardingPrStatusChecker>,
     /// Ingress-owned in-memory 120s single-use pairing challenges (never written to disk, Spec §3.2).
     pub pairing_challenges: Arc<PairingChallengeStore>,
     /// Ingress-owned active SSE / long-poll stream registry for immediate revocation teardown.
@@ -238,6 +254,10 @@ impl UiConsoleState {
             approval_executor: Arc::new(DefaultApprovalOperationExecutor),
             repo_head_verifier: Arc::new(LiveGhOnboardingRepoHeadVerifier::default()),
             dry_run_check_verifier: Arc::new(HostOnboardingDryRunCheckVerifier),
+            onboarding_inspector: Arc::new(LiveOnboardingInspector::default()),
+            onboarding_dry_run_executor: Arc::new(LiveDisposableOnboardingDryRunExecutor::default()),
+            onboarding_pr_opener: Arc::new(LiveGhOnboardingPrOpener::default()),
+            onboarding_pr_status_checker: Arc::new(LiveGhOnboardingPrStatusChecker::default()),
             pairing_challenges: Arc::new(PairingChallengeStore::new()),
             stream_registry: Arc::new(DeviceStreamRegistry::new()),
             tls_spki_pin: None,
@@ -587,6 +607,43 @@ impl UiConsoleState {
         dry_run_check_verifier: Arc<dyn OnboardingDryRunCheckVerifier>,
     ) -> Self {
         self.dry_run_check_verifier = dry_run_check_verifier;
+        self
+    }
+
+    /// Override the Step 1 read-only repository inspector (defaults to [`LiveOnboardingInspector`]).
+    pub fn with_onboarding_inspector(
+        mut self,
+        onboarding_inspector: Arc<dyn OnboardingInspector>,
+    ) -> Self {
+        self.onboarding_inspector = onboarding_inspector;
+        self
+    }
+
+    /// Override the Step 3 disposable Runner dry-run executor
+    /// (defaults to [`LiveDisposableOnboardingDryRunExecutor`]).
+    pub fn with_onboarding_dry_run_executor(
+        mut self,
+        onboarding_dry_run_executor: Arc<dyn OnboardingDryRunExecutor>,
+    ) -> Self {
+        self.onboarding_dry_run_executor = onboarding_dry_run_executor;
+        self
+    }
+
+    /// Override the Step 4 config PR opener (defaults to [`LiveGhOnboardingPrOpener`]).
+    pub fn with_onboarding_pr_opener(
+        mut self,
+        onboarding_pr_opener: Arc<dyn OnboardingPrOpener>,
+    ) -> Self {
+        self.onboarding_pr_opener = onboarding_pr_opener;
+        self
+    }
+
+    /// Override the Step 5 PR merge-status checker (defaults to [`LiveGhOnboardingPrStatusChecker`]).
+    pub fn with_onboarding_pr_status_checker(
+        mut self,
+        onboarding_pr_status_checker: Arc<dyn OnboardingPrStatusChecker>,
+    ) -> Self {
+        self.onboarding_pr_status_checker = onboarding_pr_status_checker;
         self
     }
 
