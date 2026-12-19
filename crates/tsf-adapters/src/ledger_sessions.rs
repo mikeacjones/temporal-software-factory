@@ -767,26 +767,54 @@ impl RunsLedger {
                     params![req.session_id, req.device_id, next_revision, exp, req.now_ms],
                 )?;
 
-                // Replace any prior writer attachment rows for this session cleanly.
-                self.conn.execute(
-                    "DELETE FROM interactive_attachments WHERE session_id = ?1 AND mode = 'writer'",
-                    params![req.session_id],
-                )?;
-                let att_id = mint_prefixed_id("att")?;
-                self.conn.execute(
-                    "INSERT INTO interactive_attachments (
-                        attachment_id, session_id, device_id, mode, writer_revision,
-                        lease_expires_at_ms, connected_at_ms, last_seen_at_ms
-                     ) VALUES (?1, ?2, ?3, 'writer', ?4, ?5, ?6, ?6)",
-                    params![
-                        att_id,
-                        req.session_id,
-                        req.device_id,
-                        next_revision,
-                        exp,
-                        req.now_ms,
-                    ],
-                )?;
+                // Preserve the active writer's `attachment_id` across same-device renewals so a
+                // concurrent `/detach` never races against a freshly rotated attachment ID.
+                let existing_same_writer_att: Option<String> = if is_same_writer {
+                    self.conn
+                        .query_row(
+                            "SELECT attachment_id FROM interactive_attachments
+                             WHERE session_id = ?1 AND device_id = ?2 AND mode = 'writer'
+                             ORDER BY connected_at_ms DESC LIMIT 1",
+                            params![req.session_id, req.device_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                } else {
+                    None
+                };
+
+                let att_id = if let Some(existing_att_id) = existing_same_writer_att {
+                    self.conn.execute(
+                        "UPDATE interactive_attachments
+                         SET writer_revision = ?2,
+                             lease_expires_at_ms = ?3,
+                             last_seen_at_ms = ?4
+                         WHERE attachment_id = ?1",
+                        params![existing_att_id, next_revision, exp, req.now_ms],
+                    )?;
+                    existing_att_id
+                } else {
+                    self.conn.execute(
+                        "DELETE FROM interactive_attachments WHERE session_id = ?1 AND mode = 'writer'",
+                        params![req.session_id],
+                    )?;
+                    let new_att_id = mint_prefixed_id("att")?;
+                    self.conn.execute(
+                        "INSERT INTO interactive_attachments (
+                            attachment_id, session_id, device_id, mode, writer_revision,
+                            lease_expires_at_ms, connected_at_ms, last_seen_at_ms
+                         ) VALUES (?1, ?2, ?3, 'writer', ?4, ?5, ?6, ?6)",
+                        params![
+                            new_att_id,
+                            req.session_id,
+                            req.device_id,
+                            next_revision,
+                            exp,
+                            req.now_ms,
+                        ],
+                    )?;
+                    new_att_id
+                };
                 (att_id, next_revision, Some(exp))
             }
         };
@@ -2377,8 +2405,45 @@ impl RunsLedger {
         &self,
         p: &CreateFeatureRequestParams,
     ) -> Result<FeatureSummaryDto, SessionLedgerError> {
-        let feature_id = mint_prefixed_id("ftr")?;
+        self.create_feature_request_idempotent(p, None)
+    }
+
+    /// Principal-scoped idempotent Feature Request creation: when `idempotency_key` is supplied,
+    /// retries with identical `(project_id, repo, request_body_sha256, involvement, created_by_principal)`
+    /// return the original `FeatureSummaryDto` without duplicating rows, while mismatched reuse
+    /// fails closed with `SessionLedgerError::Conflict`.
+    pub fn create_feature_request_idempotent(
+        &self,
+        p: &CreateFeatureRequestParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<FeatureSummaryDto, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
         let request_body_sha256 = sha256_hex(p.request_body.as_bytes());
+        let idemp_trimmed = idempotency_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let feature_id = if let Some(key) = idemp_trimmed {
+            let scoped = format!("feature-idemp-v1|{}|{key}", p.created_by_principal);
+            let derived_id = format!("ftr_{}", &sha256_hex(scoped.as_bytes())[..24]);
+            if let Some(existing) = load_feature_summary_conn(&self.conn, &derived_id)? {
+                if existing.created_by_principal != p.created_by_principal
+                    || existing.project_id != p.project_id
+                    || existing.repo != p.repo
+                    || existing.request_body_sha256 != request_body_sha256
+                    || existing.involvement != p.involvement
+                {
+                    return Err(SessionLedgerError::Conflict(
+                        "idempotency_key already used for a different feature request".into(),
+                    ));
+                }
+                tx.commit()?;
+                return Ok(existing);
+            }
+            derived_id
+        } else {
+            mint_prefixed_id("ftr")?
+        };
         let plan_state = match p.involvement {
             ConsoleFeatureInvolvement::Autonomous => ConsolePlanAuthorizationState::PolicyAuthorized,
             ConsoleFeatureInvolvement::HandsOn | ConsoleFeatureInvolvement::Checkpoint => {
@@ -2415,6 +2480,7 @@ impl RunsLedger {
                 p.now_ms,
             ],
         )?;
+        tx.commit()?;
         self.bump_ui_change();
 
         Ok(FeatureSummaryDto {

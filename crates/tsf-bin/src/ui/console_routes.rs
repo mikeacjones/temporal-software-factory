@@ -742,11 +742,13 @@ fn resolve_project_feature_limits(
 pub async fn handle_create_feature(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    headers: HeaderMap,
     Json(req): Json<CreateFeatureRequestBody>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::FeatureRequestManage) {
         return resp;
     }
+    let idemp = extract_idempotency_key(&headers);
     let project_id = req.project_id.trim().to_string();
     let request_body = req.request.trim().to_string();
     if project_id.is_empty() || request_body.is_empty() {
@@ -785,18 +787,21 @@ pub async fn handle_create_feature(
 
     let created = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.create_feature_request(&CreateFeatureRequestParams {
-            project_id,
-            repo,
-            parent_issue_number,
-            workitem_id,
-            involvement,
-            request_body,
-            policy_revision: format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"),
-            limits,
-            created_by_principal: caller.principal(),
-            now_ms,
-        })
+        guard.create_feature_request_idempotent(
+            &CreateFeatureRequestParams {
+                project_id,
+                repo,
+                parent_issue_number,
+                workitem_id,
+                involvement,
+                request_body,
+                policy_revision: format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"),
+                limits,
+                created_by_principal: caller.principal(),
+                now_ms,
+            },
+            idemp.as_deref(),
+        )
     };
     match created {
         Ok(summary) => json_no_store(StatusCode::CREATED, &summary),
