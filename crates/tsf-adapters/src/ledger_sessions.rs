@@ -2426,7 +2426,7 @@ impl RunsLedger {
         let feature_id = if let Some(key) = idemp_trimmed {
             let scoped = format!("feature-idemp-v1|{}|{key}", p.created_by_principal);
             let derived_id = format!("ftr_{}", &sha256_hex(scoped.as_bytes())[..24]);
-            if let Some(existing) = load_feature_summary_conn(&self.conn, &derived_id)? {
+            if let Some(existing) = self.get_feature_request(&derived_id)? {
                 if existing.created_by_principal != p.created_by_principal
                     || existing.project_id != p.project_id
                     || existing.repo != p.repo
