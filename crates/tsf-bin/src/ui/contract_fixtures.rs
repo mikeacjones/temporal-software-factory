@@ -8,6 +8,12 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::ledger::{CiHealthRow, DiscoveryRow};
+use tsf_adapters::ledger_ui::{
+    UiAttentionItem, UiConsoleSnapshot, UiEventBlock, UiProjectBlackboardView, UiQuotaGauge,
+    UiWorkItemSnapshot,
+};
+use tsf_policy::config::AutonomyMode;
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, APPROVAL_MANIFEST_TTL_MS, ApprovalManifest, ApprovalStatus,
     AttachmentMode, CONSOLE_CONTRACT_VERSION, CallerAuthority, CheckpointPackageDto,
@@ -24,8 +30,14 @@ use tsf_policy::console_contracts::{
     SessionSummaryDto, SessionsListResponse, SkillEntryDto, SkillsResponse, WatchAssessmentDto,
     WatchCursorDto, WatchesResponse,
 };
+use tsf_policy::evidence::CiHealthStepSummary;
+use tsf_policy::ui::{
+    UiBlockSchema, UiChannelNode, UiCompactedChannelTree, UiProjectTreeGroup,
+    canonical_ui_channel_path,
+};
 
 use crate::ui::console_routes::compute_console_schema_sha256;
+use crate::ui::routes::UiEventsPollResponse;
 
 /// Deterministic build identifier stamped into exported golden fixtures so byte-for-byte
 /// drift checks remain reproducible across commits and dirty worktrees.
@@ -60,52 +72,219 @@ pub fn build_golden_console_fixtures() -> BTreeMap<String, Value> {
         .expect("serialize meta"),
     );
 
-    // 2. snapshot
-    map.insert(
-        "snapshot".to_string(),
-        json!({
-            "latest_cursor": 42,
-            "unread_count": 1,
-            "projects": ["temporal-sdk-zig"],
-            "channels": [
-                { "path": "temporal-sdk-zig/general", "unread": 1, "last_cursor": 42 }
+    // 2. snapshot & 3. events_poll (serialized directly from live UiConsoleSnapshot / UiEventsPollResponse DTOs)
+    let issue_101_sha = sha256_hex(b"issue-101-body");
+    let actionable_event = UiEventBlock {
+        cursor_id: 41,
+        project_id: "temporal-sdk-zig".to_string(),
+        channel_path: "temporal-sdk-zig/general".to_string(),
+        canonical_channel: canonical_ui_channel_path("temporal-sdk-zig/general"),
+        thread_id: "workitem/temporal-sdk-zig/issue-101".to_string(),
+        workitem_id: Some("workitem/temporal-sdk-zig/issue-101".to_string()),
+        run_ulid: Some("01JEXAMPLE0000000000000001".to_string()),
+        block_schema: "hitl-question@1".to_string(),
+        schema_title: UiBlockSchema::parse("hitl-question@1")
+            .display_title()
+            .to_string(),
+        actionable: true,
+        prompt_rev: Some(1),
+        issue_body_sha256: Some(issue_101_sha.clone()),
+        payload: json!({ "question": "Approve protocol v2 framing?" }),
+        created_at_ms: BASE_TS_MS - 1_000,
+    };
+    let review_event = UiEventBlock {
+        cursor_id: 42,
+        project_id: "temporal-sdk-zig".to_string(),
+        channel_path: "temporal-sdk-zig/pr/12".to_string(),
+        canonical_channel: canonical_ui_channel_path("temporal-sdk-zig/pr/12"),
+        thread_id: "workitem/temporal-sdk-zig/issue-101".to_string(),
+        workitem_id: Some("workitem/temporal-sdk-zig/issue-101".to_string()),
+        run_ulid: Some("01JEXAMPLE0000000000000001".to_string()),
+        block_schema: "review-finding@1".to_string(),
+        schema_title: UiBlockSchema::parse("review-finding@1")
+            .display_title()
+            .to_string(),
+        actionable: false,
+        prompt_rev: None,
+        issue_body_sha256: None,
+        payload: json!({ "verdict": "approve", "summary": "All cold checks green" }),
+        created_at_ms: BASE_TS_MS,
+    };
+
+    let channel_tree = UiCompactedChannelTree {
+        projects: vec![UiProjectTreeGroup {
+            project_id: "temporal-sdk-zig".to_string(),
+            enabled: true,
+            autonomy_mode: AutonomyMode::HumanMerge,
+            total_events: 2,
+            actionable_count: 1,
+            active_discoveries: 1,
+            ci_health_steps: 1,
+            channels: vec![
+                UiChannelNode {
+                    channel_path: "temporal-sdk-zig/general".to_string(),
+                    label: "general".to_string(),
+                    event_count: 1,
+                    actionable_count: 1,
+                    latest_cursor_id: 41,
+                    latest_created_at_ms: Some(BASE_TS_MS - 1_000),
+                    compacted_idle: false,
+                },
+                UiChannelNode {
+                    channel_path: "temporal-sdk-zig/pr/12".to_string(),
+                    label: "pr/12".to_string(),
+                    event_count: 1,
+                    actionable_count: 0,
+                    latest_cursor_id: 42,
+                    latest_created_at_ms: Some(BASE_TS_MS),
+                    compacted_idle: false,
+                },
             ],
-            "inbox": [
-                {
-                    "thread_id": "workitem/temporal-sdk-zig/issue-101",
-                    "project_id": "temporal-sdk-zig",
-                    "actionable_event_count": 1,
-                    "is_unread": true
-                }
-            ],
-            "quota": {
-                "agy:gemini": { "remaining_fraction": 0.88, "resets_at_ms": BASE_TS_MS + 3_600_000 },
-                "codex:chatgpt": { "remaining_fraction": 0.94, "resets_at_ms": BASE_TS_MS + 3_600_000 }
-            }
-        }),
+        }],
+        global_channels: vec![UiChannelNode {
+            channel_path: "ops".to_string(),
+            label: "ops".to_string(),
+            event_count: 0,
+            actionable_count: 0,
+            latest_cursor_id: 0,
+            latest_created_at_ms: None,
+            compacted_idle: true,
+        }],
+    };
+
+    let attention_inbox = vec![UiAttentionItem {
+        thread_id: "workitem/temporal-sdk-zig/issue-101".to_string(),
+        project_id: "temporal-sdk-zig".to_string(),
+        channel_path: "temporal-sdk-zig/general".to_string(),
+        workitem_id: Some("workitem/temporal-sdk-zig/issue-101".to_string()),
+        actionable_event_count: 1,
+        is_unread: true,
+        unread_from_cursor: 41,
+        snoozed_until_ms: None,
+        is_snoozed: false,
+        early_woken_from_snooze: false,
+        last_reply_cursor: None,
+        latest_event: actionable_event.clone(),
+    }];
+
+    let workitems = vec![UiWorkItemSnapshot {
+        workitem_id: "workitem/temporal-sdk-zig/issue-101".to_string(),
+        project_id: "temporal-sdk-zig".to_string(),
+        repo: "mikeacjones/temporal-sdk-zig".to_string(),
+        status: "action_required".to_string(),
+        latest_run_ulid: Some("01JEXAMPLE0000000000000001".to_string()),
+        latest_task: Some("implement".to_string()),
+        runner_pool: Some("linux-standard".to_string()),
+        harness: Some("agy".to_string()),
+        model: Some("gemini-4-neon-high".to_string()),
+        epoch_id: Some(1),
+        head_sha: Some("4b227777d4dd1fc61c6f884f48641d02b4d121d3".to_string()),
+        failure_bucket: None,
+        fault_code: None,
+        total_runs: 1,
+        latest_cursor_id: Some(42),
+        latest_block_schema: Some("review-finding@1".to_string()),
+        actionable: true,
+        prompt_rev: Some(1),
+        issue_body_sha256: Some(issue_101_sha),
+        updated_at_ms: BASE_TS_MS,
+    }];
+
+    let quota_gauges = vec![
+        UiQuotaGauge {
+            pool: "agy:gemini".to_string(),
+            label: "Gemini (agy)".to_string(),
+            remaining_fraction: Some(0.88),
+            reserve_fraction: 0.15,
+            available_above_reserve: Some(true),
+            resets_at_ms: Some(BASE_TS_MS + 3_600_000),
+            captured_at_ms: Some(BASE_TS_MS),
+            source_run_ulid: Some("01JEXAMPLE0000000000000001".to_string()),
+        },
+        UiQuotaGauge {
+            pool: "codex:chatgpt".to_string(),
+            label: "Codex (ChatGPT)".to_string(),
+            remaining_fraction: Some(0.94),
+            reserve_fraction: 0.15,
+            available_above_reserve: Some(true),
+            resets_at_ms: Some(BASE_TS_MS + 3_600_000),
+            captured_at_ms: Some(BASE_TS_MS),
+            source_run_ulid: None,
+        },
+    ];
+
+    let mut blackboards = BTreeMap::new();
+    blackboards.insert(
+        "temporal-sdk-zig".to_string(),
+        UiProjectBlackboardView {
+            project_id: "temporal-sdk-zig".to_string(),
+            active_discoveries: vec![DiscoveryRow {
+                discovery_id: "disc_01jcontract000000000001".to_string(),
+                project_id: "temporal-sdk-zig".to_string(),
+                repo: "mikeacjones/temporal-sdk-zig".to_string(),
+                kind: "architecture_invariant".to_string(),
+                anchor_hash: sha256_hex(b"src/update.zig:frame_v2"),
+                paths_json: "[\"src/update.zig\"]".to_string(),
+                symbol: Some("frameUpdateMessage".to_string()),
+                summary: "Protocol v2 framing requires deterministic sequence ordering".to_string(),
+                status: "active".to_string(),
+                source_run_ulid: "01JEXAMPLE0000000000000001".to_string(),
+                created_at_ms: BASE_TS_MS - 60_000,
+                expires_at_ms: BASE_TS_MS + 86_400_000,
+            }],
+            stale_discoveries: Vec::new(),
+            ci_health_rollups: vec![CiHealthStepSummary {
+                repo: "mikeacjones/temporal-sdk-zig".to_string(),
+                step_name: "zig build test".to_string(),
+                pass_count: 14,
+                flake_count: 0,
+                fail_count: 0,
+                refused_count: 0,
+                latest_recorded_at_ms: BASE_TS_MS,
+            }],
+            recent_ci_sightings: vec![CiHealthRow {
+                sighting_id: 1,
+                project_id: "temporal-sdk-zig".to_string(),
+                repo: "mikeacjones/temporal-sdk-zig".to_string(),
+                step_name: "zig build test".to_string(),
+                event_kind: "pass".to_string(),
+                duration_ms: 48_210,
+                failure_sig_hash: None,
+                fault_code: None,
+                run_ulid: "01JEXAMPLE0000000000000001".to_string(),
+                recorded_at_ms: BASE_TS_MS,
+            }],
+        },
     );
 
-    // 3. events_poll
+    map.insert(
+        "snapshot".to_string(),
+        serde_json::to_value(UiConsoleSnapshot {
+            cursor: 42,
+            server_time_ms: BASE_TS_MS + 10_000,
+            channel_tree: channel_tree.clone(),
+            attention_inbox: attention_inbox.clone(),
+            recent_events: vec![actionable_event, review_event.clone()],
+            workitems: workitems.clone(),
+            quota_gauges: quota_gauges.clone(),
+            blackboards: blackboards.clone(),
+        })
+        .expect("serialize snapshot"),
+    );
+
     map.insert(
         "events_poll".to_string(),
-        json!({
-            "after_cursor": 41,
-            "latest_cursor": 42,
-            "events": [
-                {
-                    "cursor_id": 42,
-                    "project_id": "temporal-sdk-zig",
-                    "channel_path": "temporal-sdk-zig/pr/12",
-                    "thread_id": "workitem/temporal-sdk-zig/issue-101",
-                    "workitem_id": "workitem/temporal-sdk-zig/issue-101",
-                    "run_ulid": "01JEXAMPLE0000000000000001",
-                    "block_schema": "review-finding@1",
-                    "actionable": false,
-                    "payload": { "verdict": "approve", "summary": "All cold checks green" },
-                    "created_at_ms": BASE_TS_MS
-                }
-            ]
-        }),
+        serde_json::to_value(UiEventsPollResponse {
+            cursor: 42,
+            server_time_ms: BASE_TS_MS + 10_000,
+            events: vec![review_event],
+            channel_tree,
+            attention_inbox,
+            workitems,
+            quota_gauges,
+            blackboards,
+        })
+        .expect("serialize events_poll"),
     );
 
     // 4-7. features, feature_detail, checkpoint_package, human_only_blocker

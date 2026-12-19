@@ -58,7 +58,7 @@ pub struct BlackboardQuery {
 }
 
 /// Response returned by `GET /api/v1/events?after=<cursor>`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiEventsPollResponse {
     pub cursor: i64,
     pub server_time_ms: i64,

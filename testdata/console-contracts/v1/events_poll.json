@@ -1,21 +1,195 @@
 {
-  "after_cursor": 41,
+  "attention_inbox": [
+    {
+      "actionable_event_count": 1,
+      "channel_path": "temporal-sdk-zig/general",
+      "early_woken_from_snooze": false,
+      "is_snoozed": false,
+      "is_unread": true,
+      "last_reply_cursor": null,
+      "latest_event": {
+        "actionable": true,
+        "block_schema": "hitl-question@1",
+        "canonical_channel": "temporal-sdk-zig/general",
+        "channel_path": "temporal-sdk-zig/general",
+        "created_at_ms": 1797694999000,
+        "cursor_id": 41,
+        "issue_body_sha256": "4c130a09297b617d347cdf95ca224d5529eeaae4cf011f5bf134a62cdbcaac3f",
+        "payload": {
+          "question": "Approve protocol v2 framing?"
+        },
+        "project_id": "temporal-sdk-zig",
+        "prompt_rev": 1,
+        "run_ulid": "01JEXAMPLE0000000000000001",
+        "schema_title": "hitl-question@1",
+        "thread_id": "workitem/temporal-sdk-zig/issue-101",
+        "workitem_id": "workitem/temporal-sdk-zig/issue-101"
+      },
+      "project_id": "temporal-sdk-zig",
+      "snoozed_until_ms": null,
+      "thread_id": "workitem/temporal-sdk-zig/issue-101",
+      "unread_from_cursor": 41,
+      "workitem_id": "workitem/temporal-sdk-zig/issue-101"
+    }
+  ],
+  "blackboards": {
+    "temporal-sdk-zig": {
+      "active_discoveries": [
+        {
+          "anchor_hash": "32fe033875fd8b8811b8075251a576d33be8a91184991859194e45e4b3f28659",
+          "created_at_ms": 1797694940000,
+          "discovery_id": "disc_01jcontract000000000001",
+          "expires_at_ms": 1797781400000,
+          "kind": "architecture_invariant",
+          "paths_json": "[\"src/update.zig\"]",
+          "project_id": "temporal-sdk-zig",
+          "repo": "mikeacjones/temporal-sdk-zig",
+          "source_run_ulid": "01JEXAMPLE0000000000000001",
+          "status": "active",
+          "summary": "Protocol v2 framing requires deterministic sequence ordering",
+          "symbol": "frameUpdateMessage"
+        }
+      ],
+      "ci_health_rollups": [
+        {
+          "fail_count": 0,
+          "flake_count": 0,
+          "latest_recorded_at_ms": 1797695000000,
+          "pass_count": 14,
+          "refused_count": 0,
+          "repo": "mikeacjones/temporal-sdk-zig",
+          "step_name": "zig build test"
+        }
+      ],
+      "project_id": "temporal-sdk-zig",
+      "recent_ci_sightings": [
+        {
+          "duration_ms": 48210,
+          "event_kind": "pass",
+          "failure_sig_hash": null,
+          "fault_code": null,
+          "project_id": "temporal-sdk-zig",
+          "recorded_at_ms": 1797695000000,
+          "repo": "mikeacjones/temporal-sdk-zig",
+          "run_ulid": "01JEXAMPLE0000000000000001",
+          "sighting_id": 1,
+          "step_name": "zig build test"
+        }
+      ],
+      "stale_discoveries": []
+    }
+  },
+  "channel_tree": {
+    "global_channels": [
+      {
+        "actionable_count": 0,
+        "channel_path": "ops",
+        "compacted_idle": true,
+        "event_count": 0,
+        "label": "ops",
+        "latest_created_at_ms": null,
+        "latest_cursor_id": 0
+      }
+    ],
+    "projects": [
+      {
+        "actionable_count": 1,
+        "active_discoveries": 1,
+        "autonomy_mode": "human_merge",
+        "channels": [
+          {
+            "actionable_count": 1,
+            "channel_path": "temporal-sdk-zig/general",
+            "compacted_idle": false,
+            "event_count": 1,
+            "label": "general",
+            "latest_created_at_ms": 1797694999000,
+            "latest_cursor_id": 41
+          },
+          {
+            "actionable_count": 0,
+            "channel_path": "temporal-sdk-zig/pr/12",
+            "compacted_idle": false,
+            "event_count": 1,
+            "label": "pr/12",
+            "latest_created_at_ms": 1797695000000,
+            "latest_cursor_id": 42
+          }
+        ],
+        "ci_health_steps": 1,
+        "enabled": true,
+        "project_id": "temporal-sdk-zig",
+        "total_events": 2
+      }
+    ]
+  },
+  "cursor": 42,
   "events": [
     {
       "actionable": false,
       "block_schema": "review-finding@1",
+      "canonical_channel": "temporal-sdk-zig/pr/12",
       "channel_path": "temporal-sdk-zig/pr/12",
       "created_at_ms": 1797695000000,
       "cursor_id": 42,
+      "issue_body_sha256": null,
       "payload": {
         "summary": "All cold checks green",
         "verdict": "approve"
       },
       "project_id": "temporal-sdk-zig",
+      "prompt_rev": null,
       "run_ulid": "01JEXAMPLE0000000000000001",
+      "schema_title": "Review Finding",
       "thread_id": "workitem/temporal-sdk-zig/issue-101",
       "workitem_id": "workitem/temporal-sdk-zig/issue-101"
     }
   ],
-  "latest_cursor": 42
+  "quota_gauges": [
+    {
+      "available_above_reserve": true,
+      "captured_at_ms": 1797695000000,
+      "label": "Gemini (agy)",
+      "pool": "agy:gemini",
+      "remaining_fraction": 0.88,
+      "reserve_fraction": 0.15,
+      "resets_at_ms": 1797698600000,
+      "source_run_ulid": "01JEXAMPLE0000000000000001"
+    },
+    {
+      "available_above_reserve": true,
+      "captured_at_ms": 1797695000000,
+      "label": "Codex (ChatGPT)",
+      "pool": "codex:chatgpt",
+      "remaining_fraction": 0.94,
+      "reserve_fraction": 0.15,
+      "resets_at_ms": 1797698600000,
+      "source_run_ulid": null
+    }
+  ],
+  "server_time_ms": 1797695010000,
+  "workitems": [
+    {
+      "actionable": true,
+      "epoch_id": 1,
+      "failure_bucket": null,
+      "fault_code": null,
+      "harness": "agy",
+      "head_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3",
+      "issue_body_sha256": "4c130a09297b617d347cdf95ca224d5529eeaae4cf011f5bf134a62cdbcaac3f",
+      "latest_block_schema": "review-finding@1",
+      "latest_cursor_id": 42,
+      "latest_run_ulid": "01JEXAMPLE0000000000000001",
+      "latest_task": "implement",
+      "model": "gemini-4-neon-high",
+      "project_id": "temporal-sdk-zig",
+      "prompt_rev": 1,
+      "repo": "mikeacjones/temporal-sdk-zig",
+      "runner_pool": "linux-standard",
+      "status": "action_required",
+      "total_runs": 1,
+      "updated_at_ms": 1797695000000,
+      "workitem_id": "workitem/temporal-sdk-zig/issue-101"
+    }
+  ]
 }

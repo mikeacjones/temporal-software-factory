@@ -39,6 +39,7 @@ use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, CreateHumanOnlyBlockerParams, CreateProposalAndApprovalParams,
 };
+use tsf_adapters::ledger_ui::UiConsoleSnapshot;
 use tsf_adapters::skills_pack::embedded_skills_pack;
 use tsf_bin::auth::DEFAULT_UI_SECRET_ACCOUNT;
 use tsf_bin::ctl_contract::{SchemaTarget, render_schema_json};
@@ -59,6 +60,7 @@ use tsf_bin::ui::ingress_control::{
     IngressControlRequest, IngressControlResponse, send_ingress_control_request,
     spawn_ingress_control_server,
 };
+use tsf_bin::ui::routes::UiEventsPollResponse;
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
 use tsf_policy::config::ProjectsConfig;
 use tsf_policy::console_contracts::{
@@ -1018,6 +1020,21 @@ fn golden_console_contract_fixtures_match_rust_serializers_byte_for_byte_and_rou
     // 3. Strictly round-trip typed Rust DTOs against the committed fixture files.
     let load = |name: &str| fs::read_to_string(fixtures_dir.join(format!("{name}.json"))).unwrap();
     let _: ConsoleMetaResponse = serde_json::from_str(&load("meta")).unwrap();
+    let snapshot: UiConsoleSnapshot = serde_json::from_str(&load("snapshot")).unwrap();
+    assert_eq!(snapshot.cursor, 42);
+    assert_eq!(snapshot.attention_inbox.len(), 1);
+    assert_eq!(snapshot.recent_events.len(), 2);
+    assert_eq!(snapshot.workitems.len(), 1);
+    assert_eq!(snapshot.quota_gauges.len(), 2);
+    assert_eq!(snapshot.blackboards.len(), 1);
+    let events_poll: UiEventsPollResponse = serde_json::from_str(&load("events_poll")).unwrap();
+    assert_eq!(events_poll.cursor, 42);
+    assert_eq!(events_poll.events.len(), 1);
+    assert_eq!(events_poll.attention_inbox, snapshot.attention_inbox);
+    assert_eq!(events_poll.channel_tree, snapshot.channel_tree);
+    assert_eq!(events_poll.workitems, snapshot.workitems);
+    assert_eq!(events_poll.quota_gauges, snapshot.quota_gauges);
+    assert_eq!(events_poll.blackboards, snapshot.blackboards);
     let _: DoctorReportResponse = serde_json::from_str(&load("doctor")).unwrap();
     let _: OpsStatusResponse = serde_json::from_str(&load("ops_status")).unwrap();
     let _: CliInventoryResponse = serde_json::from_str(&load("clis")).unwrap();
