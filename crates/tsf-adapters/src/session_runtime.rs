@@ -23,13 +23,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,8 @@ use crate::ledger_sessions::{
 use crate::mcp_session::{
     CONTAINER_MCP_BROKER_SOCKET_PATH, McpSessionContext, McpSessionHostBroker,
     allowed_tools_for_profile, is_operation_allowed_for_profile,
-    is_proposal_kind_allowed_for_profile, required_authority_for_proposal,
+    is_proposal_kind_allowed_for_profile, is_valid_host_onboarding_target,
+    required_authority_for_proposal,
 };
 pub use crate::mcp_session::{TurnYieldReason, TurnYieldSignal};
 use crate::reaper::{
@@ -330,12 +331,12 @@ pub fn persist_bootstrap_proposals_to_ledger(
             continue;
         }
         let target = env.target.trim();
-        if target.is_empty() || target.contains('\0') || target.contains("..") {
+        if !is_valid_host_onboarding_target(target) {
             tracing::warn!(
                 session_id,
                 turn_id,
                 target,
-                "rejecting invalid bootstrap proposal target"
+                "rejecting out-of-scope bootstrap proposal target (must be 'host' or 'host:<component>')"
             );
             continue;
         }
@@ -3881,6 +3882,10 @@ pub struct ExecuteTurnAttemptRequest {
     pub fallback_reason: Option<String>,
     /// Optional per-turn execution deadline in seconds (clamped to `60s..=2100s`, 20m default / 35m max).
     pub timeout_secs: Option<u64>,
+    /// Remaining overall turn budget computed once from `turn_deadline = Instant::now() + effective_timeout`
+    /// so continuation-fallback retries share a single overall deadline and never overrun the
+    /// enclosing Temporal activity timeout.
+    pub remaining_timeout: Option<Duration>,
 }
 
 /// Alias for [`ExecuteTurnAttemptRequest`].
@@ -3947,6 +3952,13 @@ pub trait SessionTurnExecutor: Send + Sync {
     ) -> BoxRuntimeFuture<'a, Result<(), String>> {
         let _ = container_name;
         Box::pin(async { Ok(()) })
+    }
+
+    /// Default per-turn timeout configured on this executor (used when a turn request leaves
+    /// `timeout_secs` unset so `InteractiveSessionRuntime` can compute a single overall turn
+    /// deadline spanning initial attempt + continuation fallback).
+    fn default_turn_timeout(&self) -> Duration {
+        DEFAULT_SESSION_TURN_TIMEOUT
     }
 }
 
@@ -4209,7 +4221,7 @@ pub fn build_session_container_run_args(
                 "-e".to_string(),
                 "HOME=/tmp/tsf-home".to_string(),
                 "-e".to_string(),
-                "CODEX_HOME=/tmp/tsf-home/.codex".to_string(),
+                "CODEX_HOME=/tmp/codex-home".to_string(),
             ]);
             if let Some(env_file) = bootstrap_env_file {
                 args.push("--env-file".to_string());
@@ -4317,15 +4329,42 @@ pub fn build_session_container_run_args(
 
     args.push(image.clone());
 
-    if !invocation.env_unset.is_empty() {
-        args.push("env".to_string());
+    if req.execution_mode == SessionExecutionMode::BootstrapContainer {
+        // Materialize refreshless `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` inside container-local tmpfs
+        // `/tmp/codex-home/auth.json` (`umask 077`, `chmod 600`), unset the transport env var
+        // BEFORE exec'ing the CLI, set `CODEX_HOME=/tmp/codex-home`, and preserve zero host mounts!
+        let mut launcher = String::from(
+            "set -eu; umask 077; mkdir -p /tmp/tsf-home /tmp/codex-home; \
+if [ -n \"${TSF_BOOTSTRAP_CODEX_AUTH_JSON:-}\" ]; then \
+printf '%s\\n' \"$TSF_BOOTSTRAP_CODEX_AUTH_JSON\" > /tmp/codex-home/auth.json; \
+chmod 600 /tmp/codex-home/auth.json; \
+unset TSF_BOOTSTRAP_CODEX_AUTH_JSON; \
+fi; \
+export HOME=/tmp/tsf-home CODEX_HOME=/tmp/codex-home; ",
+        );
         for var in &invocation.env_unset {
-            args.push("-u".to_string());
-            args.push(var.clone());
+            if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                launcher.push_str(&format!("unset {var}; "));
+            }
         }
+        launcher.push_str("exec \"$@\"");
+        args.push("sh".to_string());
+        args.push("-c".to_string());
+        args.push(launcher);
+        args.push("tsf-bootstrap-launcher".to_string());
+        args.push(invocation.program.clone());
+        args.extend(invocation.args.iter().cloned());
+    } else {
+        if !invocation.env_unset.is_empty() {
+            args.push("env".to_string());
+            for var in &invocation.env_unset {
+                args.push("-u".to_string());
+                args.push(var.clone());
+            }
+        }
+        args.push(invocation.program.clone());
+        args.extend(invocation.args.iter().cloned());
     }
-    args.push(invocation.program.clone());
-    args.extend(invocation.args.iter().cloned());
 
     Ok(args)
 }
@@ -4385,18 +4424,129 @@ impl Drop for EphemeralTurnStagingDir {
     }
 }
 
-fn write_mode_0600(path: &Path, bytes: &[u8]) -> Result<(), SessionRuntimeError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+/// Write `bytes` to `rel_path` strictly confined inside `root_dir` with file permissions `mode`,
+/// failing closed on any symlink component, parent-directory traversal (`..`), canonical escape
+/// outside `root_dir`, or symlink target (`O_NOFOLLOW`).
+///
+/// Guarantees a malicious repository checkout (e.g. `.agents -> /outside/dir`) can NEVER cause
+/// TSF to write or `chmod` any path outside `root_dir`.
+pub fn write_confined_file(
+    root_dir: &Path,
+    rel_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), SessionRuntimeError> {
+    let root_meta = fs::symlink_metadata(root_dir).map_err(|e| {
+        SessionRuntimeError::Executor(format!(
+            "confined write root '{}' is unavailable: {e}",
+            root_dir.display()
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "confined write root '{}' must be a real directory (not a symlink)",
+            root_dir.display()
+        )));
     }
+    let canonical_root = fs::canonicalize(root_dir)?;
+
+    let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => normal_parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SessionRuntimeError::Executor(format!(
+                    "refusing confined write with non-relative or traversal path '{}'",
+                    rel_path.display()
+                )));
+            }
+        }
+    }
+    let Some((file_name, parent_dirs)) = normal_parts.split_last() else {
+        return Err(SessionRuntimeError::Executor(
+            "refusing confined write with empty relative path".into(),
+        ));
+    };
+
+    let mut cur = root_dir.to_path_buf();
+    for dir_part in parent_dirs {
+        cur.push(dir_part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SessionRuntimeError::Executor(format!(
+                        "refusing to traverse symlink directory component '{}' inside confined root '{}'",
+                        cur.display(),
+                        root_dir.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(SessionRuntimeError::Executor(format!(
+                        "refusing confined write: ancestor component '{}' is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&cur)?;
+                let created_meta = fs::symlink_metadata(&cur)?;
+                if created_meta.file_type().is_symlink() || !created_meta.file_type().is_dir() {
+                    return Err(SessionRuntimeError::Executor(format!(
+                        "refusing confined write: newly created component '{}' is not a real directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) => return Err(SessionRuntimeError::Io(e)),
+        }
+        let canonical_cur = fs::canonicalize(&cur)?;
+        if !canonical_cur.starts_with(&canonical_root) {
+            return Err(SessionRuntimeError::Executor(format!(
+                "refusing confined write: directory '{}' resolved outside root '{}'",
+                cur.display(),
+                root_dir.display()
+            )));
+        }
+    }
+
+    let target_path = cur.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(SessionRuntimeError::Executor(format!(
+                "refusing to overwrite symlink target '{}' inside confined root '{}'",
+                target_path.display(),
+                root_dir.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(SessionRuntimeError::Executor(format!(
+                "refusing confined write: target '{}' is not a regular file",
+                target_path.display()
+            )));
+        }
+    }
+
     let mut f = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target_path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                SessionRuntimeError::Executor(format!(
+                    "refusing to follow symlink target '{}' (O_NOFOLLOW)",
+                    target_path.display()
+                ))
+            } else {
+                SessionRuntimeError::Io(e)
+            }
+        })?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(mode));
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -4445,15 +4595,16 @@ impl EphemeralBootstrapEnvFile {
             .unwrap_or_else(|| std::env::temp_dir().join("tsf-session-turns"));
         fs::create_dir_all(&base)?;
         let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
-        let path = base.join(format!(
+        let env_filename = format!(
             "bootstrap-env-{}-{}-{}-{}.env",
             sanitize_path_segment(session_id),
             sanitize_path_segment(turn_id),
             std::process::id(),
             rand_u16_nonce()
-        ));
+        );
+        let path = base.join(&env_filename);
         let content = format!("TSF_BOOTSTRAP_CODEX_AUTH_JSON={compact}\n");
-        write_mode_0600(&path, content.as_bytes())?;
+        write_confined_file(&base, Path::new(&env_filename), content.as_bytes(), 0o600)?;
         Ok(Some(Self { path }))
     }
 
@@ -4496,7 +4647,12 @@ fn stage_provider_credentials_into_home(
                                 ))
                             },
                         )?;
-                    write_mode_0600(&codex_dir.join("auth.json"), refreshless.as_bytes())?;
+                    write_confined_file(
+                        home_dir,
+                        Path::new(".codex/auth.json"),
+                        refreshless.as_bytes(),
+                        0o600,
+                    )?;
                 }
             }
         }
@@ -4514,8 +4670,18 @@ fn stage_provider_credentials_into_home(
                 let tok = auth_dir.join("antigravity-oauth-token");
                 let scope = auth_dir.join("credential-user-scope");
                 if tok.is_file() && scope.is_file() {
-                    write_mode_0600(&agy_cli_dir.join("antigravity-oauth-token"), &fs::read(&tok)?)?;
-                    write_mode_0600(&xdg_dir.join("credential-user-scope"), &fs::read(&scope)?)?;
+                    write_confined_file(
+                        home_dir,
+                        Path::new(".gemini/antigravity-cli/antigravity-oauth-token"),
+                        &fs::read(&tok)?,
+                        0o600,
+                    )?;
+                    write_confined_file(
+                        home_dir,
+                        Path::new(".config/antigravity/credential-user-scope"),
+                        &fs::read(&scope)?,
+                        0o600,
+                    )?;
                 }
             }
         }
@@ -4719,6 +4885,26 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 });
             }
 
+            // Compute a single attempt deadline BEFORE staging so staging + container execution
+            // never exceeds the enclosing turn/activity deadline (#9).
+            let attempt_budget = match req.remaining_timeout {
+                Some(rem) => rem.min(MAX_SESSION_TURN_TIMEOUT),
+                None => match req.timeout_secs {
+                    Some(secs) => Duration::from_secs(secs.clamp(
+                        MIN_SESSION_TURN_TIMEOUT_SECS,
+                        MAX_SESSION_TURN_TIMEOUT_SECS,
+                    )),
+                    None => self.config.turn_timeout.min(MAX_SESSION_TURN_TIMEOUT),
+                },
+            };
+            if attempt_budget.is_zero() {
+                return Ok(ExecuteTurnAttemptOutput {
+                    timed_out: true,
+                    ..Default::default()
+                });
+            }
+            let attempt_deadline = Instant::now() + attempt_budget;
+
             let is_bootstrap = req.execution_mode == SessionExecutionMode::BootstrapContainer;
 
             // 1. For DisposableRunner ONLY: create ephemeral per-turn staging dirs, stage provider
@@ -4803,12 +4989,19 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     &req.turn_id,
                     broker_sock_container,
                 );
-                let mcp_config_file = st.mcp_dir.join("tsf-mcp-session.json");
-                write_mode_0600(&mcp_config_file, mcp_json.as_bytes())?;
+                write_confined_file(
+                    &st.mcp_dir,
+                    Path::new("tsf-mcp-session.json"),
+                    mcp_json.as_bytes(),
+                    0o600,
+                )?;
 
                 // Wire host-brokered `tsf-session` MCP config for AGY inside staged ephemeral dirs
                 // (`.agents/mcp_config.json`, `$HOME/.gemini/config/mcp_config.json`,
                 // `$AGY_HOME/mcp_config.json`, and ephemeral cloned workspace `.agents/mcp_config.json`).
+                // All writes use `write_confined_file` (no symlink traversal, `O_NOFOLLOW`) so a
+                // malicious repository containing `.agents -> /outside` fails closed without ever
+                // writing or chmod'ing outside the staged checkout (#5).
                 if req.adapter_kind == InteractiveCliAdapterKind::AgyStreamJson {
                     let agy_mcp_json = render_agy_mcp_session_config_json(
                         &self.config.tsf_bin_container_path,
@@ -4818,42 +5011,63 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         broker_sock_container,
                     );
                     let agy_bytes = agy_mcp_json.as_bytes();
-                    write_mode_0600(&st.mcp_dir.join(".agents").join("mcp_config.json"), agy_bytes)?;
-                    write_mode_0600(&st.home_dir.join(".agents").join("mcp_config.json"), agy_bytes)?;
-                    write_mode_0600(
-                        &st.home_dir.join(".gemini").join("config").join("mcp_config.json"),
+                    write_confined_file(
+                        &st.mcp_dir,
+                        Path::new(".agents/mcp_config.json"),
                         agy_bytes,
+                        0o600,
                     )?;
-                    write_mode_0600(
-                        &st.home_dir
-                            .join(".gemini")
-                            .join("antigravity-cli")
-                            .join("mcp_config.json"),
+                    write_confined_file(
+                        &st.home_dir,
+                        Path::new(".agents/mcp_config.json"),
                         agy_bytes,
+                        0o600,
+                    )?;
+                    write_confined_file(
+                        &st.home_dir,
+                        Path::new(".gemini/config/mcp_config.json"),
+                        agy_bytes,
+                        0o600,
+                    )?;
+                    write_confined_file(
+                        &st.home_dir,
+                        Path::new(".gemini/antigravity-cli/mcp_config.json"),
+                        agy_bytes,
+                        0o600,
                     )?;
                     if staged_workspace.as_deref() == Some(st.workspace_dir.as_path()) {
-                        write_mode_0600(
-                            &st.workspace_dir.join(".agents").join("mcp_config.json"),
+                        write_confined_file(
+                            &st.workspace_dir,
+                            Path::new(".agents/mcp_config.json"),
                             agy_bytes,
+                            0o600,
                         )?;
                     }
                 }
                 staging = Some(st);
             }
 
-            // 2. Compute effective turn deadline (20m default / 35m max, Spec §2.5), build CLI
-            //    invocation and hardened `docker run -i --rm --init` argv.
-            let effective_timeout = match req.timeout_secs {
-                Some(secs) => Duration::from_secs(secs.clamp(
-                    MIN_SESSION_TURN_TIMEOUT_SECS,
-                    MAX_SESSION_TURN_TIMEOUT_SECS,
-                )),
-                None => self.config.turn_timeout.min(MAX_SESSION_TURN_TIMEOUT),
-            };
+            // 2. Compute remaining execution budget from `attempt_deadline` (20m default / 35m max,
+            //    Spec §2.5), build CLI invocation and hardened `docker run -i --rm --init` argv.
+            let effective_timeout = attempt_deadline.saturating_duration_since(Instant::now());
+            if effective_timeout.is_zero() {
+                if let Some(broker) = broker_guard.take() {
+                    broker.shutdown().await;
+                }
+                drop(bootstrap_env_file.take());
+                return Ok(ExecuteTurnAttemptOutput {
+                    timed_out: true,
+                    ..Default::default()
+                });
+            }
             let broker_sock_container = broker_guard
                 .as_ref()
                 .map(|_| CONTAINER_MCP_BROKER_SOCKET_PATH);
             let mcp_config_opt = (!is_bootstrap).then_some(CONTAINER_MCP_CONFIG_PATH);
+            let cli_timeout_secs = effective_timeout
+                .as_secs()
+                .saturating_add(u64::from(effective_timeout.subsec_nanos() > 0))
+                .clamp(1, MAX_SESSION_TURN_TIMEOUT_SECS);
             let invocation = build_cli_turn_invocation_for_session(
                 req.adapter_kind,
                 &req.prompt,
@@ -4864,7 +5078,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 req.profile,
                 &req.session_id,
                 &req.turn_id,
-                effective_timeout.as_secs().max(1),
+                cli_timeout_secs,
             );
             let run_args = build_session_container_run_args(
                 &req,
@@ -5311,6 +5525,10 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
         let name = container_name.to_string();
         Box::pin(async move { Self::kill_docker_container(&docker_bin, &name).await })
     }
+
+    fn default_turn_timeout(&self) -> Duration {
+        self.config.turn_timeout.min(MAX_SESSION_TURN_TIMEOUT)
+    }
 }
 
 /// Live disposable-container [`SessionTurnExecutor`] backed by [`DockerSessionContainerExecutor`]
@@ -5365,6 +5583,10 @@ impl SessionTurnExecutor for RunnerSessionTurnExecutor {
             let runner_res = runner.remove_container(&name).await.map_err(|e| e.to_string());
             docker_res.or(runner_res)
         })
+    }
+
+    fn default_turn_timeout(&self) -> Duration {
+        self.docker_executor.default_turn_timeout()
     }
 }
 
@@ -5684,6 +5906,21 @@ impl InteractiveSessionRuntime {
         cancel: TurnCancellationToken,
         started_ms: i64,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
+        // 0. Compute ONE overall turn deadline BEFORE staging & attempt 1 so continuation-fallback
+        //    attempt 2 strictly shares the remaining budget and never exceeds the Temporal activity
+        //    deadline (#9).
+        let overall_timeout = match req.timeout_secs {
+            Some(secs) => Duration::from_secs(secs.clamp(
+                MIN_SESSION_TURN_TIMEOUT_SECS,
+                MAX_SESSION_TURN_TIMEOUT_SECS,
+            )),
+            None => self
+                .executor
+                .default_turn_timeout()
+                .min(MAX_SESSION_TURN_TIMEOUT),
+        };
+        let turn_deadline = Instant::now() + overall_timeout;
+
         // 1. Inspect session metadata + prior continuation coordinates & verify continuation_sha256.
         let (cont_meta, has_prior_turns, session_project_id, session_repo, session_pinned_sha, session_principal) = {
             let guard = self
@@ -5775,6 +6012,21 @@ impl InteractiveSessionRuntime {
 
         loop {
             attempt_num += 1;
+            let remaining_timeout = turn_deadline.saturating_duration_since(Instant::now());
+            if remaining_timeout.is_zero() {
+                attempt_out = ExecuteTurnAttemptOutput {
+                    timed_out: true,
+                    ..Default::default()
+                };
+                committer = TurnStreamCommitter::new(
+                    req.session_id.clone(),
+                    req.turn_id.clone(),
+                    adapter_kind,
+                    resumed_from_summary,
+                    fallback_reason.clone(),
+                );
+                break;
+            }
             let attempt_req = ExecuteTurnAttemptRequest {
                 session_id: req.session_id.clone(),
                 turn_id: req.turn_id.clone(),
@@ -5794,6 +6046,7 @@ impl InteractiveSessionRuntime {
                 resumed_from_summary,
                 fallback_reason: fallback_reason.clone(),
                 timeout_secs: req.timeout_secs,
+                remaining_timeout: Some(remaining_timeout),
             };
 
             let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
@@ -5948,18 +6201,38 @@ impl InteractiveSessionRuntime {
         }
 
         // Cooperative yield on `approval.requested` or `question.requested`: save any captured
-        // continuation, finalize the turn cleanly as `Completed` while preserving
-        // `waiting_approval` / `waiting_input` on the session, and return immediately so
-        // `InteractiveTurnWorkflow` releases Runner RAM + CLI slots right away (Spec §2.5).
+        // continuation, or explicitly invalidate stale continuation metadata on oversize / save
+        // failure so the next turn triggers transcript-summary fallback rather than restoring
+        // stale vendor state (#10). Finalize the turn cleanly as `Completed` while preserving
+        // `waiting_approval` / `waiting_input` on the session so `InteractiveTurnWorkflow`
+        // releases Runner RAM + CLI slots right away (Spec §2.5).
         if let Some(yield_reason) = attempt_out.yielded_reason {
-            if !attempt_out.continuation_oversized
-                && let Some(ref c_ref) = final_cli_ref
+            if attempt_out.continuation_oversized {
+                tracing::warn!(
+                    session_id = %req.session_id,
+                    turn_id = %req.turn_id,
+                    max_bytes = MAX_CONTINUATION_BUNDLE_BYTES,
+                    "yielded turn continuation exceeded 16 MiB cap; clearing stale continuation metadata for summary fallback"
+                );
+                let _ = self.continuations.clear_bundle(&req.session_id);
+                {
+                    let guard = self.ledger.lock().map_err(|_| {
+                        SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                    })?;
+                    guard.clear_session_continuation(&req.session_id, finished_ms)?;
+                }
+                final_cli_ref = None;
+                saved_sha = None;
+                fallback_reason = Some(format!(
+                    "continuation_oversized: exceeded {MAX_CONTINUATION_BUNDLE_BYTES} bytes on yield; transcript summary fallback armed for next turn"
+                ));
+            } else if let Some(ref c_ref) = final_cli_ref
                 && !attempt_out.extracted_continuation_files.is_empty()
             {
                 let guard = self.ledger.lock().map_err(|_| {
                     SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
                 })?;
-                if let Ok(saved) = self.continuations.save_sanitized_bundle(
+                match self.continuations.save_sanitized_bundle(
                     &guard,
                     &req.session_id,
                     adapter_kind.harness_str(),
@@ -5967,7 +6240,24 @@ impl InteractiveSessionRuntime {
                     &attempt_out.extracted_continuation_files,
                     finished_ms,
                 ) {
-                    saved_sha = Some(saved.sha256);
+                    Ok(saved) => {
+                        saved_sha = Some(saved.sha256);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %req.session_id,
+                            turn_id = %req.turn_id,
+                            error = %err,
+                            "yielded turn failed to persist continuation bundle; clearing stale continuation metadata for summary fallback"
+                        );
+                        let _ = self.continuations.clear_bundle(&req.session_id);
+                        guard.clear_session_continuation(&req.session_id, finished_ms)?;
+                        final_cli_ref = None;
+                        saved_sha = None;
+                        fallback_reason = Some(format!(
+                            "continuation_save_failed: {err}; transcript summary fallback armed for next turn"
+                        ));
+                    }
                 }
             }
             let final_msg = committer.summary().final_message.clone();

@@ -43,11 +43,12 @@ use crate::ui::ingress_control::{
     IngressControlError, IngressControlRequest, IngressControlResponse,
     default_ingress_control_socket_path, send_ingress_control_request,
 };
+use crate::ui::console_routes::{BoxTemporalTurnClientFuture, TemporalTurnClientConnector};
 use crate::ui::qr::{QrError, encode_qr_matrix, render_qr_unicode};
 use crate::ui::{
-    LiveSessionTurnDispatcher, TemporalInteractiveTurnClient, TemporalUiOrchestratorClient,
-    TemporalUiReleaseClient,
-    TemporalUiScheduleClient, TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
+    InteractiveTurnWorkflowClient, LiveSessionTurnDispatcher, TemporalInteractiveTurnClient,
+    TemporalUiOrchestratorClient, TemporalUiReleaseClient, TemporalUiScheduleClient,
+    TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
 };
 use crate::worker::spawn_unix_shutdown_listener;
 
@@ -315,6 +316,7 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
             max_concurrent_claude: host_cfg.capacity.max_concurrent_claude as usize,
         };
     }
+    let session_docker_cfg = build_helper_session_docker_config(&state_dir, Arc::clone(&ledger));
     let session_runtime = Arc::new(
         tsf_adapters::session_runtime::InteractiveSessionRuntime::new(
             Arc::clone(&ledger),
@@ -324,7 +326,8 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
                     tsf_adapters::runner::DockerRunner::new(
                         tsf_adapters::runner::DockerRunnerConfig::default(),
                     ),
-                )),
+                ))
+                .with_docker_config(session_docker_cfg),
             ),
         )
         .with_concurrency_caps(caps),
@@ -340,7 +343,7 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         default_long_poll_timeout_ms: 25_000,
     })
     .with_state_dir(state_dir.clone())
-    .with_ingress_control_socket(control_socket)
+    .with_ingress_control_socket(control_socket.clone())
     .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
     .with_ruleset_reconciler(Arc::new(
         tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
@@ -353,16 +356,24 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
     // `/local/v1/releases/*`, `/local/v1/projects/*/publish-public`, inception actions, and
     // interactive turns route through Temporal P3 capacity admission when reachable while still
     // starting cleanly during pre-Temporal bootstrap B0-B4 (`BootstrapContainer` only).
-    // If Temporal is unavailable, `DisposableRunner` repo/project turns MUST fail closed (503
-    // `temporal_required`) rather than silently bypassing P3 capacity admission!
+    // Never freeze Temporal availability at startup: attach a lazy reconnectable connector +
+    // post-bootstrap marker paths (`state_dir` / `control_socket`) so once Temporal or B5+
+    // host markers appear, ALL turns (including `host_onboarding`) require Temporal (#8).
     let temporal_client = connect_helper_temporal_best_effort(
         args.address.as_deref(),
         Some(args.namespace.as_str()),
         &args.profile,
     )
     .await;
-    let mut session_dispatcher =
-        LiveSessionTurnDispatcher::new(session_runtime).with_require_temporal_for_disposable_runner(true);
+    let mut session_dispatcher = LiveSessionTurnDispatcher::new(session_runtime)
+        .with_require_temporal_for_disposable_runner(true)
+        .with_state_dir(state_dir.clone())
+        .with_ingress_control_socket(control_socket)
+        .with_temporal_connector(Arc::new(HelperTemporalTurnClientConnector {
+            address: args.address.clone(),
+            namespace: Some(args.namespace.clone()),
+            profile: args.profile.clone(),
+        }));
     if let Some(ref client) = temporal_client {
         session_dispatcher = session_dispatcher.with_temporal_client(Arc::new(
             TemporalInteractiveTurnClient::new(client.clone())
@@ -433,6 +444,60 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         .await
         .map_err(|e| HelperUdsError::Serve(format!("helper task join failed: {e}")))??;
     Ok(())
+}
+
+/// Build the [`tsf_adapters::session_runtime::DockerSessionContainerConfig`] used by
+/// `tsf console helper`, wiring `state_dir` and `ledger` (matching `ingress.rs`) so pre-Temporal
+/// `BootstrapContainer` turns can synthesize refreshless Codex credentials from `<state_dir>/auth`.
+pub(crate) fn build_helper_session_docker_config(
+    state_dir: &Path,
+    ledger: Arc<Mutex<RunsLedger>>,
+) -> tsf_adapters::session_runtime::DockerSessionContainerConfig {
+    let mut cfg = tsf_adapters::session_runtime::DockerSessionContainerConfig::default()
+        .with_state_dir(state_dir.to_path_buf())
+        .with_ledger(ledger)
+        .with_turn_timeout(tsf_adapters::session_runtime::DEFAULT_SESSION_TURN_TIMEOUT);
+    if let Ok(container_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN") {
+        let trimmed = container_tsf_bin.trim();
+        if !trimmed.is_empty() {
+            cfg = cfg.with_tsf_bin_container_path(trimmed);
+        }
+    }
+    if let Ok(host_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN_HOST_MOUNT") {
+        let trimmed = host_tsf_bin.trim();
+        if !trimmed.is_empty() {
+            cfg = cfg.with_tsf_bin_host_mount(PathBuf::from(trimmed));
+        }
+    } else {
+        let staged_linux_bin = state_dir.join("bin").join("tsf-linux");
+        if staged_linux_bin.is_file() {
+            cfg = cfg.with_tsf_bin_host_mount(staged_linux_bin);
+        }
+    }
+    cfg
+}
+
+struct HelperTemporalTurnClientConnector {
+    address: Option<String>,
+    namespace: Option<String>,
+    profile: String,
+}
+
+impl TemporalTurnClientConnector for HelperTemporalTurnClientConnector {
+    fn connect<'a>(&'a self) -> BoxTemporalTurnClientFuture<'a> {
+        Box::pin(async move {
+            let client = connect_helper_temporal_best_effort(
+                self.address.as_deref(),
+                self.namespace.as_deref(),
+                &self.profile,
+            )
+            .await?;
+            Some(Arc::new(
+                TemporalInteractiveTurnClient::new(client)
+                    .with_coordinator(COORDINATOR_WORKFLOW_ID),
+            ) as Arc<dyn InteractiveTurnWorkflowClient>)
+        })
+    }
 }
 
 /// Best-effort bounded Temporal connection for `tsf console helper` so production local ops
@@ -909,4 +974,40 @@ pub fn detect_active_ipv4_addrs() -> Vec<Ipv4Addr> {
         libc::freeifaddrs(ifap);
     }
     out
+}
+
+#[cfg(test)]
+mod helper_runtime_wiring_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn build_helper_session_docker_config_wires_state_dir_ledger_and_staged_bin() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path();
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+        ));
+        let staged_bin = state_dir.join("bin").join("tsf-linux");
+        fs::create_dir_all(staged_bin.parent().unwrap()).unwrap();
+        fs::write(&staged_bin, b"#!/bin/sh\n").unwrap();
+
+        let cfg = build_helper_session_docker_config(state_dir, Arc::clone(&ledger));
+        assert_eq!(
+            cfg.state_dir.as_deref(),
+            Some(state_dir),
+            "tsf console helper MUST pass real state_dir into DockerSessionContainerConfig for bootstrap credential staging (#6)"
+        );
+        assert!(
+            cfg.ledger.is_some(),
+            "tsf console helper MUST attach RunsLedger to DockerSessionContainerConfig"
+        );
+        if std::env::var("TSF_CONTAINER_TSF_BIN_HOST_MOUNT")
+            .ok()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(cfg.tsf_bin_host_mount.as_deref(), Some(staged_bin.as_path()));
+        }
+    }
 }

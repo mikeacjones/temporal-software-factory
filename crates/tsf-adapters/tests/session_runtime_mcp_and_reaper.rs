@@ -3755,14 +3755,27 @@ exec sleep 30
                 .await
         });
 
-        // Wait for fake container to publish its live mounted broker socket path.
+        // Wait for fake container to publish its live mounted broker socket path (bounded timeout).
         let sock_file = capture_dir.join("sock_path.txt");
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
         let sock_path = loop {
             if let Ok(raw) = fs::read_to_string(&sock_file)
                 && !raw.trim().is_empty()
                 && Path::new(raw.trim()).exists()
             {
                 break PathBuf::from(raw.trim());
+            }
+            if turn_handle.is_finished() {
+                let res = turn_handle.await.expect("join ok");
+                panic!(
+                    "turn finished before broker socket appeared (case={case_name}): {res:?}"
+                );
+            }
+            if std::time::Instant::now() >= wait_deadline {
+                panic!(
+                    "timed out waiting for fake container broker socket file '{}' (case={case_name})",
+                    sock_file.display()
+                );
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         };
@@ -3809,4 +3822,749 @@ exec sleep 30
         let turns = guard.list_session_turns(&sid).unwrap();
         assert_eq!(turns[0].state, SessionTurnState::Completed, "case={case_name}");
     }
+}
+
+#[tokio::test]
+async fn agy_staged_workspace_rejects_symlink_agents_dir_without_writing_or_chmodding_outside() {
+    use std::os::unix::fs::symlink;
+    use tsf_adapters::session_runtime::write_confined_file;
+
+    let (tmp, ledger) = open_temp_ledger();
+    let outside_dir = TempDir::new().unwrap();
+    fs::set_permissions(outside_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let outside_file = outside_dir.path().join("sentinel.json");
+    fs::write(&outside_file, b"untouched").unwrap();
+
+    // 1. Direct unit checks on `write_confined_file` (symlink dir, symlink target, `..` traversal).
+    let confined_root = tmp.path().join("confined-root");
+    fs::create_dir_all(&confined_root).unwrap();
+    symlink(outside_dir.path(), confined_root.join(".agents")).unwrap();
+
+    let err_dir = write_confined_file(
+        &confined_root,
+        Path::new(".agents/mcp_config.json"),
+        b"{}",
+        0o600,
+    )
+    .expect_err("symlink directory component MUST be rejected");
+    assert!(
+        err_dir.to_string().contains("symlink"),
+        "unexpected error: {err_dir}"
+    );
+    assert!(
+        !outside_dir.path().join("mcp_config.json").exists(),
+        "outside directory MUST NEVER be written through symlink"
+    );
+    let outside_mode = fs::symlink_metadata(outside_dir.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        outside_mode, 0o755,
+        "outside directory MUST NEVER be chmod'd through symlink"
+    );
+
+    fs::create_dir_all(confined_root.join("real_agents")).unwrap();
+    symlink(
+        &outside_file,
+        confined_root.join("real_agents/mcp_config.json"),
+    )
+    .unwrap();
+    let err_file = write_confined_file(
+        &confined_root,
+        Path::new("real_agents/mcp_config.json"),
+        b"pwned",
+        0o600,
+    )
+    .expect_err("symlink target file MUST be rejected (O_NOFOLLOW)");
+    assert!(err_file.to_string().contains("symlink"));
+    assert_eq!(fs::read(&outside_file).unwrap(), b"untouched");
+
+    write_confined_file(
+        &confined_root,
+        Path::new("../escape.json"),
+        b"nope",
+        0o600,
+    )
+    .expect_err("parent traversal MUST be rejected");
+
+    // 2. End-to-end AGY DisposableRunner test with a git repo containing symlink `.agents -> outside_dir`.
+    let repo_src = tmp.path().join("evil-repo");
+    fs::create_dir_all(&repo_src).unwrap();
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&repo_src, &["init"]);
+    fs::write(repo_src.join("README.md"), "malicious symlink test\n").unwrap();
+    symlink(outside_dir.path(), repo_src.join(".agents")).unwrap();
+    run_git(&repo_src, &["add", "."]);
+    run_git(&repo_src, &["commit", "-m", "add symlink .agents"]);
+    let head_sha = run_git(&repo_src, &["rev-parse", "HEAD"]);
+
+    let fake_docker = tmp.path().join("fake-docker-should-not-run.sh");
+    fs::write(&fake_docker, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (sid, tid) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::ProjectAssist,
+                project_id: Some("demo".into()),
+                repo: Some("acme/evil".into()),
+                workitem_id: None,
+                pinned_sha: Some(head_sha),
+                harness: Some("agy".into()),
+                adapter_mode: "stream_json".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Symlink Escape Regression".into(),
+                created_by_device: "dev_local".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("symlink-escape-1".into()),
+                now_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local".into(),
+                idempotency_key: "symlink-turn-1".into(),
+                prompt: "inspect repo".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms: 1_700_000_000_100,
+            })
+            .unwrap();
+        (sess.session_id, turn.turn_id)
+    };
+
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_state_dir(tmp.path())
+                .with_workspace_checkout_dir(&repo_src),
+        )),
+    );
+
+    let err = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid,
+            turn_id: tid,
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: None,
+            prompt: "inspect repo".into(),
+            timeout_secs: None,
+        })
+        .await
+        .expect_err("AGY turn with symlinked .agents in repo MUST fail closed (#5)");
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink rejection error, got: {err}"
+    );
+    assert!(
+        !outside_dir.path().join("mcp_config.json").exists(),
+        "outside directory MUST NEVER receive mcp_config.json via repo .agents symlink!"
+    );
+    let outside_mode_after = fs::symlink_metadata(outside_dir.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        outside_mode_after, 0o755,
+        "outside directory mode MUST remain 0o755 (never chmod'd to 0o700)!"
+    );
+}
+
+#[test]
+fn bootstrap_container_argv_materializes_auth_in_tmpfs_and_unsets_env_var() {
+    use tsf_adapters::session_runtime::{
+        build_cli_turn_invocation, build_session_container_run_args,
+    };
+
+    let pinned_image = "ghcr.io/mikeacjones/tsf-linux-runner@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let cfg = DockerSessionContainerConfig::default()
+        .with_bootstrap_image(pinned_image)
+        .with_egress_network(DEFAULT_BOOTSTRAP_EGRESS_NETWORK);
+    let invocation = build_cli_turn_invocation(
+        InteractiveCliAdapterKind::CodexAppServer,
+        "Check prerequisites",
+        None,
+        None,
+        600,
+    );
+    let req = ExecuteTurnAttemptRequest {
+        session_id: "sess_boot_auth".into(),
+        turn_id: "turn_boot_auth".into(),
+        profile: SessionProfile::HostOnboarding,
+        execution_mode: SessionExecutionMode::BootstrapContainer,
+        adapter_kind: InteractiveCliAdapterKind::CodexAppServer,
+        prompt: "Check prerequisites".into(),
+        model: None,
+        project_id: None,
+        repo: None,
+        pinned_sha: None,
+        authorized_principal: Some("device:local".into()),
+        cli_session_ref: None,
+        restored_continuation: None,
+        owner_workflow_id: "session-turn/sess_boot_auth/turn_boot_auth".into(),
+        container_name: "tsf-session-01J00000000000000000000000".into(),
+        resumed_from_summary: false,
+        fallback_reason: None,
+        timeout_secs: Some(600),
+        remaining_timeout: None,
+    };
+    let tmp = TempDir::new().unwrap();
+    let env_file = tmp.path().join("boot.env");
+    let args = build_session_container_run_args(
+        &req,
+        &cfg,
+        &invocation,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&env_file),
+    )
+    .expect("BootstrapContainer argv builds cleanly");
+
+    // ZERO host bind mounts!
+    assert!(
+        !args.iter().any(|a| a == "-v" || a == "--volume" || a == "--mount"),
+        "BootstrapContainer MUST have zero host mounts: {args:?}"
+    );
+    assert!(args.iter().any(|a| a == "--env-file"));
+    assert!(args.iter().any(|a| a == "CODEX_HOME=/tmp/codex-home"));
+
+    // Verify POSIX `sh -c` launcher appears right after the image and materializes
+    // `$TSF_BOOTSTRAP_CODEX_AUTH_JSON` into `/tmp/codex-home/auth.json` (`0600`), unsets
+    // `TSF_BOOTSTRAP_CODEX_AUTH_JSON`, sets `CODEX_HOME=/tmp/codex-home`, and exec's `codex app-server`.
+    let img_idx = args
+        .iter()
+        .position(|a| a == pinned_image)
+        .expect("image present in docker args");
+    assert_eq!(args.get(img_idx + 1).map(String::as_str), Some("sh"));
+    assert_eq!(args.get(img_idx + 2).map(String::as_str), Some("-c"));
+    let script = args.get(img_idx + 3).expect("launcher script present");
+    assert!(script.contains("umask 077"));
+    assert!(script.contains("/tmp/codex-home/auth.json"));
+    assert!(script.contains("chmod 600 /tmp/codex-home/auth.json"));
+    assert!(script.contains("unset TSF_BOOTSTRAP_CODEX_AUTH_JSON"));
+    assert!(script.contains("CODEX_HOME=/tmp/codex-home"));
+    assert!(script.contains("exec \"$@\""));
+    assert_eq!(
+        args.get(img_idx + 4).map(String::as_str),
+        Some("tsf-bootstrap-launcher")
+    );
+    assert_eq!(args.get(img_idx + 5).map(String::as_str), Some("codex"));
+    assert_eq!(
+        args.get(img_idx + 6).map(String::as_str),
+        Some("app-server")
+    );
+
+    // Validate POSIX shell syntax with `sh -n -c`.
+    let syntax = Command::new("sh")
+        .args(["-n", "-c", script])
+        .output()
+        .expect("sh syntax check runs");
+    assert!(
+        syntax.status.success(),
+        "bootstrap launcher script failed POSIX syntax check: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+}
+
+#[tokio::test]
+async fn single_overall_turn_deadline_shared_across_continuation_fallback() {
+    let (tmp, ledger) = open_temp_ledger();
+    let capture_dir = tmp.path().join("deadline-cap");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let counter_file = capture_dir.join("attempts.txt");
+
+    // Fake docker script:
+    // - Attempt 1: sleeps 0.30s then emits explicit `resume_failed` (triggering continuation fallback).
+    // - Attempt 2: sleeps 2.0s (which would succeed under a fresh timeout, but MUST time out under
+    //   the remaining shared budget of ~0.20s from the single 0.50s turn deadline!).
+    let fake_docker = tmp.path().join("fake-docker-shared-deadline.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+COUNTER="{counter}"
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/killed.log"
+  exit 0
+fi
+printf 'x\n' >> "$COUNTER"
+ATTEMPT=$(wc -l < "$COUNTER" | tr -d ' ')
+if [ "$ATTEMPT" = "1" ]; then
+  sleep 0.30
+  printf '%s\n' '{{"event":"result","result":{{"status":"error","error":"conversation not found: resume_failed"}}}}'
+  exit 0
+else
+  sleep 2.0
+  printf '%s\n' '{{"event":"result","result":{{"response":"should never complete"}}}}'
+  exit 0
+fi
+"#,
+            capture = capture_dir.display(),
+            counter = counter_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Seed a valid saved continuation bundle so attempt 1 tries CLI resume (`cli_session_ref = Some(...)`).
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "agy",
+        "Continue task under strict shared deadline",
+        "shared-deadline-1",
+    );
+    let cont_store = ContinuationStore::new(tmp.path());
+    let mut files = BTreeMap::new();
+    files.insert("transcript.jsonl".to_string(), "{\"msg\":\"prior\"}\n".to_string());
+    {
+        let guard = ledger.lock().unwrap();
+        cont_store
+            .save_sanitized_bundle(&guard, &sid, "agy", "conv_prior_1", &files, 1_700_000_000_000)
+            .unwrap();
+    }
+
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_turn_timeout(Duration::from_millis(500)),
+        )),
+    );
+
+    let start = std::time::Instant::now();
+    let out = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: Some("gemini-4-neon-high".into()),
+            prompt: "Continue task under strict shared deadline".into(),
+            timeout_secs: None,
+        })
+        .await
+        .expect("timeout returns Failed outcome cleanly");
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.state, SessionTurnState::Failed);
+    let attempts_count = fs::read_to_string(&counter_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        attempts_count, 2,
+        "expected attempt 1 (resume_failed) + attempt 2 (fallback) to both run under the shared deadline"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1_100),
+        "shared deadline MUST prevent attempt 2 from receiving a full fresh timeout (elapsed={elapsed:?})"
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        let turns = guard.list_session_turns(&sid).unwrap();
+        assert_eq!(turns[0].failure_bucket.as_deref(), Some("timeout_exceeded"));
+    }
+
+    // 2. Also prove that when attempt 1 consumes the entire deadline before returning `resume_failed`,
+    //    attempt 2 is NEVER even launched (fails immediately with `timeout_exceeded`).
+    struct ExhaustingResumeExecutor {
+        calls: Arc<Mutex<usize>>,
+        timeout: Duration,
+    }
+    impl SessionTurnExecutor for ExhaustingResumeExecutor {
+        fn execute_attempt<'a>(
+            &'a self,
+            _req: ExecuteTurnAttemptRequest,
+            _cancel: TurnCancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ExecuteTurnAttemptOutput, SessionRuntimeError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            *self.calls.lock().unwrap() += 1;
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(ExecuteTurnAttemptOutput {
+                    resume_failed_reason: Some("expired".into()),
+                    exit_code: Some(0),
+                    ..Default::default()
+                })
+            })
+        }
+        fn default_turn_timeout(&self) -> Duration {
+            self.timeout
+        }
+    }
+
+    let calls = Arc::new(Mutex::new(0usize));
+    let (sid2, tid2) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "agy",
+        "Zero remaining budget before attempt 2",
+        "shared-deadline-2",
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        cont_store
+            .save_sanitized_bundle(&guard, &sid2, "agy", "conv_prior_2", &files, 1_700_000_000_000)
+            .unwrap();
+    }
+    let rt2 = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(ExhaustingResumeExecutor {
+            calls: Arc::clone(&calls),
+            timeout: Duration::from_millis(80),
+        }),
+    );
+    let out2 = rt2
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid2.clone(),
+            turn_id: tid2,
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: None,
+            prompt: "Zero remaining budget before attempt 2".into(),
+            timeout_secs: None,
+        })
+        .await
+        .expect("exhausted deadline fails cleanly");
+    assert_eq!(out2.state, SessionTurnState::Failed);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        1,
+        "attempt 2 MUST NOT run when remaining turn deadline is already zero (#9)"
+    );
+    let turns2 = ledger.lock().unwrap().list_session_turns(&sid2).unwrap();
+    assert_eq!(turns2[0].failure_bucket.as_deref(), Some("timeout_exceeded"));
+}
+
+#[tokio::test]
+async fn turn_yield_clears_stale_continuation_digest_on_oversize_or_save_failure() {
+    use tsf_adapters::session_runtime::{MAX_CONTINUATION_BUNDLE_BYTES, TurnYieldReason};
+
+    struct ScriptedYieldExecutor {
+        step: Arc<Mutex<u8>>,
+        seen_resumed_from_summary: Arc<Mutex<Vec<bool>>>,
+        mode_oversize_flag: bool,
+    }
+    impl SessionTurnExecutor for ScriptedYieldExecutor {
+        fn execute_attempt<'a>(
+            &'a self,
+            req: ExecuteTurnAttemptRequest,
+            _cancel: TurnCancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ExecuteTurnAttemptOutput, SessionRuntimeError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.seen_resumed_from_summary
+                .lock()
+                .unwrap()
+                .push(req.resumed_from_summary);
+            let step = {
+                let mut g = self.step.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            let use_flag = self.mode_oversize_flag;
+            Box::pin(async move {
+                match step {
+                    1 => {
+                        let mut files = BTreeMap::new();
+                        files.insert("transcript.jsonl".into(), "{\"turn\":1}\n".into());
+                        Ok(ExecuteTurnAttemptOutput {
+                            stdout_lines: vec![
+                                r#"{"event":"init","conversation_id":"conv_yield_1","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                                r#"{"event":"result","conversation_id":"conv_yield_1","result":{"response":"Turn 1 done."}}"#.into(),
+                            ],
+                            extracted_continuation_files: files,
+                            exit_code: Some(0),
+                            ..Default::default()
+                        })
+                    }
+                    2 => {
+                        let mut files = BTreeMap::new();
+                        if !use_flag {
+                            // Force `save_sanitized_bundle` to fail with `ContinuationTooLarge`!
+                            files.insert(
+                                "transcript.jsonl".into(),
+                                "x".repeat(MAX_CONTINUATION_BUNDLE_BYTES + 128),
+                            );
+                        }
+                        Ok(ExecuteTurnAttemptOutput {
+                            stdout_lines: vec![
+                                r#"{"event":"init","conversation_id":"conv_yield_1","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                                r#"{"event":"agent_response","agent_response":{"text_delta":"Requesting approval..."}}"#.into(),
+                            ],
+                            extracted_continuation_files: files,
+                            yielded_reason: Some(TurnYieldReason::ApprovalRequested),
+                            continuation_oversized: use_flag,
+                            ..Default::default()
+                        })
+                    }
+                    _ => Ok(ExecuteTurnAttemptOutput {
+                        stdout_lines: vec![
+                            r#"{"event":"init","conversation_id":"conv_yield_3","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                            r#"{"event":"result","conversation_id":"conv_yield_3","result":{"response":"Turn 3 resumed cleanly from summary."}}"#.into(),
+                        ],
+                        exit_code: Some(0),
+                        ..Default::default()
+                    }),
+                }
+            })
+        }
+    }
+
+    for (case_name, use_flag) in [
+        ("continuation_oversized_flag", true),
+        ("save_sanitized_bundle_error", false),
+    ] {
+        let (tmp, ledger) = open_temp_ledger();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let rt = InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            tmp.path(),
+            Arc::new(ScriptedYieldExecutor {
+                step: Arc::new(Mutex::new(0)),
+                seen_resumed_from_summary: Arc::clone(&seen),
+                mode_oversize_flag: use_flag,
+            }),
+        );
+
+        let (sid, tid1) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::ProjectAssist,
+            SessionExecutionMode::DisposableRunner,
+            "agy",
+            "Turn 1",
+            &format!("yield-stale-1-{case_name}"),
+        );
+        let out1 = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid.clone(),
+                turn_id: tid1,
+                run_id: None,
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                harness: "agy".into(),
+                adapter_mode: Some("stream_json".into()),
+                model: None,
+                prompt: "Turn 1".into(),
+                timeout_secs: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            out1.continuation_sha256.is_some(),
+            "Turn 1 must persist valid continuation_sha256 (case={case_name})"
+        );
+
+        let tid2 = {
+            let guard = ledger.lock().unwrap();
+            let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+            guard
+                .submit_interactive_turn(&SubmitTurnParams {
+                    session_id: sid.clone(),
+                    caller_device_id: "dev_local_1".into(),
+                    idempotency_key: format!("yield-stale-2-{case_name}"),
+                    prompt: "Turn 2 yields with oversized/failed continuation".into(),
+                    harness: "agy".into(),
+                    model: None,
+                    writer_revision: sess.writer_revision,
+                    now_ms: 1_765_300_005_000,
+                })
+                .unwrap()
+                .turn_id
+        };
+        let out2 = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid.clone(),
+                turn_id: tid2,
+                run_id: None,
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                harness: "agy".into(),
+                adapter_mode: Some("stream_json".into()),
+                model: None,
+                prompt: "Turn 2 yields with oversized/failed continuation".into(),
+                timeout_secs: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out2.state, SessionTurnState::Completed);
+        assert!(out2.yielded_awaiting_operator);
+        assert_eq!(
+            out2.continuation_sha256, None,
+            "yielded turn with oversize/save error MUST clear continuation_sha256 (case={case_name})"
+        );
+        assert_eq!(out2.cli_session_ref, None);
+
+        {
+            let guard = ledger.lock().unwrap();
+            let meta = guard.get_session_continuation_meta(&sid).unwrap();
+            assert_eq!(
+                meta.continuation_sha256, None,
+                "RunsLedger MUST NOT retain stale continuation_sha256 after yield failure (case={case_name})"
+            );
+            assert_eq!(meta.cli_session_ref, None);
+        }
+
+        // Turn 3 MUST automatically trigger transcript-summary fallback rather than restoring stale state!
+        let tid3 = {
+            let guard = ledger.lock().unwrap();
+            let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+            guard
+                .submit_interactive_turn(&SubmitTurnParams {
+                    session_id: sid.clone(),
+                    caller_device_id: "dev_local_1".into(),
+                    idempotency_key: format!("yield-stale-3-{case_name}"),
+                    prompt: "Turn 3 after cleared continuation".into(),
+                    harness: "agy".into(),
+                    model: None,
+                    writer_revision: sess.writer_revision,
+                    now_ms: 1_765_300_010_000,
+                })
+                .unwrap()
+                .turn_id
+        };
+        let out3 = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid.clone(),
+                turn_id: tid3,
+                run_id: None,
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                harness: "agy".into(),
+                adapter_mode: Some("stream_json".into()),
+                model: None,
+                prompt: "Turn 3 after cleared continuation".into(),
+                timeout_secs: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            out3.resumed_from_summary,
+            "Turn 3 MUST resume from transcript summary after yield cleared stale digest (case={case_name})"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![false, false, true]);
+    }
+}
+
+#[test]
+fn bootstrap_proposal_envelope_enforces_host_onboarding_target_confinement() {
+    use tsf_adapters::session_runtime::{
+        BootstrapProposalEnvelope, persist_bootstrap_proposals_to_ledger,
+    };
+    use tsf_policy::console_contracts::ProposalKind;
+
+    let (_tmp, ledger) = open_temp_ledger();
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Bootstrap target confinement",
+        "boot-target-1",
+    );
+
+    let make_env = |target: &str| BootstrapProposalEnvelope {
+        proposal_kind: ProposalKind::HostOperation,
+        operation: "bootstrap.probe_prerequisites".into(),
+        target: target.into(),
+        summary: format!("Probe {target}"),
+        canonical_payload: json!({ "target": target }),
+        base_sha: None,
+        diff_text: None,
+        registry_revision: None,
+        policy_revision: None,
+    };
+
+    let envelopes = vec![
+        make_env("host"),
+        make_env("host:temporal.service"),
+        make_env("host:docker_daemon-1"),
+        // All of these MUST be rejected to match Session MCP `is_valid_host_onboarding_target`:
+        make_env(""),
+        make_env("host:"),
+        make_env("repo:acme/widget"),
+        make_env("project:demo"),
+        make_env("/etc/passwd"),
+        make_env("host:../escape"),
+        make_env("host:bad/slash"),
+        make_env("host:bad space"),
+    ];
+
+    let guard = ledger.lock().unwrap();
+    let persisted = persist_bootstrap_proposals_to_ledger(
+        &guard,
+        &sid,
+        &tid,
+        "device:dev_local",
+        &envelopes,
+        1_700_000_000_500,
+    )
+    .unwrap();
+    assert_eq!(
+        persisted, 3,
+        "only 'host' and valid 'host:<component>' targets may be persisted (#11)"
+    );
+    let proposals = guard.list_session_proposals(&sid).unwrap();
+    let targets: Vec<&str> = proposals.iter().map(|p| p.target.as_str()).collect();
+    assert!(targets.contains(&"host"));
+    assert!(targets.contains(&"host:temporal.service"));
+    assert!(targets.contains(&"host:docker_daemon-1"));
+    assert_eq!(targets.len(), 3);
 }

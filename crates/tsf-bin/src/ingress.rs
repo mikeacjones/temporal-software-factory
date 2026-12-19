@@ -723,6 +723,8 @@ pub async fn run_ingress_daemon(
     .with_session_dispatcher(Arc::new(
         LiveSessionTurnDispatcher::new(session_runtime)
             .with_require_temporal_for_disposable_runner(true)
+            .with_state_dir(state_dir.clone())
+            .with_ingress_control_socket(control_socket_path.clone())
             .with_temporal_client(Arc::new(
                 TemporalInteractiveTurnClient::new(temporal_client.clone())
                     .with_coordinator(COORDINATOR_WORKFLOW_ID),

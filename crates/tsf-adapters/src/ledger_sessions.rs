@@ -1178,6 +1178,82 @@ impl RunsLedger {
         Ok(active_turn_id)
     }
 
+    /// Fenced variant of [`Self::interrupt_interactive_turn`]: inside `BEGIN IMMEDIATE`, re-reads
+    /// all currently active (`queued`/`running`) turn IDs for `session_id` and aborts with
+    /// [`SessionLedgerError::Conflict`] (`409 Conflict`) if ANY active turn ID was NOT in
+    /// `expected_active_turn_ids` (i.e., a newer turn started concurrently after discovery and
+    /// was never signaled for interruption).
+    pub fn interrupt_interactive_turn_fenced(
+        &self,
+        session_id: &str,
+        caller_device_id: &str,
+        writer_revision: i64,
+        expected_active_turn_ids: &[String],
+        interrupted_by: &str,
+        now_ms: i64,
+    ) -> Result<Option<String>, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session = load_session_summary_conn(&self.conn, session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
+        verify_active_writer_lease(&session, caller_device_id, writer_revision, now_ms)?;
+
+        let current_active_ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT turn_id FROM interactive_turns
+                 WHERE session_id = ?1 AND state IN ('queued','running')
+                 ORDER BY turn_index ASC",
+            )?;
+            let rows = stmt.query_map(params![session_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        if current_active_ids
+            .iter()
+            .any(|tid| !expected_active_turn_ids.iter().any(|exp| exp == tid))
+        {
+            return Err(SessionLedgerError::Conflict(
+                "active_turn_changed: a newer turn started before interrupt committed; retry"
+                    .to_string(),
+            ));
+        }
+
+        let mut last_interrupted: Option<String> = None;
+        for tid in &current_active_ids {
+            self.conn.execute(
+                "UPDATE interactive_turns
+                 SET state = 'interrupted', finished_at_ms = ?2
+                 WHERE turn_id = ?1",
+                params![tid, now_ms],
+            )?;
+            let payload = json!({
+                "turn_id": tid,
+                "interrupted_by": interrupted_by,
+                "usage_recovered": true,
+            });
+            append_event_in_tx(
+                &self.conn,
+                session_id,
+                Some(tid),
+                SessionEventKind::TurnInterrupted,
+                &payload,
+                now_ms,
+            )?;
+            last_interrupted = Some(tid.clone());
+        }
+        if last_interrupted.is_some() {
+            self.conn.execute(
+                "UPDATE interactive_sessions SET state = 'idle', updated_at_ms = ?2 WHERE session_id = ?1",
+                params![session_id, now_ms],
+            )?;
+        }
+
+        tx.commit()?;
+        if last_interrupted.is_some() {
+            self.notify_session_change();
+        }
+        Ok(last_interrupted)
+    }
+
     /// Return all active (`queued` or `running`) turn IDs for `session_id` persisted in SQLite
     /// (survives ingress restarts so `/interrupt` and `/close` always discover live turn workflows).
     pub fn list_active_turn_ids(&self, session_id: &str) -> Result<Vec<String>, SessionLedgerError> {
@@ -2264,6 +2340,111 @@ impl RunsLedger {
              WHERE session_id = ?1 AND state IN ('queued','running')",
             params![session_id, now_ms],
         )?;
+
+        // Expire all pending approvals belonging to this session.
+        let mut stmt = self.conn.prepare(
+            "SELECT approval_id FROM interactive_approvals
+             WHERE session_id = ?1 AND status = 'pending'",
+        )?;
+        let expired_approval_ids: Vec<String> = stmt
+            .query_map(params![session_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if !expired_approval_ids.is_empty() {
+            self.conn.execute(
+                "UPDATE interactive_approvals
+                 SET status = 'expired', resolved_at_ms = ?2
+                 WHERE session_id = ?1 AND status = 'pending'",
+                params![session_id, now_ms],
+            )?;
+        }
+
+        self.conn.execute(
+            "DELETE FROM interactive_attachments WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        self.conn.execute(
+            "UPDATE interactive_sessions
+             SET state = 'closed',
+                 writer_device_id = NULL,
+                 writer_lease_exp_ms = NULL,
+                 updated_at_ms = ?2,
+                 closed_at_ms = ?2
+             WHERE session_id = ?1",
+            params![session_id, now_ms],
+        )?;
+
+        let closed_evt = json!({
+            "closed_by_device_id": closed_by_device_id,
+            "reason": reason,
+            "expired_approval_ids": expired_approval_ids,
+        });
+        append_event_in_tx(
+            &self.conn,
+            session_id,
+            None,
+            SessionEventKind::SessionClosed,
+            &closed_evt,
+            now_ms,
+        )?;
+
+        tx.commit()?;
+        self.notify_session_change();
+        Ok(CloseSessionOutcome {
+            session_id: session_id.to_string(),
+            expired_approval_ids,
+            closed_at_ms: now_ms,
+        })
+    }
+
+    /// Fenced variant of [`Self::close_interactive_session`]: inside `BEGIN IMMEDIATE`, re-reads
+    /// all currently active (`queued`/`running`) turn IDs for `session_id` and aborts with
+    /// [`SessionLedgerError::Conflict`] (`409 Conflict`) if ANY active turn ID was NOT in
+    /// `expected_active_turn_ids` (preventing `/close` from silently marking an unsignaled new
+    /// turn interrupted and closing the session underneath it).
+    pub fn close_interactive_session_fenced(
+        &self,
+        session_id: &str,
+        closed_by_device_id: &str,
+        writer_revision: i64,
+        expected_active_turn_ids: &[String],
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<CloseSessionOutcome, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let session = load_session_summary_conn(&self.conn, session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
+        verify_active_writer_lease(&session, closed_by_device_id, writer_revision, now_ms)?;
+
+        let current_active_ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT turn_id FROM interactive_turns
+                 WHERE session_id = ?1 AND state IN ('queued','running')
+                 ORDER BY turn_index ASC",
+            )?;
+            let rows = stmt.query_map(params![session_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        if current_active_ids
+            .iter()
+            .any(|tid| !expected_active_turn_ids.iter().any(|exp| exp == tid))
+        {
+            return Err(SessionLedgerError::Conflict(
+                "active_turn_changed: a newer turn started before close committed; retry"
+                    .to_string(),
+            ));
+        }
+
+        for tid in &current_active_ids {
+            self.conn.execute(
+                "UPDATE interactive_turns
+                 SET state = 'interrupted', finished_at_ms = ?2
+                 WHERE turn_id = ?1",
+                params![tid, now_ms],
+            )?;
+        }
 
         // Expire all pending approvals belonging to this session.
         let mut stmt = self.conn.prepare(

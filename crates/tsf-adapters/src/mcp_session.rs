@@ -1665,6 +1665,22 @@ const fn is_project_scoped_profile(profile: SessionProfile) -> bool {
     )
 }
 
+/// Return `true` iff `target` is strictly confined to the `host_onboarding` scope:
+/// `"host"` or `"host:<component>"` where `<component>` is non-empty, contains no `".."`
+/// traversal or NUL bytes, and uses only ASCII alphanumerics plus `.`, `_`, or `-`.
+pub fn is_valid_host_onboarding_target(target: &str) -> bool {
+    if target.contains('\0') || target.contains("..") {
+        return false;
+    }
+    target == "host"
+        || target.strip_prefix("host:").is_some_and(|comp| {
+            !comp.is_empty()
+                && comp
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+}
+
 fn validate_proposal_target_and_payload_scope(
     profile: SessionProfile,
     target: &str,
@@ -1688,14 +1704,7 @@ fn validate_proposal_target_and_payload_scope(
     }
     match profile {
         SessionProfile::HostOnboarding => {
-            let ok = target == "host"
-                || target.strip_prefix("host:").is_some_and(|comp| {
-                    !comp.is_empty()
-                        && comp
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                });
-            if !ok {
+            if !is_valid_host_onboarding_target(target) {
                 return Err(ToolCallFailure::new(
                     JSONRPC_ERR_PROFILE_DENIED,
                     "target_scope_denied",

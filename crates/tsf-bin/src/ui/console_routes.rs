@@ -5560,41 +5560,78 @@ fn map_session_runtime_dispatch_err(err: SessionRuntimeError) -> SessionTurnDisp
     }
 }
 
+/// Boxed future returned by [`TemporalTurnClientConnector::connect`].
+pub type BoxTemporalTurnClientFuture<'a> =
+    Pin<Box<dyn Future<Output = Option<Arc<dyn InteractiveTurnWorkflowClient>>> + Send + 'a>>;
+
+/// Lazy / reconnectable connector returning a live [`InteractiveTurnWorkflowClient`] on demand
+/// so long-lived helper processes (`tsf console helper`) never freeze Temporal availability once
+/// at startup across bootstrap stage transitions (B4 -> B5+).
+pub trait TemporalTurnClientConnector: Send + Sync {
+    fn connect<'a>(&'a self) -> BoxTemporalTurnClientFuture<'a>;
+}
+
 /// Live [`SessionTurnDispatcher`] backed by [`InteractiveSessionRuntime`] and optional Temporal
 /// [`InteractiveTurnWorkflowClient`] (Spec §2.5).
 ///
 /// Validates execution mode and active harness policy synchronously before dispatch.
-/// - Whenever a live Temporal client is configured (Stage B5+): routes ALL turns — including
-///   post-bootstrap `host_onboarding` (`BootstrapContainer`) — through `InteractiveTurnWorkflow`
+/// - Whenever a live Temporal client is configured or dynamically reachable via
+///   [`TemporalTurnClientConnector`] (Stage B5+): routes ALL turns — including post-bootstrap
+///   `host_onboarding` (`BootstrapContainer`) — through `InteractiveTurnWorkflow`
 ///   (`session-turn/<session_id>/<turn_id>`) on `ORCHESTRATOR_TASK_QUEUE` with
 ///   `CapacityCoordinatorWorkflow` P3 Runner RAM + CLI slot admission, and routes `/interrupt` +
 ///   `/close` to `InteractiveTurnWorkflow::interrupt_turn` (discovering active turns from SQLite
 ///   across ingress restarts and surfacing transport failures as `503`).
-/// - When Temporal is genuinely unavailable (pre-Temporal bootstrap B0–B4): allows local
-///   `BootstrapContainer` execution ONLY, and fails closed with `TemporalRequired` (`503`) for
-///   `DisposableRunner` turns when `require_temporal_for_disposable_runner` is enabled.
+/// - If Temporal is unreachable AND post-bootstrap host markers (`<state_dir>/host.toml` or
+///   `ingress-control.sock`) exist on disk: fails closed with `TemporalRequired` (`503`) for ALL
+///   turns including `host_onboarding` so B5+ hosts NEVER bypass Temporal P3 admission.
+/// - When Temporal is genuinely unavailable during pre-Temporal bootstrap (B0–B4, no host markers):
+///   allows local `BootstrapContainer` execution ONLY, and fails closed with `TemporalRequired`
+///   (`503`) for `DisposableRunner` turns when `require_temporal_for_disposable_runner` is enabled.
+/// - On `/interrupt` and `/close`: if an active turn exists in SQLite, Temporal is unreachable,
+///   and no local in-memory runtime handle owns that turn, fails closed with `TemporalRequired`
+///   (`503`) rather than returning `Ok(false)` and letting SQLite falsely mark a remote turn
+///   interrupted or closed.
 pub struct LiveSessionTurnDispatcher {
     runtime: Arc<InteractiveSessionRuntime>,
-    temporal: Option<Arc<dyn InteractiveTurnWorkflowClient>>,
+    temporal: Arc<tokio::sync::Mutex<Option<Arc<dyn InteractiveTurnWorkflowClient>>>>,
+    temporal_connector: Option<Arc<dyn TemporalTurnClientConnector>>,
     temporal_turns: Arc<Mutex<HashMap<String, String>>>,
     require_temporal_for_disposable_runner: bool,
+    state_dir: Option<std::path::PathBuf>,
+    ingress_control_socket: Option<std::path::PathBuf>,
 }
 
 impl LiveSessionTurnDispatcher {
     pub fn new(runtime: Arc<InteractiveSessionRuntime>) -> Self {
         Self {
             runtime,
-            temporal: None,
+            temporal: Arc::new(tokio::sync::Mutex::new(None)),
+            temporal_connector: None,
             temporal_turns: Arc::new(Mutex::new(HashMap::new())),
             require_temporal_for_disposable_runner: false,
+            state_dir: None,
+            ingress_control_socket: None,
         }
     }
 
     pub fn with_temporal_client(
-        mut self,
+        self,
         temporal: Arc<dyn InteractiveTurnWorkflowClient>,
     ) -> Self {
-        self.temporal = Some(temporal);
+        if let Ok(mut guard) = self.temporal.try_lock() {
+            *guard = Some(temporal);
+        }
+        self
+    }
+
+    /// Attach a lazy/reconnectable Temporal connector queried dynamically whenever no cached
+    /// Temporal client is connected (eliminating startup-time freeze of Temporal availability).
+    pub fn with_temporal_connector(
+        mut self,
+        connector: Arc<dyn TemporalTurnClientConnector>,
+    ) -> Self {
+        self.temporal_connector = Some(connector);
         self
     }
 
@@ -5606,8 +5643,63 @@ impl LiveSessionTurnDispatcher {
         self
     }
 
+    /// Configure `<state_dir>` for dynamic post-bootstrap B5+ marker detection (`host.toml` /
+    /// `ingress-control.sock`).
+    pub fn with_state_dir(mut self, state_dir: impl Into<std::path::PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
+    /// Configure an explicit `ingress-control.sock` path for dynamic post-bootstrap B5+ detection.
+    pub fn with_ingress_control_socket(
+        mut self,
+        socket_path: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.ingress_control_socket = Some(socket_path.into());
+        self
+    }
+
     pub fn runtime(&self) -> &Arc<InteractiveSessionRuntime> {
         &self.runtime
+    }
+
+    fn is_post_bootstrap_host(
+        state_dir: Option<&std::path::Path>,
+        control_socket: Option<&std::path::Path>,
+    ) -> bool {
+        if let Some(sock) = control_socket
+            && sock.exists()
+        {
+            return true;
+        }
+        if let Some(sd) = state_dir {
+            if sd.join("host.toml").is_file() {
+                return true;
+            }
+            if crate::ui::ingress_control::default_ingress_control_socket_path(sd).exists() {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn resolve_temporal_client(
+        temporal_slot: &Arc<tokio::sync::Mutex<Option<Arc<dyn InteractiveTurnWorkflowClient>>>>,
+        connector: Option<&dyn TemporalTurnClientConnector>,
+    ) -> Option<Arc<dyn InteractiveTurnWorkflowClient>> {
+        {
+            let guard = temporal_slot.lock().await;
+            if let Some(ref client) = *guard {
+                return Some(Arc::clone(client));
+            }
+        }
+        let conn = connector?;
+        let connected = conn.connect().await?;
+        let mut guard = temporal_slot.lock().await;
+        if guard.is_none() {
+            *guard = Some(Arc::clone(&connected));
+        }
+        guard.clone()
     }
 }
 
@@ -5617,9 +5709,12 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
         req: DispatchSessionTurnRequest,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionTurnDispatchError>> + Send + 'a>> {
         let runtime = Arc::clone(&self.runtime);
-        let temporal = self.temporal.clone();
+        let temporal_slot = Arc::clone(&self.temporal);
+        let temporal_connector = self.temporal_connector.clone();
         let temporal_turns = Arc::clone(&self.temporal_turns);
         let require_temporal_for_disposable = self.require_temporal_for_disposable_runner;
+        let state_dir = self.state_dir.clone();
+        let control_socket = self.ingress_control_socket.clone();
         Box::pin(async move {
             let run_req = RunInteractiveTurnRequest {
                 session_id: req.session_id.clone(),
@@ -5640,9 +5735,15 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                 .validate_turn_request(&run_req)
                 .map_err(map_session_runtime_dispatch_err)?;
 
-            // Whenever Temporal is live (Stage B5+), route ALL turns — including post-bootstrap
-            // `host_onboarding` — through `InteractiveTurnWorkflow` for P3 capacity admission!
-            if let Some(temporal_client) = temporal {
+            // Dynamically resolve Temporal client (never frozen at startup): whenever Temporal is
+            // live (Stage B5+), route ALL turns — including post-bootstrap `host_onboarding` —
+            // through `InteractiveTurnWorkflow` for P3 capacity admission!
+            if let Some(temporal_client) = Self::resolve_temporal_client(
+                &temporal_slot,
+                temporal_connector.as_deref(),
+            )
+            .await
+            {
                 let cli_slot = cli_slot_for_interactive_harness(&req.harness);
                 let wf_input = InteractiveTurnWorkflowInput {
                     session_id: req.session_id.clone(),
@@ -5661,17 +5762,29 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                     coordinator_workflow_id: None,
                     timing: WorkflowTimingConfig::production(),
                 };
-                temporal_client
-                    .start_turn_workflow(wf_input)
-                    .await
-                    .map_err(SessionTurnDispatchError::DispatchFailed)?;
+                if let Err(err) = temporal_client.start_turn_workflow(wf_input).await {
+                    if temporal_connector.is_some() {
+                        *temporal_slot.lock().await = None;
+                    }
+                    return Err(SessionTurnDispatchError::DispatchFailed(err));
+                }
                 if let Ok(mut map) = temporal_turns.lock() {
                     map.insert(req.session_id, req.turn_id);
                 }
                 return Ok(());
             }
 
-            // Temporal is NOT connected: NEVER silently fall back to un-admitted local execution
+            // Temporal is NOT reachable: if post-bootstrap host markers (`host.toml` or
+            // `ingress-control.sock`) exist on disk, the host is B5+ and ALL turns — INCLUDING
+            // `host_onboarding` — MUST fail closed (`503 temporal_required`) rather than
+            // bypassing Temporal P3 capacity admission locally (#8)!
+            if Self::is_post_bootstrap_host(state_dir.as_deref(), control_socket.as_deref()) {
+                return Err(SessionTurnDispatchError::TemporalRequired(
+                    "host is post-bootstrap (host.toml or ingress-control.sock detected); Temporal is required for all interactive turns including host_onboarding".into(),
+                ));
+            }
+
+            // Pre-bootstrap host: NEVER silently fall back to un-admitted local execution
             // for `DisposableRunner` repo/project turns when fail-closed enforcement is active.
             if req.execution_mode == SessionExecutionMode::DisposableRunner
                 && require_temporal_for_disposable
@@ -5712,14 +5825,20 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
         reason: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, SessionTurnDispatchError>> + Send + 'a>> {
         let runtime = Arc::clone(&self.runtime);
-        let temporal = self.temporal.clone();
+        let temporal_slot = Arc::clone(&self.temporal);
+        let temporal_connector = self.temporal_connector.clone();
         let temporal_turns = Arc::clone(&self.temporal_turns);
         let session_id = session_id.to_string();
         let turn_id = turn_id.map(str::to_string);
         let reason = reason.to_string();
         Box::pin(async move {
             let mut signaled_temporal = false;
-            if let Some(temporal_client) = temporal {
+            if let Some(temporal_client) = Self::resolve_temporal_client(
+                &temporal_slot,
+                temporal_connector.as_deref(),
+            )
+            .await
+            {
                 let mut turn_ids: Vec<String> = Vec::new();
                 if let Some(ref tid) = turn_id {
                     turn_ids.push(tid.clone());
@@ -5764,6 +5883,9 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                             }
                         }
                         Err(err) => {
+                            if temporal_connector.is_some() {
+                                *temporal_slot.lock().await = None;
+                            }
                             // Propagate Temporal transport/server failures fail-closed so callers
                             // surface 503 instead of claiming interrupted/closed while workers run!
                             return Err(SessionTurnDispatchError::DispatchFailed(format!(
@@ -5772,11 +5894,42 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                         }
                     }
                 }
+                let local_interrupted = runtime
+                    .interrupt_active_turn(&session_id, turn_id.as_deref(), &reason)
+                    .await;
+                return Ok(signaled_temporal || local_interrupted);
             }
+
+            // Temporal is unavailable: attempt to interrupt a matching local in-memory runtime
+            // handle first (pre-Temporal bootstrap container owned by this process).
             let local_interrupted = runtime
                 .interrupt_active_turn(&session_id, turn_id.as_deref(), &reason)
                 .await;
-            Ok(signaled_temporal || local_interrupted)
+            if local_interrupted {
+                return Ok(true);
+            }
+
+            // No local in-memory runtime handle matched! If an active turn exists in SQLite
+            // (`turn_id.is_some()` or active rows persisted in `interactive_turns`), fail closed
+            // with `TemporalRequired` (`503`) so SQLite is NEVER falsely marked interrupted or
+            // closed while a remote Temporal worker is still executing (#8)!
+            let has_unowned_active_turn = if turn_id.is_some() {
+                true
+            } else {
+                runtime
+                    .ledger()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.list_active_turn_ids(&session_id).ok())
+                    .is_some_and(|ids| !ids.is_empty())
+            };
+            if has_unowned_active_turn {
+                return Err(SessionTurnDispatchError::TemporalRequired(format!(
+                    "Temporal is unavailable and no local runtime handle owns active turn {:?} for session '{session_id}'; refusing to mark turn interrupted/closed while a remote worker may still be running",
+                    turn_id
+                )));
+            }
+            Ok(false)
         })
     }
 }
@@ -5935,22 +6088,30 @@ pub async fn handle_interrupt_session(
     if let Some(dispatcher) = &state.session_dispatcher {
         if active_turn_ids.is_empty() {
             if let Err(err) = dispatcher.interrupt_turn(&session_id, None, by).await {
+                let code = match err {
+                    SessionTurnDispatchError::TemporalRequired(_) => "temporal_required",
+                    _ => "interrupt_signal_failed",
+                };
                 return json_no_store(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &json!({
                         "error": err.to_string(),
-                        "code": "interrupt_signal_failed",
+                        "code": code,
                     }),
                 );
             }
         } else {
             for tid in &active_turn_ids {
                 if let Err(err) = dispatcher.interrupt_turn(&session_id, Some(tid), by).await {
+                    let code = match err {
+                        SessionTurnDispatchError::TemporalRequired(_) => "temporal_required",
+                        _ => "interrupt_signal_failed",
+                    };
                     return json_no_store(
                         StatusCode::SERVICE_UNAVAILABLE,
                         &json!({
                             "error": err.to_string(),
-                            "code": "interrupt_signal_failed",
+                            "code": code,
                         }),
                     );
                 }
@@ -5958,14 +6119,17 @@ pub async fn handle_interrupt_session(
         }
     }
 
-    // 3. Commit ledger interruption (if the local runtime already committed `turn.interrupted`
-    //    during step 2, preserve `expected_turn_id` in the 200 OK response).
+    // 3. Commit ledger interruption fenced on exact observed & signaled `active_turn_ids` (#7):
+    //    if a newer turn started concurrently before commit, abort with 409 Conflict leaving the
+    //    new turn untouched. If the local runtime already committed `turn.interrupted` during
+    //    step 2, preserve `expected_turn_id` in the 200 OK response.
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.interrupt_interactive_turn(
+        guard.interrupt_interactive_turn_fenced(
             &session_id,
             &caller.device_id,
             req.writer_revision,
+            &active_turn_ids,
             by,
             current_unix_ms(),
         )
@@ -5979,6 +6143,9 @@ pub async fn handle_interrupt_session(
                 state: SessionState::Idle,
             },
         ),
+        Err(SessionLedgerError::Conflict(msg)) => {
+            conflict_response(msg, "active_turn_changed", None, None, None)
+        }
         Err(err) => map_session_ledger_err(err),
     }
 }
@@ -6237,11 +6404,15 @@ pub async fn handle_close_session(
                 .interrupt_turn(&session_id, None, "session_closed")
                 .await
             {
+                let code = match err {
+                    SessionTurnDispatchError::TemporalRequired(_) => "temporal_required",
+                    _ => "close_interrupt_failed",
+                };
                 return json_no_store(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &json!({
                         "error": err.to_string(),
-                        "code": "close_interrupt_failed",
+                        "code": code,
                     }),
                 );
             }
@@ -6251,11 +6422,15 @@ pub async fn handle_close_session(
                     .interrupt_turn(&session_id, Some(tid), "session_closed")
                     .await
                 {
+                    let code = match err {
+                        SessionTurnDispatchError::TemporalRequired(_) => "temporal_required",
+                        _ => "close_interrupt_failed",
+                    };
                     return json_no_store(
                         StatusCode::SERVICE_UNAVAILABLE,
                         &json!({
                             "error": err.to_string(),
-                            "code": "close_interrupt_failed",
+                            "code": code,
                         }),
                     );
                 }
@@ -6263,14 +6438,15 @@ pub async fn handle_close_session(
         }
     }
 
-    // 3. Transition the session to `closed`, interrupt any remaining turns in SQLite, and expire
-    //    pending approvals.
+    // 3. Transition the session to `closed`, fenced on exact observed & signaled
+    //    `active_turn_ids` (#7) so a newly started turn is never silently interrupted/orphaned.
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.close_interactive_session(
+        guard.close_interactive_session_fenced(
             &session_id,
             &caller.device_id,
             req.writer_revision,
+            &active_turn_ids,
             reason,
             current_unix_ms(),
         )
@@ -6285,6 +6461,9 @@ pub async fn handle_close_session(
                 closed_at_ms: out.closed_at_ms,
             },
         ),
+        Err(SessionLedgerError::Conflict(msg)) => {
+            conflict_response(msg, "active_turn_changed", None, None, None)
+        }
         Err(err) => map_session_ledger_err(err),
     }
 }
