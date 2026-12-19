@@ -27,27 +27,31 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::ledger_sessions::{CreateSessionParams, SubmitTurnParams};
 use tsf_adapters::mcp_session::{
-    JSONRPC_ERR_PATH_CONFINEMENT, JSONRPC_ERR_PROFILE_DENIED, McpSessionContext, McpSessionServer,
+    CONTAINER_MCP_BROKER_SOCKET_PATH, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_PATH_CONFINEMENT,
+    JSONRPC_ERR_PROFILE_DENIED, McpSessionContext, McpSessionHostBroker, McpSessionServer,
     TOOL_SESSION_GET_DOCTOR, TOOL_SESSION_GET_FEATURES, TOOL_SESSION_GET_OPS_STATUS,
     TOOL_SESSION_GET_RELEASES, TOOL_SESSION_GET_WATCHES, TOOL_SESSION_GIT_DIFF,
     TOOL_SESSION_GIT_STATUS, TOOL_SESSION_PROPOSE_ACTION, TOOL_SESSION_READ_FILE,
     TOOL_SESSION_REQUEST_QUESTION, TOOL_SESSION_RUN_VALIDATION, TOOL_SESSION_SEARCH_CODE,
     allowed_tools_for_profile, is_operation_allowed_for_profile, parse_session_profile_str,
+    proxy_stdio_to_broker_socket,
 };
 use tsf_adapters::reaper::{
-    ActiveRunDirEntry, ActiveRunLease, CoordinatorLeaseEntry, FenceError, LedgerSessionTurnFence,
-    ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OrphanReaper, OrphanResourceBackend,
-    RUN_KIND_SESSION_TURN, RunWorkflowFenceStatus, StagingRefEntry, WorkflowStatusFence,
+    ActiveRunDirEntry, ActiveRunLease, CoordinatorLeaseEntry, DEFAULT_STALE_SESSION_TURN_TTL_MS,
+    FenceError, LedgerSessionTurnFence, ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OrphanReaper,
+    OrphanResourceBackend, RUN_KIND_SESSION_TURN, RunWorkflowFenceStatus, StagingRefEntry,
+    WorkflowStatusFence,
 };
 use tsf_adapters::session_runtime::{
-    ContinuationRestoreOutcome, ContinuationStore, DockerSessionContainerConfig,
-    DockerSessionContainerExecutor, ExecuteTurnAttemptOutput, ExecuteTurnAttemptRequest,
-    InteractiveCliAdapterKind, InteractiveSessionRuntime, MAX_CONTINUATION_BUNDLE_BYTES,
-    RunInteractiveTurnRequest, SessionConcurrencyCaps, SessionRuntimeError, SessionTurnExecutor,
-    TurnCancellationToken, TurnStreamCommitter, build_cli_turn_invocation,
-    build_disposable_turn_container_args, capture_continuation_dir, default_harness_for_profile,
-    is_allowed_continuation_file, is_disallowed_continuation_file, session_turn_workflow_id,
-    validate_session_execution_mode, validate_session_harness,
+    ContinuationRestoreOutcome, ContinuationStore, DEFAULT_BOOTSTRAP_EGRESS_NETWORK,
+    DockerSessionContainerConfig, DockerSessionContainerExecutor, ExecuteTurnAttemptOutput,
+    ExecuteTurnAttemptRequest, InteractiveCliAdapterKind, InteractiveSessionRuntime,
+    MAX_CONTINUATION_BUNDLE_BYTES, RunInteractiveTurnRequest, SessionConcurrencyCaps,
+    SessionRuntimeError, SessionTurnExecutor, TurnCancellationToken, TurnStreamCommitter,
+    build_cli_turn_invocation, build_disposable_turn_container_args, capture_continuation_dir,
+    default_harness_for_profile, is_allowed_continuation_file, is_digest_pinned_image,
+    is_disallowed_continuation_file, session_turn_workflow_id, validate_session_execution_mode,
+    validate_session_harness, vendor_continuation_container_dir,
 };
 use tsf_policy::console_contracts::{
     CallerAuthority, ProposalOrigin, RequiredAuthority, SessionEventKind, SessionExecutionMode,
@@ -716,22 +720,38 @@ async fn zero_bare_host_invariant_concurrency_caps_and_clean_interrupt() {
     )
     .is_ok());
 
-    // Bootstrap container args enforce read-only rootfs, dropped caps, zero host mounts, and owner workflow label
+    // Bootstrap container args enforce digest pin, restricted egress net, read-only rootfs,
+    // dropped caps, zero host mounts, and owner workflow label.
     let run_id = RunId::from_parts(1_765_300_000_000, 42);
+    let pinned_bootstrap =
+        "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let bootstrap_args = build_disposable_turn_container_args(
         run_id,
         "ses_boot",
         "trn_boot",
         SessionExecutionMode::BootstrapContainer,
-        "tsf-bootstrap@sha256:deadbeef",
+        pinned_bootstrap,
         &[],
     )
     .expect("bootstrap container args");
     assert!(bootstrap_args.contains(&"--read-only".to_string()));
     assert!(bootstrap_args.contains(&"--cap-drop=ALL".to_string()));
+    assert!(bootstrap_args.contains(&format!("--network={DEFAULT_BOOTSTRAP_EGRESS_NETWORK}")));
     assert!(!bootstrap_args.contains(&"-v".to_string()));
     assert!(bootstrap_args.contains(&"tsf.owner_workflow_id=session-turn/ses_boot/trn_boot".to_string()));
     assert!(bootstrap_args.contains(&"tsf.run_kind=session_turn".to_string()));
+    assert!(
+        build_disposable_turn_container_args(
+            run_id,
+            "ses_boot",
+            "trn_boot",
+            SessionExecutionMode::BootstrapContainer,
+            "tsf-bootstrap:latest",
+            &[],
+        )
+        .is_err(),
+        "unpinned bootstrap image must fail closed"
+    );
 
     // Concurrency cap enforcement + clean interrupt
     let (tmp, ledger) = open_temp_ledger();
@@ -1135,6 +1155,7 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
     let pa_server = McpSessionServer::new(
         McpSessionContext::new(&pa_sid, SessionProfile::ProjectAssist, "device:dev_local_1")
             .with_turn_id(&pa_tid)
+            .with_project_id("demo-proj")
             .with_state_dir(tmp.path()),
         Arc::clone(&ledger),
     );
@@ -1458,7 +1479,7 @@ async fn docker_session_container_executor_live_streams_wires_mcp_and_continuati
     let workspace_checkout = tmp.path().join("checkout");
     fs::create_dir_all(&workspace_checkout).unwrap();
 
-    // Verify Codex app-server invocation includes JSON-RPC `initialize` + `thread/start|resume` + `turn/start`.
+    // Verify Codex app-server invocation uses exact `initialized` protocol method (NOT `notifications/initialized`).
     let codex_inv = build_cli_turn_invocation(
         InteractiveCliAdapterKind::CodexAppServer,
         "Inspect host",
@@ -1468,6 +1489,8 @@ async fn docker_session_container_executor_live_streams_wires_mcp_and_continuati
     );
     let stdin_frames = codex_inv.stdin_payload.as_deref().unwrap();
     assert!(stdin_frames.contains("\"method\":\"initialize\""));
+    assert!(stdin_frames.contains("\"method\":\"initialized\""));
+    assert!(!stdin_frames.contains("notifications/initialized"));
     assert!(stdin_frames.contains("\"method\":\"thread/start\""));
     assert!(stdin_frames.contains("\"method\":\"turn/start\""));
 
@@ -1486,8 +1509,10 @@ async fn docker_session_container_executor_live_streams_wires_mcp_and_continuati
             .contains("\"method\":\"thread/resume\"")
     );
 
-    // Create a mock `docker` executable that captures argv, stdin, mounted MCP config, and
-    // mounted continuation dir; streams a long delta immediately BEFORE sleeping 250ms and exiting.
+    // Create a mock `docker` executable that implements the REAL stateful interactive Codex
+    // `app-server` JSON-RPC handshake (`initialize` id=1 -> response -> `initialized` +
+    // `thread/start|resume` id=2 -> response with threadId -> `turn/start` id=3 WITH threadId)
+    // and streams a long delta immediately BEFORE sleeping 350ms and exiting.
     let capture_dir = tmp.path().join("capture");
     fs::create_dir_all(&capture_dir).unwrap();
     let fake_docker = tmp.path().join("fake-docker.sh");
@@ -1500,7 +1525,7 @@ if [ "${{1:-}}" = "rm" ]; then
   exit 0
 fi
 printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
-cat > "$CAPTURE_DIR/stdin.txt"
+: > "$CAPTURE_DIR/stdin.txt"
 
 CONT_HOST=""
 MCP_HOST=""
@@ -1509,7 +1534,7 @@ PREV=""
 for arg in "$@"; do
   if [ "$PREV" = "-v" ]; then
     case "$arg" in
-      *:/run/tsf-continuation:rw) CONT_HOST="${{arg%:/run/tsf-continuation:rw}}" ;;
+      *:/home/runner/.codex/sessions:rw) CONT_HOST="${{arg%:/home/runner/.codex/sessions:rw}}" ;;
       *:/run/tsf-mcp:ro) MCP_HOST="${{arg%:/run/tsf-mcp:ro}}" ;;
     esac
   fi
@@ -1523,21 +1548,35 @@ if [ -n "$CONT_HOST" ] && [ -f "$CONT_HOST/rollouts/thr_live.jsonl" ]; then
   cp "$CONT_HOST/rollouts/thr_live.jsonl" "$CAPTURE_DIR/restored.jsonl"
 fi
 
+# Interactive Codex app-server handshake loop: read id=1 (`initialize`), reply id=1, read `initialized`
+# and id=2 (`thread/start|resume`), reply id=2 with threadId, read id=3 (`turn/start` with threadId).
+IFS= read -r LINE1 || exit 2
+printf '%s\n' "$LINE1" >> "$CAPTURE_DIR/stdin.txt"
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-mock/0.1"}}}}'
+
+IFS= read -r LINE2 || exit 3
+printf '%s\n' "$LINE2" >> "$CAPTURE_DIR/stdin.txt"
+IFS= read -r LINE3 || exit 4
+printf '%s\n' "$LINE3" >> "$CAPTURE_DIR/stdin.txt"
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_live"}}}}}}'
+
+IFS= read -r LINE4 || exit 5
+printf '%s\n' "$LINE4" >> "$CAPTURE_DIR/stdin.txt"
+
 if [ "$MODE" = "nonzero_exit" ]; then
-  printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_fail","model":"gpt-6.3-astra"}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_live","model":"gpt-6.3-astra"}}}}'
   printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}'
   echo "fatal container crash" >&2
   exit 42
 fi
 
 if [ "$MODE" = "no_terminal" ]; then
-  printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_noterm","model":"gpt-6.3-astra"}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_live","model":"gpt-6.3-astra"}}}}'
   printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"partial output before silent EOF"}}}}'
   exit 0
 fi
 
 # Live streaming mode: emit >140 chars of text immediately so holdback releases chunk 1 BEFORE sleep finishes!
-printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_live"}}}}}}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_live","model":"gpt-6.3-astra"}}}}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"LIVE_CHUNK_BEFORE_EXIT_MARKER word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 "}}}}'
 sleep 0.35
@@ -1555,20 +1594,21 @@ fi
     fs::write(&fake_docker, script).unwrap();
     fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 6A. Live streaming + real continuation capture + MCP staging + hardened BootstrapContainer flags
+    // 6A. Live streaming + interactive Codex handshake + vendor continuation mapping + host-brokered
+    // MCP socket + read-only `/workspace:ro` mount on DisposableRunner!
     let (sid, tid1) = create_test_session_and_turn(
         &ledger,
-        SessionProfile::HostOnboarding,
-        SessionExecutionMode::BootstrapContainer,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
         "codex",
-        "Check host readiness",
+        "Check repo readiness",
         "docker-live-1",
     );
     let exec_live = Arc::new(DockerSessionContainerExecutor::new(
         DockerSessionContainerConfig::default()
             .with_docker_bin(&fake_docker)
-            .with_bootstrap_image("tsf-bootstrap:pinned")
-            .with_egress_network("tsf-egress")
+            .with_state_dir(tmp.path())
+            .with_ledger(Arc::clone(&ledger))
             .with_env_overrides(vec![("TEST_OVERRIDE_KEY".into(), "override_val".into())])
             .with_scratch_root(&scratch_root)
             .with_workspace_checkout_dir(&workspace_checkout),
@@ -1587,12 +1627,12 @@ fi
             .execute_turn(RunInteractiveTurnRequest {
                 session_id: sid_clone,
                 turn_id: tid1_clone,
-                profile: SessionProfile::HostOnboarding,
-                execution_mode: SessionExecutionMode::BootstrapContainer,
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
                 harness: "codex".into(),
                 adapter_mode: Some("app_server".into()),
                 model: Some("gpt-6.3-astra".into()),
-                prompt: "Check host readiness".into(),
+                prompt: "Check repo readiness".into(),
             })
             .await
     });
@@ -1626,29 +1666,47 @@ fi
     assert_eq!(out1.cli_session_ref.as_deref(), Some("thr_live"));
     assert!(out1.continuation_sha256.is_some());
 
-    // Verify hardened docker run args, zero host repo mounts on BootstrapContainer, env_overrides, and staged MCP config
+    // Verify hardened docker run args, read-only workspace mount, vendor continuation mapping,
+    // host broker socket mount, env_overrides, and staged MCP config.
     let argv = fs::read_to_string(capture_dir.join("argv.txt")).unwrap();
     assert!(argv.contains("run\n-i\n--rm\n--init\n"));
     assert!(argv.contains("--read-only\n"));
     assert!(argv.contains("--cap-drop=ALL\n"));
     assert!(argv.contains("--security-opt=no-new-privileges:true\n"));
-    assert!(argv.contains("--network=tsf-egress\n"));
     assert!(argv.contains(&format!("tsf.owner_workflow_id=session-turn/{sid}/{tid1}")));
     assert!(argv.contains("tsf.run_kind=session_turn\n"));
     assert!(argv.contains(&format!("tsf.session_id={sid}\n")));
     assert!(argv.contains(&format!("tsf.turn_id={tid1}\n")));
     assert!(argv.contains("TEST_OVERRIDE_KEY=override_val\n"));
-    // BootstrapContainer MUST NOT mount workspace_checkout!
-    assert!(!argv.contains(&format!("{}:/workspace", workspace_checkout.display())));
+    assert!(argv.contains(&format!("{}:/workspace:ro", workspace_checkout.display())));
+    assert!(!argv.contains(":/workspace:rw"));
+    assert!(argv.contains(":/home/runner/.codex/sessions:rw"));
+    assert!(argv.contains("CODEX_HOME=/home/runner/.codex\n"));
+    assert!(argv.contains(&format!(":{CONTAINER_MCP_BROKER_SOCKET_PATH}:rw")));
 
+    // Verify exact interactive Codex app-server handshake order & fields!
     let stdin_sent = fs::read_to_string(capture_dir.join("stdin.txt")).unwrap();
-    assert!(stdin_sent.contains("\"method\":\"initialize\""));
-    assert!(stdin_sent.contains("\"method\":\"thread/start\""));
-    assert!(stdin_sent.contains("\"method\":\"turn/start\""));
+    let stdin_lines: Vec<Value> = stdin_sent
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid jsonrpc line"))
+        .collect();
+    assert_eq!(stdin_lines.len(), 4);
+    assert_eq!(stdin_lines[0]["method"], "initialize");
+    assert_eq!(stdin_lines[0]["id"], 1);
+    assert_eq!(stdin_lines[0]["params"]["clientInfo"]["name"], "tsf");
+    assert_eq!(stdin_lines[0]["params"]["clientInfo"]["version"], "0.1.0");
+    assert_eq!(stdin_lines[1]["method"], "initialized");
+    assert_eq!(stdin_lines[2]["method"], "thread/start");
+    assert_eq!(stdin_lines[2]["id"], 2);
+    assert_eq!(stdin_lines[3]["method"], "turn/start");
+    assert_eq!(stdin_lines[3]["id"], 3);
+    assert_eq!(stdin_lines[3]["params"]["threadId"], "thr_live");
 
     let mcp_staged = fs::read_to_string(capture_dir.join("mcp.json")).unwrap();
     assert!(mcp_staged.contains("tsf-mcp-session"));
     assert!(mcp_staged.contains("mcp-session"));
+    assert!(mcp_staged.contains("--broker-socket"));
+    assert!(mcp_staged.contains(CONTAINER_MCP_BROKER_SOCKET_PATH));
     assert!(mcp_staged.contains(&sid));
     assert!(mcp_staged.contains(&tid1));
 
@@ -1683,8 +1741,8 @@ fi
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid.clone(),
             turn_id: tid2,
-            profile: SessionProfile::HostOnboarding,
-            execution_mode: SessionExecutionMode::BootstrapContainer,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
@@ -1696,6 +1754,15 @@ fi
     assert!(!out2.resumed_from_summary);
     let restored_file = fs::read_to_string(capture_dir.join("restored.jsonl")).unwrap();
     assert!(restored_file.contains("saved_from_container"));
+    let stdin_turn2: Vec<Value> = fs::read_to_string(capture_dir.join("stdin.txt"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(stdin_turn2[2]["method"], "thread/resume");
+    assert_eq!(stdin_turn2[2]["params"]["threadId"], "thr_live");
+    assert_eq!(stdin_turn2[3]["method"], "turn/start");
+    assert_eq!(stdin_turn2[3]["params"]["threadId"], "thr_live");
 
     // 6B. Non-zero exit code MUST fail closed (`runner_fault`, exit code 42 in message) and NEVER report success!
     let (sid_nz, tid_nz) = create_test_session_and_turn(
@@ -1772,9 +1839,10 @@ fi
                 .unwrap()
                 .contains("42")
         );
-        // DisposableRunner mounts isolated scratch checkout
+        // DisposableRunner mounts isolated workspace strictly READ-ONLY (`:ro`)
         let argv_dr = fs::read_to_string(capture_dir.join("argv.txt")).unwrap();
-        assert!(argv_dr.contains(&format!("{}:/workspace:rw", workspace_checkout.display())));
+        assert!(argv_dr.contains(&format!("{}:/workspace:ro", workspace_checkout.display())));
+        assert!(!argv_dr.contains(":/workspace:rw"));
     }
 
     // 6C. Stream exiting cleanly WITHOUT emitting a terminal event MUST fail closed!
@@ -2416,4 +2484,763 @@ async fn orphan_reaper_fences_coordinator_only_leases_by_owner_workflow_id() {
     assert!(queried_wfs.contains(&orphan_coord_wf));
     assert!(!queried_wfs.contains(&live_coord_run.workflow_id()));
     assert!(!queried_wfs.contains(&live_local_coord_run.workflow_id()));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Final Codex High Findings Regression Tests (#1–#5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delta_holdback_redactor_handles_multibyte_utf8_and_multiline_pem_without_panic_or_leak() {
+    let (_tmp, ledger) = open_temp_ledger();
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Check UTF-8 and multiline PEM",
+        "utf8-pem-reg",
+    );
+
+    // 7A. Multi-byte UTF-8 input (`"éabcde " + "a".repeat(128)` and `"ébearer " + ...`) MUST NOT
+    // panic or poison the RunsLedger mutex!
+    let utf8_repro = format!("éabcde {}", "a".repeat(128));
+    let utf8_bearer = format!("ébearer {}", "b".repeat(128));
+    let emoji_repro = format!("🚀🔑abc {}", "c".repeat(140));
+
+    let mut committer = TurnStreamCommitter::new(
+        &sid,
+        &tid,
+        InteractiveCliAdapterKind::CodexAppServer,
+        false,
+        None,
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        let start_line = r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_utf8","model":"gpt-6.3-astra"}}"#;
+        committer
+            .ingest_line(&guard, start_line, 1_765_300_200_000)
+            .expect("turn started");
+
+        for (idx, text) in [&utf8_repro, &utf8_bearer, &emoji_repro].iter().enumerate() {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": { "delta": text }
+            })
+            .to_string();
+            committer
+                .ingest_line(&guard, &line, 1_765_300_200_010 + idx as i64)
+                .expect("multibyte UTF-8 delta must not panic");
+        }
+
+        // 7B. Synthetic multiline RSA & EC private key split across 3 `assistant.delta` chunks
+        // WITH >150 chars of body & trailing text so sliding holdback triggers mid-stream!
+        let pem_chunk_1 = "Prefix text before key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAn8wSECRET_CHUNK_ONE_BODY_1111111111111111111111111\n";
+        let pem_chunk_2 = "SECRET_CHUNK_TWO_BODY_222222222222222222222222222222222222222222222\nSECRET_CHUNK_TWO_LINE2_333333333333333333333333333333333333333333\n";
+        let pem_chunk_3 = format!(
+            "SECRET_CHUNK_THREE_BODY_44444444444444444444444444444444444444444\n-----END RSA PRIVATE KEY-----\nAfter key safe suffix {}",
+            "z ".repeat(90)
+        );
+        for (idx, chunk) in [pem_chunk_1, pem_chunk_2, pem_chunk_3.as_str()]
+            .iter()
+            .enumerate()
+        {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": { "delta": chunk }
+            })
+            .to_string();
+            committer
+                .ingest_line(&guard, &line, 1_765_300_200_100 + idx as i64)
+                .expect("ingest split PEM chunk");
+        }
+
+        let done_line =
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}"#;
+        committer
+            .ingest_line(&guard, done_line, 1_765_300_200_200)
+            .expect("turn completed");
+
+        let page = guard.list_session_events_after(&sid, 0, 100).unwrap();
+        let all_serialized = serde_json::to_string(&page.events).unwrap();
+        assert!(all_serialized.contains("éabcde"));
+        assert!(all_serialized.contains("[REDACTED_PRIVATE_KEY]"));
+        for forbidden in [
+            "MIIEpAIBAAKCAQEAn8w",
+            "SECRET_CHUNK_ONE_BODY",
+            "SECRET_CHUNK_TWO_BODY",
+            "SECRET_CHUNK_TWO_LINE2",
+            "SECRET_CHUNK_THREE_BODY",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+        ] {
+            assert!(
+                !all_serialized.contains(forbidden),
+                "raw multiline PEM body '{forbidden}' leaked into persisted SQLite events: {all_serialized}"
+            );
+        }
+    }
+    // Mutex must remain unpoisoned!
+    assert!(ledger.lock().is_ok());
+}
+
+#[tokio::test]
+async fn bootstrap_container_enforces_digest_pin_egress_network_and_zero_host_mounts() {
+    assert!(!is_digest_pinned_image("tsf-bootstrap:pinned"));
+    assert!(!is_digest_pinned_image("ghcr.io/tsf/bootstrap:latest"));
+    assert!(!is_digest_pinned_image("ghcr.io/tsf/bootstrap@sha256:deadbeef"));
+    let pinned_image =
+        "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(is_digest_pinned_image(pinned_image));
+
+    let (tmp, ledger) = open_temp_ledger();
+    let capture_dir = tmp.path().join("boot-cap");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let ws_dir = tmp.path().join("host-repo");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let fake_tsf_bin = tmp.path().join("tsf-linux");
+    fs::write(&fake_tsf_bin, "#!/bin/sh\n").unwrap();
+
+    let fake_docker = tmp.path().join("fake-docker-boot.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-boot"}}}}'
+IFS= read -r _
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_boot_1"}}}}}}'
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_boot_1","model":"gpt-6.3-astra"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"Bootstrap OK"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}'
+"#,
+            capture = capture_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Unpinned bootstrap image fails closed!
+    let (sid_u, tid_u) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Unpinned test",
+        "boot-unpinned",
+    );
+    let rt_unpinned = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_bootstrap_image("ghcr.io/tsf/bootstrap:latest"),
+        )),
+    );
+    let err = rt_unpinned
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid_u,
+            turn_id: tid_u,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "Unpinned test".into(),
+        })
+        .await
+        .expect_err("unpinned bootstrap image MUST fail closed");
+    assert!(err.to_string().contains("@sha256:"));
+
+    // 2. Empty egress_network fails closed!
+    let (sid_e, tid_e) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Empty net test",
+        "boot-empty-net",
+    );
+    let rt_empty_net = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_bootstrap_image(pinned_image)
+                .with_egress_network("   "),
+        )),
+    );
+    let err_net = rt_empty_net
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid_e,
+            turn_id: tid_e,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "Empty net test".into(),
+        })
+        .await
+        .expect_err("empty egress_network MUST fail closed");
+    assert!(err_net.to_string().contains("egress_network"));
+
+    // 3. Valid digest-pinned BootstrapContainer mounts ZERO host dirs/sockets even when state_dir,
+    // ledger, workspace_checkout_dir, and tsf_bin_host_mount are all populated!
+    let (sid_ok, tid_ok) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Hardened bootstrap",
+        "boot-ok",
+    );
+    let rt_ok = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_bootstrap_image(pinned_image)
+                .with_state_dir(tmp.path())
+                .with_ledger(Arc::clone(&ledger))
+                .with_workspace_checkout_dir(&ws_dir)
+                .with_tsf_bin_host_mount(&fake_tsf_bin),
+        )),
+    );
+    let out = rt_ok
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid_ok,
+            turn_id: tid_ok,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "Hardened bootstrap".into(),
+        })
+        .await
+        .expect("pinned bootstrap succeeds");
+    assert_eq!(out.state, SessionTurnState::Completed);
+
+    let argv_lines: Vec<String> = fs::read_to_string(capture_dir.join("argv.txt"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(argv_lines.iter().any(|a| a == "--read-only"));
+    assert!(argv_lines.iter().any(|a| a == "--cap-drop=ALL"));
+    assert!(
+        argv_lines
+            .iter()
+            .any(|a| a == "--security-opt=no-new-privileges:true")
+    );
+    assert!(
+        argv_lines
+            .iter()
+            .any(|a| a == &format!("--network={DEFAULT_BOOTSTRAP_EGRESS_NETWORK}"))
+    );
+    assert!(argv_lines.iter().any(|a| a == pinned_image));
+    assert!(
+        !argv_lines.iter().any(|a| a == "-v" || a == "--volume" || a == "--mount"),
+        "BootstrapContainer MUST mount ZERO host directories or sockets: {argv_lines:?}"
+    );
+    assert!(!tmp.path().join("run").exists());
+}
+
+#[tokio::test]
+async fn docker_session_container_enforces_execution_deadline_and_commits_timeout_exceeded() {
+    let (tmp, ledger) = open_temp_ledger();
+    let capture_dir = tmp.path().join("timeout-cap");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let fake_docker = tmp.path().join("fake-docker-hang.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/killed.log"
+  exit 0
+fi
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-hang"}}}}'
+IFS= read -r _
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_hang"}}}}}}'
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_hang","model":"gpt-6.3-astra"}}}}'
+sleep 10
+"#,
+            capture = capture_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Hang forever",
+        "timeout-test",
+    );
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_turn_timeout(Duration::from_millis(250)),
+        )),
+    );
+    let out = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Hang forever".into(),
+        })
+        .await
+        .expect("timeout returns Failed outcome");
+    assert_eq!(out.state, SessionTurnState::Failed);
+
+    let killed_log = fs::read_to_string(capture_dir.join("killed.log")).unwrap_or_default();
+    assert!(
+        killed_log.contains("rm -f tsf-session-"),
+        "expected docker rm -f on timeout, got: {killed_log}"
+    );
+    let guard = ledger.lock().unwrap();
+    let turns = guard.list_session_turns(&sid).unwrap();
+    assert_eq!(turns[0].state, SessionTurnState::Failed);
+    assert_eq!(turns[0].failure_bucket.as_deref(), Some("timeout_exceeded"));
+    let page = guard.list_session_events_after(&sid, 0, 50).unwrap();
+    let failed = page
+        .events
+        .iter()
+        .find(|e| e.kind == SessionEventKind::TurnFailed)
+        .expect("TurnFailed event committed");
+    assert_eq!(failed.payload["failure_bucket"], "timeout_exceeded");
+}
+
+#[tokio::test]
+async fn disposable_runner_stages_pinned_mirror_workspace_provider_auth_and_host_broker_mcp() {
+    let (tmp, ledger) = open_temp_ledger();
+    let state_dir = tmp.path();
+
+    // 1. Create a real bare mirror at `<state_dir>/mirrors/acme__widget.git` with 2 commits.
+    let src_repo = state_dir.join("src-widget");
+    fs::create_dir_all(&src_repo).unwrap();
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&src_repo, &["init", "-q"]);
+    run_git(&src_repo, &["config", "user.email", "test@tsf.local"]);
+    run_git(&src_repo, &["config", "user.name", "TSF Test"]);
+    fs::write(src_repo.join("VERSION.txt"), "pinned-v1\n").unwrap();
+    run_git(&src_repo, &["add", "."]);
+    run_git(&src_repo, &["commit", "-q", "-m", "v1"]);
+    let sha_v1 = run_git(&src_repo, &["rev-parse", "HEAD"]);
+    fs::write(src_repo.join("VERSION.txt"), "newer-v2\n").unwrap();
+    run_git(&src_repo, &["commit", "-q", "-am", "v2"]);
+
+    let mirrors_dir = state_dir.join("mirrors");
+    fs::create_dir_all(&mirrors_dir).unwrap();
+    let mirror_path = mirrors_dir.join("acme__widget.git");
+    let clone_bare = Command::new("git")
+        .args(["clone", "--bare", "--quiet"])
+        .arg(&src_repo)
+        .arg(&mirror_path)
+        .output()
+        .unwrap();
+    assert!(clone_bare.status.success());
+
+    // 2. Stage factory-owned Codex provider auth under `<state_dir>/auth/codex-runner/auth.json`.
+    let codex_auth_dir = state_dir.join("auth").join("codex-runner");
+    fs::create_dir_all(&codex_auth_dir).unwrap();
+    fs::write(codex_auth_dir.join("auth.json"), r#"{"token":"factory_staged"}"#).unwrap();
+
+    // 3. Seed a feature for `proj-widget` in host RunsLedger and create a pinned session.
+    let (sid, tid) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
+                project_id: "proj-widget".into(),
+                repo: "acme/widget".into(),
+                parent_issue_number: 7,
+                workitem_id: "workitem/acme/widget/issue/7".into(),
+                involvement: tsf_policy::console_contracts::ConsoleFeatureInvolvement::Checkpoint,
+                request_body: "Widget feature".into(),
+                policy_revision: "v3:test".into(),
+                limits: tsf_policy::console_contracts::ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_local_1".into(),
+                now_ms: 1_765_300_000_000,
+            })
+            .unwrap();
+        let (ses, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::ProjectAssist,
+                project_id: Some("proj-widget".into()),
+                repo: Some("acme/widget".into()),
+                workitem_id: None,
+                pinned_sha: Some(sha_v1.clone()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Pinned widget assist".into(),
+                created_by_device: "dev_local_1".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("ses-pinned-widget".into()),
+                now_ms: 1_765_300_000_000,
+            })
+            .unwrap();
+        let trn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: ses.session_id.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "trn-pinned-widget".into(),
+                prompt: "Inspect pinned sha".into(),
+                harness: "codex".into(),
+                model: Some("gpt-6.3-astra".into()),
+                writer_revision: att.writer_revision,
+                now_ms: 1_765_300_001_000,
+            })
+            .unwrap();
+        (ses.session_id, trn.turn_id)
+    };
+
+    // 4. Verify vendor continuation mapping for all 3 CLIs.
+    assert_eq!(
+        vendor_continuation_container_dir(InteractiveCliAdapterKind::CodexAppServer),
+        "/home/runner/.codex/sessions"
+    );
+    assert_eq!(
+        vendor_continuation_container_dir(InteractiveCliAdapterKind::AgyStreamJson),
+        "/home/runner/.gemini/antigravity-cli/conversations"
+    );
+    assert_eq!(
+        vendor_continuation_container_dir(InteractiveCliAdapterKind::ClaudeStreamJson),
+        "/home/runner/.claude/projects"
+    );
+
+    // 5. Verify McpSessionHostBroker over real Unix domain socket (`0600`) + `proxy_stdio_to_broker_socket`.
+    let broker_ctx = McpSessionContext::new(&sid, SessionProfile::ProjectAssist, "device:dev_local_1")
+        .with_turn_id(&tid)
+        .with_project_id("proj-widget")
+        .with_repo("acme/widget")
+        .with_state_dir(state_dir);
+    let broker = McpSessionHostBroker::bind_for_turn(state_dir, &tid, broker_ctx, Arc::clone(&ledger))
+        .expect("bind host broker");
+    let sock_path = broker.socket_path().to_path_buf();
+    let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "broker socket MUST be 0600");
+
+    let req_bytes = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL_SESSION_GET_FEATURES,"arguments":{}}})
+    );
+    let mut out_buf = Vec::new();
+    proxy_stdio_to_broker_socket(&sock_path, req_bytes.as_bytes(), &mut out_buf)
+        .await
+        .expect("proxy stdio to host broker socket");
+    let resp_lines: Vec<Value> = String::from_utf8(out_buf)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(resp_lines.len(), 2);
+    assert_eq!(resp_lines[0]["result"]["serverInfo"]["name"], "tsf-mcp-session");
+    let broker_feats = resp_lines[1]["result"]["structuredContent"]["features"]
+        .as_array()
+        .unwrap();
+    assert_eq!(broker_feats.len(), 1);
+    assert_eq!(broker_feats[0]["project_id"], "proj-widget");
+    broker.shutdown().await;
+    assert!(!sock_path.exists(), "broker socket must be cleaned up on shutdown");
+
+    // 6. Execute full DisposableRunner turn and verify staged pinned checkout (`v1`), staged
+    // provider auth (`auth.json`), and mounted broker socket (`0600`).
+    let capture_dir = state_dir.join("pinned-cap");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let fake_docker = state_dir.join("fake-docker-pinned.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+WS_HOST=""
+HOME_HOST=""
+SOCK_HOST=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-v" ]; then
+    case "$arg" in
+      *:/workspace:ro) WS_HOST="${{arg%:/workspace:ro}}" ;;
+      *:/home/runner:rw) HOME_HOST="${{arg%:/home/runner:rw}}" ;;
+      *:/run/tsf-mcp/broker.sock:rw) SOCK_HOST="${{arg%:/run/tsf-mcp/broker.sock:rw}}" ;;
+    esac
+  fi
+  PREV="$arg"
+done
+cp "$WS_HOST/VERSION.txt" "$CAPTURE_DIR/version.txt"
+cp "$HOME_HOST/.codex/auth.json" "$CAPTURE_DIR/staged_auth.json"
+if [ -S "$SOCK_HOST" ]; then echo "socket_ok" > "$CAPTURE_DIR/sock.txt"; fi
+
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-pin"}}}}'
+IFS= read -r _
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_pin"}}}}}}'
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_pin","model":"gpt-6.3-astra"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"Checked pinned v1"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}'
+"#,
+            capture = capture_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        state_dir,
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_state_dir(state_dir)
+                .with_ledger(Arc::clone(&ledger)),
+        )),
+    );
+    let out = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid,
+            turn_id: tid,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Inspect pinned sha".into(),
+        })
+        .await
+        .expect("pinned turn succeeds");
+    assert_eq!(out.state, SessionTurnState::Completed);
+    assert_eq!(
+        fs::read_to_string(capture_dir.join("version.txt")).unwrap().trim(),
+        "pinned-v1"
+    );
+    assert!(
+        fs::read_to_string(capture_dir.join("staged_auth.json"))
+            .unwrap()
+            .contains("factory_staged")
+    );
+    assert_eq!(
+        fs::read_to_string(capture_dir.join("sock.txt")).unwrap().trim(),
+        "socket_ok"
+    );
+}
+
+#[tokio::test]
+async fn orphan_reaper_reclaims_stale_abandoned_ledger_turn_and_marks_turn_failed() {
+    let (_tmp, ledger) = open_temp_ledger();
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Crashed turn left running",
+        "stale-ledger-reap",
+    );
+    // Transition the turn into `running` at t = 1_765_300_002_000 (simulating an ingress crash).
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .mark_turn_running(
+                &sid,
+                &tid,
+                "codex",
+                Some("gpt-6.3-astra"),
+                "app_server",
+                None,
+                false,
+                None,
+                1_765_300_002_000,
+            )
+            .unwrap();
+    }
+
+    let abandoned_wf = session_turn_workflow_id(&sid, &tid);
+    // Advance clock well past DEFAULT_STALE_SESSION_TURN_TTL_MS (20m) so the abandoned `running`
+    // row is stale and MUST NOT block orphan reclamation forever!
+    let now_ms = 1_765_300_002_000_u64 + DEFAULT_STALE_SESSION_TURN_TTL_MS + 60_000;
+    let run_id = RunId::from_parts(1_765_300_002_000, 99);
+    let container_name = format!("tsf-session-{run_id}");
+
+    let mock_state = Arc::new(Mutex::new(ReaperMockState {
+        containers: vec![ManagedContainer {
+            name: container_name.clone(),
+            run_id,
+            owner_workflow_id: Some(abandoned_wf.clone()),
+            run_kind: Some(RUN_KIND_SESSION_TURN.into()),
+        }],
+        leases: vec![CoordinatorLeaseEntry::new(run_id, Some(abandoned_wf.clone()))],
+        ..Default::default()
+    }));
+
+    let queried = Arc::new(Mutex::new(Vec::new()));
+    let reaper = OrphanReaper::new(
+        Arc::new(MapWorkflowFence {
+            statuses: BTreeMap::new(), // NotFound in Temporal
+            queried,
+        }),
+        Arc::new(ReaperMockBackend {
+            state: Arc::clone(&mock_state),
+        }),
+    )
+    .with_session_turn_fence(Arc::new(LedgerSessionTurnFence::new(Arc::clone(&ledger))));
+
+    let report = reaper.reconcile_at(now_ms).await.expect("reconcile_at");
+    assert_eq!(report.skipped_running, 0);
+    assert_eq!(report.reaped_containers, vec![container_name]);
+    assert_eq!(report.released_leases, vec![run_id]);
+
+    // Verify stale ledger turn was transitioned to `failed` and session returned to `idle`!
+    let guard = ledger.lock().unwrap();
+    let turns = guard.list_session_turns(&sid).unwrap();
+    assert_eq!(turns[0].state, SessionTurnState::Failed);
+    assert_eq!(turns[0].failure_bucket.as_deref(), Some("orphan_reaped"));
+    let session = guard.get_interactive_session(&sid).unwrap().unwrap();
+    assert_eq!(session.state, SessionState::Idle);
+}
+
+#[tokio::test]
+async fn mcp_session_denies_unbound_project_scope_and_rejects_non_object_payloads() {
+    let (tmp, ledger) = open_temp_ledger();
+
+    // Create an UNBOUND ProjectAssist session (project_id: None, repo: None).
+    let (unbound_sid, unbound_tid) = {
+        let guard = ledger.lock().unwrap();
+        let (ses, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::ProjectAssist,
+                project_id: None,
+                repo: None,
+                workitem_id: None,
+                pinned_sha: None,
+                harness: Some("agy".into()),
+                adapter_mode: "stream_json".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Unbound project assist".into(),
+                created_by_device: "dev_local_1".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("ses-unbound-pa".into()),
+                now_ms: 1_765_300_000_000,
+            })
+            .unwrap();
+        let trn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: ses.session_id.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "trn-unbound-pa".into(),
+                prompt: "Try unbound read".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms: 1_765_300_001_000,
+            })
+            .unwrap();
+        (ses.session_id, trn.turn_id)
+    };
+
+    let unbound_server = McpSessionServer::new(
+        McpSessionContext::new(&unbound_sid, SessionProfile::ProjectAssist, "device:dev_local_1")
+            .with_turn_id(&unbound_tid)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&ledger),
+    );
+    let unbound_resps = run_stdio_exchange(
+        &unbound_server,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":TOOL_SESSION_GET_WATCHES,"arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL_SESSION_GET_WATCHES,"arguments":{"project":"proj-a"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":TOOL_SESSION_GET_RELEASES,"arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":TOOL_SESSION_GET_FEATURES,"arguments":{"project_id":"proj-a"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.create_issue","target":"proj-a","summary":"Unbound propose","canonical_payload":{"title":"nope"}}}}),
+        ],
+    )
+    .await;
+    for resp in &unbound_resps {
+        assert_eq!(resp["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+        assert_eq!(resp["error"]["data"]["code"], "project_binding_required");
+    }
+
+    // Bound ProjectAssist session: reject raw JSON string / array / scalar payloads fail-closed!
+    let (bound_sid, bound_tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "agy",
+        "Payload bypass tests",
+        "payload-obj-only",
+    );
+    let bound_server = McpSessionServer::new(
+        McpSessionContext::new(&bound_sid, SessionProfile::ProjectAssist, "device:dev_local_1")
+            .with_turn_id(&bound_tid)
+            .with_project_id("demo-proj")
+            .with_repo("owner/demo")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&ledger),
+    );
+    let payload_resps = run_stdio_exchange(
+        &bound_server,
+        &[
+            // JSON-encoded string trying to smuggle cross-project target & autonomous_squash
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.create_issue","target":"demo-proj","summary":"String bypass","canonical_payload":"{\"project_id\":\"other-proj\",\"autonomy_mode\":\"autonomous_squash\"}"}}}),
+            // Array payload
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.create_issue","target":"demo-proj","summary":"Array bypass","canonical_payload":["demo-proj"]}}}),
+            // Scalar payload
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.create_issue","target":"demo-proj","summary":"Scalar bypass","canonical_payload":42}}}),
+            // Nested object smuggling cross-project project_id
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.create_issue","target":"demo-proj","summary":"Nested bypass","canonical_payload":{"nested":{"project_id":"other-proj"}}}}}),
+        ],
+    )
+    .await;
+    for resp in payload_resps.iter().take(3) {
+        assert_eq!(resp["error"]["code"], JSONRPC_ERR_INVALID_PARAMS);
+        assert_eq!(resp["error"]["data"]["code"], "payload_must_be_object");
+    }
+    assert_eq!(payload_resps[3]["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+    assert_eq!(payload_resps[3]["error"]["data"]["code"], "target_scope_denied");
 }

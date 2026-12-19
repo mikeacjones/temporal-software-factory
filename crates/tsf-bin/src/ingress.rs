@@ -664,6 +664,30 @@ pub async fn run_ingress_daemon(
         Arc::new(RustlsConsoleTlsAcceptor::from_identity(tls_identity)?);
     let control_socket_path = default_ingress_control_socket_path(&state_dir);
 
+    let mut session_docker_cfg =
+        tsf_adapters::session_runtime::DockerSessionContainerConfig::default()
+            .with_state_dir(state_dir.clone())
+            .with_ledger(Arc::clone(&ledger))
+            .with_egress_network(tsf_adapters::session_runtime::DEFAULT_BOOTSTRAP_EGRESS_NETWORK)
+            .with_turn_timeout(tsf_adapters::session_runtime::DEFAULT_SESSION_TURN_TIMEOUT);
+    if let Ok(container_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN") {
+        let trimmed = container_tsf_bin.trim();
+        if !trimmed.is_empty() {
+            session_docker_cfg = session_docker_cfg.with_tsf_bin_container_path(trimmed);
+        }
+    }
+    if let Ok(host_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN_HOST_MOUNT") {
+        let trimmed = host_tsf_bin.trim();
+        if !trimmed.is_empty() {
+            session_docker_cfg = session_docker_cfg.with_tsf_bin_host_mount(PathBuf::from(trimmed));
+        }
+    } else {
+        let staged_linux_bin = state_dir.join("bin").join("tsf-linux");
+        if staged_linux_bin.is_file() {
+            session_docker_cfg = session_docker_cfg.with_tsf_bin_host_mount(staged_linux_bin);
+        }
+    }
+
     let session_runtime = Arc::new(
         tsf_adapters::session_runtime::InteractiveSessionRuntime::new(
             Arc::clone(&ledger),
@@ -673,7 +697,8 @@ pub async fn run_ingress_daemon(
                     tsf_adapters::runner::DockerRunner::new(
                         tsf_adapters::runner::DockerRunnerConfig::default(),
                     ),
-                )),
+                ))
+                .with_docker_config(session_docker_cfg),
             ),
         )
         .with_concurrency_caps(tsf_adapters::session_runtime::SessionConcurrencyCaps {

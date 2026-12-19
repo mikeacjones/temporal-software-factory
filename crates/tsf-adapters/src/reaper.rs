@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::Command as TokioCommand;
@@ -24,6 +24,11 @@ use crate::ledger::RunsLedger;
 
 /// Grace window (`2 minutes = 120,000 ms`) during which freshly spawned resources are never reaped (ADR-0008).
 pub const ORPHAN_GRACE_WINDOW_MS: u64 = 2 * 60 * 1000;
+
+/// Default staleness TTL (`20 minutes = 1,200,000 ms`) after which an abandoned local
+/// `queued`/`running` `interactive_turns` row with no live Temporal workflow (`Terminal`/`NotFound`)
+/// and no recent event activity no longer blocks `OrphanReaper` reclamation and is marked `failed`.
+pub const DEFAULT_STALE_SESSION_TURN_TTL_MS: u64 = 20 * 60 * 1000;
 
 /// Prefix of bare-mirror staging refs cleaned up by `ReconcileOrphanResources`.
 pub const TSF_STAGING_REF_PREFIX: &str = "refs/tsf-staging/";
@@ -82,43 +87,158 @@ pub trait WorkflowStatusFence: Send + Sync {
 }
 
 /// Optional secondary fence checking whether a `session-turn/<session_id>/<turn_id>`
-/// workflow still holds an active (`queued` | `running`) lease in `runs-ledger.db`
+/// workflow still holds a fresh (`queued` | `running`, non-stale) lease in `runs-ledger.db`
 /// (e.g. pre-Temporal bootstrap or locally dispatched interactive turns).
+///
+/// Stale local rows (e.g. left behind after an ingress crash past `stale_turn_ttl_ms`) MUST NOT
+/// override Temporal `Terminal`/`NotFound` indefinitely: `is_session_turn_active` returns
+/// `Ok(false)` so `OrphanReaper` reclaims containers/leases and calls
+/// [`Self::mark_stale_session_turn_failed`] to transition the abandoned turn to `failed`.
 pub trait SessionTurnLeaseFence: Send + Sync {
-    fn is_session_turn_active(&self, owner_workflow_id: &str) -> Result<bool, FenceError>;
+    fn is_session_turn_active(
+        &self,
+        owner_workflow_id: &str,
+        now_ms: u64,
+        grace_window_ms: u64,
+    ) -> Result<bool, FenceError>;
+
+    /// Transition an abandoned `queued`/`running` ledger turn whose lease expired to `failed`
+    /// (and return its session to `idle`). Returns `Ok(true)` if a stale turn was marked failed.
+    fn mark_stale_session_turn_failed(
+        &self,
+        owner_workflow_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, FenceError> {
+        let _ = (owner_workflow_id, now_ms);
+        Ok(false)
+    }
 }
 
-/// [`RunsLedger`]-backed [`SessionTurnLeaseFence`] checking `interactive_turns` for active turns.
+/// [`RunsLedger`]-backed [`SessionTurnLeaseFence`] checking `interactive_turns` for fresh active
+/// turns and reclaiming stale abandoned turns past `stale_turn_ttl_ms`.
 pub struct LedgerSessionTurnFence {
     ledger: Arc<Mutex<RunsLedger>>,
+    stale_turn_ttl_ms: u64,
 }
 
 impl LedgerSessionTurnFence {
     pub fn new(ledger: Arc<Mutex<RunsLedger>>) -> Self {
-        Self { ledger }
+        Self {
+            ledger,
+            stale_turn_ttl_ms: DEFAULT_STALE_SESSION_TURN_TTL_MS,
+        }
+    }
+
+    pub fn with_stale_turn_ttl_ms(mut self, stale_turn_ttl_ms: u64) -> Self {
+        self.stale_turn_ttl_ms = stale_turn_ttl_ms;
+        self
+    }
+
+    pub fn stale_turn_ttl_ms(&self) -> u64 {
+        self.stale_turn_ttl_ms
     }
 }
 
 impl SessionTurnLeaseFence for LedgerSessionTurnFence {
-    fn is_session_turn_active(&self, owner_workflow_id: &str) -> Result<bool, FenceError> {
+    fn is_session_turn_active(
+        &self,
+        owner_workflow_id: &str,
+        now_ms: u64,
+        grace_window_ms: u64,
+    ) -> Result<bool, FenceError> {
         let guard = self
             .ledger
             .lock()
             .map_err(|e| FenceError::TemporalUnavailable(format!("runs-ledger mutex poisoned: {e}")))?;
-        let count: i64 = guard
+        let row: Option<i64> = guard
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM interactive_turns
-                 WHERE workflow_id = ?1 AND state IN ('queued','running')",
+                "SELECT MAX(
+                     COALESCE(t.started_at_ms, t.created_at_ms),
+                     COALESCE(
+                         (SELECT MAX(e.created_at_ms)
+                          FROM interactive_events e
+                          WHERE e.session_id = t.session_id AND e.turn_id = t.turn_id),
+                         0
+                     )
+                 ) AS last_activity_ms
+                 FROM interactive_turns t
+                 WHERE t.workflow_id = ?1 AND t.state IN ('queued','running')
+                 ORDER BY t.turn_index DESC
+                 LIMIT 1",
                 params![owner_workflow_id],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(|e| {
                 FenceError::TemporalUnavailable(format!(
                     "failed to query interactive_turns for '{owner_workflow_id}': {e}"
                 ))
             })?;
-        Ok(count > 0)
+        let Some(last_activity_ms) = row else {
+            return Ok(false);
+        };
+        let effective_ttl = if self.stale_turn_ttl_ms == 0 {
+            grace_window_ms
+        } else {
+            self.stale_turn_ttl_ms
+        };
+        let last_ms = last_activity_ms.max(0) as u64;
+        Ok(now_ms.saturating_sub(last_ms) < effective_ttl)
+    }
+
+    fn mark_stale_session_turn_failed(
+        &self,
+        owner_workflow_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, FenceError> {
+        let guard = self
+            .ledger
+            .lock()
+            .map_err(|e| FenceError::TemporalUnavailable(format!("runs-ledger mutex poisoned: {e}")))?;
+        let mut stmt = guard
+            .conn
+            .prepare(
+                "SELECT session_id, turn_id
+                 FROM interactive_turns
+                 WHERE workflow_id = ?1 AND state IN ('queued','running')",
+            )
+            .map_err(|e| {
+                FenceError::TemporalUnavailable(format!(
+                    "failed to prepare stale turn lookup for '{owner_workflow_id}': {e}"
+                ))
+            })?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![owner_workflow_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| {
+                FenceError::TemporalUnavailable(format!(
+                    "failed to query stale turns for '{owner_workflow_id}': {e}"
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut marked_any = false;
+        for (session_id, turn_id) in rows {
+            guard
+                .mark_turn_failed(
+                    &session_id,
+                    &turn_id,
+                    "orphan_reaped",
+                    Some("stale_turn_lease_expired"),
+                    "reclaimed abandoned session turn after local lease TTL elapsed",
+                    true,
+                    now_ms as i64,
+                )
+                .map_err(|e| {
+                    FenceError::TemporalUnavailable(format!(
+                        "failed to mark stale turn '{turn_id}' failed: {e}"
+                    ))
+                })?;
+            marked_any = true;
+        }
+        Ok(marked_any)
     }
 }
 
@@ -479,6 +599,7 @@ impl OrphanReaper {
 
         // Fail-closed fencing phase: abort sweep on ANY Temporal gRPC transport failure.
         let mut reapable_workflows: BTreeMap<String, bool> = BTreeMap::new();
+        let mut stale_session_turns: Vec<String> = Vec::new();
         for wf_id in candidate_workflows.keys() {
             let status = self
                 .fence
@@ -491,19 +612,22 @@ impl OrphanReaper {
                     reapable_workflows.insert(wf_id.clone(), false);
                 }
                 RunWorkflowFenceStatus::Terminal | RunWorkflowFenceStatus::NotFound => {
-                    // For `session-turn/*` workloads, also consult optional active-turn ledger fence
-                    // so locally-dispatched / pre-Temporal interactive turns are never reaped while active.
+                    // For `session-turn/*` workloads, consult optional active-turn ledger fence
+                    // with staleness TTL: fresh active local turns are preserved, whereas stale
+                    // abandoned `queued`/`running` rows past TTL are treated as orphaned so
+                    // containers/leases are reclaimed AND the stale ledger row is marked `failed`.
                     if wf_id.starts_with("session-turn/")
                         && let Some(turn_fence) = &self.session_turn_fence
                     {
                         let active = turn_fence
-                            .is_session_turn_active(wf_id)
+                            .is_session_turn_active(wf_id, now_ms, self.grace_window_ms)
                             .map_err(|e| ReaperError::FailClosed(e.to_string()))?;
                         if active {
                             report.skipped_running += 1;
                             reapable_workflows.insert(wf_id.clone(), false);
                             continue;
                         }
+                        stale_session_turns.push(wf_id.clone());
                     }
                     reapable_workflows.insert(wf_id.clone(), true);
                 }
@@ -612,6 +736,12 @@ impl OrphanReaper {
                 report
                     .reaped_inception_reservations
                     .push(format!("{}/{}", entry.owner, entry.slug));
+            }
+        }
+
+        if let Some(turn_fence) = &self.session_turn_fence {
+            for wf_id in &stale_session_turns {
+                let _ = turn_fence.mark_stale_session_turn_failed(wf_id, now_ms);
             }
         }
 

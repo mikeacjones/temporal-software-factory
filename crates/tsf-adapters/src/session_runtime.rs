@@ -29,6 +29,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -43,8 +44,12 @@ use tsf_policy::console_contracts::{
 use tsf_policy::id::RunId;
 
 use crate::crypto::sha256_hex;
+use crate::git_mirror::BareMirrorStore;
 use crate::ledger::{ImmediateTx, RunsLedger};
 use crate::ledger_sessions::{SessionLedgerError, scrub_json_value, scrub_secrets};
+use crate::mcp_session::{
+    CONTAINER_MCP_BROKER_SOCKET_PATH, McpSessionContext, McpSessionHostBroker,
+};
 use crate::reaper::{
     DOCKER_LABEL_OWNER_WORKFLOW_ID, DOCKER_LABEL_RUN_KIND, RUN_KIND_SESSION_TURN,
     parse_tsf_runner_name,
@@ -54,10 +59,22 @@ use crate::runner::{
 };
 use crate::time::current_unix_ms;
 
-/// Environment variable overriding the pinned Linux bootstrap container image.
+/// Environment variable overriding the digest-pinned Linux bootstrap container image.
 pub const BOOTSTRAP_CONTAINER_IMAGE_ENV: &str = "TSF_BOOTSTRAP_CONTAINER_IMAGE";
 
-/// Container-visible mount path for the ephemeral per-turn continuation scratch directory.
+/// Default restricted provider-only Docker egress network for `BootstrapContainer` turns.
+pub const DEFAULT_BOOTSTRAP_EGRESS_NETWORK: &str = "tsf-bootstrap-egress";
+
+/// Environment variable overriding the restricted provider-only egress network for `BootstrapContainer`.
+pub const BOOTSTRAP_EGRESS_NETWORK_ENV: &str = "TSF_BOOTSTRAP_EGRESS_NETWORK";
+
+/// Default per-turn execution deadline (`15 minutes`) enforced on disposable session containers.
+pub const DEFAULT_SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Container-visible ephemeral home directory for `DisposableRunner` sessions.
+pub const CONTAINER_RUNNER_HOME: &str = "/home/runner";
+
+/// Container-visible mount path for the ephemeral per-turn continuation scratch directory (legacy alias).
 pub const CONTAINER_CONTINUATION_DIR: &str = "/run/tsf-continuation";
 
 /// Container-visible mount path for staged read-only Session MCP configuration.
@@ -68,6 +85,30 @@ pub const CONTAINER_MCP_CONFIG_PATH: &str = "/run/tsf-mcp/tsf-mcp-session.json";
 
 /// Default container-visible path to the `tsf` binary for `tsf mcp-session`.
 pub const DEFAULT_CONTAINER_TSF_BIN: &str = "/usr/local/bin/tsf";
+
+/// Return `true` iff `image` carries a canonical `@sha256:<64-hex>` digest pin.
+pub fn is_digest_pinned_image(image: &str) -> bool {
+    let trimmed = image.trim();
+    let Some((repo, digest)) = trimmed.split_once("@sha256:") else {
+        return false;
+    };
+    !repo.is_empty()
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Return the container-visible vendor CLI state directory where `DisposableRunner` mounts the
+/// ephemeral per-turn continuation directory.
+pub const fn vendor_continuation_container_dir(kind: InteractiveCliAdapterKind) -> &'static str {
+    match kind {
+        InteractiveCliAdapterKind::CodexAppServer
+        | InteractiveCliAdapterKind::CodexExecFallback => "/home/runner/.codex/sessions",
+        InteractiveCliAdapterKind::AgyStreamJson => {
+            "/home/runner/.gemini/antigravity-cli/conversations"
+        }
+        InteractiveCliAdapterKind::ClaudeStreamJson => "/home/runner/.claude/projects",
+    }
+}
 
 /// Maximum serialized continuation bundle size per session (`16 MiB`, Spec §2.1).
 pub const MAX_CONTINUATION_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
@@ -258,8 +299,15 @@ pub fn build_disposable_turn_container_args(
     match execution_mode {
         SessionExecutionMode::BootstrapContainer => {
             // Isolated disposable Codex bootstrap container (Spec §1.5, ADR-0017):
-            // non-root, read-only rootfs, zero host mounts, zero docker.sock, dropped caps.
+            // digest-pinned image, restricted provider-only egress network, non-root,
+            // read-only rootfs, zero host mounts, zero docker.sock, dropped caps.
+            if !is_digest_pinned_image(image) {
+                return Err(SessionRuntimeError::Executor(format!(
+                    "BootstrapContainer requires a digest-pinned image reference (@sha256:<64-hex>), got '{image}'"
+                )));
+            }
             args.extend([
+                format!("--network={DEFAULT_BOOTSTRAP_EGRESS_NETWORK}"),
                 "--read-only".to_string(),
                 "--cap-drop=ALL".to_string(),
                 "--security-opt=no-new-privileges:true".to_string(),
@@ -350,26 +398,36 @@ pub struct InteractiveCliInvocation {
 }
 
 /// Render the staged `tsf-mcp-session` JSON MCP configuration pointing to the container-visible
-/// `tsf mcp-session --profile <profile> --session-id <sid> --turn-id <tid>` command.
+/// `tsf mcp-session --profile <profile> --session-id <sid> --turn-id <tid>` command (and optional
+/// `--broker-socket <path>` when host-brokered over a mounted per-turn Unix socket).
 pub fn render_mcp_session_config_json(
     tsf_bin: &str,
     profile: SessionProfile,
     session_id: &str,
     turn_id: &str,
+    broker_socket_container_path: Option<&str>,
 ) -> String {
+    let mut args = vec![
+        "mcp-session".to_string(),
+        "--profile".to_string(),
+        profile.as_db_str().to_string(),
+        "--session-id".to_string(),
+        session_id.to_string(),
+        "--turn-id".to_string(),
+        turn_id.to_string(),
+    ];
+    if let Some(sock) = broker_socket_container_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--broker-socket".to_string());
+        args.push(sock.to_string());
+    }
     let cfg = json!({
         "mcpServers": {
             "tsf-mcp-session": {
                 "command": tsf_bin,
-                "args": [
-                    "mcp-session",
-                    "--profile",
-                    profile.as_db_str(),
-                    "--session-id",
-                    session_id,
-                    "--turn-id",
-                    turn_id
-                ]
+                "args": args
             }
         }
     });
@@ -398,15 +456,15 @@ pub fn build_cli_turn_invocation(
                     "method": "initialize",
                     "params": {
                         "clientInfo": {
-                            "name": "tsf-session-runtime",
-                            "version": env!("CARGO_PKG_VERSION")
+                            "name": "tsf",
+                            "version": "0.1.0"
                         }
                     }
                 })
                 .to_string(),
                 json!({
                     "jsonrpc": "2.0",
-                    "method": "notifications/initialized",
+                    "method": "initialized",
                     "params": {}
                 })
                 .to_string(),
@@ -432,15 +490,19 @@ pub fn build_cli_turn_invocation(
                     .to_string(),
                 );
             }
+            let mut turn_params = json!({
+                "input": [{ "type": "text", "text": prompt }],
+                "sandboxPolicy": { "type": "readOnly", "networkAccess": false }
+            });
+            if let Some(tid) = resume_ref {
+                turn_params["threadId"] = json!(tid);
+            }
             init_reqs.push(
                 json!({
                     "jsonrpc": "2.0",
                     "id": 3,
                     "method": "turn/start",
-                    "params": {
-                        "input": [{ "type": "text", "text": prompt }],
-                        "sandboxPolicy": { "type": "readOnly", "networkAccess": false }
-                    }
+                    "params": turn_params
                 })
                 .to_string(),
             );
@@ -550,14 +612,16 @@ pub fn build_cli_turn_invocation(
     }
 }
 
-/// Construct a CLI turn invocation with `tsf-mcp-session` wired for all 3 CLI adapters.
+/// Construct a CLI turn invocation with `tsf-mcp-session` wired for all 3 CLI adapters
+/// (omitting container-local MCP wiring when `mcp_config_path` is `None`, e.g. `BootstrapContainer`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_cli_turn_invocation_for_session(
     kind: InteractiveCliAdapterKind,
     prompt: &str,
     cli_session_ref: Option<&str>,
-    mcp_config_path: &str,
+    mcp_config_path: Option<&str>,
     tsf_bin_container_path: &str,
+    broker_socket_container_path: Option<&str>,
     profile: SessionProfile,
     session_id: &str,
     turn_id: &str,
@@ -567,23 +631,33 @@ pub fn build_cli_turn_invocation_for_session(
         kind,
         prompt,
         cli_session_ref,
-        Some(mcp_config_path),
+        mcp_config_path,
         timeout_secs,
     );
-    if matches!(
-        kind,
-        InteractiveCliAdapterKind::CodexAppServer | InteractiveCliAdapterKind::CodexExecFallback
-    ) {
-        let mcp_args = json!([
-            "mcp-session",
-            "--profile",
-            profile.as_db_str(),
-            "--session-id",
-            session_id,
-            "--turn-id",
-            turn_id
-        ])
-        .to_string();
+    if mcp_config_path.is_some()
+        && matches!(
+            kind,
+            InteractiveCliAdapterKind::CodexAppServer
+                | InteractiveCliAdapterKind::CodexExecFallback
+        )
+    {
+        let mut mcp_arg_list = vec![
+            "mcp-session".to_string(),
+            "--profile".to_string(),
+            profile.as_db_str().to_string(),
+            "--session-id".to_string(),
+            session_id.to_string(),
+            "--turn-id".to_string(),
+            turn_id.to_string(),
+        ];
+        if let Some(sock) = broker_socket_container_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            mcp_arg_list.push("--broker-socket".to_string());
+            mcp_arg_list.push(sock.to_string());
+        }
+        let mcp_args = serde_json::to_string(&mcp_arg_list).unwrap_or_else(|_| "[]".to_string());
         let mcp_cmd_val = serde_json::to_string(tsf_bin_container_path)
             .unwrap_or_else(|_| format!("\"{tsf_bin_container_path}\""));
         let mut prefix = vec![
@@ -854,6 +928,42 @@ impl InteractiveStreamParser for CodexStreamParser {
                     if let Some(u) = extract_usage_event(usage) {
                         events.push(u);
                     }
+                }
+                "turn/failed" => {
+                    let msg = params
+                        .pointer("/turn/error/message")
+                        .or_else(|| params.pointer("/error/message"))
+                        .or_else(|| params.get("message"))
+                        .or_else(|| params.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("codex turn failed")
+                        .to_string();
+                    let resume_failed = is_resume_failure_message(&msg);
+                    events.push(NormalizedCliEvent::TurnFailed {
+                        failure_bucket: if resume_failed {
+                            "continuation_resume_failed".to_string()
+                        } else {
+                            "task_failure".to_string()
+                        },
+                        fault_code: if resume_failed {
+                            Some("resume_failed".to_string())
+                        } else {
+                            None
+                        },
+                        message: msg,
+                        resumable: true,
+                        resume_failed,
+                    });
+                }
+                "turn/interrupted" => {
+                    events.push(NormalizedCliEvent::TurnInterrupted {
+                        reason: params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("operator")
+                            .to_string(),
+                        usage_recovered: params.get("usage").is_some(),
+                    });
                 }
                 "turn/completed" => {
                     if let Some(usage) = params.get("usage").and_then(extract_usage_event) {
@@ -1743,6 +1853,18 @@ pub fn is_allowed_continuation_file(rel_path: &str) -> bool {
         ["rollouts", file] => {
             file.ends_with(".jsonl") && file.len() > ".jsonl".len() && !is_sensitive_name(file)
         }
+        // Vendor-sharded state directories mounted directly into `CODEX_HOME/sessions`,
+        // `AGY_HOME/conversations`, or `CLAUDE_CONFIG_DIR/projects` (depth 2..=4, non-sensitive
+        // JSON/JSONL data files only).
+        parts if parts.len() >= 2 && parts.len() <= 4 => {
+            let dir_ok = parts[..parts.len() - 1]
+                .iter()
+                .all(|seg| !is_sensitive_name(seg));
+            let file = parts[parts.len() - 1];
+            let ext_ok = (file.ends_with(".jsonl") && file.len() > ".jsonl".len())
+                || (file.ends_with(".json") && file.len() > ".json".len());
+            dir_ok && ext_ok && !is_sensitive_name(file)
+        }
         _ => false,
     }
 }
@@ -1846,7 +1968,7 @@ fn collect_allowlisted_continuation_files(
     total_bytes: &mut usize,
     oversized: &mut bool,
 ) -> Result<(), SessionRuntimeError> {
-    if depth > 2 || *oversized {
+    if depth > 4 || *oversized {
         return Ok(());
     }
     let mut entries: Vec<PathBuf> = fs::read_dir(current)?
@@ -1864,16 +1986,27 @@ fn collect_allowlisted_continuation_files(
         if meta.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && !name.starts_with('.')
-                && matches!(name, "state" | "rollouts")
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             {
-                collect_allowlisted_continuation_files(
-                    root,
-                    &path,
-                    depth + 1,
-                    out,
-                    total_bytes,
-                    oversized,
-                )?;
+                let lower = name.to_ascii_lowercase();
+                let sensitive_dir = lower.contains("token")
+                    || lower.contains("secret")
+                    || lower.contains("credential")
+                    || lower.contains("auth")
+                    || lower.contains("hook")
+                    || lower.contains("mcp_config");
+                if !sensitive_dir {
+                    collect_allowlisted_continuation_files(
+                        root,
+                        &path,
+                        depth + 1,
+                        out,
+                        total_bytes,
+                        oversized,
+                    )?;
+                }
             }
             continue;
         }
@@ -2652,9 +2785,34 @@ const MAX_TOKEN_HOLDBACK_BYTES: usize = 2048;
 /// Maximum bytes held back waiting for a `-----END ... PRIVATE KEY-----` footer.
 const MAX_PEM_HOLDBACK_BYTES: usize = 16 * 1024;
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut end = idx.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn retain_trailing_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let start = s
+        .char_indices()
+        .nth(total - max_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    s[start..].to_string()
+}
+
 #[derive(Debug, Default)]
 struct DeltaHoldbackRedactor {
     pending: String,
+    /// Active when an unclosed private-key PEM block exceeded `MAX_PEM_HOLDBACK_BYTES`:
+    /// `[REDACTED_PRIVATE_KEY]` was already emitted and all subsequent bytes are suppressed until
+    /// `-----END ...-----` arrives so raw PEM body bytes can NEVER leak even for huge keys.
+    suppressing_oversized_pem: bool,
 }
 
 impl DeltaHoldbackRedactor {
@@ -2664,21 +2822,46 @@ impl DeltaHoldbackRedactor {
         }
         self.pending.push_str(chunk);
 
-        // 1. If an unclosed PEM private key header is present, hold from `-----BEGIN ` onward
-        // until the matching `-----END ...-----` arrives (bounded by MAX_PEM_HOLDBACK_BYTES).
-        if let Some(begin_idx) = self.pending.find("-----BEGIN ") {
-            let after_begin = &self.pending[begin_idx..];
-            let has_closed_end = after_begin.find("-----END ").is_some_and(|end_rel| {
-                let tail = &after_begin[end_rel + "-----END ".len()..];
-                tail.contains("-----")
-            });
-            if !has_closed_end && after_begin.len() < MAX_PEM_HOLDBACK_BYTES {
-                if begin_idx == 0 {
+        if self.suppressing_oversized_pem {
+            if let Some(end_rel) = self.pending.find("-----END ") {
+                let tail = &self.pending[end_rel + "-----END ".len()..];
+                if let Some(close_rel) = tail.find("-----") {
+                    let after_end = end_rel + "-----END ".len() + close_rel + 5;
+                    self.pending = self.pending[after_end..].to_string();
+                    self.suppressing_oversized_pem = false;
+                } else {
+                    self.pending = retain_trailing_chars(&self.pending, DELTA_HOLDBACK_CHARS);
                     return None;
                 }
-                let emit_end = self.align_safe_emit_boundary(begin_idx);
-                return self.drain_and_scrub(emit_end);
+            } else {
+                self.pending = retain_trailing_chars(&self.pending, DELTA_HOLDBACK_CHARS);
+                return None;
             }
+        }
+
+        // 1. Scrub every COMPLETE private-key PEM block (`-----BEGIN ... PRIVATE KEY-----` ...
+        // `-----END ...-----`) whole inside `self.pending` BEFORE computing emit vs holdback
+        // slices so a closed multiline PEM body can NEVER be split across emit/holdback chunks.
+        // While an UNCLOSED `-----BEGIN ` block is present, hold back from its start index until
+        // `-----END ...-----` arrives (and if it exceeds `MAX_PEM_HOLDBACK_BYTES`, emit
+        // `[REDACTED_PRIVATE_KEY]` and suppress raw bytes until `-----END ...-----`).
+        if let Some(unclosed_begin_idx) = self.collapse_closed_pem_blocks_and_find_unclosed() {
+            let after_begin_len = self.pending.len().saturating_sub(unclosed_begin_idx);
+            if after_begin_len >= MAX_PEM_HOLDBACK_BYTES {
+                let prefix_scrubbed = if unclosed_begin_idx > 0 {
+                    scrub_secrets(&self.pending[..unclosed_begin_idx])
+                } else {
+                    String::new()
+                };
+                self.pending = retain_trailing_chars(&self.pending, DELTA_HOLDBACK_CHARS);
+                self.suppressing_oversized_pem = true;
+                return Some(format!("{prefix_scrubbed}[REDACTED_PRIVATE_KEY]"));
+            }
+            if unclosed_begin_idx == 0 {
+                return None;
+            }
+            let emit_end = self.align_safe_emit_boundary(unclosed_begin_idx);
+            return self.drain_and_scrub(emit_end);
         }
 
         // 2. Keep a sliding holdback tail of at least DELTA_HOLDBACK_CHARS chars, aligned to the
@@ -2698,7 +2881,50 @@ impl DeltaHoldbackRedactor {
         self.drain_and_scrub(emit_end)
     }
 
+    /// Scan `self.pending` left-to-right:
+    /// - Every complete `-----BEGIN ... PRIVATE KEY----- ... -----END ...-----` block is scrubbed
+    ///   whole via `scrub_secrets` in place (replacing it with `[REDACTED_PRIVATE_KEY]`).
+    /// - If an unclosed `-----BEGIN ` header or unclosed private-key PEM block is encountered,
+    ///   returns `Some(begin_idx)` so the caller holds back everything from `begin_idx` onward.
+    fn collapse_closed_pem_blocks_and_find_unclosed(&mut self) -> Option<usize> {
+        let mut search_from = 0usize;
+        while let Some(rel_begin) = self.pending[search_from..].find("-----BEGIN ") {
+            let begin_idx = search_from + rel_begin;
+            let header_body_start = begin_idx + "-----BEGIN ".len();
+            let Some(header_close_rel) = self.pending[header_body_start..].find("-----") else {
+                // Header itself is not yet closed (`-----BEGIN RSA PRIVATE ...`).
+                return Some(begin_idx);
+            };
+            let label = &self.pending[header_body_start..header_body_start + header_close_rel];
+            let header_end = header_body_start + header_close_rel + 5;
+            if !label.to_ascii_uppercase().contains("PRIVATE KEY") {
+                search_from = header_end;
+                continue;
+            }
+            let Some(end_rel) = self.pending[header_end..].find("-----END ") else {
+                // Unclosed private-key PEM body: hold back from `begin_idx`.
+                return Some(begin_idx);
+            };
+            let end_body_start = header_end + end_rel + "-----END ".len();
+            let Some(end_close_rel) = self.pending[end_body_start..].find("-----") else {
+                // Unclosed `-----END ...` footer: hold back from `begin_idx`.
+                return Some(begin_idx);
+            };
+            let pem_end = end_body_start + end_close_rel + 5;
+            let scrubbed_block = scrub_secrets(&self.pending[begin_idx..pem_end]);
+            let replacement_len = scrubbed_block.len();
+            self.pending.replace_range(begin_idx..pem_end, &scrubbed_block);
+            search_from = begin_idx + replacement_len;
+        }
+        None
+    }
+
     fn flush(&mut self) -> Option<String> {
+        if self.suppressing_oversized_pem {
+            self.pending.clear();
+            self.suppressing_oversized_pem = false;
+            return None;
+        }
         if self.pending.is_empty() {
             return None;
         }
@@ -2708,6 +2934,7 @@ impl DeltaHoldbackRedactor {
     }
 
     fn align_safe_emit_boundary(&self, cutoff: usize) -> usize {
+        let cutoff = floor_char_boundary(&self.pending, cutoff);
         if cutoff == 0 {
             return 0;
         }
@@ -2721,16 +2948,17 @@ impl DeltaHoldbackRedactor {
             let after_ws = ws_idx + ws_ch.len_utf8();
             // If the word immediately preceding this whitespace is `Bearer` (case-insensitive),
             // back up before `Bearer` so `Bearer <token>` stays together in the holdback window.
+            // Use byte-safe boundary checks so multi-byte UTF-8 before whitespace NEVER panics.
             let before_ws = &prefix[..ws_idx];
-            if before_ws.len() >= 6
-                && before_ws[before_ws.len() - 6..].eq_ignore_ascii_case("bearer")
-            {
+            if before_ws.len() >= 6 {
                 let bearer_start = before_ws.len() - 6;
-                if bearer_start == 0
-                    || before_ws[..bearer_start]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| !c.is_ascii_alphanumeric())
+                if before_ws.is_char_boundary(bearer_start)
+                    && before_ws.as_bytes()[bearer_start..].eq_ignore_ascii_case(b"bearer")
+                    && (bearer_start == 0
+                        || before_ws[..bearer_start]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| !c.is_ascii_alphanumeric()))
                 {
                     return bearer_start;
                 }
@@ -2747,11 +2975,12 @@ impl DeltaHoldbackRedactor {
     }
 
     fn drain_and_scrub(&mut self, emit_end: usize) -> Option<String> {
-        if emit_end == 0 {
+        let safe_end = floor_char_boundary(&self.pending, emit_end);
+        if safe_end == 0 {
             return None;
         }
-        let head = self.pending[..emit_end].to_string();
-        self.pending = self.pending[emit_end..].to_string();
+        let head = self.pending[..safe_end].to_string();
+        self.pending = self.pending[safe_end..].to_string();
         let scrubbed = scrub_secrets(&head);
         (!scrubbed.is_empty()).then_some(scrubbed)
     }
@@ -3186,6 +3415,10 @@ pub struct ExecuteTurnAttemptRequest {
     pub adapter_kind: InteractiveCliAdapterKind,
     pub prompt: String,
     pub model: Option<String>,
+    pub project_id: Option<String>,
+    pub repo: Option<String>,
+    pub pinned_sha: Option<String>,
+    pub authorized_principal: Option<String>,
     pub cli_session_ref: Option<String>,
     pub restored_continuation: Option<ContinuationBundle>,
     pub owner_workflow_id: String,
@@ -3193,6 +3426,9 @@ pub struct ExecuteTurnAttemptRequest {
     pub resumed_from_summary: bool,
     pub fallback_reason: Option<String>,
 }
+
+/// Alias for [`ExecuteTurnAttemptRequest`].
+pub type SessionTurnExecutionRequest = ExecuteTurnAttemptRequest;
 
 /// Output returned by [`SessionTurnExecutor::execute_attempt`].
 #[derive(Debug, Clone, Default)]
@@ -3207,6 +3443,8 @@ pub struct ExecuteTurnAttemptOutput {
     pub cli_session_ref: Option<String>,
     /// True when the attempt ended due to cooperative cancellation / container kill.
     pub interrupted: bool,
+    /// True when the attempt exceeded [`DockerSessionContainerConfig::turn_timeout`].
+    pub timed_out: bool,
     /// Container/CLI process exit code when known (`Some(0)` on clean exit; non-zero fails closed).
     pub exit_code: Option<i32>,
     /// Bounded scrubbed tail of stderr output captured from the disposable container.
@@ -3254,19 +3492,41 @@ pub trait SessionTurnExecutor: Send + Sync {
 }
 
 /// Configuration for [`DockerSessionContainerExecutor`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DockerSessionContainerConfig {
     pub docker_bin: PathBuf,
     pub bootstrap_image: String,
     pub runner_image: String,
     pub egress_network: Option<String>,
     pub env_overrides: Vec<(String, String)>,
+    pub state_dir: Option<PathBuf>,
+    pub ledger: Option<Arc<Mutex<RunsLedger>>>,
     pub scratch_root: Option<PathBuf>,
     pub workspace_checkout_dir: Option<PathBuf>,
     pub tsf_bin_container_path: String,
     pub tsf_bin_host_mount: Option<PathBuf>,
-    pub turn_timeout_secs: u64,
+    pub turn_timeout: Duration,
     pub allow_claude_opt_in: bool,
+}
+
+impl std::fmt::Debug for DockerSessionContainerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DockerSessionContainerConfig")
+            .field("docker_bin", &self.docker_bin)
+            .field("bootstrap_image", &self.bootstrap_image)
+            .field("runner_image", &self.runner_image)
+            .field("egress_network", &self.egress_network)
+            .field("env_overrides_count", &self.env_overrides.len())
+            .field("state_dir", &self.state_dir)
+            .field("ledger_attached", &self.ledger.is_some())
+            .field("scratch_root", &self.scratch_root)
+            .field("workspace_checkout_dir", &self.workspace_checkout_dir)
+            .field("tsf_bin_container_path", &self.tsf_bin_container_path)
+            .field("tsf_bin_host_mount", &self.tsf_bin_host_mount)
+            .field("turn_timeout", &self.turn_timeout)
+            .field("allow_claude_opt_in", &self.allow_claude_opt_in)
+            .finish()
+    }
 }
 
 impl Default for DockerSessionContainerConfig {
@@ -3281,17 +3541,24 @@ impl Default for DockerSessionContainerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| runner_image.clone());
+        let egress_network = std::env::var(BOOTSTRAP_EGRESS_NETWORK_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(DEFAULT_BOOTSTRAP_EGRESS_NETWORK.to_string()));
         Self {
             docker_bin: PathBuf::from("docker"),
             bootstrap_image,
             runner_image,
-            egress_network: None,
+            egress_network,
             env_overrides: Vec::new(),
+            state_dir: None,
+            ledger: None,
             scratch_root: None,
             workspace_checkout_dir: None,
             tsf_bin_container_path: DEFAULT_CONTAINER_TSF_BIN.to_string(),
             tsf_bin_host_mount: None,
-            turn_timeout_secs: 300,
+            turn_timeout: DEFAULT_SESSION_TURN_TIMEOUT,
             allow_claude_opt_in: false,
         }
     }
@@ -3318,8 +3585,23 @@ impl DockerSessionContainerConfig {
         self
     }
 
+    pub fn without_egress_network(mut self) -> Self {
+        self.egress_network = None;
+        self
+    }
+
     pub fn with_env_overrides(mut self, env_overrides: Vec<(String, String)>) -> Self {
         self.env_overrides = env_overrides;
+        self
+    }
+
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
+    pub fn with_ledger(mut self, ledger: Arc<Mutex<RunsLedger>>) -> Self {
+        self.ledger = Some(ledger);
         self
     }
 
@@ -3343,8 +3625,13 @@ impl DockerSessionContainerConfig {
         self
     }
 
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout;
+        self
+    }
+
     pub fn with_turn_timeout_secs(mut self, secs: u64) -> Self {
-        self.turn_timeout_secs = secs;
+        self.turn_timeout = Duration::from_secs(secs);
         self
     }
 
@@ -3360,18 +3647,25 @@ impl DockerSessionContainerConfig {
 /// - Always applies `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`,
 ///   and owning-workflow labels (`tsf.managed=true`, `tsf.run_id`, `tsf.owner_workflow_id`,
 ///   `tsf.run_kind=session_turn`, `tsf.session_id`, `tsf.turn_id`).
-/// - For `BootstrapContainer`: mounts ZERO host repository/workspace paths — only the ephemeral
-///   continuation scratch dir and staged read-only MCP config dir.
-/// - For `DisposableRunner`: mounts ONLY the isolated scratch checkout (when configured),
-///   ephemeral continuation dir, staged read-only MCP config dir, and optional read-only `tsf`
-///   binary mount.
+/// - For `BootstrapContainer`:
+///   - Requires a digest-pinned image reference (`@sha256:<64-hex>`) — fails closed otherwise.
+///   - Requires a non-empty restricted provider-only `egress_network` (default `tsf-bootstrap-egress`) — fails closed otherwise.
+///   - Mounts **ZERO** host directories or sockets (no `-v` workspace, no `-v` continuation, no `-v` MCP config, no broker socket).
+/// - For `DisposableRunner`:
+///   - Mounts ONLY the isolated read-only workspace checkout (`:ro`), ephemeral per-turn staged
+///     home dir, vendor-mapped continuation dir (`CODEX_HOME/sessions`, `AGY_HOME/conversations`,
+///     `CLAUDE_CONFIG_DIR/projects`), staged read-only MCP config dir, single per-turn host broker
+///     socket (when configured), and optional read-only `tsf` binary mount.
 #[allow(clippy::too_many_arguments)]
 pub fn build_session_container_run_args(
     req: &ExecuteTurnAttemptRequest,
     cfg: &DockerSessionContainerConfig,
     invocation: &InteractiveCliInvocation,
-    continuation_host_dir: &Path,
-    mcp_host_dir: &Path,
+    home_host_dir: Option<&Path>,
+    continuation_host_dir: Option<&Path>,
+    mcp_host_dir: Option<&Path>,
+    workspace_host_dir: Option<&Path>,
+    broker_socket_host_path: Option<&Path>,
 ) -> Result<Vec<String>, SessionRuntimeError> {
     validate_session_execution_mode(req.profile, req.execution_mode)?;
     validate_session_harness(
@@ -3383,7 +3677,15 @@ pub fn build_session_container_run_args(
     let run_id = parse_tsf_runner_name(&req.container_name)
         .unwrap_or_else(|| RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce())));
     let image = match req.execution_mode {
-        SessionExecutionMode::BootstrapContainer => &cfg.bootstrap_image,
+        SessionExecutionMode::BootstrapContainer => {
+            if !is_digest_pinned_image(&cfg.bootstrap_image) {
+                return Err(SessionRuntimeError::Executor(format!(
+                    "BootstrapContainer requires a digest-pinned image reference (@sha256:<64-hex>), got '{}'",
+                    cfg.bootstrap_image
+                )));
+            }
+            &cfg.bootstrap_image
+        }
         SessionExecutionMode::DisposableRunner => &cfg.runner_image,
         SessionExecutionMode::DeterministicLocal => {
             return Err(SessionRuntimeError::BareHostExecutionForbidden {
@@ -3419,28 +3721,43 @@ pub fn build_session_container_run_args(
         "--security-opt=no-new-privileges:true".to_string(),
     ];
 
-    if let Some(net) = cfg
-        .egress_network
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        args.push(format!("--network={net}"));
-    }
-
     match req.execution_mode {
         SessionExecutionMode::BootstrapContainer => {
-            // Isolated disposable bootstrap container: zero host repo mounts!
+            // Strict BootstrapContainer isolation: digest-pinned image, dedicated restricted
+            // provider-only egress network (fail closed if empty), and ZERO host mounts!
+            let net = cfg
+                .egress_network
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SessionRuntimeError::Executor(
+                        "BootstrapContainer requires a non-empty restricted egress_network (default: tsf-bootstrap-egress)".into(),
+                    )
+                })?;
             args.extend([
+                format!("--network={net}"),
                 "--memory=4g".to_string(),
                 "--memory-swap=4g".to_string(),
                 "--cpus=2".to_string(),
                 "--pids-limit=256".to_string(),
                 "--tmpfs".to_string(),
                 "/tmp:rw,noexec,nosuid,size=512m".to_string(),
+                "-e".to_string(),
+                "HOME=/tmp/tsf-home".to_string(),
+                "-e".to_string(),
+                "CODEX_HOME=/tmp/tsf-home/.codex".to_string(),
             ]);
         }
         SessionExecutionMode::DisposableRunner => {
+            if let Some(net) = cfg
+                .egress_network
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != DEFAULT_BOOTSTRAP_EGRESS_NETWORK)
+            {
+                args.push(format!("--network={net}"));
+            }
             args.extend([
                 "--memory=8g".to_string(),
                 "--memory-swap=8g".to_string(),
@@ -3449,11 +3766,33 @@ pub fn build_session_container_run_args(
                 "--tmpfs".to_string(),
                 "/tmp:rw,exec,size=2g".to_string(),
             ]);
-            if let Some(checkout_dir) = &cfg.workspace_checkout_dir {
+            if let Some(checkout_dir) = workspace_host_dir {
+                // Strictly READ-ONLY workspace mount: interactive session agents NEVER mutate
+                // host repositories directly (all mutations flow through approved proposals).
                 args.push("-v".to_string());
-                args.push(format!("{}:/workspace:rw", checkout_dir.display()));
+                args.push(format!("{}:/workspace:ro", checkout_dir.display()));
                 args.push("-w".to_string());
                 args.push("/workspace".to_string());
+            }
+            if let Some(home_dir) = home_host_dir {
+                args.push("-v".to_string());
+                args.push(format!("{}:{CONTAINER_RUNNER_HOME}:rw", home_dir.display()));
+            }
+            let vendor_cont_dir = vendor_continuation_container_dir(req.adapter_kind);
+            if let Some(cont_dir) = continuation_host_dir {
+                args.push("-v".to_string());
+                args.push(format!("{}:{vendor_cont_dir}:rw", cont_dir.display()));
+            }
+            if let Some(mcp_dir) = mcp_host_dir {
+                args.push("-v".to_string());
+                args.push(format!("{}:{CONTAINER_MCP_CONFIG_DIR}:ro", mcp_dir.display()));
+            }
+            if let Some(broker_sock) = broker_socket_host_path {
+                args.push("-v".to_string());
+                args.push(format!(
+                    "{}:{CONTAINER_MCP_BROKER_SOCKET_PATH}:rw",
+                    broker_sock.display()
+                ));
             }
             if let Some(host_tsf_bin) = &cfg.tsf_bin_host_mount {
                 args.push("-v".to_string());
@@ -3463,25 +3802,36 @@ pub fn build_session_container_run_args(
                     cfg.tsf_bin_container_path
                 ));
             }
+            args.extend([
+                "-e".to_string(),
+                format!("HOME={CONTAINER_RUNNER_HOME}"),
+                "-e".to_string(),
+                format!("TSF_CONTINUATION_DIR={vendor_cont_dir}"),
+            ]);
+            match req.adapter_kind {
+                InteractiveCliAdapterKind::CodexAppServer
+                | InteractiveCliAdapterKind::CodexExecFallback => {
+                    args.push("-e".to_string());
+                    args.push(format!("CODEX_HOME={CONTAINER_RUNNER_HOME}/.codex"));
+                }
+                InteractiveCliAdapterKind::AgyStreamJson => {
+                    args.push("-e".to_string());
+                    args.push(format!(
+                        "AGY_HOME={CONTAINER_RUNNER_HOME}/.gemini/antigravity-cli"
+                    ));
+                    args.push("-e".to_string());
+                    args.push(format!("XDG_CONFIG_HOME={CONTAINER_RUNNER_HOME}/.config"));
+                }
+                InteractiveCliAdapterKind::ClaudeStreamJson => {
+                    args.push("-e".to_string());
+                    args.push(format!("CLAUDE_CONFIG_DIR={CONTAINER_RUNNER_HOME}/.claude"));
+                }
+            }
         }
         SessionExecutionMode::DeterministicLocal => unreachable!("validated above"),
     }
 
-    // Mount ephemeral per-turn continuation scratch directory & staged read-only MCP config dir.
-    args.push("-v".to_string());
-    args.push(format!(
-        "{}:{CONTAINER_CONTINUATION_DIR}:rw",
-        continuation_host_dir.display()
-    ));
-    args.push("-v".to_string());
-    args.push(format!(
-        "{}:{CONTAINER_MCP_CONFIG_DIR}:ro",
-        mcp_host_dir.display()
-    ));
-
     // Pass non-secret session metadata and configured env overrides (NEVER log secret values).
-    args.push("-e".to_string());
-    args.push(format!("TSF_CONTINUATION_DIR={CONTAINER_CONTINUATION_DIR}"));
     args.push("-e".to_string());
     args.push(format!("TSF_SESSION_ID={}", req.session_id));
     args.push("-e".to_string());
@@ -3516,8 +3866,10 @@ pub fn build_session_container_run_args(
 /// RAII cleanup guard removing ephemeral per-turn staging directories on exit/error/cancellation.
 struct EphemeralTurnStagingDir {
     root: PathBuf,
+    home_dir: PathBuf,
     continuation_dir: PathBuf,
     mcp_dir: PathBuf,
+    workspace_dir: PathBuf,
 }
 
 impl EphemeralTurnStagingDir {
@@ -3539,17 +3891,23 @@ impl EphemeralTurnStagingDir {
             rand_u16_nonce()
         );
         let root = base.join(unique);
+        let home_dir = root.join("home");
         let continuation_dir = root.join("continuation");
         let mcp_dir = root.join("mcp");
+        let workspace_dir = root.join("workspace");
+        fs::create_dir_all(&home_dir)?;
         fs::create_dir_all(&continuation_dir)?;
         fs::create_dir_all(&mcp_dir)?;
         let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(&continuation_dir, fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(&mcp_dir, fs::Permissions::from_mode(0o700));
         Ok(Self {
             root,
+            home_dir,
             continuation_dir,
             mcp_dir,
+            workspace_dir,
         })
     }
 }
@@ -3558,6 +3916,176 @@ impl Drop for EphemeralTurnStagingDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn write_mode_0600(path: &Path, bytes: &[u8]) -> Result<(), SessionRuntimeError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Stage ephemeral vendor home subdirs and factory-owned provider credentials (`<state_dir>/auth/...`)
+/// with `0600` permissions inside `home_dir` (wiped automatically when [`EphemeralTurnStagingDir`]
+/// drops). Never reads operator personal `~/.codex`, `~/.gemini`, or `~/.claude` directories.
+fn stage_provider_credentials_into_home(
+    state_dir: Option<&Path>,
+    home_dir: &Path,
+    kind: InteractiveCliAdapterKind,
+) -> Result<(), SessionRuntimeError> {
+    match kind {
+        InteractiveCliAdapterKind::CodexAppServer
+        | InteractiveCliAdapterKind::CodexExecFallback => {
+            let codex_dir = home_dir.join(".codex");
+            let sessions_dir = codex_dir.join("sessions");
+            fs::create_dir_all(&sessions_dir)?;
+            let _ = fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o700));
+            if let Some(sd) = state_dir {
+                let auth_src = sd.join("auth").join("codex-runner").join("auth.json");
+                if auth_src.is_file() {
+                    let bytes = fs::read(&auth_src)?;
+                    write_mode_0600(&codex_dir.join("auth.json"), &bytes)?;
+                }
+            }
+        }
+        InteractiveCliAdapterKind::AgyStreamJson => {
+            let agy_cli_dir = home_dir.join(".gemini").join("antigravity-cli");
+            let conv_dir = agy_cli_dir.join("conversations");
+            let xdg_dir = home_dir.join(".config").join("antigravity");
+            fs::create_dir_all(&conv_dir)?;
+            fs::create_dir_all(&xdg_dir)?;
+            let _ = fs::set_permissions(&agy_cli_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&conv_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&xdg_dir, fs::Permissions::from_mode(0o700));
+            if let Some(sd) = state_dir {
+                let auth_dir = sd.join("auth").join("agy-runner");
+                let tok = auth_dir.join("antigravity-oauth-token");
+                let scope = auth_dir.join("credential-user-scope");
+                if tok.is_file() && scope.is_file() {
+                    write_mode_0600(&agy_cli_dir.join("antigravity-oauth-token"), &fs::read(&tok)?)?;
+                    write_mode_0600(&xdg_dir.join("credential-user-scope"), &fs::read(&scope)?)?;
+                }
+            }
+        }
+        InteractiveCliAdapterKind::ClaudeStreamJson => {
+            let claude_dir = home_dir.join(".claude");
+            let projects_dir = claude_dir.join("projects");
+            fs::create_dir_all(&projects_dir)?;
+            let _ = fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&projects_dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+/// Stage an isolated read-only/scratch checkout for `DisposableRunner`, pinning to `req.pinned_sha`
+/// from `<state_dir>/mirrors/<owner>__<repo>.git` (or cloning an explicitly configured repo dir)
+/// so the container NEVER mounts a writable host repository directory.
+fn stage_isolated_workspace_checkout(
+    req: &ExecuteTurnAttemptRequest,
+    cfg: &DockerSessionContainerConfig,
+    workspace_dest: &Path,
+) -> Result<Option<PathBuf>, SessionRuntimeError> {
+    let pinned_sha = req
+        .pinned_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. Prefer authoritative host bare mirror (`<state_dir>/mirrors/<owner>__<repo>.git`).
+    if let (Some(repo_slug), Some(state_dir)) = (
+        req.repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        cfg.state_dir.as_deref(),
+    ) && let Some((owner, repo)) = repo_slug.split_once('/')
+    {
+        let store = BareMirrorStore::in_state_dir(state_dir);
+        if let Ok(mirror_path) = store.repo_mirror_path(owner, repo)
+            && mirror_path.is_dir()
+        {
+            clone_isolated_checkout(&mirror_path, workspace_dest, pinned_sha)?;
+            return Ok(Some(workspace_dest.to_path_buf()));
+        }
+    }
+
+    // 2. Fallback to configured workspace_checkout_dir (cloning if pinned_sha requested, else
+    // mounted strictly `:ro` so host repo files cannot be modified by the container).
+    if let Some(src_dir) = &cfg.workspace_checkout_dir {
+        if let Some(sha) = pinned_sha
+            && src_dir.join(".git").exists()
+        {
+            clone_isolated_checkout(src_dir, workspace_dest, Some(sha))?;
+            return Ok(Some(workspace_dest.to_path_buf()));
+        }
+        return Ok(Some(src_dir.clone()));
+    }
+
+    Ok(None)
+}
+
+fn clone_isolated_checkout(
+    src_git_dir: &Path,
+    dest_dir: &Path,
+    pinned_sha: Option<&str>,
+) -> Result<(), SessionRuntimeError> {
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(dest_dir);
+    }
+    let clone_out = std::process::Command::new("git")
+        .args(["clone", "--no-hardlinks", "--quiet"])
+        .arg(src_git_dir)
+        .arg(dest_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| {
+            SessionRuntimeError::Executor(format!("failed to spawn git clone for workspace: {e}"))
+        })?;
+    if !clone_out.status.success() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "failed to stage isolated workspace checkout: {}",
+            scrub_secrets(String::from_utf8_lossy(&clone_out.stderr).trim())
+        )));
+    }
+    if let Some(sha) = pinned_sha {
+        let co_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dest_dir)
+            .args(["checkout", "--quiet", "--detach", sha])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| {
+                SessionRuntimeError::Executor(format!(
+                    "failed to spawn git checkout for pinned_sha '{sha}': {e}"
+                ))
+            })?;
+        if !co_out.status.success() {
+            return Err(SessionRuntimeError::Executor(format!(
+                "failed to checkout pinned_sha '{sha}' in isolated workspace: {}",
+                scrub_secrets(String::from_utf8_lossy(&co_out.stderr).trim())
+            )));
+        }
+    }
+    // Strip host origin path from staged `.git/config`.
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dest_dir)
+        .args(["remote", "remove", "origin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    Ok(())
 }
 
 fn sanitize_path_segment(raw: &str) -> String {
@@ -3650,55 +4178,110 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 });
             }
 
-            // 1. Create ephemeral per-turn staging dirs, restore verified continuation files, and
-            // stage `tsf-mcp-session` CLI config before launch.
-            let staging = EphemeralTurnStagingDir::create(
-                self.config.scratch_root.as_deref(),
-                &req.session_id,
-                &req.turn_id,
-            )?;
+            let is_bootstrap = req.execution_mode == SessionExecutionMode::BootstrapContainer;
 
-            if let Some(ref bundle) = req.restored_continuation {
-                stage_restored_continuation_dir(&staging.continuation_dir, bundle)?;
-            }
+            // 1. For DisposableRunner ONLY: create ephemeral per-turn staging dirs, stage provider
+            // credentials + isolated read-only/pinned workspace checkout, restore verified
+            // continuation files, start per-turn host-brokered `tsf-mcp-session` Unix socket
+            // (when state_dir + ledger are configured), and stage `tsf-mcp-session.json`.
+            // For BootstrapContainer: mount ZERO host directories and NEVER bind/mount broker socket!
+            let mut staging: Option<EphemeralTurnStagingDir> = None;
+            let mut staged_workspace: Option<PathBuf> = None;
+            let mut broker_guard: Option<McpSessionHostBroker> = None;
 
-            let mcp_json = render_mcp_session_config_json(
-                &self.config.tsf_bin_container_path,
-                req.profile,
-                &req.session_id,
-                &req.turn_id,
-            );
-            let mcp_config_file = staging.mcp_dir.join("tsf-mcp-session.json");
-            {
-                let mut f = fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&mcp_config_file)?;
-                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-                f.write_all(mcp_json.as_bytes())?;
-                f.sync_all()?;
+            if !is_bootstrap {
+                let st = EphemeralTurnStagingDir::create(
+                    self.config.scratch_root.as_deref(),
+                    &req.session_id,
+                    &req.turn_id,
+                )?;
+                stage_provider_credentials_into_home(
+                    self.config.state_dir.as_deref(),
+                    &st.home_dir,
+                    req.adapter_kind,
+                )?;
+                staged_workspace =
+                    stage_isolated_workspace_checkout(&req, &self.config, &st.workspace_dir)?;
+                if let Some(ref bundle) = req.restored_continuation {
+                    stage_restored_continuation_dir(&st.continuation_dir, bundle)?;
+                }
+
+                // Start per-turn host-brokered `tsf-mcp-session` Unix socket when host state_dir +
+                // authoritative RunsLedger are configured.
+                if let (Some(state_dir), Some(ledger)) =
+                    (self.config.state_dir.as_deref(), self.config.ledger.as_ref())
+                {
+                    let principal = req
+                        .authorized_principal
+                        .clone()
+                        .unwrap_or_else(|| format!("session:{}", req.session_id));
+                    let mut mcp_ctx = McpSessionContext::new(&req.session_id, req.profile, principal)
+                        .with_turn_id(&req.turn_id)
+                        .with_state_dir(state_dir);
+                    if let Some(ref proj) = req.project_id {
+                        mcp_ctx = mcp_ctx.with_project_id(proj);
+                    }
+                    if let Some(ref repo) = req.repo {
+                        mcp_ctx = mcp_ctx.with_repo(repo);
+                    }
+                    if let Some(ref ws) = staged_workspace {
+                        mcp_ctx = mcp_ctx.with_workspace_root(ws);
+                    }
+                    let broker = McpSessionHostBroker::bind_for_turn(
+                        state_dir,
+                        &req.turn_id,
+                        mcp_ctx,
+                        Arc::clone(ledger),
+                    )
+                    .map_err(|e| {
+                        SessionRuntimeError::Executor(format!(
+                            "failed to bind per-turn MCP session host broker: {e}"
+                        ))
+                    })?;
+                    broker_guard = Some(broker);
+                }
+
+                let broker_sock_container = broker_guard
+                    .as_ref()
+                    .map(|_| CONTAINER_MCP_BROKER_SOCKET_PATH);
+                let mcp_json = render_mcp_session_config_json(
+                    &self.config.tsf_bin_container_path,
+                    req.profile,
+                    &req.session_id,
+                    &req.turn_id,
+                    broker_sock_container,
+                );
+                let mcp_config_file = st.mcp_dir.join("tsf-mcp-session.json");
+                write_mode_0600(&mcp_config_file, mcp_json.as_bytes())?;
+                staging = Some(st);
             }
 
             // 2. Build CLI invocation and hardened `docker run -i --rm --init` argv.
+            let broker_sock_container = broker_guard
+                .as_ref()
+                .map(|_| CONTAINER_MCP_BROKER_SOCKET_PATH);
+            let mcp_config_opt = (!is_bootstrap).then_some(CONTAINER_MCP_CONFIG_PATH);
             let invocation = build_cli_turn_invocation_for_session(
                 req.adapter_kind,
                 &req.prompt,
                 req.cli_session_ref.as_deref(),
-                CONTAINER_MCP_CONFIG_PATH,
+                mcp_config_opt,
                 &self.config.tsf_bin_container_path,
+                broker_sock_container,
                 req.profile,
                 &req.session_id,
                 &req.turn_id,
-                self.config.turn_timeout_secs,
+                self.config.turn_timeout.as_secs().max(1),
             );
             let run_args = build_session_container_run_args(
                 &req,
                 &self.config,
                 &invocation,
-                &staging.continuation_dir,
-                &staging.mcp_dir,
+                staging.as_ref().map(|s| s.home_dir.as_path()),
+                staging.as_ref().map(|s| s.continuation_dir.as_path()),
+                staging.as_ref().map(|s| s.mcp_dir.as_path()),
+                staged_workspace.as_deref(),
+                broker_guard.as_ref().map(|b| b.socket_path()),
             )?;
 
             // 3. Spawn real ephemeral container with piped stdin/stdout/stderr.
@@ -3714,26 +4297,6 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                         self.config.docker_bin.display()
                     ))
                 })?;
-
-            // Write stdin payload (JSON-RPC frames or prompt) cleanly and close stdin.
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Some(payload) = invocation.stdin_payload.as_deref() {
-                    if let Err(e) = stdin.write_all(payload.as_bytes()).await {
-                        let _ = Self::kill_docker_container(
-                            &self.config.docker_bin,
-                            &req.container_name,
-                        )
-                        .await;
-                        let _ = child.kill().await;
-                        return Err(SessionRuntimeError::Executor(format!(
-                            "failed to write CLI stdin to container '{}': {e}",
-                            req.container_name
-                        )));
-                    }
-                    let _ = stdin.flush().await;
-                }
-                drop(stdin);
-            }
 
             // Drain stderr concurrently (bounded to 16 KiB) to prevent pipe deadlock.
             let stderr_task = child.stderr.take().map(|mut stderr| {
@@ -3754,43 +4317,281 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 })
             });
 
-            // 4. Stream stdout line-by-line asynchronously while the container is running!
             let stdout = child.stdout.take().ok_or_else(|| {
                 SessionRuntimeError::Executor("container stdout pipe unavailable".into())
             })?;
+            let mut stdin_opt = child.stdin.take();
             let mut lines_reader = BufReader::new(stdout).lines();
             let mut stdout_lines = Vec::new();
             let mut interrupted = false;
+            let mut timed_out = false;
 
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        interrupted = true;
+            // 4. Execute streaming loop (with real interactive Codex app-server JSON-RPC handshake
+            // keeping stdin open across `initialize` -> `initialized` -> `thread/start|resume` ->
+            // `turn/start` with extracted `threadId`), strictly bounded by `self.config.turn_timeout`!
+            let stream_result: Result<Result<(), SessionRuntimeError>, tokio::time::error::Elapsed> =
+                tokio::time::timeout(self.config.turn_timeout, async {
+                    if req.adapter_kind == InteractiveCliAdapterKind::CodexAppServer {
+                        #[derive(Clone, Copy, PartialEq, Eq)]
+                        enum CodexHandshakeStage {
+                            WaitingInitialize,
+                            WaitingThread,
+                            StreamingTurn,
+                        }
+
+                        // Step 1: Send `initialize` (id = 1) while keeping stdin open.
+                        if let Some(stdin) = stdin_opt.as_mut() {
+                            let init_frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "initialize",
+                                "params": {
+                                    "clientInfo": {
+                                        "name": "tsf",
+                                        "version": "0.1.0"
+                                    }
+                                }
+                            })
+                            .to_string()
+                                + "\n";
+                            stdin.write_all(init_frame.as_bytes()).await.map_err(|e| {
+                                SessionRuntimeError::Executor(format!(
+                                    "failed writing codex initialize frame to '{}': {e}",
+                                    req.container_name
+                                ))
+                            })?;
+                            stdin.flush().await.map_err(|e| {
+                                SessionRuntimeError::Executor(format!(
+                                    "failed flushing codex initialize frame to '{}': {e}",
+                                    req.container_name
+                                ))
+                            })?;
+                        }
+
+                        let mut stage = CodexHandshakeStage::WaitingInitialize;
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    interrupted = true;
+                                    break;
+                                }
+                                next = lines_reader.next_line() => {
+                                    match next {
+                                        Ok(Some(line)) => {
+                                            let _ = line_tx.send(line.clone());
+                                            stdout_lines.push(line.clone());
+
+                                            if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                                                match stage {
+                                                    CodexHandshakeStage::WaitingInitialize => {
+                                                        if val.get("id") == Some(&json!(1)) {
+                                                            if val.get("error").is_some() {
+                                                                drop(stdin_opt.take());
+                                                                stage = CodexHandshakeStage::StreamingTurn;
+                                                            } else if let Some(stdin) = stdin_opt.as_mut() {
+                                                                // Step 2: Send exact `initialized` notification + `thread/start` or `thread/resume` (id = 2).
+                                                                let initialized_frame = json!({
+                                                                    "jsonrpc": "2.0",
+                                                                    "method": "initialized",
+                                                                    "params": {}
+                                                                })
+                                                                .to_string()
+                                                                    + "\n";
+                                                                let thread_frame = if let Some(tid) = req
+                                                                    .cli_session_ref
+                                                                    .as_deref()
+                                                                    .map(str::trim)
+                                                                    .filter(|s| !s.is_empty())
+                                                                {
+                                                                    json!({
+                                                                        "jsonrpc": "2.0",
+                                                                        "id": 2,
+                                                                        "method": "thread/resume",
+                                                                        "params": { "threadId": tid, "sandbox": "read-only" }
+                                                                    })
+                                                                } else {
+                                                                    json!({
+                                                                        "jsonrpc": "2.0",
+                                                                        "id": 2,
+                                                                        "method": "thread/start",
+                                                                        "params": { "sandbox": "read-only" }
+                                                                    })
+                                                                }
+                                                                .to_string()
+                                                                    + "\n";
+                                                                stdin.write_all(initialized_frame.as_bytes()).await.map_err(|e| {
+                                                                    SessionRuntimeError::Executor(format!(
+                                                                        "failed writing codex initialized frame to '{}': {e}",
+                                                                        req.container_name
+                                                                    ))
+                                                                })?;
+                                                                stdin.write_all(thread_frame.as_bytes()).await.map_err(|e| {
+                                                                    SessionRuntimeError::Executor(format!(
+                                                                        "failed writing codex thread frame to '{}': {e}",
+                                                                        req.container_name
+                                                                    ))
+                                                                })?;
+                                                                stdin.flush().await.map_err(|e| {
+                                                                    SessionRuntimeError::Executor(format!(
+                                                                        "failed flushing codex thread frame to '{}': {e}",
+                                                                        req.container_name
+                                                                    ))
+                                                                })?;
+                                                                stage = CodexHandshakeStage::WaitingThread;
+                                                            }
+                                                        }
+                                                    }
+                                                    CodexHandshakeStage::WaitingThread => {
+                                                        if val.get("id") == Some(&json!(2)) {
+                                                            if val.get("error").is_some() {
+                                                                drop(stdin_opt.take());
+                                                                stage = CodexHandshakeStage::StreamingTurn;
+                                                            } else {
+                                                                let extracted_tid = val
+                                                                    .pointer("/result/thread/id")
+                                                                    .or_else(|| val.pointer("/result/threadId"))
+                                                                    .and_then(Value::as_str)
+                                                                    .map(str::trim)
+                                                                    .filter(|s| !s.is_empty())
+                                                                    .or_else(|| {
+                                                                        req.cli_session_ref
+                                                                            .as_deref()
+                                                                            .map(str::trim)
+                                                                            .filter(|s| !s.is_empty())
+                                                                    });
+                                                                let Some(thread_id) = extracted_tid else {
+                                                                    drop(stdin_opt.take());
+                                                                    return Err(SessionRuntimeError::Executor(
+                                                                        "codex app-server thread/start response missing threadId".into(),
+                                                                    ));
+                                                                };
+                                                                // Step 3: Send `turn/start` (id = 3) WITH extracted `threadId` + prompt!
+                                                                if let Some(stdin) = stdin_opt.as_mut() {
+                                                                    let turn_frame = json!({
+                                                                        "jsonrpc": "2.0",
+                                                                        "id": 3,
+                                                                        "method": "turn/start",
+                                                                        "params": {
+                                                                            "threadId": thread_id,
+                                                                            "input": [{ "type": "text", "text": req.prompt }],
+                                                                            "sandboxPolicy": { "type": "readOnly", "networkAccess": false }
+                                                                        }
+                                                                    })
+                                                                    .to_string()
+                                                                        + "\n";
+                                                                    stdin.write_all(turn_frame.as_bytes()).await.map_err(|e| {
+                                                                        SessionRuntimeError::Executor(format!(
+                                                                            "failed writing codex turn/start frame to '{}': {e}",
+                                                                            req.container_name
+                                                                        ))
+                                                                    })?;
+                                                                    stdin.flush().await.map_err(|e| {
+                                                                        SessionRuntimeError::Executor(format!(
+                                                                            "failed flushing codex turn/start frame to '{}': {e}",
+                                                                            req.container_name
+                                                                        ))
+                                                                    })?;
+                                                                }
+                                                                stage = CodexHandshakeStage::StreamingTurn;
+                                                            }
+                                                        }
+                                                    }
+                                                    CodexHandshakeStage::StreamingTurn => {
+                                                        // Step 4: Close stdin once terminal turn notification/error arrives.
+                                                        let is_terminal = matches!(
+                                                            val.get("method").and_then(Value::as_str),
+                                                            Some("turn/completed" | "turn/failed" | "turn/interrupted")
+                                                        ) || (val.get("id") == Some(&json!(3))
+                                                            && val.get("error").is_some());
+                                                        if is_terminal {
+                                                            drop(stdin_opt.take());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            return Err(SessionRuntimeError::Executor(format!(
+                                                "error reading container stdout stream: {e}"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        drop(stdin_opt.take());
+                    } else {
+                        // Non-app-server adapters (`codex exec`, `agy`, `claude`): write one-shot
+                        // stdin payload (if any), close stdin, and stream stdout line-by-line.
+                        if let Some(mut stdin) = stdin_opt.take() {
+                            if let Some(payload) = invocation.stdin_payload.as_deref() {
+                                stdin.write_all(payload.as_bytes()).await.map_err(|e| {
+                                    SessionRuntimeError::Executor(format!(
+                                        "failed to write CLI stdin to container '{}': {e}",
+                                        req.container_name
+                                    ))
+                                })?;
+                                let _ = stdin.flush().await;
+                            }
+                            drop(stdin);
+                        }
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    interrupted = true;
+                                    break;
+                                }
+                                next = lines_reader.next_line() => {
+                                    match next {
+                                        Ok(Some(line)) => {
+                                            let _ = line_tx.send(line.clone());
+                                            stdout_lines.push(line);
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            return Err(SessionRuntimeError::Executor(format!(
+                                                "error reading container stdout stream: {e}"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+
+            match stream_result {
+                Err(_elapsed) => {
+                    timed_out = true;
+                    drop(stdin_opt.take());
+                    let _ =
+                        Self::kill_docker_container(&self.config.docker_bin, &req.container_name)
+                            .await;
+                    let _ = child.kill().await;
+                }
+                Ok(Err(err)) => {
+                    drop(stdin_opt.take());
+                    let _ =
+                        Self::kill_docker_container(&self.config.docker_bin, &req.container_name)
+                            .await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(broker) = broker_guard.take() {
+                        broker.shutdown().await;
+                    }
+                    return Err(err);
+                }
+                Ok(Ok(())) => {
+                    if interrupted {
                         let _ = Self::kill_docker_container(
                             &self.config.docker_bin,
                             &req.container_name,
-                        ).await;
+                        )
+                        .await;
                         let _ = child.kill().await;
-                        break;
-                    }
-                    next = lines_reader.next_line() => {
-                        match next {
-                            Ok(Some(line)) => {
-                                let _ = line_tx.send(line.clone());
-                                stdout_lines.push(line);
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                let _ = Self::kill_docker_container(
-                                    &self.config.docker_bin,
-                                    &req.container_name,
-                                ).await;
-                                let _ = child.kill().await;
-                                return Err(SessionRuntimeError::Executor(format!(
-                                    "error reading container stdout stream: {e}"
-                                )));
-                            }
-                        }
                     }
                 }
             }
@@ -3807,6 +4608,24 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 (!scrubbed.is_empty()).then_some(scrubbed)
             };
 
+            if let Some(broker) = broker_guard.take() {
+                broker.shutdown().await;
+            }
+
+            if timed_out {
+                return Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines,
+                    extracted_continuation_files: BTreeMap::new(),
+                    resume_failed_reason: None,
+                    cli_session_ref: None,
+                    interrupted: false,
+                    timed_out: true,
+                    exit_code: None,
+                    stderr_tail,
+                    continuation_oversized: false,
+                });
+            }
+
             if interrupted || cancel.is_cancelled() {
                 return Ok(ExecuteTurnAttemptOutput {
                     stdout_lines,
@@ -3814,6 +4633,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     resume_failed_reason: None,
                     cli_session_ref: None,
                     interrupted: true,
+                    timed_out: false,
                     exit_code: status.code(),
                     stderr_tail,
                     continuation_oversized: false,
@@ -3822,9 +4642,11 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
 
             let exit_code = Some(status.code().unwrap_or(-1));
 
-            // 5. Capture allowlisted continuation files AFTER exit (only when exit_code == 0).
-            let (extracted_continuation_files, continuation_oversized) = if exit_code == Some(0) {
-                capture_continuation_dir(&staging.continuation_dir)?
+            // 5. Capture allowlisted continuation files AFTER exit (DisposableRunner only, when exit_code == 0).
+            let (extracted_continuation_files, continuation_oversized) = if exit_code == Some(0)
+                && let Some(ref st) = staging
+            {
+                capture_continuation_dir(&st.continuation_dir)?
             } else {
                 (BTreeMap::new(), false)
             };
@@ -3835,6 +4657,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 resume_failed_reason: None,
                 cli_session_ref: None,
                 interrupted: false,
+                timed_out: false,
                 exit_code,
                 stderr_tail,
                 continuation_oversized,
@@ -4197,15 +5020,25 @@ impl InteractiveSessionRuntime {
         cancel: TurnCancellationToken,
         started_ms: i64,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
-        // 1. Inspect prior continuation metadata & verify continuation_sha256 before restoring.
-        let (cont_meta, has_prior_turns) = {
+        // 1. Inspect session metadata + prior continuation coordinates & verify continuation_sha256.
+        let (cont_meta, has_prior_turns, session_project_id, session_repo, session_pinned_sha, session_principal) = {
             let guard = self
                 .ledger
                 .lock()
                 .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
             let meta = guard.get_session_continuation_meta(&req.session_id)?;
             let prior = guard.session_has_prior_turns(&req.session_id, &req.turn_id)?;
-            (meta, prior)
+            let session = guard.get_interactive_session(&req.session_id)?;
+            let (project_id, repo, pinned_sha, principal) = match session {
+                Some(s) => (
+                    s.project_id,
+                    s.repo,
+                    s.pinned_sha,
+                    Some(format!("device:{}", s.created_by_device)),
+                ),
+                None => (None, None, None, None),
+            };
+            (meta, prior, project_id, repo, pinned_sha, principal)
         };
 
         let restore_outcome = self.continuations.load_and_verify_bundle(
@@ -4275,6 +5108,10 @@ impl InteractiveSessionRuntime {
                 adapter_kind,
                 prompt: effective_prompt.clone(),
                 model: req.model.clone(),
+                project_id: session_project_id.clone(),
+                repo: session_repo.clone(),
+                pinned_sha: session_pinned_sha.clone(),
+                authorized_principal: session_principal.clone(),
                 cli_session_ref: cli_session_ref.clone(),
                 restored_continuation: restored_bundle.clone(),
                 owner_workflow_id: owner_workflow_id.to_string(),
@@ -4403,7 +5240,33 @@ impl InteractiveSessionRuntime {
             .or(cli_session_ref);
         let mut saved_sha: Option<String> = cont_meta.continuation_sha256.clone();
 
-        // 3. Verify container exit status & terminal event presence (FAIL CLOSED!).
+        // 3. Verify timeout, exit status & terminal event presence (FAIL CLOSED!).
+        if attempt_out.timed_out {
+            let guard = self
+                .ledger
+                .lock()
+                .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
+            guard.mark_turn_failed(
+                &req.session_id,
+                &req.turn_id,
+                "timeout_exceeded",
+                Some("turn_timeout"),
+                "disposable session container exceeded execution deadline",
+                true,
+                finished_ms,
+            )?;
+            return Ok(RunInteractiveTurnOutcome {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                state: SessionTurnState::Failed,
+                cli_session_ref: final_cli_ref,
+                continuation_sha256: saved_sha,
+                resumed_from_summary,
+                fallback_reason,
+                committed_events: committer.summary().committed_events + 1,
+            });
+        }
+
         if committer.summary().saw_turn_interrupted {
             return Ok(RunInteractiveTurnOutcome {
                 session_id: req.session_id.clone(),

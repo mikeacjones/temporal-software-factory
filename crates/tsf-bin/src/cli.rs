@@ -195,6 +195,12 @@ pub struct McpSessionArgs {
     /// Optional project ID scope for watches, releases, and features queries.
     #[arg(long)]
     pub project_id: Option<String>,
+
+    /// Optional mounted host-broker Unix domain socket path (`/run/tsf-mcp/broker.sock`).
+    /// When set, forwards JSON-RPC 2.0 stdio directly to the host [`McpSessionHostBroker`]
+    /// instead of opening a container-local `runs-ledger.db`.
+    #[arg(long)]
+    pub broker_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -351,6 +357,21 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 }
 
 async fn run_mcp_session(args: McpSessionArgs) -> Result<(), CliError> {
+    if let Some(broker_socket) = args.broker_socket {
+        return tokio::task::spawn_blocking(move || {
+            let stdin = std::io::BufReader::new(std::io::stdin());
+            let stdout = std::io::stdout();
+            tsf_adapters::mcp_session::proxy_stdio_to_broker_socket_blocking(
+                &broker_socket,
+                stdin,
+                stdout,
+            )
+        })
+        .await
+        .map_err(|e| CliError::McpSession(format!("broker proxy task failed: {e}")))?
+        .map_err(|e| CliError::McpSession(format!("broker socket proxy failed: {e}")));
+    }
+
     let profile = tsf_adapters::mcp_session::parse_session_profile_str(&args.profile).ok_or_else(
         || {
             CliError::McpSession(format!(

@@ -15,6 +15,7 @@
 //!   and `scrub_json_value`.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,10 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig};
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ProposalKind, ProposalOrigin, RequiredAuthority,
@@ -41,6 +45,9 @@ use crate::time::current_unix_ms;
 
 /// MCP protocol version advertised during JSON-RPC `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Container-visible mount path for the per-turn host-brokered `tsf-mcp-session` Unix domain socket.
+pub const CONTAINER_MCP_BROKER_SOCKET_PATH: &str = "/run/tsf-mcp/broker.sock";
 
 /// Maximum file bytes returned by `session_read_file` (`64 KiB`).
 pub const MAX_SESSION_READ_FILE_BYTES: usize = 64 * 1024;
@@ -1031,6 +1038,13 @@ impl McpSessionServer {
     }
 
     fn resolve_bound_session_scope(&self) -> (Option<String>, Option<String>) {
+        // An explicit empty/whitespace `ctx.project_id = Some("")` MUST stay unbound (fail closed)
+        // rather than silently inheriting a ledger value.
+        let explicit_empty_project = self
+            .ctx
+            .project_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty());
         let mut project_id = self
             .ctx
             .project_id
@@ -1045,11 +1059,11 @@ impl McpSessionServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if (project_id.is_none() || repo.is_none())
+        if ((!explicit_empty_project && project_id.is_none()) || repo.is_none())
             && let Ok(guard) = self.ledger.lock()
             && let Ok(Some(session)) = guard.get_interactive_session(&self.ctx.session_id)
         {
-            if project_id.is_none() {
+            if !explicit_empty_project && project_id.is_none() {
                 project_id = session
                     .project_id
                     .as_deref()
@@ -1071,6 +1085,9 @@ impl McpSessionServer {
 
     /// Enforce fail-closed project scoping on read tools (`session_get_watches`,
     /// `session_get_releases`, `session_get_features`).
+    ///
+    /// Project-scoped profiles (`RepoOnboarding`, `PipelineAuthoring`, `ProjectAssist`) MUST
+    /// carry a bound `project_id` — NEVER fall back to caller-supplied project or unfiltered reads!
     fn resolve_scoped_project_arg(&self, args: &Value) -> Result<Option<String>, ToolCallFailure> {
         let arg_project = args
             .get("project")
@@ -1107,6 +1124,15 @@ impl McpSessionServer {
                 ));
             }
             Ok(Some(bound))
+        } else if is_project_scoped_profile(self.ctx.profile) {
+            Err(ToolCallFailure::new(
+                JSONRPC_ERR_PROFILE_DENIED,
+                "project_binding_required",
+                format!(
+                    "session profile '{}' requires a bound project_id",
+                    self.ctx.profile.as_db_str()
+                ),
+            ))
         } else {
             Ok(requested.map(str::to_string))
         }
@@ -1261,6 +1287,7 @@ impl McpSessionServer {
             operation: String,
             target: String,
             summary: String,
+            #[serde(alias = "payload")]
             canonical_payload: Value,
             #[serde(default)]
             base_sha: Option<String>,
@@ -1282,6 +1309,16 @@ impl McpSessionServer {
                 format!("invalid session_propose_action arguments: {e}"),
             )
         })?;
+
+        // Fail closed on non-object payloads (JSON strings, arrays, scalars) so target/project/repo
+        // and autonomy checks can NEVER be bypassed via JSON-encoded strings.
+        if !parsed.canonical_payload.is_object() {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "payload_must_be_object",
+                "session_propose_action requires 'canonical_payload' to be a JSON object",
+            ));
+        }
 
         if !is_proposal_kind_allowed_for_profile(self.ctx.profile, parsed.proposal_kind) {
             return Err(ToolCallFailure::new(
@@ -1356,10 +1393,8 @@ impl McpSessionServer {
         }
 
         let scrubbed_payload_val = scrub_json_value(&parsed.canonical_payload);
-        let canonical_payload = match &scrubbed_payload_val {
-            Value::String(s) => s.clone(),
-            other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
-        };
+        let canonical_payload =
+            serde_json::to_string(&scrubbed_payload_val).unwrap_or_else(|_| "{}".to_string());
 
         let required_authority =
             required_authority_for_proposal(self.ctx.profile, parsed.proposal_kind, &operation);
@@ -1537,6 +1572,15 @@ pub fn required_authority_for_proposal(
     }
 }
 
+const fn is_project_scoped_profile(profile: SessionProfile) -> bool {
+    matches!(
+        profile,
+        SessionProfile::RepoOnboarding
+            | SessionProfile::PipelineAuthoring
+            | SessionProfile::ProjectAssist
+    )
+}
+
 fn validate_proposal_target_and_payload_scope(
     profile: SessionProfile,
     target: &str,
@@ -1544,6 +1588,13 @@ fn validate_proposal_target_and_payload_scope(
     bound_project: Option<&str>,
     bound_repo: Option<&str>,
 ) -> Result<(), ToolCallFailure> {
+    if !payload.is_object() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "payload_must_be_object",
+            "session_propose_action requires 'canonical_payload' to be a JSON object",
+        ));
+    }
     if target.contains('\0') || target.contains("..") {
         return Err(ToolCallFailure::new(
             JSONRPC_ERR_PROFILE_DENIED,
@@ -1574,16 +1625,16 @@ fn validate_proposal_target_and_payload_scope(
         SessionProfile::RepoOnboarding
         | SessionProfile::PipelineAuthoring
         | SessionProfile::ProjectAssist => {
-            if bound_project.is_none() && bound_repo.is_none() {
+            let Some(bound_proj) = bound_project else {
                 return Err(ToolCallFailure::new(
                     JSONRPC_ERR_PROFILE_DENIED,
-                    "target_scope_denied",
+                    "project_binding_required",
                     format!(
-                        "session profile '{}' requires a bound project_id or repo to propose actions",
+                        "session profile '{}' requires a bound project_id to propose actions",
                         profile.as_db_str()
                     ),
                 ));
-            }
+            };
             let matches_bound = |candidate: Option<&str>| -> bool {
                 let Some(b) = candidate else {
                     return false;
@@ -1594,7 +1645,7 @@ fn validate_proposal_target_and_payload_scope(
                         .and_then(|rest| rest.strip_prefix(':'))
                         .is_some_and(|sub| !sub.is_empty() && !sub.contains("..") && !sub.contains('\0'))
             };
-            if !matches_bound(bound_project) && !matches_bound(bound_repo) {
+            if !matches_bound(Some(bound_proj)) && !matches_bound(bound_repo) {
                 return Err(ToolCallFailure::new(
                     JSONRPC_ERR_PROFILE_DENIED,
                     "target_scope_denied",
@@ -1603,44 +1654,64 @@ fn validate_proposal_target_and_payload_scope(
                     ),
                 ));
             }
-            if let Some(obj) = payload.as_object() {
-                for key in ["project_id", "project"] {
-                    if let Some(p) = obj
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && let Some(bound) = bound_project
-                        && p != bound
-                    {
-                        return Err(ToolCallFailure::new(
-                            JSONRPC_ERR_PROFILE_DENIED,
-                            "target_scope_denied",
-                            format!(
-                                "proposal payload '{key}'='{p}' does not match session-bound project '{bound}'"
-                            ),
-                        ));
-                    }
-                }
-                if let Some(r) = obj
-                    .get("repo")
+            validate_payload_value_scope_recursive(payload, bound_proj, bound_repo)?;
+            Ok(())
+        }
+    }
+}
+
+fn validate_payload_value_scope_recursive(
+    val: &Value,
+    bound_project: &str,
+    bound_repo: Option<&str>,
+) -> Result<(), ToolCallFailure> {
+    match val {
+        Value::Object(obj) => {
+            for key in ["project_id", "project"] {
+                if let Some(p) = obj
+                    .get(key)
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    && let Some(bound) = bound_repo
-                    && r != bound
+                    && p != bound_project
                 {
                     return Err(ToolCallFailure::new(
                         JSONRPC_ERR_PROFILE_DENIED,
                         "target_scope_denied",
                         format!(
-                            "proposal payload 'repo'='{r}' does not match session-bound repo '{bound}'"
+                            "proposal payload '{key}'='{p}' does not match session-bound project '{bound_project}'"
                         ),
                     ));
                 }
             }
+            if let Some(r) = obj
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(bound) = bound_repo
+                && r != bound
+            {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "target_scope_denied",
+                    format!(
+                        "proposal payload 'repo'='{r}' does not match session-bound repo '{bound}'"
+                    ),
+                ));
+            }
+            for child in obj.values() {
+                validate_payload_value_scope_recursive(child, bound_project, bound_repo)?;
+            }
             Ok(())
         }
+        Value::Array(items) => {
+            for item in items {
+                validate_payload_value_scope_recursive(item, bound_project, bound_repo)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -2015,7 +2086,7 @@ fn tool_descriptor_json(name: &str) -> Value {
                     "operation": { "type": "string" },
                     "target": { "type": "string" },
                     "summary": { "type": "string" },
-                    "canonical_payload": {},
+                    "canonical_payload": { "type": "object" },
                     "base_sha": { "type": "string" },
                     "diff_text": { "type": "string" },
                     "validation_evidence_sha256": { "type": "string" },
@@ -2047,5 +2118,254 @@ fn tool_descriptor_json(name: &str) -> Value {
         "name": name,
         "description": description,
         "inputSchema": input_schema,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-Turn Host-Brokered `tsf-mcp-session` Unix Domain Socket Bridge
+// ---------------------------------------------------------------------------
+
+fn sanitize_broker_socket_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "turn".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Host-side per-turn Unix domain socket JSON-RPC 2.0 broker for `tsf-mcp-session`.
+///
+/// Listens on `<state_dir>/run/mcp-session-<turn_id>.sock` (`0600`) and dispatches every incoming
+/// container-proxied JSON-RPC request directly against the authoritative host [`RunsLedger`] and
+/// immutable [`McpSessionContext`]. Mount ONLY this single socket into `DisposableRunner` (NEVER
+/// into `BootstrapContainer`) so containers never need direct SQLite DB mounts.
+pub struct McpSessionHostBroker {
+    socket_path: PathBuf,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl McpSessionHostBroker {
+    /// Bind a per-turn Unix domain socket at `<state_dir>/run/mcp-session-<turn_id>.sock` (`0600`)
+    /// backed by `ctx` and `ledger` (falling back to a short hashed socket filename under
+    /// `<state_dir>/run/` or `/tmp` when the full path would exceed Unix `SUN_LEN`).
+    pub fn bind_for_turn(
+        state_dir: &Path,
+        turn_id: &str,
+        ctx: McpSessionContext,
+        ledger: Arc<Mutex<RunsLedger>>,
+    ) -> Result<Self, McpSessionError> {
+        const MAX_UNIX_SOCK_PATH_BYTES: usize = 100;
+        let run_dir = state_dir.join("run");
+        fs::create_dir_all(&run_dir)?;
+        let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+
+        let preferred = run_dir.join(format!(
+            "mcp-session-{}.sock",
+            sanitize_broker_socket_segment(turn_id)
+        ));
+        let socket_path = if preferred.as_os_str().len() <= MAX_UNIX_SOCK_PATH_BYTES {
+            preferred
+        } else {
+            let hash = sha256_hex(
+                format!("{}:{}:{}", state_dir.display(), turn_id, std::process::id()).as_bytes(),
+            );
+            let short_in_state = run_dir.join(format!("mcp-{}.sock", &hash[..12]));
+            if short_in_state.as_os_str().len() <= MAX_UNIX_SOCK_PATH_BYTES {
+                short_in_state
+            } else {
+                PathBuf::from(format!("/tmp/tsf-mcp-{}.sock", &hash[..16]))
+            }
+        };
+        Self::bind(socket_path, Arc::new(McpSessionServer::new(ctx, ledger)))
+    }
+
+    /// Bind a host broker at an explicit `socket_path` (`0600`) serving `server`.
+    pub fn bind(
+        socket_path: PathBuf,
+        server: Arc<McpSessionServer>,
+    ) -> Result<Self, McpSessionError> {
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        if socket_path.exists() {
+            let _ = fs::remove_file(&socket_path);
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let srv = Arc::clone(&server);
+                                tokio::spawn(async move {
+                                    let (read_half, write_half) = stream.into_split();
+                                    let _ = srv.serve_stdio(BufReader::new(read_half), write_half).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            socket_path,
+            shutdown_tx: Some(shutdown_tx),
+            task,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Gracefully stop the accept loop and remove the per-turn socket file.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for McpSessionHostBroker {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Forward line-delimited JSON-RPC 2.0 MCP traffic from container stdio (`reader`/`writer`)
+/// across a mounted host [`McpSessionHostBroker`] Unix domain socket without opening any local DB.
+pub async fn proxy_stdio_to_broker_socket<R, W>(
+    socket_path: &Path,
+    mut reader: R,
+    mut writer: W,
+) -> Result<(), McpSessionError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let stream = UnixStream::connect(socket_path).await?;
+    let (sock_read, mut sock_write) = stream.into_split();
+    let mut sock_reader = BufReader::new(sock_read);
+
+    let to_broker = async move {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            sock_write.write_all(line.as_bytes()).await?;
+            sock_write.flush().await?;
+        }
+        let _ = sock_write.shutdown().await;
+        Ok::<(), McpSessionError>(())
+    };
+
+    let from_broker = async move {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = sock_reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(line.as_bytes()).await?;
+            writer.flush().await?;
+        }
+        Ok::<(), McpSessionError>(())
+    };
+
+    tokio::try_join!(to_broker, from_broker)?;
+    Ok(())
+}
+
+/// Blocking variant of [`proxy_stdio_to_broker_socket`] forwarding `std::io::BufRead`/`std::io::Write`
+/// directly over a mounted host [`McpSessionHostBroker`] Unix domain socket (for `tsf mcp-session --broker-socket`).
+pub fn proxy_stdio_to_broker_socket_blocking<R, W>(
+    socket_path: &Path,
+    mut reader: R,
+    mut writer: W,
+) -> Result<(), McpSessionError>
+where
+    R: std::io::BufRead + Send,
+    W: std::io::Write + Send,
+{
+    let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+    let read_stream = stream.try_clone()?;
+    let mut write_stream = stream;
+
+    std::thread::scope(|s| {
+        let to_broker = s.spawn(move || -> Result<(), McpSessionError> {
+            use std::io::Write as _;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                write_stream.write_all(line.as_bytes())?;
+                write_stream.flush()?;
+            }
+            let _ = write_stream.shutdown(std::net::Shutdown::Write);
+            Ok(())
+        });
+
+        let mut sock_reader = std::io::BufReader::new(read_stream);
+        let mut resp_line = String::new();
+        loop {
+            resp_line.clear();
+            let n = std::io::BufRead::read_line(&mut sock_reader, &mut resp_line)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(resp_line.as_bytes())?;
+            writer.flush()?;
+        }
+
+        to_broker.join().map_err(|_| {
+            McpSessionError::Io(std::io::Error::other("broker stdio writer thread panicked"))
+        })??;
+        Ok(())
     })
 }

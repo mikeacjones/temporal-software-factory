@@ -299,7 +299,12 @@ impl StateDirLedgerSessionTurnFence {
 }
 
 impl SessionTurnLeaseFence for StateDirLedgerSessionTurnFence {
-    fn is_session_turn_active(&self, owner_workflow_id: &str) -> Result<bool, FenceError> {
+    fn is_session_turn_active(
+        &self,
+        owner_workflow_id: &str,
+        now_ms: u64,
+        grace_window_ms: u64,
+    ) -> Result<bool, FenceError> {
         if !self.ledger_path.exists() {
             return Ok(false);
         }
@@ -310,7 +315,25 @@ impl SessionTurnLeaseFence for StateDirLedgerSessionTurnFence {
             ))
         })?;
         let fence = LedgerSessionTurnFence::new(Arc::new(Mutex::new(ledger)));
-        fence.is_session_turn_active(owner_workflow_id)
+        fence.is_session_turn_active(owner_workflow_id, now_ms, grace_window_ms)
+    }
+
+    fn mark_stale_session_turn_failed(
+        &self,
+        owner_workflow_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, FenceError> {
+        if !self.ledger_path.exists() {
+            return Ok(false);
+        }
+        let ledger = RunsLedger::open(&self.ledger_path).map_err(|e| {
+            FenceError::TemporalUnavailable(format!(
+                "failed to open {} for stale session turn cleanup: {e}",
+                self.ledger_path.display()
+            ))
+        })?;
+        let fence = LedgerSessionTurnFence::new(Arc::new(Mutex::new(ledger)));
+        fence.mark_stale_session_turn_failed(owner_workflow_id, now_ms)
     }
 }
 
