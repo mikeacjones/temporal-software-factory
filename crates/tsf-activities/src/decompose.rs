@@ -21,8 +21,9 @@ use tsf_policy::contract::compute_contract_sha256;
 use tsf_policy::decompose::{
     DecomposeExistingSubIssue, DecomposePromptPacketInput, DecomposeSubIssuePromotionCandidate,
     PromotedFrontierChild, ReconciledDecomposeNodeSummary, build_decompose_prompt_packet,
-    initial_decompose_child_label, parse_decompose_marker, plan_frontier_promotion,
-    render_decompose_pinned_summary, render_decomposed_child_issue_body,
+    initial_decompose_child_label_with_plan_auth, parse_decompose_marker,
+    plan_auth_promotes_immediately, plan_frontier_promotion_for_authorization,
+    render_decompose_pinned_summary_with_plan_auth, render_decomposed_child_issue_body,
     topological_order_children,
 };
 use tsf_policy::fault::FaultCode;
@@ -37,6 +38,7 @@ use tsf_workflows::activities::{
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, BrokerContextItemDto,
     BrokerContextSnapshot, DecomposeEffectKind, FetchDecomposeContextInput,
     FetchDecomposeContextOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
+    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput,
 };
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
 
@@ -83,6 +85,15 @@ pub trait DecomposeExecutor: Send + Sync {
         &'a self,
         input: ApproveDecomposePlanInput,
     ) -> Pin<Box<dyn Future<Output = Result<ApproveDecomposePlanOutput, ActivityError>> + Send + 'a>>;
+
+    fn reconcile_feature_frontier<'a>(
+        &'a self,
+        input: ReconcileFeatureFrontierInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<ReconcileFeatureFrontierOutput, ActivityError>> + Send + 'a,
+        >,
+    >;
 }
 
 /// Configuration for [`LiveDecomposeExecutor`].
@@ -507,6 +518,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     operator_login,
                     prompt_rev: _,
                     issue_body_sha256: _,
+                    plan_authorization,
                 } => {
                     let order = match topological_order_children(plan) {
                         Ok(ord) => ord,
@@ -573,11 +585,20 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     let mut resolved_by_slug: BTreeMap<String, SubIssueSummary> = BTreeMap::new();
                     let mut reconciled_nodes: Vec<ReconciledDecomposeNodeSummary> =
                         Vec::with_capacity(order.len());
-                    let target_label = initial_decompose_child_label(*autonomy_mode);
+                    let target_label = initial_decompose_child_label_with_plan_auth(
+                        *autonomy_mode,
+                        plan_authorization.clone(),
+                    );
+                    let should_promote_immediately = plan_auth_promotes_immediately(
+                        *autonomy_mode,
+                        plan_authorization.as_ref(),
+                    );
 
                     // Pass 1: Topologically create/reconcile sub-issues and link them via `issue.id`.
-                    // Under `autonomous_squash`, defer `tsf:ready` until Pass 3 AFTER `blocked_by` edges
-                    // are wired so GitHub webhooks never observe an unblocked `tsf:ready` child early!
+                    // When immediately promoting (`PlanAuthorization::{OperatorApproved,PolicyAuthorized}`
+                    // or legacy `autonomous_squash`), defer `tsf:ready` until Pass 3 STRICTLY AFTER
+                    // `blocked_by` edges are wired so GitHub webhooks never observe an unblocked
+                    // `tsf:ready` child early!
                     for &child_idx in &order {
                         let child = &plan.children[child_idx];
                         let contract = child
@@ -624,9 +645,9 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                 existing.clone()
                             };
 
-                            if *autonomy_mode == AutonomyMode::HumanMerge
+                            if !should_promote_immediately
                                 && updated.state.eq_ignore_ascii_case("open")
-                                && !updated.labels.iter().any(|l| l == "tsf:intake")
+                                && !updated.labels.iter().any(|l| l == target_label)
                                 && !updated.labels.iter().any(|l| l == "tsf:ready")
                             {
                                 self.pace_before_next_mutation(&mut did_first_mutation)
@@ -637,21 +658,22 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                         &input.owner,
                                         &input.repo,
                                         updated.number,
-                                        &["tsf:intake".to_string()],
+                                        &[target_label.to_string()],
                                     )
                                     .await
                                     .map_err(|err| {
                                         github_error_to_activity_error(
-                                            "add_labels(tsf:intake)",
+                                            "add_labels(initial_decompose)",
                                             err,
                                         )
                                     })?;
                             }
                             (updated, false)
                         } else {
-                            let create_labels: Vec<String> = match autonomy_mode {
-                                AutonomyMode::HumanMerge => vec!["tsf:intake".into()],
-                                AutonomyMode::AutonomousSquash => Vec::new(),
+                            let create_labels: Vec<String> = if should_promote_immediately {
+                                Vec::new()
+                            } else {
+                                vec![target_label.into()]
                             };
                             self.pace_before_next_mutation(&mut did_first_mutation)
                                 .await;
@@ -750,10 +772,12 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         }
                     }
 
-                    // Pass 3: Under `autonomous_squash`, apply `tsf:ready` (strictly AFTER `blocked_by` edges
-                    // are live!) and kick off unblocked frontier items (`open_blockers == 0`).
+                    // Pass 3: When `PlanAuthorization` authorizes promotion (or legacy `autonomous_squash`),
+                    // apply `tsf:ready` (strictly AFTER `blocked_by` edges are live!) and kick off
+                    // unblocked frontier items (`open_blockers == 0`), ALWAYS preserving the Project's
+                    // real `autonomy_mode` on launched child WorkItemWorkflows (ADR-0019).
                     let mut frontier_started = Vec::new();
-                    if *autonomy_mode == AutonomyMode::AutonomousSquash {
+                    if should_promote_immediately {
                         let mut candidates = Vec::with_capacity(order.len());
                         for &child_idx in &order {
                             let child = &plan.children[child_idx];
@@ -783,8 +807,49 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             });
                         }
 
-                        let promotion = plan_frontier_promotion(&candidates);
-                        for num in &promotion.remove_intake_issue_numbers {
+                        let promotion = plan_frontier_promotion_for_authorization(
+                            &candidates,
+                            plan_authorization.as_ref(),
+                        );
+                        let unblocked_set: BTreeSet<u64> = promotion
+                            .unblocked_frontier
+                            .iter()
+                            .map(|c| c.issue_number)
+                            .collect();
+                        let ready_targets: Vec<u64> = if plan_authorization.is_some() {
+                            // Spec §8.3: only unblocked approved children receive `tsf:ready` initially;
+                            // blocked downstream children wait for parent-owned frontier reconciliation.
+                            promotion
+                                .add_ready_issue_numbers
+                                .iter()
+                                .copied()
+                                .filter(|num| unblocked_set.contains(num))
+                                .collect()
+                        } else {
+                            promotion.add_ready_issue_numbers.clone()
+                        };
+                        let intake_removals: Vec<u64> = if plan_authorization.is_some() {
+                            promotion
+                                .remove_intake_issue_numbers
+                                .iter()
+                                .copied()
+                                .filter(|num| unblocked_set.contains(num))
+                                .collect()
+                        } else {
+                            promotion.remove_intake_issue_numbers.clone()
+                        };
+                        let proposed_removals: Vec<u64> = if plan_authorization.is_some() {
+                            promotion
+                                .remove_proposed_issue_numbers
+                                .iter()
+                                .copied()
+                                .filter(|num| unblocked_set.contains(num))
+                                .collect()
+                        } else {
+                            promotion.remove_proposed_issue_numbers.clone()
+                        };
+
+                        for num in &intake_removals {
                             self.pace_before_next_mutation(&mut did_first_mutation)
                                 .await;
                             self.cfg
@@ -795,7 +860,21 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                     github_error_to_activity_error("remove_label(tsf:intake)", err)
                                 })?;
                         }
-                        for num in &promotion.add_ready_issue_numbers {
+                        for num in &proposed_removals {
+                            self.pace_before_next_mutation(&mut did_first_mutation)
+                                .await;
+                            self.cfg
+                                .github
+                                .remove_label(&input.owner, &input.repo, *num, "tsf:proposed")
+                                .await
+                                .map_err(|err| {
+                                    github_error_to_activity_error(
+                                        "remove_label(tsf:proposed)",
+                                        err,
+                                    )
+                                })?;
+                        }
+                        for num in &ready_targets {
                             self.pace_before_next_mutation(&mut did_first_mutation)
                                 .await;
                             self.cfg
@@ -829,9 +908,10 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             .await?;
                     }
 
-                    let pinned_md = render_decompose_pinned_summary(
+                    let pinned_md = render_decompose_pinned_summary_with_plan_auth(
                         input.parent_issue_number,
                         *autonomy_mode,
+                        plan_authorization.as_ref(),
                         &reconciled_nodes,
                         &frontier_started,
                     );
@@ -1070,10 +1150,63 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 });
             }
 
-            let promotion = plan_frontier_promotion(&candidates);
+            let promotion = plan_frontier_promotion_for_authorization(
+                &candidates,
+                input.plan_authorization.as_ref(),
+            );
+            let already_dispatched: BTreeSet<u64> = input
+                .already_dispatched_issue_numbers
+                .iter()
+                .copied()
+                .collect();
+            let mut frontier_to_launch: Vec<PromotedFrontierChild> = promotion
+                .unblocked_frontier
+                .iter()
+                .filter(|c| !already_dispatched.contains(&c.issue_number))
+                .cloned()
+                .collect();
+            if let Some(cap) = input.max_parallel_tickets {
+                frontier_to_launch.truncate(cap as usize);
+            }
+            let launch_set: BTreeSet<u64> = frontier_to_launch
+                .iter()
+                .map(|c| c.issue_number)
+                .collect();
+
             let mut did_first_mutation = false;
 
-            for num in &promotion.remove_intake_issue_numbers {
+            let intake_removals: Vec<u64> = if input.plan_authorization.is_some() {
+                promotion
+                    .remove_intake_issue_numbers
+                    .iter()
+                    .copied()
+                    .filter(|n| launch_set.contains(n))
+                    .collect()
+            } else {
+                promotion.remove_intake_issue_numbers.clone()
+            };
+            let proposed_removals: Vec<u64> = if input.plan_authorization.is_some() {
+                promotion
+                    .remove_proposed_issue_numbers
+                    .iter()
+                    .copied()
+                    .filter(|n| launch_set.contains(n))
+                    .collect()
+            } else {
+                promotion.remove_proposed_issue_numbers.clone()
+            };
+            let ready_adds: Vec<u64> = if input.plan_authorization.is_some() {
+                promotion
+                    .add_ready_issue_numbers
+                    .iter()
+                    .copied()
+                    .filter(|n| launch_set.contains(n))
+                    .collect()
+            } else {
+                promotion.add_ready_issue_numbers.clone()
+            };
+
+            for num in &intake_removals {
                 self.pace_before_next_mutation(&mut did_first_mutation)
                     .await;
                 self.cfg
@@ -1085,7 +1218,19 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     })?;
             }
 
-            for num in &promotion.add_ready_issue_numbers {
+            for num in &proposed_removals {
+                self.pace_before_next_mutation(&mut did_first_mutation)
+                    .await;
+                self.cfg
+                    .github
+                    .remove_label(&input.owner, &input.repo, *num, "tsf:proposed")
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("remove_label(approve_plan_proposed)", err)
+                    })?;
+            }
+
+            for num in &ready_adds {
                 self.pace_before_next_mutation(&mut did_first_mutation)
                     .await;
                 self.cfg
@@ -1109,7 +1254,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     &input.operator_login,
                     &input.base_branch,
                     &input.branch_prefix,
-                    &promotion.unblocked_frontier,
+                    &frontier_to_launch,
                 )
                 .await?;
 
@@ -1164,5 +1309,690 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 pinned_comment_id: Some(pinned_comment_id),
             })
         })
+    }
+
+    fn reconcile_feature_frontier<'a>(
+        &'a self,
+        input: ReconcileFeatureFrontierInput,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<ReconcileFeatureFrontierOutput, ActivityError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            // 1. Verify the triggering child PR is actually closed/merged onto `base_branch`
+            //    (Spec §8.3: mere issue closure without verified default-branch merge never unblocks).
+            if let Some(pr_num) = input.merged_pr_number {
+                let pr = self
+                    .cfg
+                    .github
+                    .get_pull_request(&input.owner, &input.repo, pr_num)
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("get_pull_request(reconcile_frontier)", err)
+                    })?;
+                if !pr.state.eq_ignore_ascii_case("closed") {
+                    return Ok(ReconcileFeatureFrontierOutput {
+                        parent_issue_number: input.parent_issue_number,
+                        merge_verified: false,
+                        verification_detail: Some(format!(
+                            "PR #{pr_num} is still '{}' (not merged to '{}')",
+                            pr.state, input.base_branch
+                        )),
+                        promoted_issue_numbers: Vec::new(),
+                        started_frontier_issue_numbers: Vec::new(),
+                        blocked_issue_numbers: Vec::new(),
+                        closed_issue_numbers: Vec::new(),
+                    });
+                }
+                if pr.base_ref != input.base_branch {
+                    return Ok(ReconcileFeatureFrontierOutput {
+                        parent_issue_number: input.parent_issue_number,
+                        merge_verified: false,
+                        verification_detail: Some(format!(
+                            "PR #{pr_num} targeted '{}' instead of default branch '{}'",
+                            pr.base_ref, input.base_branch
+                        )),
+                        promoted_issue_numbers: Vec::new(),
+                        started_frontier_issue_numbers: Vec::new(),
+                        blocked_issue_numbers: Vec::new(),
+                        closed_issue_numbers: Vec::new(),
+                    });
+                }
+            }
+
+            let (subs, _) = self
+                .collect_parent_sub_issues(&input.owner, &input.repo, input.parent_issue_number)
+                .await?;
+
+            let mut closed_issue_numbers = Vec::new();
+            let mut candidates = Vec::with_capacity(subs.len());
+            for sub in &subs {
+                let is_open = sub.state.eq_ignore_ascii_case("open");
+                if !is_open {
+                    closed_issue_numbers.push(sub.number);
+                }
+                let open_blockers = if is_open {
+                    self.cfg
+                        .github
+                        .count_open_blockers(&input.owner, &input.repo, sub.number)
+                        .await
+                        .map_err(|err| {
+                            github_error_to_activity_error(
+                                "count_open_blockers(reconcile_frontier)",
+                                err,
+                            )
+                        })?
+                } else {
+                    0
+                };
+                candidates.push(DecomposeSubIssuePromotionCandidate {
+                    issue_number: sub.number,
+                    node_slug: parse_decompose_marker(&sub.body).map(|m| m.node_slug),
+                    is_open,
+                    labels: sub.labels.clone(),
+                    open_blockers,
+                    issue_body_sha256: compute_issue_body_sha256(&sub.body),
+                });
+            }
+
+            let promotion = plan_frontier_promotion_for_authorization(
+                &candidates,
+                Some(&input.plan_authorization),
+            );
+            let already_dispatched: BTreeSet<u64> = input
+                .already_dispatched_issue_numbers
+                .iter()
+                .copied()
+                .collect();
+            let parked: BTreeSet<u64> = input
+                .parked_branch_issue_numbers
+                .iter()
+                .copied()
+                .collect();
+
+            let mut newly_unblocked: Vec<PromotedFrontierChild> = promotion
+                .unblocked_frontier
+                .iter()
+                .filter(|c| {
+                    !already_dispatched.contains(&c.issue_number)
+                        && !parked.contains(&c.issue_number)
+                })
+                .cloned()
+                .collect();
+            if let Some(cap) = input.max_parallel_tickets {
+                let active_in_flight = already_dispatched
+                    .iter()
+                    .filter(|n| !closed_issue_numbers.contains(n))
+                    .count();
+                let remaining_slots = (cap as usize).saturating_sub(active_in_flight);
+                newly_unblocked.truncate(remaining_slots);
+            }
+
+            let launch_set: BTreeSet<u64> =
+                newly_unblocked.iter().map(|c| c.issue_number).collect();
+            let mut did_first_mutation = false;
+
+            for num in promotion
+                .remove_intake_issue_numbers
+                .iter()
+                .copied()
+                .filter(|n| launch_set.contains(n))
+            {
+                self.pace_before_next_mutation(&mut did_first_mutation)
+                    .await;
+                self.cfg
+                    .github
+                    .remove_label(&input.owner, &input.repo, num, "tsf:intake")
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("remove_label(reconcile_intake)", err)
+                    })?;
+            }
+            for num in promotion
+                .remove_proposed_issue_numbers
+                .iter()
+                .copied()
+                .filter(|n| launch_set.contains(n))
+            {
+                self.pace_before_next_mutation(&mut did_first_mutation)
+                    .await;
+                self.cfg
+                    .github
+                    .remove_label(&input.owner, &input.repo, num, "tsf:proposed")
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("remove_label(reconcile_proposed)", err)
+                    })?;
+            }
+            for num in promotion
+                .add_ready_issue_numbers
+                .iter()
+                .copied()
+                .filter(|n| launch_set.contains(n))
+            {
+                self.pace_before_next_mutation(&mut did_first_mutation)
+                    .await;
+                self.cfg
+                    .github
+                    .add_labels(&input.owner, &input.repo, num, &["tsf:ready".to_string()])
+                    .await
+                    .map_err(|err| {
+                        github_error_to_activity_error("add_labels(reconcile_ready)", err)
+                    })?;
+            }
+
+            let started_frontier_issue_numbers = self
+                .kickoff_frontier_children(
+                    &format!("reconcile-frontier-{}", input.run_id),
+                    &input.project_id,
+                    &input.owner,
+                    &input.repo,
+                    input.autonomy_mode,
+                    input.default_pool,
+                    input.max_project_workitems,
+                    &input.operator_login,
+                    &input.base_branch,
+                    &input.branch_prefix,
+                    &newly_unblocked,
+                )
+                .await?;
+
+            let promoted_issue_numbers: Vec<u64> =
+                newly_unblocked.iter().map(|c| c.issue_number).collect();
+
+            Ok(ReconcileFeatureFrontierOutput {
+                parent_issue_number: input.parent_issue_number,
+                merge_verified: true,
+                verification_detail: input.merged_pr_number.map(|pr_num| {
+                    format!("verified PR #{pr_num} merged onto '{}'", input.base_branch)
+                }),
+                promoted_issue_numbers,
+                started_frontier_issue_numbers,
+                blocked_issue_numbers: promotion.blocked_issue_numbers,
+                closed_issue_numbers,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod plan_auth_executor_tests {
+    use super::*;
+    use tsf_adapters::github::{GitHubError, OpsIssueSummary};
+    use tsf_adapters::github_review::ReviewPullRequestDetail;
+    use tsf_policy::config::CheckTier;
+    use tsf_policy::contract::{ContractCheck, VerificationContract};
+    use tsf_policy::feature::PlanAuthorization;
+    use tsf_policy::harness::UsageStats;
+    use tsf_policy::id::RunId;
+    use tsf_policy::mcp::{ChangeKind, ChildSpec, DecomposePlanProposal};
+
+    struct NoopPacer;
+    impl MutationPacer for NoopPacer {
+        fn pace<'a>(&'a self, _delay: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+    }
+
+    #[derive(Default)]
+    struct MockGhState {
+        next_num: u64,
+        issues: BTreeMap<u64, SubIssueSummary>,
+        linked_ids: BTreeSet<u64>,
+        blockers: BTreeMap<u64, Vec<u64>>,
+        prs: BTreeMap<u64, ReviewPullRequestDetail>,
+        events: Vec<String>,
+    }
+
+    struct MockGh {
+        st: Arc<Mutex<MockGhState>>,
+    }
+
+    impl HumanSurface for MockGh {
+        fn list_open_ops_issues<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _label: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<OpsIssueSummary>, GitHubError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn create_issue<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _title: &'a str,
+            _body: &'a str,
+            _labels: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+            Box::pin(async { Ok(1) })
+        }
+
+        fn create_issue_comment<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _issue_number: u64,
+            _body: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn list_sub_issues<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _parent: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>>
+        {
+            let st = self.st.lock().unwrap();
+            let list = st
+                .issues
+                .values()
+                .filter(|i| st.linked_ids.contains(&i.id))
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(list) })
+        }
+
+        fn list_repo_issues_detailed<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>>
+        {
+            let list = self.st.lock().unwrap().issues.values().cloned().collect();
+            Box::pin(async move { Ok(list) })
+        }
+
+        fn create_sub_issue_ticket<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            title: &'a str,
+            body: &'a str,
+            labels: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<SubIssueSummary, GitHubError>> + Send + 'a>>
+        {
+            let mut st = self.st.lock().unwrap();
+            st.next_num += 1;
+            let num = 100 + st.next_num;
+            let id = 900_000 + num;
+            let summary = SubIssueSummary {
+                id,
+                number: num,
+                title: title.to_string(),
+                body: body.to_string(),
+                state: "open".into(),
+                labels: labels.to_vec(),
+            };
+            st.events.push(format!("create:#{num}:labels={labels:?}"));
+            st.issues.insert(num, summary.clone());
+            Box::pin(async move { Ok(summary) })
+        }
+
+        fn add_sub_issue_link<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _parent: u64,
+            sub_issue_id: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+            let mut st = self.st.lock().unwrap();
+            st.linked_ids.insert(sub_issue_id);
+            st.events.push(format!("link:{sub_issue_id}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn list_blocked_by_dependencies<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            issue_number: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SubIssueSummary>, GitHubError>> + Send + 'a>>
+        {
+            let st = self.st.lock().unwrap();
+            let blocker_ids = st.blockers.get(&issue_number).cloned().unwrap_or_default();
+            let list = st
+                .issues
+                .values()
+                .filter(|i| blocker_ids.contains(&i.id))
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(list) })
+        }
+
+        fn add_blocked_by_dependency<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            issue_number: u64,
+            blocking_issue_id: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+            let mut st = self.st.lock().unwrap();
+            st.blockers
+                .entry(issue_number)
+                .or_default()
+                .push(blocking_issue_id);
+            st.events
+                .push(format!("blocked_by:#{issue_number}<-{blocking_issue_id}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn count_open_blockers<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            issue_number: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<u32, GitHubError>> + Send + 'a>> {
+            let st = self.st.lock().unwrap();
+            let blocker_ids = st.blockers.get(&issue_number).cloned().unwrap_or_default();
+            let open_cnt = st
+                .issues
+                .values()
+                .filter(|i| blocker_ids.contains(&i.id) && i.state == "open")
+                .count() as u32;
+            Box::pin(async move { Ok(open_cnt) })
+        }
+
+        fn add_labels<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            issue_number: u64,
+            labels: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+            let mut st = self.st.lock().unwrap();
+            if let Some(iss) = st.issues.get_mut(&issue_number) {
+                for l in labels {
+                    if !iss.labels.contains(l) {
+                        iss.labels.push(l.clone());
+                    }
+                }
+            }
+            st.events
+                .push(format!("add_labels:#{issue_number}:{labels:?}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn remove_label<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            issue_number: u64,
+            label: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), GitHubError>> + Send + 'a>> {
+            let mut st = self.st.lock().unwrap();
+            if let Some(iss) = st.issues.get_mut(&issue_number) {
+                iss.labels.retain(|l| l != label);
+            }
+            st.events
+                .push(format!("remove_label:#{issue_number}:{label}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn upsert_pinned_status_comment<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _issue_number: u64,
+            _workitem_id: &'a str,
+            _body: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<u64, GitHubError>> + Send + 'a>> {
+            Box::pin(async { Ok(9999) })
+        }
+
+        fn get_pull_request<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            pr_number: u64,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<ReviewPullRequestDetail, GitHubError>> + Send + 'a>,
+        > {
+            let pr = self.st.lock().unwrap().prs.get(&pr_number).cloned();
+            Box::pin(async move {
+                pr.ok_or_else(|| GitHubError::Api {
+                    status: 404,
+                    message: format!("pr #{pr_number} not found"),
+                })
+            })
+        }
+    }
+
+    struct RecordingTrigger {
+        launched: Arc<Mutex<Vec<WorkItemWorkflowInput>>>,
+    }
+
+    impl WebhookTriggerClient for RecordingTrigger {
+        fn signal_with_start_workitem<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+            _signal: WorkItemSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.launched.lock().unwrap().push(input);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_decompose_executor_decouples_plan_auth_from_human_merge_and_reconciles_frontier()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let gh_state = Arc::new(Mutex::new(MockGhState::default()));
+        let launched = Arc::new(Mutex::new(Vec::new()));
+
+        let exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+            state_dir: tmp.path().to_path_buf(),
+            ledger,
+            github: Arc::new(MockGh {
+                st: Arc::clone(&gh_state),
+            }),
+            trigger_client: Some(Arc::new(RecordingTrigger {
+                launched: Arc::clone(&launched),
+            })),
+            ops_sink: None,
+        })
+        .with_mutation_pacing(Duration::ZERO, Arc::new(NoopPacer));
+
+        let contract = |cmd: &str| VerificationContract {
+            expected_change_kind: ChangeKind::NewFeature,
+            verifications: vec![ContractCheck {
+                name: "unit".into(),
+                cmd: cmd.into(),
+                tier: CheckTier::Hermetic,
+                expect_fail_on_base: false,
+            }],
+            must_touch_globs: vec!["src/**".into()],
+            must_not_modify_globs: vec![],
+            behavioral_criteria: vec!["Positive: verified".into()],
+        };
+
+        let plan = DecomposePlanProposal {
+            rationale_md: Some("Root A -> Dependent B".into()),
+            children: vec![
+                ChildSpec {
+                    id: "root-a".into(),
+                    title: "Root A".into(),
+                    body_md: "Do A".into(),
+                    depends_on: vec![],
+                    contract: Some(contract("cargo test a")),
+                },
+                ChildSpec {
+                    id: "dep-b".into(),
+                    title: "Dep B".into(),
+                    body_md: "Do B".into(),
+                    depends_on: vec!["root-a".into()],
+                    contract: Some(contract("cargo test b")),
+                },
+            ],
+        };
+
+        // 1. PolicyAuthorized on a Rung-0 HumanMerge Project promotes ONLY unblocked #101 to tsf:ready
+        //    STRICTLY AFTER blocked_by edge is wired, while launched child retains HumanMerge!
+        let pub_out = exec
+            .publish_decompose_effects(PublishDecomposeEffectsInput {
+                run_id: RunId::from_parts(1000, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                epoch_id: 1,
+                pool: RunnerPool::LinuxStandard,
+                harness: None,
+                model: None,
+                duration_ms: 10,
+                started_at_ms: 1000,
+                finished_at_ms: 1010,
+                usage: UsageStats::default(),
+                effect: DecomposeEffectKind::Plan {
+                    plan,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    max_project_workitems: 2,
+                    default_pool: RunnerPool::LinuxStandard,
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                    operator_login: "mikeacjones".into(),
+                    prompt_rev: 1,
+                    issue_body_sha256: "sha".into(),
+                    plan_authorization: Some(PlanAuthorization::PolicyAuthorized {
+                        planning_revision: 1,
+                        plan_sha256: "plan-sha-1".into(),
+                        approved_child_issue_numbers: vec![],
+                    }),
+                },
+            })
+            .await
+            .expect("publish_decompose_effects");
+
+        assert_eq!(pub_out.frontier_started, vec![101]);
+        {
+            let st = gh_state.lock().unwrap();
+            let blocked_pos = st
+                .events
+                .iter()
+                .position(|e| e.starts_with("blocked_by:#102<-"))
+                .expect("blocked_by edge recorded");
+            let ready_pos = st
+                .events
+                .iter()
+                .position(|e| e == "add_labels:#101:[\"tsf:ready\"]")
+                .expect("tsf:ready added to #101");
+            assert!(
+                blocked_pos < ready_pos,
+                "blocked_by MUST be wired before promoting tsf:ready: {:?}",
+                st.events
+            );
+            assert!(
+                !st.issues[&102].labels.iter().any(|l| l == "tsf:ready"),
+                "blocked child #102 must NOT receive tsf:ready prematurely"
+            );
+        }
+        {
+            let started = launched.lock().unwrap();
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].autonomy_mode, AutonomyMode::HumanMerge);
+        }
+
+        let auth = PlanAuthorization::PolicyAuthorized {
+            planning_revision: 1,
+            plan_sha256: "plan-sha-1".into(),
+            approved_child_issue_numbers: vec![101, 102],
+        };
+
+        // 2. Reconcile with an OPEN PR -> merge_verified == false, #102 NOT launched!
+        gh_state.lock().unwrap().prs.insert(
+            201,
+            ReviewPullRequestDetail {
+                number: 201,
+                node_id: "pr-201".into(),
+                title: "PR 201".into(),
+                body: String::new(),
+                state: "open".into(),
+                draft: false,
+                mergeable: Some(true),
+                html_url: None,
+                author_login: "bot".into(),
+                author_is_bot: true,
+                labels: vec![],
+                requested_reviewers: vec![],
+                head_ref: "tsf/issue-101".into(),
+                head_sha: "head-101".into(),
+                base_ref: "main".into(),
+                base_sha: "base-0".into(),
+            },
+        );
+        let rec_open = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(2000, 2),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: Some(101),
+                merged_pr_number: Some(201),
+                merged_commit_sha: None,
+                plan_authorization: auth.clone(),
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![101],
+                parked_branch_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile open");
+        assert!(!rec_open.merge_verified);
+        assert!(rec_open.started_frontier_issue_numbers.is_empty());
+
+        // 3. Close PR #201 on default branch `main` and close #101 -> #102 unblocks & launches with HumanMerge!
+        {
+            let mut st = gh_state.lock().unwrap();
+            st.prs.get_mut(&201).unwrap().state = "closed".into();
+            st.issues.get_mut(&101).unwrap().state = "closed".into();
+        }
+        let rec_merged = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(3000, 3),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: Some(101),
+                merged_pr_number: Some(201),
+                merged_commit_sha: Some("merge-sha-201".into()),
+                plan_authorization: auth,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![101],
+                parked_branch_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile merged");
+        assert!(rec_merged.merge_verified);
+        assert_eq!(rec_merged.started_frontier_issue_numbers, vec![102]);
+        {
+            let started = launched.lock().unwrap();
+            assert_eq!(started.len(), 2);
+            assert_eq!(started[1].workitem_id, "workitem/o/r/issue/102");
+            assert_eq!(started[1].autonomy_mode, AutonomyMode::HumanMerge);
+        }
     }
 }

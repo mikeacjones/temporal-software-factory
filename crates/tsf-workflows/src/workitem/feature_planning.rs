@@ -1,0 +1,1901 @@
+//! Extended parent `WorkItemWorkflow` Feature Planning state machine, cross-model
+//! `DecisionArbiter` round orchestrator (Gemini Neon High ↔ Codex Astra 6.3 High, `<= 3` rounds),
+//! zero-lease `HumanOnlyBlocker` branch parking, decoupled `PlanAuthorization`, and parent-owned
+//! frontier reconciliation on verified default-branch merges (Spec §8.1–§8.7, ADR-0019).
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
+use tsf_policy::capacity::LeasePriority;
+use tsf_policy::config::AutonomyMode;
+use tsf_policy::decompose::{build_decompose_system_prompt, compute_decompose_plan_sha256};
+use tsf_policy::fault::FaultCode;
+use tsf_policy::feature::{
+    CheckpointReviewPackage, CheckpointTicketNode, DecisionArbiterOutcome,
+    DecisionArbiterRoundRecord, DecisionArbiterSummary, DecisionObjection, DecisionVerdict,
+    FeatureInvolvement, FeaturePlanningStage, FeatureRequest, HumanOnlyBlocker,
+    HumanOnlyBlockerKind, PlanAuthorization, build_cap_exceeded_blocker,
+    build_decision_challenger_prompts, build_decision_proposer_prompts, build_impasse_blocker,
+    clamp_decision_rounds, compute_feature_plan_sha256, validate_arbiter_cross_family,
+};
+use tsf_policy::harness::{
+    ModelFamily, RoutingPolicyVersion, RoutingTier, preferred_cli_slot_for_policy,
+};
+use tsf_policy::mcp::{AgentTaskRole, RunProposal};
+use tsf_policy::review::infer_coding_model_family;
+
+use crate::ORCHESTRATOR_TASK_QUEUE;
+use crate::activities::{
+    ApproveDecomposePlanInput, BrokerContextSnapshot, DecomposeEffectKind,
+    FetchDecomposeContextInput, OrchestratorActivities, PublishDecomposeEffectsInput,
+    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput, VerifyHumanBlockerInput,
+    VerifyHumanBlockerOutput,
+};
+use crate::run::{CODEX_ASTRA_HIGH_ROUTING_PATCH, RunAgentTaskInput};
+
+use super::agent_lifecycle::{ActiveChildRun, ChildAgentResult, execute_child_agent_run};
+use super::decompose::{approve_decompose_plan, fetch_decompose_context, publish_decompose_effects};
+use super::{
+    WorkItemWorkflow, WorkItemWorkflowInput, allocate_deterministic_run_id,
+    deterministic_workflow_time_ms,
+};
+
+/// Temporal patch ID guarding the Phase 3 Feature Involvement planning state machine inside
+/// [`WorkItemWorkflow`] so legacy non-feature workflow histories replay 100% deterministically.
+pub const FEATURE_INVOLVEMENT_PATCH: &str = "feature-involvement-v1";
+
+/// Signal payload starting Feature Request planning on an extended parent `WorkItemWorkflow`
+/// (Spec §8.1–§8.3, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartFeaturePlanningSignal {
+    pub feature_request: FeatureRequest,
+    #[serde(default)]
+    pub request_prompt: String,
+    #[serde(default)]
+    pub decision_topics: Vec<String>,
+    #[serde(default)]
+    pub max_parallel_tickets: Option<u32>,
+}
+
+/// Operator stage-approval signal used in `FeatureInvolvement::HandsOn` (Wayfinder -> Spec -> DAG).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveFeatureStageSignal {
+    pub stage: FeaturePlanningStage,
+    pub planning_revision: u64,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Operator stage-feedback signal used in `FeatureInvolvement::HandsOn` to revise Wayfinder or Spec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestFeatureStageChangesSignal {
+    pub stage: FeaturePlanningStage,
+    pub planning_revision: u64,
+    pub feedback: String,
+}
+
+/// Cryptographically bound operator plan approval signal (`(planning_revision, plan_sha256)`)
+/// used in `FeatureInvolvement::Checkpoint` and `FeatureInvolvement::HandsOn` (Spec §8.3, §8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveFeaturePlanSignal {
+    pub planning_revision: u64,
+    pub plan_sha256: String,
+    #[serde(default)]
+    pub approved_child_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub operator_login: Option<String>,
+}
+
+/// Operator feedback signal requesting re-planning from the Consolidated Checkpoint Review Package
+/// (bounded by `FeaturePlanningLimits::max_replans`, Spec §8.1, §8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestFeaturePlanChangesSignal {
+    pub planning_revision: u64,
+    pub feedback: String,
+}
+
+/// Signal sent when an operator completes the required action for a parked `HumanOnlyBlocker`
+/// (Spec §8.5). The workflow deterministically verifies the blocker's `VerificationRequirement`
+/// before resuming!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveHumanBlockerSignal {
+    pub blocker_id: String,
+    #[serde(default)]
+    pub resolution_note: String,
+    #[serde(default)]
+    pub verification_passed: bool,
+}
+
+/// Signal parking a single delivery child branch on a typed `HumanOnlyBlocker` while keeping
+/// independent DAG branches running at zero idle lease cost (Spec §8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkBranchBlockerSignal {
+    pub branch_issue_number: u64,
+    pub blocker: HumanOnlyBlocker,
+}
+
+/// Signal delivered to the parent Feature `WorkItemWorkflow` when a child ticket PR merges,
+/// triggering verified default-branch merge checking and frontier reconciliation (Spec §8.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyChildMergedSignal {
+    pub child_issue_number: u64,
+    pub pr_number: u64,
+    #[serde(default)]
+    pub merged_commit_sha: Option<String>,
+    #[serde(default)]
+    pub target_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingStageDecision {
+    pub stage: FeaturePlanningStage,
+    pub planning_revision: u64,
+    pub approved: bool,
+    #[serde(default)]
+    pub feedback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedBranchBlocker {
+    pub branch_issue_number: u64,
+    pub blocker_id: String,
+}
+
+/// Durable Feature Planning state tracked inside [`WorkItemWorkflow`] and preserved across
+/// proactive `Continue-As-New` (Spec §8.1–§8.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeaturePlanningState {
+    pub feature_request: FeatureRequest,
+    #[serde(default)]
+    pub request_prompt: String,
+    #[serde(default)]
+    pub decision_topics: Vec<String>,
+    #[serde(default)]
+    pub max_parallel_tickets: Option<u32>,
+    pub stage: FeaturePlanningStage,
+    #[serde(default)]
+    pub resume_stage_after_blocker: Option<FeaturePlanningStage>,
+    pub planning_revision: u64,
+    #[serde(default)]
+    pub planning_turns_used: u32,
+    #[serde(default)]
+    pub replan_count: u32,
+    pub plan_authorization: PlanAuthorization,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub context_packet_md: String,
+    #[serde(default)]
+    pub wayfinder_decisions: Vec<String>,
+    #[serde(default)]
+    pub arbiter_summaries: Vec<DecisionArbiterSummary>,
+    #[serde(default)]
+    pub pending_impasse_blockers: Vec<HumanOnlyBlocker>,
+    #[serde(default)]
+    pub spec_summary_md: String,
+    #[serde(default)]
+    pub ticket_dag: Vec<CheckpointTicketNode>,
+    #[serde(default)]
+    pub current_plan_sha256: Option<String>,
+    #[serde(default)]
+    pub checkpoint_package: Option<CheckpointReviewPackage>,
+    #[serde(default)]
+    pub operator_feedback_history: Vec<String>,
+    #[serde(default)]
+    pub active_blockers: Vec<HumanOnlyBlocker>,
+    #[serde(default)]
+    pub parked_branches: Vec<ParkedBranchBlocker>,
+    #[serde(default)]
+    pub resolved_blocker_ids: Vec<String>,
+    #[serde(default)]
+    pub last_blocker_verification_error: Option<String>,
+    #[serde(default)]
+    pub last_plan_rejection_reason: Option<String>,
+    #[serde(default)]
+    pub last_frontier_note: Option<String>,
+    #[serde(default)]
+    pub dispatched_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub merged_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub blocked_child_issues: Vec<u64>,
+    // Queued operator/child signals drained by the workflow loop
+    #[serde(default)]
+    pub(crate) pending_stage_decisions: Vec<PendingStageDecision>,
+    #[serde(default)]
+    pub(crate) pending_plan_approvals: Vec<ApproveFeaturePlanSignal>,
+    #[serde(default)]
+    pub(crate) pending_plan_change_requests: Vec<RequestFeaturePlanChangesSignal>,
+    #[serde(default)]
+    pub(crate) pending_blocker_resolutions: Vec<ResolveHumanBlockerSignal>,
+    #[serde(default)]
+    pub(crate) pending_child_merges: Vec<NotifyChildMergedSignal>,
+    #[serde(default)]
+    pub(crate) pending_frontier_reconcile: bool,
+}
+
+impl FeaturePlanningState {
+    /// Initialize a new durable Feature Planning state, enforcing host-owned ceiling clamping
+    /// (`involvement <= limits.max_involvement`, anti-escalation invariant, Spec §8.1).
+    pub fn from_start_signal(sig: StartFeaturePlanningSignal) -> Self {
+        let mut req = sig.feature_request;
+        req.involvement = req.involvement.clamp_to_max(req.limits.max_involvement);
+        req.limits.max_decision_rounds = clamp_decision_rounds(req.limits.max_decision_rounds);
+        let planning_revision = req.planning_revision.max(1);
+        req.planning_revision = planning_revision;
+        let decision_topics = if sig.decision_topics.is_empty() {
+            let topic = if sig.request_prompt.trim().is_empty() {
+                format!("Architecture & Spec for feature '{}'", req.feature_id)
+            } else {
+                sig.request_prompt.trim().to_string()
+            };
+            vec![topic]
+        } else {
+            sig.decision_topics
+        };
+        Self {
+            feature_request: req,
+            request_prompt: sig.request_prompt,
+            decision_topics,
+            max_parallel_tickets: sig.max_parallel_tickets,
+            stage: FeaturePlanningStage::Wayfinder,
+            resume_stage_after_blocker: None,
+            planning_revision,
+            planning_turns_used: 0,
+            replan_count: 0,
+            plan_authorization: PlanAuthorization::AwaitingOperator,
+            base_sha: None,
+            context_packet_md: String::new(),
+            wayfinder_decisions: Vec::new(),
+            arbiter_summaries: Vec::new(),
+            pending_impasse_blockers: Vec::new(),
+            spec_summary_md: String::new(),
+            ticket_dag: Vec::new(),
+            current_plan_sha256: None,
+            checkpoint_package: None,
+            operator_feedback_history: Vec::new(),
+            active_blockers: Vec::new(),
+            parked_branches: Vec::new(),
+            resolved_blocker_ids: Vec::new(),
+            last_blocker_verification_error: None,
+            last_plan_rejection_reason: None,
+            last_frontier_note: None,
+            dispatched_child_issues: Vec::new(),
+            merged_child_issues: Vec::new(),
+            blocked_child_issues: Vec::new(),
+            pending_stage_decisions: Vec::new(),
+            pending_plan_approvals: Vec::new(),
+            pending_plan_change_requests: Vec::new(),
+            pending_blocker_resolutions: Vec::new(),
+            pending_child_merges: Vec::new(),
+            pending_frontier_reconcile: false,
+        }
+    }
+
+    /// Return `true` when the Feature Planning state machine has active work or queued signals
+    /// to process immediately without waiting.
+    pub fn has_pending_work(&self) -> bool {
+        if !self.pending_blocker_resolutions.is_empty()
+            || !self.pending_child_merges.is_empty()
+            || self.pending_frontier_reconcile
+            || !self.pending_stage_decisions.is_empty()
+            || !self.pending_plan_approvals.is_empty()
+            || !self.pending_plan_change_requests.is_empty()
+        {
+            return true;
+        }
+        matches!(
+            self.stage,
+            FeaturePlanningStage::Wayfinder
+                | FeaturePlanningStage::DecisionArbitration
+                | FeaturePlanningStage::SpecAuthoring
+                | FeaturePlanningStage::Decompose
+        )
+    }
+
+    pub fn parked_branch_issue_numbers(&self) -> Vec<u64> {
+        self.parked_branches
+            .iter()
+            .map(|p| p.branch_issue_number)
+            .collect()
+    }
+
+    pub fn to_status(&self, project_autonomy_mode: AutonomyMode) -> FeaturePlanningStatus {
+        FeaturePlanningStatus {
+            feature_id: self.feature_request.feature_id.clone(),
+            parent_issue_number: self.feature_request.parent_issue_number,
+            involvement: self.feature_request.involvement,
+            planning_revision: self.planning_revision,
+            planning_turns_used: self.planning_turns_used,
+            replan_count: self.replan_count,
+            stage: self.stage,
+            plan_authorization: self.plan_authorization.clone(),
+            project_autonomy_mode,
+            arbiter_summaries: self.arbiter_summaries.clone(),
+            checkpoint_package: self.checkpoint_package.clone(),
+            active_blockers: self.active_blockers.clone(),
+            resolved_blocker_ids: self.resolved_blocker_ids.clone(),
+            last_blocker_verification_error: self.last_blocker_verification_error.clone(),
+            last_plan_rejection_reason: self.last_plan_rejection_reason.clone(),
+            last_frontier_note: self.last_frontier_note.clone(),
+            dispatched_child_issues: self.dispatched_child_issues.clone(),
+            merged_child_issues: self.merged_child_issues.clone(),
+            blocked_child_issues: self.blocked_child_issues.clone(),
+            parked_branch_issues: self.parked_branch_issue_numbers(),
+        }
+    }
+}
+
+/// Queryable snapshot returned by `WorkItemWorkflow::feature_planning_status` (`#[query]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeaturePlanningStatus {
+    pub feature_id: String,
+    pub parent_issue_number: u64,
+    pub involvement: FeatureInvolvement,
+    pub planning_revision: u64,
+    pub planning_turns_used: u32,
+    pub replan_count: u32,
+    pub stage: FeaturePlanningStage,
+    pub plan_authorization: PlanAuthorization,
+    pub project_autonomy_mode: AutonomyMode,
+    #[serde(default)]
+    pub arbiter_summaries: Vec<DecisionArbiterSummary>,
+    #[serde(default)]
+    pub checkpoint_package: Option<CheckpointReviewPackage>,
+    #[serde(default)]
+    pub active_blockers: Vec<HumanOnlyBlocker>,
+    #[serde(default)]
+    pub resolved_blocker_ids: Vec<String>,
+    #[serde(default)]
+    pub last_blocker_verification_error: Option<String>,
+    #[serde(default)]
+    pub last_plan_rejection_reason: Option<String>,
+    #[serde(default)]
+    pub last_frontier_note: Option<String>,
+    #[serde(default)]
+    pub dispatched_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub merged_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub blocked_child_issues: Vec<u64>,
+    #[serde(default)]
+    pub parked_branch_issues: Vec<u64>,
+}
+
+/// Outcome returned by [`run_decision_arbiter_rounds`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArbiterRoundsOutcome {
+    Completed(Box<DecisionArbiterSummary>),
+    QuotaPaused { resets_at_ms: Option<u64> },
+    PolicyViolation(String),
+    Cancelled,
+}
+
+async fn verify_human_blocker_activity(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: VerifyHumanBlockerInput,
+) -> WorkflowResult<VerifyHumanBlockerOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(OrchestratorActivities::verify_human_blocker, req, opts)
+        .await?;
+    Ok(res)
+}
+
+async fn reconcile_feature_frontier_activity(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    req: ReconcileFeatureFrontierInput,
+) -> WorkflowResult<ReconcileFeatureFrontierOutput> {
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(180))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .build();
+    let res = ctx
+        .execute_activity(OrchestratorActivities::reconcile_feature_frontier, req, opts)
+        .await?;
+    Ok(res)
+}
+
+/// Execute bounded cross-model `DecisionArbiter` proposal/challenge rounds (`1..=max_rounds`,
+/// strictly capped at `<= 3`) between Gemini Neon High (primary proposer) and Codex Astra 6.3 High
+/// (`AgentTaskRole::DecisionArbiter` independent cross-family challenger) under `NeonAstraHighV2`
+/// (Spec §8.4, ADR-0019).
+///
+/// Guarantees:
+/// - Separate atomic child `RunWorkflow`s for every proposal and every cross-examination.
+/// - Strict cross-family enforcement: rejects same-family self-approval and Claude under `NeonAstraHighV2`.
+/// - Never auto-accepts on challenger outage or quota exhaustion.
+/// - Escalates impasses cleanly at `max_rounds` (`<= 3`) as a typed `DecisionRoundCapExceeded` `HumanOnlyBlocker`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_decision_arbiter_rounds(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    feature_id: &str,
+    topic: &str,
+    context_md: &str,
+    base_sha: &str,
+    planning_revision: u64,
+    max_rounds: u32,
+) -> WorkflowResult<ArbiterRoundsOutcome> {
+    let capped_max_rounds = clamp_decision_rounds(max_rounds);
+    let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
+        RoutingPolicyVersion::NeonAstraHighV2
+    } else {
+        RoutingPolicyVersion::CodexAstraMediumV1
+    };
+
+    let mut prior_objections: Vec<DecisionObjection> = Vec::new();
+    let mut rounds: Vec<DecisionArbiterRoundRecord> = Vec::new();
+    let mut last_proposer_model = "gemini-4-neon-high".to_string();
+    let mut last_challenger_model = "gpt-6.3-astra".to_string();
+
+    for round in 1..=capped_max_rounds {
+        // Step A: Primary proposer Run (Gemini Neon High under `NeonAstraHighV2`).
+        let (prop_sys, prop_user) = build_decision_proposer_prompts(
+            &input.owner,
+            &input.repo,
+            feature_id,
+            topic,
+            context_md,
+            round,
+            capped_max_rounds,
+            &prior_objections,
+        );
+        let proposer_tier = RoutingTier::Heavy;
+        let proposer_task = RunAgentTaskInput {
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            role: AgentTaskRole::Wayfinder,
+            tier: proposer_tier,
+            base_sha: base_sha.to_string(),
+            head_sha: None,
+            system_prompt: prop_sys,
+            prompt: prop_user.clone(),
+            context_markdown: Some(prop_user),
+            pool: input.default_pool,
+            timeout_minutes: None,
+            extra_refspecs: Vec::new(),
+            immutable_globs: Vec::new(),
+            max_screenshots: None,
+            agy_in_flight: 0,
+            claude_in_flight: 0,
+            cli_slot: Some(preferred_cli_slot_for_policy(proposer_tier, routing_policy)),
+            broker_context: Box::new(BrokerContextSnapshot::default()),
+            priority: LeasePriority::P3,
+            max_project_workitems: input.max_project_workitems,
+            verification_contract: None,
+            contract_sha256: None,
+            autonomy_mode: input.autonomy_mode,
+        };
+
+        let proposer_out = match execute_child_agent_run(
+            ctx,
+            input,
+            proposer_task,
+            ActiveChildRun::Coding,
+            "workitem closed while DecisionArbiter proposer running",
+        )
+        .await?
+        {
+            ChildAgentResult::Completed(out) => *out,
+            ChildAgentResult::Cancelled => return Ok(ArbiterRoundsOutcome::Cancelled),
+        };
+
+        if !proposer_out.succeeded {
+            if proposer_out.fault_code == Some(FaultCode::QuotaExhausted) {
+                return Ok(ArbiterRoundsOutcome::QuotaPaused {
+                    resets_at_ms: proposer_out.quota_exhausted_reset_ms,
+                });
+            }
+            return Ok(ArbiterRoundsOutcome::PolicyViolation(
+                proposer_out
+                    .error_detail
+                    .unwrap_or_else(|| format!("DecisionArbiter proposer round {round} failed")),
+            ));
+        }
+
+        let proposer_family = proposer_out.observed_model_family.unwrap_or_else(|| {
+            infer_coding_model_family(proposer_out.harness, proposer_out.model.as_deref())
+        });
+        if routing_policy == RoutingPolicyVersion::NeonAstraHighV2
+            && proposer_family == ModelFamily::Claude
+        {
+            return Ok(ArbiterRoundsOutcome::PolicyViolation(
+                "DecisionArbiter proposer violated NeonAstraHighV2 by invoking Claude".into(),
+            ));
+        }
+        last_proposer_model = proposer_out
+            .model
+            .clone()
+            .unwrap_or_else(|| "gemini-4-neon-high".into());
+
+        let proposal_summary = match proposer_out.proposal.as_ref() {
+            Some(RunProposal::WayfinderTurn(turn)) if !turn.markdown_body.trim().is_empty() => {
+                turn.markdown_body.clone()
+            }
+            _ => format!("Round {round} decision proposal for '{topic}'"),
+        };
+
+        // Step B: Cross-family challenger Run (`AgentTaskRole::DecisionArbiter` -> Codex Astra 6.3 High).
+        let challenger_tier = RoutingTier::CrossFamilyBrake {
+            coded_by: proposer_family,
+            heavy_origin: true,
+        };
+        let (chal_sys, chal_user) = build_decision_challenger_prompts(
+            &input.owner,
+            &input.repo,
+            feature_id,
+            topic,
+            &last_proposer_model,
+            &proposal_summary,
+            context_md,
+            round,
+            capped_max_rounds,
+        );
+        let challenger_task = RunAgentTaskInput {
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            role: AgentTaskRole::DecisionArbiter,
+            tier: challenger_tier,
+            base_sha: base_sha.to_string(),
+            head_sha: None,
+            system_prompt: chal_sys,
+            prompt: chal_user.clone(),
+            context_markdown: Some(chal_user),
+            pool: input.default_pool,
+            timeout_minutes: None,
+            extra_refspecs: Vec::new(),
+            immutable_globs: Vec::new(),
+            max_screenshots: None,
+            agy_in_flight: 0,
+            claude_in_flight: 0,
+            cli_slot: Some(preferred_cli_slot_for_policy(
+                challenger_tier,
+                routing_policy,
+            )),
+            broker_context: Box::new(BrokerContextSnapshot::default()),
+            priority: LeasePriority::P3,
+            max_project_workitems: input.max_project_workitems,
+            verification_contract: None,
+            contract_sha256: None,
+            autonomy_mode: input.autonomy_mode,
+        };
+
+        let challenger_out = match execute_child_agent_run(
+            ctx,
+            input,
+            challenger_task,
+            ActiveChildRun::Coding,
+            "workitem closed while DecisionArbiter challenger running",
+        )
+        .await?
+        {
+            ChildAgentResult::Completed(out) => *out,
+            ChildAgentResult::Cancelled => return Ok(ArbiterRoundsOutcome::Cancelled),
+        };
+
+        if !challenger_out.succeeded {
+            if challenger_out.fault_code == Some(FaultCode::QuotaExhausted) {
+                // ADR-0019: opposite-provider outage NEVER triggers auto-accept!
+                return Ok(ArbiterRoundsOutcome::QuotaPaused {
+                    resets_at_ms: challenger_out.quota_exhausted_reset_ms,
+                });
+            }
+            return Ok(ArbiterRoundsOutcome::PolicyViolation(
+                challenger_out
+                    .error_detail
+                    .unwrap_or_else(|| format!("DecisionArbiter challenger round {round} failed")),
+            ));
+        }
+
+        let challenger_family = challenger_out.observed_model_family.unwrap_or_else(|| {
+            infer_coding_model_family(challenger_out.harness, challenger_out.model.as_deref())
+        });
+        if let Err(err) =
+            validate_arbiter_cross_family(proposer_family, challenger_family, routing_policy)
+        {
+            return Ok(ArbiterRoundsOutcome::PolicyViolation(err));
+        }
+        last_challenger_model = challenger_out
+            .model
+            .clone()
+            .unwrap_or_else(|| "gpt-6.3-astra".into());
+
+        let verdict_prop = match challenger_out.proposal {
+            Some(RunProposal::DecisionVerdict(vp)) => vp,
+            Some(other) => {
+                return Ok(ArbiterRoundsOutcome::PolicyViolation(format!(
+                    "DecisionArbiter returned disallowed proposal variant '{}'",
+                    other.variant_name()
+                )));
+            }
+            None => {
+                return Ok(ArbiterRoundsOutcome::PolicyViolation(
+                    "DecisionArbiter exited without submitting DecisionVerdict".into(),
+                ));
+            }
+        };
+
+        let record = DecisionArbiterRoundRecord {
+            round,
+            proposer_model: last_proposer_model.clone(),
+            proposer_family,
+            challenger_model: last_challenger_model.clone(),
+            challenger_family,
+            proposal_summary: proposal_summary.clone(),
+            verdict: verdict_prop.verdict.clone(),
+            verdict_summary: verdict_prop.summary.clone(),
+            evidence: verdict_prop.evidence.clone(),
+        };
+        rounds.push(record);
+
+        match verdict_prop.verdict {
+            DecisionVerdict::Accept => {
+                let transcript_summary = render_arbiter_transcript(topic, &rounds, "converged");
+                return Ok(ArbiterRoundsOutcome::Completed(Box::new(
+                    DecisionArbiterSummary {
+                        topic: topic.to_string(),
+                        rounds_used: round,
+                        max_rounds: capped_max_rounds,
+                        proposer_model: last_proposer_model,
+                        challenger_model: last_challenger_model,
+                        outcome: DecisionArbiterOutcome::Converged,
+                        transcript_summary,
+                        rounds,
+                    },
+                )));
+            }
+            DecisionVerdict::HumanOnlyBlocker { blocker } => {
+                if let Err(errs) = blocker.validate() {
+                    return Ok(ArbiterRoundsOutcome::PolicyViolation(format!(
+                        "DecisionArbiter emitted invalid HumanOnlyBlocker: {}",
+                        errs.join("; ")
+                    )));
+                }
+                let transcript_summary =
+                    render_arbiter_transcript(topic, &rounds, "human_only_blocker");
+                return Ok(ArbiterRoundsOutcome::Completed(Box::new(
+                    DecisionArbiterSummary {
+                        topic: topic.to_string(),
+                        rounds_used: round,
+                        max_rounds: capped_max_rounds,
+                        proposer_model: last_proposer_model,
+                        challenger_model: last_challenger_model,
+                        outcome: DecisionArbiterOutcome::HumanBlockerRaised { blocker },
+                        transcript_summary,
+                        rounds,
+                    },
+                )));
+            }
+            DecisionVerdict::Revise { objections } => {
+                prior_objections = objections;
+            }
+        }
+    }
+
+    // Strict cap reached without convergence -> escalate cleanly as `DecisionRoundCapExceeded`.
+    let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+    let run_id = allocate_deterministic_run_id(ctx);
+    let blocker = build_impasse_blocker(
+        format!("blk-impasse-{run_id}"),
+        feature_id.to_string(),
+        input.workitem_id.clone(),
+        topic,
+        capped_max_rounds,
+        &prior_objections,
+        planning_revision,
+        now_ms,
+    );
+    let transcript_summary = render_arbiter_transcript(topic, &rounds, "impasse_escalated");
+    Ok(ArbiterRoundsOutcome::Completed(Box::new(
+        DecisionArbiterSummary {
+            topic: topic.to_string(),
+            rounds_used: capped_max_rounds,
+            max_rounds: capped_max_rounds,
+            proposer_model: last_proposer_model,
+            challenger_model: last_challenger_model,
+            outcome: DecisionArbiterOutcome::ImpasseEscalated { blocker },
+            transcript_summary,
+            rounds,
+        },
+    )))
+}
+
+fn render_arbiter_transcript(
+    topic: &str,
+    rounds: &[DecisionArbiterRoundRecord],
+    status: &str,
+) -> String {
+    let mut parts = Vec::with_capacity(rounds.len() + 1);
+    parts.push(format!(
+        "DecisionArbiter('{topic}'): {status} after {} round(s)",
+        rounds.len()
+    ));
+    for r in rounds {
+        let verdict_tag = match &r.verdict {
+            DecisionVerdict::Accept => "accept".to_string(),
+            DecisionVerdict::Revise { objections } => {
+                format!("revise({} objection(s))", objections.len())
+            }
+            DecisionVerdict::HumanOnlyBlocker { blocker } => {
+                format!("human_only_blocker({})", blocker.kind.as_str())
+            }
+        };
+        parts.push(format!(
+            "R{}: {} ({:?}) -> {} ({:?}) [{}]: {}",
+            r.round,
+            r.proposer_model,
+            r.proposer_family,
+            r.challenger_model,
+            r.challenger_family,
+            verdict_tag,
+            r.verdict_summary
+        ));
+    }
+    parts.join(" | ")
+}
+
+/// Advance one step of the extended parent `WorkItemWorkflow` Feature Planning state machine
+/// (Spec §8.1–§8.7, ADR-0019).
+///
+/// Replay safety: callers MUST short-circuit `s.feature_planning.is_some()` BEFORE calling this
+/// function so legacy non-feature workflow histories never record `FEATURE_INVOLVEMENT_PATCH`.
+pub(crate) async fn advance_feature_planning_step(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+) -> WorkflowResult<bool> {
+    if !ctx.patched(FEATURE_INVOLVEMENT_PATCH) {
+        return Ok(false);
+    }
+
+    // 1. Drain `resolve_human_blocker` signals and verify `VerificationRequirement` before resuming.
+    if let Some(res_sig) = ctx.state_mut(|s| {
+        s.feature_planning
+            .as_mut()
+            .and_then(|fp| (!fp.pending_blocker_resolutions.is_empty()).then(|| fp.pending_blocker_resolutions.remove(0)))
+    }) {
+        let target_blocker = ctx.state(|s| {
+            s.feature_planning.as_ref().and_then(|fp| {
+                fp.active_blockers
+                    .iter()
+                    .find(|b| b.blocker_id == res_sig.blocker_id)
+                    .cloned()
+            })
+        });
+        let Some(blocker) = target_blocker else {
+            ctx.state_mut(|s| {
+                if let Some(fp) = &mut s.feature_planning {
+                    fp.last_blocker_verification_error = Some(format!(
+                        "unknown or already-resolved blocker_id '{}'",
+                        res_sig.blocker_id
+                    ));
+                }
+            });
+            return Ok(true);
+        };
+
+        let verify_out = verify_human_blocker_activity(
+            ctx,
+            VerifyHumanBlockerInput {
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                requirement: blocker.verification.clone(),
+                blocker: blocker.clone(),
+                resolution_note: res_sig.resolution_note,
+                operator_confirmation_passed: res_sig.verification_passed,
+            },
+        )
+        .await?;
+
+        ctx.state_mut(|s| {
+            let Some(fp) = &mut s.feature_planning else {
+                return;
+            };
+            if verify_out.verified {
+                fp.active_blockers
+                    .retain(|b| b.blocker_id != verify_out.blocker_id);
+                if !fp.resolved_blocker_ids.contains(&verify_out.blocker_id) {
+                    fp.resolved_blocker_ids.push(verify_out.blocker_id.clone());
+                }
+                fp.last_blocker_verification_error = None;
+                let was_branch_parked = fp
+                    .parked_branches
+                    .iter()
+                    .any(|p| p.blocker_id == verify_out.blocker_id);
+                fp.parked_branches
+                    .retain(|p| p.blocker_id != verify_out.blocker_id);
+                if was_branch_parked && fp.stage == FeaturePlanningStage::FrontierActive {
+                    fp.pending_frontier_reconcile = true;
+                }
+                if fp.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                    && fp.active_blockers.is_empty()
+                {
+                    let next = fp
+                        .resume_stage_after_blocker
+                        .take()
+                        .unwrap_or(FeaturePlanningStage::SpecAuthoring);
+                    fp.stage = next;
+                    s.phase_label = format!("feature_{}", next.as_str());
+                }
+            } else {
+                // Keep parked at 0 leases when VerificationRequirement check fails!
+                fp.last_blocker_verification_error = Some(verify_out.detail);
+            }
+        });
+        return Ok(true);
+    }
+
+    // 2. Drain `notify_child_merged` or branch-unpark frontier reconciliations (even when
+    //    another independent branch is parked on a branch-scoped `HumanOnlyBlocker`!).
+    let next_merge = ctx.state_mut(|s| {
+        s.feature_planning.as_mut().and_then(|fp| {
+            if !fp.pending_child_merges.is_empty() {
+                Some(Some(fp.pending_child_merges.remove(0)))
+            } else if fp.pending_frontier_reconcile {
+                fp.pending_frontier_reconcile = false;
+                Some(None)
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(merge_opt) = next_merge {
+        let req_opt = ctx.state(|s| {
+            let fp = s.feature_planning.as_ref()?;
+            if matches!(fp.plan_authorization, PlanAuthorization::AwaitingOperator) {
+                return None;
+            }
+            Some((
+                fp.feature_request.parent_issue_number,
+                fp.plan_authorization.clone(),
+                fp.dispatched_child_issues.clone(),
+                fp.parked_branch_issue_numbers(),
+                fp.max_parallel_tickets.or(Some(input.max_project_workitems)),
+                s.operator_login.clone(),
+            ))
+        });
+
+        if let Some((
+            parent_issue_number,
+            plan_auth,
+            already_dispatched,
+            parked_branches,
+            max_parallel,
+            operator_login,
+        )) = req_opt
+        {
+            let run_id = allocate_deterministic_run_id(ctx);
+            let out = reconcile_feature_frontier_activity(
+                ctx,
+                ReconcileFeatureFrontierInput {
+                    run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    parent_issue_number,
+                    merged_child_issue_number: merge_opt.as_ref().map(|m| m.child_issue_number),
+                    merged_pr_number: merge_opt.as_ref().map(|m| m.pr_number),
+                    merged_commit_sha: merge_opt
+                        .as_ref()
+                        .and_then(|m| m.merged_commit_sha.clone()),
+                    plan_authorization: plan_auth,
+                    // NON-NEGOTIABLE (ADR-0019): every child WorkItemWorkflow inherits Project's
+                    // REAL `AutonomyMode` — autonomous planning grants ZERO merge authority!
+                    autonomy_mode: input.autonomy_mode,
+                    max_project_workitems: input.max_project_workitems,
+                    max_parallel_tickets: max_parallel,
+                    default_pool: input.default_pool,
+                    base_branch: input.base_branch.clone(),
+                    branch_prefix: input.branch_prefix.clone(),
+                    operator_login,
+                    already_dispatched_issue_numbers: already_dispatched,
+                    parked_branch_issue_numbers: parked_branches,
+                },
+            )
+            .await?;
+
+            ctx.state_mut(|s| {
+                let Some(fp) = &mut s.feature_planning else {
+                    return;
+                };
+                fp.last_frontier_note = out.verification_detail.clone();
+                if out.merge_verified {
+                    if let Some(m) = &merge_opt
+                        && !fp.merged_child_issues.contains(&m.child_issue_number)
+                    {
+                        fp.merged_child_issues.push(m.child_issue_number);
+                    }
+                    for closed_num in &out.closed_issue_numbers {
+                        if !fp.merged_child_issues.contains(closed_num) {
+                            fp.merged_child_issues.push(*closed_num);
+                        }
+                    }
+                    for started in &out.started_frontier_issue_numbers {
+                        if !fp.dispatched_child_issues.contains(started) {
+                            fp.dispatched_child_issues.push(*started);
+                        }
+                    }
+                    fp.blocked_child_issues = out.blocked_issue_numbers.clone();
+
+                    let approved_all: Vec<u64> = match &fp.plan_authorization {
+                        PlanAuthorization::OperatorApproved {
+                            approved_child_issue_numbers,
+                            ..
+                        }
+                        | PlanAuthorization::PolicyAuthorized {
+                            approved_child_issue_numbers,
+                            ..
+                        } => approved_child_issue_numbers.clone(),
+                        PlanAuthorization::AwaitingOperator => Vec::new(),
+                    };
+                    if !approved_all.is_empty()
+                        && fp.active_blockers.is_empty()
+                        && approved_all
+                            .iter()
+                            .all(|n| fp.merged_child_issues.contains(n))
+                    {
+                        fp.stage = FeaturePlanningStage::Completed;
+                        s.phase_label = "feature_completed".into();
+                    }
+                }
+            });
+        }
+        return Ok(true);
+    }
+
+    // 3. Drain `hands_on` stage approvals / change requests (`Wayfinder`, `SpecAuthoring`).
+    if let Some(stage_dec) = ctx.state_mut(|s| {
+        s.feature_planning.as_mut().and_then(|fp| {
+            (!fp.pending_stage_decisions.is_empty()).then(|| fp.pending_stage_decisions.remove(0))
+        })
+    }) {
+        ctx.state_mut(|s| {
+            let Some(fp) = &mut s.feature_planning else {
+                return;
+            };
+            if stage_dec.planning_revision != fp.planning_revision {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "stale stage decision revision {} (current {})",
+                    stage_dec.planning_revision, fp.planning_revision
+                ));
+                return;
+            }
+            if stage_dec.approved {
+                match (fp.stage, stage_dec.stage) {
+                    (
+                        FeaturePlanningStage::AwaitingWayfinderApproval,
+                        FeaturePlanningStage::Wayfinder
+                        | FeaturePlanningStage::AwaitingWayfinderApproval,
+                    ) => {
+                        fp.stage = FeaturePlanningStage::SpecAuthoring;
+                        fp.last_plan_rejection_reason = None;
+                        s.phase_label = "feature_spec_authoring".into();
+                    }
+                    (
+                        FeaturePlanningStage::AwaitingSpecApproval,
+                        FeaturePlanningStage::SpecAuthoring
+                        | FeaturePlanningStage::AwaitingSpecApproval,
+                    ) => {
+                        fp.stage = FeaturePlanningStage::Decompose;
+                        fp.last_plan_rejection_reason = None;
+                        s.phase_label = "feature_decompose".into();
+                    }
+                    _ => {}
+                }
+            } else {
+                fp.planning_revision = fp.planning_revision.saturating_add(1);
+                fp.feature_request.planning_revision = fp.planning_revision;
+                if let Some(fb) = stage_dec.feedback {
+                    fp.operator_feedback_history.push(fb);
+                }
+                match fp.stage {
+                    FeaturePlanningStage::AwaitingWayfinderApproval => {
+                        fp.stage = FeaturePlanningStage::Wayfinder;
+                        s.phase_label = "feature_wayfinder".into();
+                    }
+                    FeaturePlanningStage::AwaitingSpecApproval => {
+                        fp.stage = FeaturePlanningStage::SpecAuthoring;
+                        s.phase_label = "feature_spec_authoring".into();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        return Ok(true);
+    }
+
+    // 4. Drain `request_feature_plan_changes` (re-plan with feedback, enforcing `max_replans`).
+    if let Some(change_req) = ctx.state_mut(|s| {
+        s.feature_planning.as_mut().and_then(|fp| {
+            (!fp.pending_plan_change_requests.is_empty())
+                .then(|| fp.pending_plan_change_requests.remove(0))
+        })
+    }) {
+        let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+        let run_id = allocate_deterministic_run_id(ctx);
+        ctx.state_mut(|s| {
+            let Some(fp) = &mut s.feature_planning else {
+                return;
+            };
+            if change_req.planning_revision != fp.planning_revision {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "stale replan request revision {} (current {})",
+                    change_req.planning_revision, fp.planning_revision
+                ));
+                return;
+            }
+            if fp.replan_count >= fp.feature_request.limits.max_replans {
+                let blocker = build_cap_exceeded_blocker(
+                    format!("blk-replan-cap-{run_id}"),
+                    fp.feature_request.feature_id.clone(),
+                    input.workitem_id.clone(),
+                    HumanOnlyBlockerKind::ReplanCapExceeded,
+                    format!(
+                        "Feature '{}' reached max_replans={} ceiling",
+                        fp.feature_request.feature_id, fp.feature_request.limits.max_replans
+                    ),
+                    "Approve a replan cap override or finalize the current plan via TSFConsole or CLI."
+                        .into(),
+                    fp.planning_revision,
+                    now_ms,
+                );
+                fp.active_blockers.push(blocker);
+                fp.resume_stage_after_blocker = Some(FeaturePlanningStage::AwaitingPlanApproval);
+                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
+                s.phase_label = "feature_parked_human_blocker".into();
+                return;
+            }
+
+            fp.replan_count = fp.replan_count.saturating_add(1);
+            fp.planning_revision = fp.planning_revision.saturating_add(1);
+            fp.feature_request.planning_revision = fp.planning_revision;
+            fp.plan_authorization = PlanAuthorization::AwaitingOperator;
+            fp.checkpoint_package = None;
+            fp.current_plan_sha256 = None;
+            fp.last_plan_rejection_reason = None;
+            fp.operator_feedback_history.push(change_req.feedback);
+            fp.stage = FeaturePlanningStage::SpecAuthoring;
+            s.phase_label = "feature_replanning_spec".into();
+        });
+        return Ok(true);
+    }
+
+    // 5. Drain `approve_feature_plan` (cryptographically bound to `(planning_revision, plan_sha256)`).
+    if let Some(approval) = ctx.state_mut(|s| {
+        s.feature_planning.as_mut().and_then(|fp| {
+            (!fp.pending_plan_approvals.is_empty()).then(|| fp.pending_plan_approvals.remove(0))
+        })
+    }) {
+        let verified_auth = ctx.state_mut(|s| {
+            let fp = s.feature_planning.as_mut()?;
+            if fp.stage != FeaturePlanningStage::AwaitingPlanApproval {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "approve_feature_plan ignored in stage '{}'",
+                    fp.stage.as_str()
+                ));
+                return None;
+            }
+            let expected_sha = fp.current_plan_sha256.as_deref().unwrap_or("");
+            if approval.planning_revision != fp.planning_revision {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "planning_revision mismatch: expected {}, got {}",
+                    fp.planning_revision, approval.planning_revision
+                ));
+                return None;
+            }
+            if expected_sha.is_empty() || approval.plan_sha256 != expected_sha {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "plan_sha256 mismatch: expected '{}', got '{}'",
+                    expected_sha, approval.plan_sha256
+                ));
+                return None;
+            }
+            let dag_numbers: BTreeSet<u64> = fp.ticket_dag.iter().map(|n| n.issue_number).collect();
+            let approved_children = if approval.approved_child_issue_numbers.is_empty() {
+                dag_numbers.iter().copied().collect()
+            } else {
+                for n in &approval.approved_child_issue_numbers {
+                    if !dag_numbers.contains(n) {
+                        fp.last_plan_rejection_reason = Some(format!(
+                            "approved_child_issue_numbers contains unknown child #{n}"
+                        ));
+                        return None;
+                    }
+                }
+                approval.approved_child_issue_numbers.clone()
+            };
+            let auth = PlanAuthorization::OperatorApproved {
+                planning_revision: fp.planning_revision,
+                plan_sha256: expected_sha.to_string(),
+                approved_child_issue_numbers: approved_children,
+            };
+            fp.plan_authorization = auth.clone();
+            if let Some(pkg) = &mut fp.checkpoint_package {
+                pkg.plan_authorization = auth.clone();
+            }
+            fp.last_plan_rejection_reason = None;
+            Some((
+                fp.feature_request.parent_issue_number,
+                auth,
+                fp.max_parallel_tickets.or(Some(input.max_project_workitems)),
+                fp.dispatched_child_issues.clone(),
+                approval
+                    .operator_login
+                    .unwrap_or_else(|| s.operator_login.clone()),
+            ))
+        });
+
+        if let Some((
+            parent_issue_number,
+            auth,
+            max_parallel_tickets,
+            already_dispatched,
+            operator_login,
+        )) = verified_auth
+        {
+            let run_id = allocate_deterministic_run_id(ctx);
+            let out = approve_decompose_plan(
+                ctx,
+                ApproveDecomposePlanInput {
+                    run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    parent_issue_number,
+                    // NON-NEGOTIABLE: preserve Project's real `autonomy_mode`!
+                    autonomy_mode: input.autonomy_mode,
+                    max_project_workitems: input.max_project_workitems,
+                    default_pool: input.default_pool,
+                    base_branch: input.base_branch.clone(),
+                    branch_prefix: input.branch_prefix.clone(),
+                    operator_login,
+                    plan_authorization: Some(auth),
+                    max_parallel_tickets,
+                    already_dispatched_issue_numbers: already_dispatched,
+                },
+            )
+            .await?;
+
+            ctx.state_mut(|s| {
+                let Some(fp) = &mut s.feature_planning else {
+                    return;
+                };
+                for num in &out.started_frontier_issue_numbers {
+                    if !fp.dispatched_child_issues.contains(num) {
+                        fp.dispatched_child_issues.push(*num);
+                    }
+                }
+                fp.blocked_child_issues = out.blocked_issue_numbers.clone();
+                if !out.promoted_issue_numbers.is_empty() {
+                    s.decomposed_child_issues = out.promoted_issue_numbers;
+                }
+                fp.stage = FeaturePlanningStage::FrontierActive;
+                s.phase_label = "feature_frontier_active".into();
+            });
+        }
+        return Ok(true);
+    }
+
+    // 6. Execute active planning stage (`Wayfinder` -> `DecisionArbitration` -> `SpecAuthoring` -> `Decompose`).
+    let stage = ctx.state(|s| {
+        s.feature_planning
+            .as_ref()
+            .map(|fp| fp.stage)
+            .unwrap_or(FeaturePlanningStage::Inactive)
+    });
+
+    match stage {
+        FeaturePlanningStage::Wayfinder => {
+            execute_feature_wayfinder_stage(ctx, input).await?;
+            Ok(true)
+        }
+        FeaturePlanningStage::DecisionArbitration => {
+            execute_feature_arbiter_stage(ctx, input).await?;
+            Ok(true)
+        }
+        FeaturePlanningStage::SpecAuthoring => {
+            execute_feature_spec_stage(ctx, input).await?;
+            Ok(true)
+        }
+        FeaturePlanningStage::Decompose => {
+            execute_feature_decompose_stage(ctx, input).await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn check_and_increment_planning_turn(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    resume_stage: FeaturePlanningStage,
+) -> bool {
+    let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+    let exceeded = ctx.state(|s| {
+        s.feature_planning
+            .as_ref()
+            .is_some_and(|fp| fp.planning_turns_used >= fp.feature_request.limits.max_planning_turns)
+    });
+    if exceeded {
+        let run_id = allocate_deterministic_run_id(ctx);
+        ctx.state_mut(|s| {
+            if let Some(fp) = &mut s.feature_planning {
+                let blocker = build_cap_exceeded_blocker(
+                    format!("blk-turn-cap-{run_id}"),
+                    fp.feature_request.feature_id.clone(),
+                    input.workitem_id.clone(),
+                    HumanOnlyBlockerKind::PlanningTurnCapExceeded,
+                    format!(
+                        "Feature '{}' reached max_planning_turns={} ceiling",
+                        fp.feature_request.feature_id,
+                        fp.feature_request.limits.max_planning_turns
+                    ),
+                    "Approve a planning turn cap override via TSFConsole or CLI.".into(),
+                    fp.planning_revision,
+                    now_ms,
+                );
+                fp.active_blockers.push(blocker);
+                fp.resume_stage_after_blocker = Some(resume_stage);
+                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
+                s.phase_label = "feature_parked_human_blocker".into();
+            }
+        });
+        return false;
+    }
+    ctx.state_mut(|s| {
+        if let Some(fp) = &mut s.feature_planning {
+            fp.planning_turns_used = fp.planning_turns_used.saturating_add(1);
+        }
+    });
+    true
+}
+
+async fn ensure_feature_context(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+) -> WorkflowResult<(u64, String, String)> {
+    let existing = ctx.state(|s| {
+        s.feature_planning.as_ref().and_then(|fp| {
+            fp.base_sha.clone().map(|sha| {
+                (
+                    fp.feature_request.parent_issue_number,
+                    sha,
+                    fp.context_packet_md.clone(),
+                )
+            })
+        })
+    });
+    if let Some(tuple) = existing {
+        return Ok(tuple);
+    }
+    let parent_issue_number = ctx.state(|s| {
+        s.feature_planning
+            .as_ref()
+            .map(|fp| fp.feature_request.parent_issue_number)
+            .unwrap_or(0)
+    });
+    let fetched = fetch_decompose_context(
+        ctx,
+        FetchDecomposeContextInput {
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            parent_issue_number,
+            base_branch: input.base_branch.clone(),
+        },
+    )
+    .await?;
+    ctx.state_mut(|s| {
+        s.last_issue_number = Some(parent_issue_number);
+        s.last_base_sha = Some(fetched.base_sha.clone());
+        s.issue_body_sha256 = Some(fetched.issue_body_sha256.clone());
+        if let Some(fp) = &mut s.feature_planning {
+            fp.base_sha = Some(fetched.base_sha.clone());
+            fp.context_packet_md = fetched.prompt_packet_md.clone();
+        }
+    });
+    Ok((parent_issue_number, fetched.base_sha, fetched.prompt_packet_md))
+}
+
+async fn execute_feature_wayfinder_stage(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+) -> WorkflowResult<()> {
+    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::Wayfinder) {
+        return Ok(());
+    }
+    let (parent_issue_number, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let (feature_id, request_prompt, involvement, feedback) = ctx.state(|s| {
+        let fp = s.feature_planning.as_ref().expect("feature_planning active");
+        (
+            fp.feature_request.feature_id.clone(),
+            fp.request_prompt.clone(),
+            fp.feature_request.involvement,
+            fp.operator_feedback_history.clone(),
+        )
+    });
+    ctx.state_mut(|s| {
+        s.phase_label = "feature_wayfinder".into();
+    });
+
+    let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
+        RoutingPolicyVersion::NeonAstraHighV2
+    } else {
+        RoutingPolicyVersion::CodexAstraMediumV1
+    };
+    let feedback_section = if feedback.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n## Operator Feedback\n- {}", feedback.join("\n- "))
+    };
+    let prompt = format!(
+        "Wayfinder research & map for Feature Request '{feature_id}' (parent #{parent_issue_number}):\n\
+         {request_prompt}{feedback_section}\n\n{context_md}"
+    );
+    let tier = RoutingTier::Heavy;
+    let agent_task = RunAgentTaskInput {
+        owner: input.owner.clone(),
+        repo: input.repo.clone(),
+        role: AgentTaskRole::Wayfinder,
+        tier,
+        base_sha,
+        head_sha: None,
+        system_prompt: format!(
+            "Execute Wayfinder map & research planning for Feature Request '{feature_id}' in {}/{} (parent #{parent_issue_number}). Submit WayfinderTurn.",
+            input.owner, input.repo
+        ),
+        prompt: prompt.clone(),
+        context_markdown: Some(prompt),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs: Vec::new(),
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot_for_policy(tier, routing_policy)),
+        broker_context: Box::new(BrokerContextSnapshot::default()),
+        priority: LeasePriority::P3,
+        max_project_workitems: input.max_project_workitems,
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: input.autonomy_mode,
+    };
+
+    let out = match execute_child_agent_run(
+        ctx,
+        input,
+        agent_task,
+        ActiveChildRun::Coding,
+        "workitem closed while Feature Wayfinder running",
+    )
+    .await?
+    {
+        ChildAgentResult::Completed(o) => *o,
+        ChildAgentResult::Cancelled => return Ok(()),
+    };
+
+    let decision_summary = match out.proposal {
+        Some(RunProposal::WayfinderTurn(turn)) if !turn.markdown_body.trim().is_empty() => {
+            turn.markdown_body
+        }
+        _ => format!("Wayfinder map completed for feature '{feature_id}'"),
+    };
+
+    ctx.state_mut(|s| {
+        s.completed_wayfinder_runs = s.completed_wayfinder_runs.saturating_add(1);
+        let Some(fp) = &mut s.feature_planning else {
+            return;
+        };
+        fp.wayfinder_decisions.push(decision_summary);
+        match involvement {
+            FeatureInvolvement::HandsOn => {
+                fp.stage = FeaturePlanningStage::AwaitingWayfinderApproval;
+                s.phase_label = "feature_awaiting_wayfinder_approval".into();
+            }
+            FeatureInvolvement::Checkpoint | FeatureInvolvement::Autonomous => {
+                fp.stage = FeaturePlanningStage::DecisionArbitration;
+                s.phase_label = "feature_decision_arbitration".into();
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn execute_feature_arbiter_stage(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+) -> WorkflowResult<()> {
+    let (_, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let (feature_id, topics, max_rounds, involvement, planning_revision) = ctx.state(|s| {
+        let fp = s.feature_planning.as_ref().expect("feature_planning active");
+        (
+            fp.feature_request.feature_id.clone(),
+            fp.decision_topics.clone(),
+            fp.feature_request.limits.max_decision_rounds,
+            fp.feature_request.involvement,
+            fp.planning_revision,
+        )
+    });
+    ctx.state_mut(|s| {
+        s.phase_label = "feature_decision_arbitration".into();
+    });
+
+    for topic in topics {
+        if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::DecisionArbitration)
+        {
+            return Ok(());
+        }
+        match run_decision_arbiter_rounds(
+            ctx,
+            input,
+            &feature_id,
+            &topic,
+            &context_md,
+            &base_sha,
+            planning_revision,
+            max_rounds,
+        )
+        .await?
+        {
+            ArbiterRoundsOutcome::Cancelled => return Ok(()),
+            ArbiterRoundsOutcome::QuotaPaused { resets_at_ms } => {
+                ctx.state_mut(|s| {
+                    s.phase_label = "paused_quota".into();
+                    s.quota_resume_at_ms = resets_at_ms;
+                    s.last_fault_code = Some(FaultCode::QuotaExhausted);
+                });
+                return Ok(());
+            }
+            ArbiterRoundsOutcome::PolicyViolation(reason) => {
+                ctx.state_mut(|s| {
+                    s.halted = true;
+                    s.phase_label = "halted".into();
+                    s.last_fault_code = Some(FaultCode::SchemaProposalInvalid);
+                    if let Some(fp) = &mut s.feature_planning {
+                        fp.last_plan_rejection_reason = Some(reason);
+                    }
+                });
+                return Ok(());
+            }
+            ArbiterRoundsOutcome::Completed(summary) => {
+                let summary = *summary;
+                let outcome = summary.outcome.clone();
+                ctx.state_mut(|s| {
+                    if let Some(fp) = &mut s.feature_planning {
+                        fp.arbiter_summaries.push(summary);
+                    }
+                });
+                match outcome {
+                    DecisionArbiterOutcome::Converged => {}
+                    DecisionArbiterOutcome::HumanBlockerRaised { blocker } => {
+                        ctx.state_mut(|s| {
+                            if let Some(fp) = &mut s.feature_planning {
+                                fp.active_blockers.push(blocker);
+                                fp.resume_stage_after_blocker =
+                                    Some(FeaturePlanningStage::SpecAuthoring);
+                                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
+                                s.phase_label = "feature_parked_human_blocker".into();
+                            }
+                        });
+                        return Ok(());
+                    }
+                    DecisionArbiterOutcome::ImpasseEscalated { blocker } => {
+                        if involvement == FeatureInvolvement::Autonomous {
+                            ctx.state_mut(|s| {
+                                if let Some(fp) = &mut s.feature_planning {
+                                    fp.active_blockers.push(blocker);
+                                    fp.resume_stage_after_blocker =
+                                        Some(FeaturePlanningStage::SpecAuthoring);
+                                    fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
+                                    s.phase_label = "feature_parked_human_blocker".into();
+                                }
+                            });
+                            return Ok(());
+                        } else {
+                            // In `checkpoint` mode, include the impasse directly in the
+                            // Consolidated Checkpoint Review Package for human adjudication!
+                            ctx.state_mut(|s| {
+                                if let Some(fp) = &mut s.feature_planning {
+                                    fp.pending_impasse_blockers.push(blocker);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.state_mut(|s| {
+        if let Some(fp) = &mut s.feature_planning {
+            fp.stage = FeaturePlanningStage::SpecAuthoring;
+            s.phase_label = "feature_spec_authoring".into();
+        }
+    });
+    Ok(())
+}
+
+async fn execute_feature_spec_stage(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+) -> WorkflowResult<()> {
+    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::SpecAuthoring) {
+        return Ok(());
+    }
+    let (parent_issue_number, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let (feature_id, planning_revision, involvement, decisions, arbiter_notes, feedback) =
+        ctx.state(|s| {
+            let fp = s.feature_planning.as_ref().expect("feature_planning active");
+            (
+                fp.feature_request.feature_id.clone(),
+                fp.planning_revision,
+                fp.feature_request.involvement,
+                fp.wayfinder_decisions.clone(),
+                fp.arbiter_summaries
+                    .iter()
+                    .map(|a| a.transcript_summary.clone())
+                    .collect::<Vec<_>>(),
+                fp.operator_feedback_history.clone(),
+            )
+        });
+    ctx.state_mut(|s| {
+        s.phase_label = "feature_spec_authoring".into();
+    });
+
+    let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
+        RoutingPolicyVersion::NeonAstraHighV2
+    } else {
+        RoutingPolicyVersion::CodexAstraMediumV1
+    };
+    let mut prompt = format!(
+        "Author versioned specification (rev {planning_revision}) for Feature Request '{feature_id}' (parent #{parent_issue_number}).\n\n\
+         ## Wayfinder Decisions\n{}\n\n\
+         ## Cross-Model Arbiter Summaries\n{}\n",
+        decisions.join("\n- "),
+        arbiter_notes.join("\n- "),
+    );
+    if !feedback.is_empty() {
+        prompt.push_str(&format!(
+            "\n## Operator Feedback (Must Incorporate)\n- {}\n",
+            feedback.join("\n- ")
+        ));
+    }
+    prompt.push_str(&format!("\n## Base Context\n{context_md}"));
+
+    let tier = RoutingTier::Heavy;
+    let agent_task = RunAgentTaskInput {
+        owner: input.owner.clone(),
+        repo: input.repo.clone(),
+        role: AgentTaskRole::Wayfinder,
+        tier,
+        base_sha,
+        head_sha: None,
+        system_prompt: format!(
+            "Author the versioned Feature Spec (rev {planning_revision}) for '{feature_id}' in {}/{}. Submit WayfinderTurn.",
+            input.owner, input.repo
+        ),
+        prompt: prompt.clone(),
+        context_markdown: Some(prompt),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs: Vec::new(),
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot_for_policy(tier, routing_policy)),
+        broker_context: Box::new(BrokerContextSnapshot::default()),
+        priority: LeasePriority::P3,
+        max_project_workitems: input.max_project_workitems,
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: input.autonomy_mode,
+    };
+
+    let out = match execute_child_agent_run(
+        ctx,
+        input,
+        agent_task,
+        ActiveChildRun::Coding,
+        "workitem closed while Feature Spec authoring running",
+    )
+    .await?
+    {
+        ChildAgentResult::Completed(o) => *o,
+        ChildAgentResult::Cancelled => return Ok(()),
+    };
+
+    let spec_md = match out.proposal {
+        Some(RunProposal::WayfinderTurn(turn)) if !turn.markdown_body.trim().is_empty() => {
+            turn.markdown_body
+        }
+        _ => format!("Versioned spec rev {planning_revision} for '{feature_id}'"),
+    };
+
+    ctx.state_mut(|s| {
+        let Some(fp) = &mut s.feature_planning else {
+            return;
+        };
+        fp.spec_summary_md = spec_md;
+        match involvement {
+            FeatureInvolvement::HandsOn => {
+                fp.stage = FeaturePlanningStage::AwaitingSpecApproval;
+                s.phase_label = "feature_awaiting_spec_approval".into();
+            }
+            FeatureInvolvement::Checkpoint | FeatureInvolvement::Autonomous => {
+                fp.stage = FeaturePlanningStage::Decompose;
+                s.phase_label = "feature_decompose".into();
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn execute_feature_decompose_stage(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+) -> WorkflowResult<()> {
+    if !check_and_increment_planning_turn(ctx, input, FeaturePlanningStage::Decompose) {
+        return Ok(());
+    }
+    let (parent_issue_number, base_sha, context_md) = ensure_feature_context(ctx, input).await?;
+    let (
+        feature_id,
+        planning_revision,
+        involvement,
+        limits,
+        spec_summary_md,
+        operator_login,
+        epoch_id,
+        prompt_rev,
+        issue_body_sha256,
+    ) = ctx.state(|s| {
+        let fp = s.feature_planning.as_ref().expect("feature_planning active");
+        (
+            fp.feature_request.feature_id.clone(),
+            fp.planning_revision,
+            fp.feature_request.involvement,
+            fp.feature_request.limits.clone(),
+            fp.spec_summary_md.clone(),
+            s.operator_login.clone(),
+            s.epoch_id,
+            s.prompt_rev,
+            s.issue_body_sha256.clone().unwrap_or_default(),
+        )
+    });
+    ctx.state_mut(|s| {
+        s.phase_label = "feature_decompose".into();
+    });
+
+    let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
+        RoutingPolicyVersion::NeonAstraHighV2
+    } else {
+        RoutingPolicyVersion::CodexAstraMediumV1
+    };
+    let system_prompt = build_decompose_system_prompt(
+        &input.owner,
+        &input.repo,
+        parent_issue_number,
+        &base_sha,
+    );
+    let user_prompt = format!(
+        "Decompose Feature Request '{feature_id}' (parent #{parent_issue_number}, rev {planning_revision}) into <= {} vertical-slice tickets.\n\n\
+         ## Versioned Specification\n{spec_summary_md}\n\n\
+         ## Context\n{context_md}",
+        limits.max_delivery_tickets
+    );
+    let tier = RoutingTier::Heavy;
+    let agent_task = RunAgentTaskInput {
+        owner: input.owner.clone(),
+        repo: input.repo.clone(),
+        role: AgentTaskRole::Decompose,
+        tier,
+        base_sha,
+        head_sha: None,
+        system_prompt,
+        prompt: user_prompt.clone(),
+        context_markdown: Some(user_prompt),
+        pool: input.default_pool,
+        timeout_minutes: None,
+        extra_refspecs: Vec::new(),
+        immutable_globs: Vec::new(),
+        max_screenshots: None,
+        agy_in_flight: 0,
+        claude_in_flight: 0,
+        cli_slot: Some(preferred_cli_slot_for_policy(tier, routing_policy)),
+        broker_context: Box::new(BrokerContextSnapshot::default()),
+        priority: LeasePriority::P3,
+        max_project_workitems: input.max_project_workitems,
+        verification_contract: None,
+        contract_sha256: None,
+        autonomy_mode: input.autonomy_mode,
+    };
+
+    let agent_out = match execute_child_agent_run(
+        ctx,
+        input,
+        agent_task,
+        ActiveChildRun::Coding,
+        "workitem closed while Feature Decompose running",
+    )
+    .await?
+    {
+        ChildAgentResult::Completed(o) => *o,
+        ChildAgentResult::Cancelled => return Ok(()),
+    };
+
+    let plan = match agent_out.proposal {
+        Some(RunProposal::DecomposePlan(p)) => p,
+        _ => {
+            ctx.state_mut(|s| {
+                s.halted = true;
+                s.phase_label = "halted".into();
+                s.last_fault_code = Some(FaultCode::SchemaProposalInvalid);
+            });
+            return Ok(());
+        }
+    };
+
+    // Enforce `FeaturePlanningLimits::max_delivery_tickets` safety ceiling (Spec §8.1, §8.5).
+    if plan.children.len() > limits.max_delivery_tickets as usize {
+        let now_ms = deterministic_workflow_time_ms(ctx) as i64;
+        let run_id = allocate_deterministic_run_id(ctx);
+        let blocker = build_cap_exceeded_blocker(
+            format!("blk-ticket-cap-{run_id}"),
+            feature_id.clone(),
+            input.workitem_id.clone(),
+            HumanOnlyBlockerKind::TicketCapExceeded,
+            format!(
+                "DecomposePlan proposed {} tickets exceeding max_delivery_tickets={}",
+                plan.children.len(),
+                limits.max_delivery_tickets
+            ),
+            "Approve ticket cap override or narrow Feature Request scope via TSFConsole or CLI."
+                .into(),
+            planning_revision,
+            now_ms,
+        );
+        ctx.state_mut(|s| {
+            if let Some(fp) = &mut s.feature_planning {
+                fp.active_blockers.push(blocker);
+                fp.resume_stage_after_blocker = Some(FeaturePlanningStage::Decompose);
+                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
+                s.phase_label = "feature_parked_human_blocker".into();
+            }
+        });
+        return Ok(());
+    }
+
+    let prelim_plan_sha = compute_decompose_plan_sha256(&plan);
+    let publish_plan_auth = match involvement {
+        FeatureInvolvement::Autonomous => PlanAuthorization::PolicyAuthorized {
+            planning_revision,
+            plan_sha256: prelim_plan_sha,
+            approved_child_issue_numbers: Vec::new(),
+        },
+        FeatureInvolvement::HandsOn | FeatureInvolvement::Checkpoint => {
+            PlanAuthorization::AwaitingOperator
+        }
+    };
+
+    let pub_out = publish_decompose_effects(
+        ctx,
+        PublishDecomposeEffectsInput {
+            run_id: agent_out.run_id,
+            workitem_id: input.workitem_id.clone(),
+            project_id: input.project_id.clone(),
+            owner: input.owner.clone(),
+            repo: input.repo.clone(),
+            parent_issue_number,
+            epoch_id,
+            pool: input.default_pool,
+            harness: agent_out.harness,
+            model: agent_out.model.clone(),
+            duration_ms: agent_out.duration_ms,
+            started_at_ms: agent_out.started_at_ms,
+            finished_at_ms: agent_out.finished_at_ms,
+            usage: agent_out.usage.clone(),
+            effect: DecomposeEffectKind::Plan {
+                plan,
+                // NON-NEGOTIABLE: preserve Project's real `autonomy_mode`!
+                autonomy_mode: input.autonomy_mode,
+                max_project_workitems: input.max_project_workitems,
+                default_pool: input.default_pool,
+                base_branch: input.base_branch.clone(),
+                branch_prefix: input.branch_prefix.clone(),
+                operator_login,
+                prompt_rev,
+                issue_body_sha256,
+                plan_authorization: Some(publish_plan_auth),
+            },
+        },
+    )
+    .await?;
+
+    if let Some(fc) = pub_out.fault_code {
+        ctx.state_mut(|s| {
+            s.halted = true;
+            s.phase_label = "halted".into();
+            s.last_fault_code = Some(fc);
+        });
+        return Ok(());
+    }
+
+    let ticket_dag: Vec<CheckpointTicketNode> = pub_out
+        .reconciled_nodes
+        .iter()
+        .map(|n| CheckpointTicketNode {
+            node_slug: n.node_slug.clone(),
+            issue_number: n.issue_number,
+            title: n.title.clone(),
+            blocked_by_issue_numbers: n.blocked_by_issue_numbers.clone(),
+            contract_sha256: n.contract_sha256.clone(),
+        })
+        .collect();
+    let child_issue_numbers: Vec<u64> = ticket_dag.iter().map(|n| n.issue_number).collect();
+    let blocked_children: Vec<u64> = ticket_dag
+        .iter()
+        .filter(|n| !n.blocked_by_issue_numbers.is_empty())
+        .map(|n| n.issue_number)
+        .collect();
+    let plan_sha256 = compute_feature_plan_sha256(planning_revision, &spec_summary_md, &ticket_dag);
+
+    ctx.state_mut(|s| {
+        s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
+        s.decomposed_child_issues = child_issue_numbers.clone();
+        let Some(fp) = &mut s.feature_planning else {
+            return;
+        };
+        fp.ticket_dag = ticket_dag.clone();
+        fp.current_plan_sha256 = Some(plan_sha256.clone());
+        fp.blocked_child_issues = blocked_children;
+
+        match involvement {
+            FeatureInvolvement::Autonomous => {
+                fp.plan_authorization = PlanAuthorization::PolicyAuthorized {
+                    planning_revision,
+                    plan_sha256,
+                    approved_child_issue_numbers: child_issue_numbers,
+                };
+                for started in &pub_out.frontier_started {
+                    if !fp.dispatched_child_issues.contains(started) {
+                        fp.dispatched_child_issues.push(*started);
+                    }
+                }
+                fp.stage = FeaturePlanningStage::FrontierActive;
+                s.phase_label = "feature_frontier_active".into();
+            }
+            FeatureInvolvement::Checkpoint | FeatureInvolvement::HandsOn => {
+                fp.plan_authorization = PlanAuthorization::AwaitingOperator;
+                fp.checkpoint_package = Some(CheckpointReviewPackage {
+                    feature_id: fp.feature_request.feature_id.clone(),
+                    planning_revision,
+                    plan_sha256,
+                    spec_summary_md: fp.spec_summary_md.clone(),
+                    wayfinder_decisions: fp.wayfinder_decisions.clone(),
+                    arbiter_summaries: fp.arbiter_summaries.clone(),
+                    ticket_dag,
+                    setup_prerequisites: fp
+                        .active_blockers
+                        .iter()
+                        .map(|b| format!("{}: {}", b.kind.as_str(), b.required_action))
+                        .collect(),
+                    assumptions_and_risks: Vec::new(),
+                    limits: fp.feature_request.limits.clone(),
+                    plan_authorization: PlanAuthorization::AwaitingOperator,
+                    pending_impasse_blockers: fp.pending_impasse_blockers.clone(),
+                });
+                fp.stage = FeaturePlanningStage::AwaitingPlanApproval;
+                s.phase_label = "feature_awaiting_plan_approval".into();
+            }
+        }
+    });
+    Ok(())
+}

@@ -15,6 +15,8 @@ use crate::contract::{
     strip_untrusted_public_issue_spans,
 };
 use crate::evidence::{EvidenceBlackboardInput, render_evidence_blackboard_for_role};
+use crate::feature::PlanAuthorization;
+use crate::triage::sha256_hex;
 use crate::implement::{
     MAX_PROMPT_PACKET_BYTES, PromptCommentInput, PromptDiscoveryInput, compute_issue_body_sha256,
     is_bot_status_comment,
@@ -238,6 +240,56 @@ pub const fn initial_decompose_child_label(autonomy_mode: AutonomyMode) -> &'sta
     }
 }
 
+/// Decoupled ticket readiness label evaluating `PlanAuthorization` strictly independently of
+/// Project `AutonomyMode` (Spec §8.3, §8.7, ADR-0019).
+///
+/// - `Some(OperatorApproved { .. }) | Some(PolicyAuthorized { .. })` → `"tsf:ready"` **regardless
+///   of `autonomy_mode`** (even on a Rung 0 `human_merge` Project).
+/// - `Some(AwaitingOperator)` → `"tsf:proposed"` (held until operator approves the plan).
+/// - `None` → preserves legacy `initial_decompose_child_label(autonomy_mode)` for existing callers/replay.
+pub fn initial_decompose_child_label_with_plan_auth(
+    autonomy_mode: AutonomyMode,
+    plan_auth: Option<PlanAuthorization>,
+) -> &'static str {
+    match plan_auth {
+        Some(PlanAuthorization::OperatorApproved { .. })
+        | Some(PlanAuthorization::PolicyAuthorized { .. }) => "tsf:ready",
+        Some(PlanAuthorization::AwaitingOperator) => "tsf:proposed",
+        None => initial_decompose_child_label(autonomy_mode),
+    }
+}
+
+/// Return `true` when `Decompose` should immediately promote and launch the unblocked root
+/// frontier after establishing native `blocked_by` edges (Spec §8.3, ADR-0019).
+pub fn plan_auth_promotes_immediately(
+    autonomy_mode: AutonomyMode,
+    plan_auth: Option<&PlanAuthorization>,
+) -> bool {
+    match plan_auth {
+        Some(PlanAuthorization::OperatorApproved { .. })
+        | Some(PlanAuthorization::PolicyAuthorized { .. }) => true,
+        Some(PlanAuthorization::AwaitingOperator) => false,
+        None => autonomy_mode == AutonomyMode::AutonomousSquash,
+    }
+}
+
+/// Deterministically compute a canonical SHA-256 digest over a validated [`DecomposePlanProposal`]
+/// for cryptographic binding in [`PlanAuthorization`] (`Spec §8.3`, `§8.6`).
+pub fn compute_decompose_plan_sha256(plan: &DecomposePlanProposal) -> String {
+    let mut children = plan.children.clone();
+    children.sort_by(|a, b| a.id.cmp(&b.id));
+    for child in &mut children {
+        child.depends_on.sort();
+        child.depends_on.dedup();
+    }
+    let payload = serde_json::json!({
+        "rationale_md": plan.rationale_md.as_deref().unwrap_or("").trim(),
+        "children": children,
+    });
+    let canonical = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&canonical)
+}
+
 fn strip_comment_blocks_with_prefix(input: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -322,15 +374,18 @@ pub struct PromotedFrontierChild {
 /// Pure batch-promotion plan computed for `/tsf approve-plan` (and `autonomous_squash` frontier kickoff).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontierPromotionPlan {
-    /// Open non-paused sub-issues promoted from `tsf:intake` to `tsf:ready`.
+    /// Open non-paused sub-issues promoted from `tsf:intake` / `tsf:proposed` to `tsf:ready`.
     pub promoted_issue_numbers: Vec<u64>,
     /// Subset of promoted open sub-issues that need `tsf:intake` removed on GitHub.
     pub remove_intake_issue_numbers: Vec<u64>,
+    /// Subset of promoted open sub-issues that need `tsf:proposed` removed on GitHub (Spec §8.3).
+    #[serde(default)]
+    pub remove_proposed_issue_numbers: Vec<u64>,
     /// Subset of promoted open sub-issues that need `tsf:ready` added on GitHub.
     pub add_ready_issue_numbers: Vec<u64>,
     /// Open `tsf:ready` sub-issues with `open_blockers == 0` ready to start `Implement` immediately.
     pub unblocked_frontier: Vec<PromotedFrontierChild>,
-    /// Open `tsf:ready` sub-issues with `open_blockers > 0` waiting for `issues.closed` wakeups.
+    /// Open `tsf:ready` sub-issues with `open_blockers > 0` waiting for `issues.closed` / merge wakeups.
     pub blocked_issue_numbers: Vec<u64>,
 }
 
@@ -355,6 +410,9 @@ pub fn plan_frontier_promotion(
         if cand.labels.iter().any(|l| l == "tsf:intake") {
             plan.remove_intake_issue_numbers.push(cand.issue_number);
         }
+        if cand.labels.iter().any(|l| l == "tsf:proposed") {
+            plan.remove_proposed_issue_numbers.push(cand.issue_number);
+        }
         if !cand.labels.iter().any(|l| l == "tsf:ready") {
             plan.add_ready_issue_numbers.push(cand.issue_number);
         }
@@ -371,6 +429,43 @@ pub fn plan_frontier_promotion(
     }
 
     plan
+}
+
+/// Partition sub-issues strictly honoring a frozen [`PlanAuthorization`] member set (Spec §8.3, ADR-0019):
+/// - `None` preserves legacy [`plan_frontier_promotion`].
+/// - `Some(AwaitingOperator)` promotes nothing (returns empty plan).
+/// - `Some(OperatorApproved { approved_child_issue_numbers, .. } | PolicyAuthorized { approved_child_issue_numbers, .. })`
+///   promotes ONLY candidates in `approved_child_issue_numbers` (when non-empty) so unapproved or
+///   post-authorization mutated child issues can never be promoted.
+pub fn plan_frontier_promotion_for_authorization(
+    candidates: &[DecomposeSubIssuePromotionCandidate],
+    plan_auth: Option<&PlanAuthorization>,
+) -> FrontierPromotionPlan {
+    match plan_auth {
+        None => plan_frontier_promotion(candidates),
+        Some(PlanAuthorization::AwaitingOperator) => FrontierPromotionPlan::default(),
+        Some(
+            PlanAuthorization::OperatorApproved {
+                approved_child_issue_numbers,
+                ..
+            }
+            | PlanAuthorization::PolicyAuthorized {
+                approved_child_issue_numbers,
+                ..
+            },
+        ) => {
+            if approved_child_issue_numbers.is_empty() {
+                return plan_frontier_promotion(candidates);
+            }
+            let allowed: BTreeSet<u64> = approved_child_issue_numbers.iter().copied().collect();
+            let filtered: Vec<DecomposeSubIssuePromotionCandidate> = candidates
+                .iter()
+                .filter(|c| allowed.contains(&c.issue_number))
+                .cloned()
+                .collect();
+            plan_frontier_promotion(&filtered)
+        }
+    }
 }
 
 /// Summary of an existing sub-issue injected into the `Decompose` prompt packet so retries or
@@ -659,4 +754,191 @@ pub fn render_decompose_pinned_summary(
         }
     }
     out
+}
+
+/// Render a quiet Markdown status summary for `<parent>`'s single pinned status comment,
+/// reflecting decoupled [`PlanAuthorization`] independently of Project [`AutonomyMode`] (Spec §8.3, §8.7).
+pub fn render_decompose_pinned_summary_with_plan_auth(
+    parent_issue_number: u64,
+    autonomy_mode: AutonomyMode,
+    plan_auth: Option<&PlanAuthorization>,
+    nodes: &[ReconciledDecomposeNodeSummary],
+    frontier_started: &[u64],
+) -> String {
+    let Some(auth) = plan_auth else {
+        return render_decompose_pinned_summary(
+            parent_issue_number,
+            autonomy_mode,
+            nodes,
+            frontier_started,
+        );
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "**Decompose Plan Reconciled** (`{}` sub-issue(s) for #{parent_issue_number})\n",
+        nodes.len()
+    );
+    for node in nodes {
+        let action = if node.created { "created" } else { "reconciled" };
+        let deps = if node.blocked_by_issue_numbers.is_empty() {
+            "frontier (unblocked)".to_string()
+        } else {
+            let list: Vec<String> = node
+                .blocked_by_issue_numbers
+                .iter()
+                .map(|n| format!("#{n}"))
+                .collect();
+            format!("blocked by {}", list.join(", "))
+        };
+        let _ = writeln!(
+            &mut out,
+            "- `{}` → #{} ({action}, `{}`, {deps}): {}",
+            node.node_slug, node.issue_number, node.initial_label, node.title
+        );
+    }
+    out.push('\n');
+    let merge_note = match autonomy_mode {
+        AutonomyMode::HumanMerge => "Project PR merge authority remains `human_merge`.",
+        AutonomyMode::AutonomousSquash => "Project PR merge authority is `autonomous_squash`.",
+    };
+    match auth {
+        PlanAuthorization::AwaitingOperator => {
+            let _ = write!(
+                &mut out,
+                "Plan authorization is `awaiting_operator`: sub-issues landed as `tsf:proposed`. Approve the checkpoint plan to promote unblocked frontier Work items. {merge_note}"
+            );
+        }
+        PlanAuthorization::OperatorApproved {
+            planning_revision, ..
+        }
+        | PlanAuthorization::PolicyAuthorized {
+            planning_revision, ..
+        } => {
+            let started_refs: Vec<String> =
+                frontier_started.iter().map(|n| format!("#{n}")).collect();
+            let _ = write!(
+                &mut out,
+                "Plan authorization `{}` (rev {planning_revision}): unblocked frontier promoted to `tsf:ready` (started frontier: {}). {merge_note}",
+                auth.state_str(),
+                if started_refs.is_empty() {
+                    "none".into()
+                } else {
+                    started_refs.join(", ")
+                }
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod plan_auth_tests {
+    use super::*;
+
+    #[test]
+    fn initial_decompose_child_label_decouples_plan_auth_from_autonomy_mode() {
+        // Legacy None preserves AutonomyMode behavior
+        assert_eq!(
+            initial_decompose_child_label_with_plan_auth(AutonomyMode::HumanMerge, None),
+            "tsf:intake"
+        );
+        assert_eq!(
+            initial_decompose_child_label_with_plan_auth(AutonomyMode::AutonomousSquash, None),
+            "tsf:ready"
+        );
+
+        // AwaitingOperator always yields tsf:proposed regardless of AutonomyMode
+        assert_eq!(
+            initial_decompose_child_label_with_plan_auth(
+                AutonomyMode::HumanMerge,
+                Some(PlanAuthorization::AwaitingOperator)
+            ),
+            "tsf:proposed"
+        );
+        assert_eq!(
+            initial_decompose_child_label_with_plan_auth(
+                AutonomyMode::AutonomousSquash,
+                Some(PlanAuthorization::AwaitingOperator)
+            ),
+            "tsf:proposed"
+        );
+
+        // OperatorApproved & PolicyAuthorized always yield tsf:ready EVEN ON HumanMerge!
+        let op = PlanAuthorization::OperatorApproved {
+            planning_revision: 1,
+            plan_sha256: "abc".into(),
+            approved_child_issue_numbers: vec![101, 102],
+        };
+        let policy = PlanAuthorization::PolicyAuthorized {
+            planning_revision: 1,
+            plan_sha256: "abc".into(),
+            approved_child_issue_numbers: vec![101, 102],
+        };
+        assert_eq!(
+            initial_decompose_child_label_with_plan_auth(AutonomyMode::HumanMerge, Some(op)),
+            "tsf:ready"
+        );
+        assert_eq!(
+            initial_decompose_child_label_with_plan_auth(AutonomyMode::HumanMerge, Some(policy)),
+            "tsf:ready"
+        );
+    }
+
+    #[test]
+    fn frontier_promotion_enforces_frozen_approved_child_set() {
+        let candidates = vec![
+            DecomposeSubIssuePromotionCandidate {
+                issue_number: 101,
+                node_slug: Some("a".into()),
+                is_open: true,
+                labels: vec!["tsf:proposed".into()],
+                open_blockers: 0,
+                issue_body_sha256: "sha1".into(),
+            },
+            DecomposeSubIssuePromotionCandidate {
+                issue_number: 102,
+                node_slug: Some("b".into()),
+                is_open: true,
+                labels: vec!["tsf:proposed".into()],
+                open_blockers: 1,
+                issue_body_sha256: "sha2".into(),
+            },
+            DecomposeSubIssuePromotionCandidate {
+                issue_number: 999,
+                node_slug: Some("rogue".into()),
+                is_open: true,
+                labels: vec!["tsf:proposed".into()],
+                open_blockers: 0,
+                issue_body_sha256: "sha999".into(),
+            },
+        ];
+
+        // AwaitingOperator promotes nothing
+        let empty = plan_frontier_promotion_for_authorization(
+            &candidates,
+            Some(&PlanAuthorization::AwaitingOperator),
+        );
+        assert!(empty.promoted_issue_numbers.is_empty());
+        assert!(empty.unblocked_frontier.is_empty());
+
+        // Frozen approved_child_issue_numbers strictly ignores unapproved #999
+        let auth = PlanAuthorization::OperatorApproved {
+            planning_revision: 1,
+            plan_sha256: "plan-sha".into(),
+            approved_child_issue_numbers: vec![101, 102],
+        };
+        let promo = plan_frontier_promotion_for_authorization(&candidates, Some(&auth));
+        assert_eq!(promo.promoted_issue_numbers, vec![101, 102]);
+        assert_eq!(promo.remove_proposed_issue_numbers, vec![101, 102]);
+        assert_eq!(
+            promo
+                .unblocked_frontier
+                .iter()
+                .map(|c| c.issue_number)
+                .collect::<Vec<_>>(),
+            vec![101]
+        );
+        assert_eq!(promo.blocked_issue_numbers, vec![102]);
+    }
 }

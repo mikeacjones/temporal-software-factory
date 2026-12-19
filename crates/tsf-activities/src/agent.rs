@@ -1236,7 +1236,9 @@ impl RunnerAgentRunExecutor {
                 }));
             }
             let should_boot_simulators = match input.role {
-                AgentTaskRole::AutomatedReview | AgentTaskRole::JudgementCallArbiter => false,
+                AgentTaskRole::AutomatedReview
+                | AgentTaskRole::JudgementCallArbiter
+                | AgentTaskRole::DecisionArbiter => false,
                 AgentTaskRole::AdversarialVerify => {
                     input.broker_context.stage2_ui_grant
                         == Stage2UiRuntimeToolGrant::SimulatorReadOnly
@@ -2102,6 +2104,14 @@ impl RunnerAgentRunExecutor {
                                     &input.broker_context.expected_judgement_thread_ids,
                                     disp_prop,
                                 )
+                        {
+                            collision_errs.extend(errs);
+                        }
+                        if let RunProposal::DecisionVerdict(ref dv_prop) = prop
+                            && let tsf_policy::feature::DecisionVerdict::HumanOnlyBlocker {
+                                ref blocker,
+                            } = dv_prop.verdict
+                            && let Err(errs) = blocker.validate()
                         {
                             collision_errs.extend(errs);
                         }

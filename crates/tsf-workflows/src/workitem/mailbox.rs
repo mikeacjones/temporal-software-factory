@@ -408,7 +408,8 @@ impl WorkItemWorkflow {
                 && self.pending_adversarial.is_none()
                 && self.pending_adversarial_stage2.is_none()
                 && self.pending_automerge.is_none()
-                && self.quota_resume_at_ms.is_none();
+                && self.quota_resume_at_ms.is_none()
+                && self.feature_planning.is_none();
 
             if companion.is_none()
                 && sig.event_type == "pull_request"

@@ -20,6 +20,7 @@ use tsf_policy::contract::VerificationContract;
 use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FailureBucket, FaultCode};
+use tsf_policy::feature::{HumanOnlyBlocker, PlanAuthorization, VerificationRequirement};
 use tsf_policy::harness::{HarnessKind, RoutingTier, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::inception::{InceptionOwner, InceptionVisibility};
@@ -1527,6 +1528,24 @@ impl OrchestratorActivities {
     ) -> StageSpokenShelfDraftPrOutput {
         unimplemented!()
     }
+
+    // --- P3E: Parent-owned Feature Frontier Reconciliation & HumanOnlyBlocker Verification (ADR-0019) ---
+    /// Verify a child ticket's PR merged onto the default branch, re-check frozen `PlanAuthorization`
+    /// + remaining `blocked_by` edges, promote newly unblocked approved children to `tsf:ready`,
+    /// and dispatch child `WorkItemWorkflow`s up to `max_parallel_tickets` while preserving Project `AutonomyMode`.
+    #[activity(name = "reconcile_feature_frontier")]
+    pub fn reconcile_feature_frontier(
+        input: ReconcileFeatureFrontierInput,
+    ) -> ReconcileFeatureFrontierOutput {
+        unimplemented!()
+    }
+
+    /// Deterministically verify a parked `HumanOnlyBlocker`'s [`VerificationRequirement`] before
+    /// allowing the parent `WorkItemWorkflow` to resume the affected branch (Spec §8.5).
+    #[activity(name = "verify_human_blocker")]
+    pub fn verify_human_blocker(input: VerifyHumanBlockerInput) -> VerifyHumanBlockerOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -2171,6 +2190,11 @@ pub enum DecomposeEffectKind {
         prompt_rev: u32,
         #[serde(default)]
         issue_body_sha256: String,
+        /// Decoupled Feature Request plan authorization (`Spec §8.3`, `ADR-0019`).
+        /// When `Some(..)`, ticket promotion evaluates `plan_authorization` strictly
+        /// independently of `autonomy_mode`; `None` preserves legacy `AutonomyMode` behavior.
+        #[serde(default)]
+        plan_authorization: Option<PlanAuthorization>,
     },
     QuotaPaused {
         #[serde(default)]
@@ -2258,6 +2282,15 @@ pub struct ApproveDecomposePlanInput {
     #[serde(default = "default_tsf_branch_prefix")]
     pub branch_prefix: String,
     pub operator_login: String,
+    /// Optional immutable `PlanAuthorization` binding `(planning_revision, plan_sha256, approved_child_issue_numbers)`.
+    #[serde(default)]
+    pub plan_authorization: Option<PlanAuthorization>,
+    /// Optional cap on how many unblocked frontier children to launch in parallel.
+    #[serde(default)]
+    pub max_parallel_tickets: Option<u32>,
+    /// Child issue numbers already dispatched by the parent workflow (for idempotency).
+    #[serde(default)]
+    pub already_dispatched_issue_numbers: Vec<u64>,
 }
 
 /// Output from `OrchestratorActivities::approve_decompose_plan` (`#49`).
@@ -2272,6 +2305,84 @@ pub struct ApproveDecomposePlanOutput {
     pub blocked_issue_numbers: Vec<u64>,
     #[serde(default)]
     pub pinned_comment_id: Option<u64>,
+}
+
+/// Input to `OrchestratorActivities::reconcile_feature_frontier` (Spec §8.3, §8.7, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileFeatureFrontierInput {
+    pub run_id: RunId,
+    pub workitem_id: String,
+    pub project_id: String,
+    pub owner: String,
+    pub repo: String,
+    pub parent_issue_number: u64,
+    /// Child issue whose PR merge triggered this reconciliation (`None` when reconciling after blocker resume).
+    #[serde(default)]
+    pub merged_child_issue_number: Option<u64>,
+    /// PR number expected to be verified merged onto `base_branch`.
+    #[serde(default)]
+    pub merged_pr_number: Option<u64>,
+    #[serde(default)]
+    pub merged_commit_sha: Option<String>,
+    pub plan_authorization: PlanAuthorization,
+    /// Project's real `AutonomyMode` inherited by every launched child `WorkItemWorkflow` (NEVER escalated!).
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: AutonomyMode,
+    #[serde(default = "default_decompose_max_workitems")]
+    pub max_project_workitems: u32,
+    #[serde(default)]
+    pub max_parallel_tickets: Option<u32>,
+    #[serde(default = "default_linux_standard")]
+    pub default_pool: RunnerPool,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default = "default_tsf_branch_prefix")]
+    pub branch_prefix: String,
+    pub operator_login: String,
+    #[serde(default)]
+    pub already_dispatched_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub parked_branch_issue_numbers: Vec<u64>,
+}
+
+/// Output from `OrchestratorActivities::reconcile_feature_frontier` (Spec §8.3, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileFeatureFrontierOutput {
+    pub parent_issue_number: u64,
+    /// `true` when the triggering child PR was verified merged onto `base_branch` (or no merge check was required).
+    pub merge_verified: bool,
+    #[serde(default)]
+    pub verification_detail: Option<String>,
+    #[serde(default)]
+    pub promoted_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub started_frontier_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub blocked_issue_numbers: Vec<u64>,
+    /// Child issues observed as closed/merged in the DAG.
+    #[serde(default)]
+    pub closed_issue_numbers: Vec<u64>,
+}
+
+/// Input to `OrchestratorActivities::verify_human_blocker` (Spec §8.5, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyHumanBlockerInput {
+    pub workitem_id: String,
+    pub project_id: String,
+    pub blocker: HumanOnlyBlocker,
+    pub requirement: VerificationRequirement,
+    #[serde(default)]
+    pub resolution_note: String,
+    #[serde(default)]
+    pub operator_confirmation_passed: bool,
+}
+
+/// Output from `OrchestratorActivities::verify_human_blocker` (Spec §8.5, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyHumanBlockerOutput {
+    pub blocker_id: String,
+    pub verified: bool,
+    pub detail: String,
 }
 
 // --- #48: Stateless per-turn Wayfinder planning (`wayfinder:{map,grilling,research}`) ---

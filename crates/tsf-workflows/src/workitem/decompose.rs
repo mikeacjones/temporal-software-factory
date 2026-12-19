@@ -28,7 +28,7 @@ use super::{
     deterministic_workflow_time_ms,
 };
 
-async fn fetch_decompose_context(
+pub(crate) async fn fetch_decompose_context(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     req: FetchDecomposeContextInput,
 ) -> WorkflowResult<FetchDecomposeContextOutput> {
@@ -97,6 +97,9 @@ pub(crate) async fn run_approve_plan_task(
             base_branch: input.base_branch.clone(),
             branch_prefix: input.branch_prefix.clone(),
             operator_login,
+            plan_authorization: None,
+            max_parallel_tickets: None,
+            already_dispatched_issue_numbers: Vec::new(),
         },
     )
     .await?;
@@ -231,6 +234,7 @@ pub(crate) async fn run_decompose_task(
                             operator_login,
                             prompt_rev,
                             issue_body_sha256: context.issue_body_sha256,
+                            plan_authorization: None,
                         },
                     },
                 )

@@ -8,13 +8,15 @@
 //! free-form maps so generated Draft-07 and OpenAI `strict: true` JSON Schemas emit zero
 //! `uint64` formats and satisfy `codex_output_schema_for_role`.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::harness::{ModelFamily, RoutingPolicyVersion};
 use crate::mcp::MAX_DECOMPOSE_CHILDREN;
+use crate::triage::sha256_hex;
 
 /// Default maximum cross-model `DecisionArbiter` proposal/challenge rounds per decision (Spec §8.4).
 pub const DEFAULT_MAX_DECISION_ROUNDS: u32 = 3;
@@ -512,4 +514,438 @@ pub struct DecisionVerdictProposal {
     #[serde(default)]
     pub evidence: Vec<String>,
     pub verdict: DecisionVerdict,
+}
+
+/// Lifecycle stage of a Feature Request executing inside an extended parent `WorkItemWorkflow`
+/// (Spec §8.3, §8.6, ADR-0019).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeaturePlanningStage {
+    #[default]
+    Inactive,
+    Wayfinder,
+    AwaitingWayfinderApproval,
+    DecisionArbitration,
+    SpecAuthoring,
+    AwaitingSpecApproval,
+    Decompose,
+    AwaitingPlanApproval,
+    ParkedOnHumanBlocker,
+    FrontierActive,
+    Completed,
+}
+
+impl FeaturePlanningStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Wayfinder => "wayfinder",
+            Self::AwaitingWayfinderApproval => "awaiting_wayfinder_approval",
+            Self::DecisionArbitration => "decision_arbitration",
+            Self::SpecAuthoring => "spec_authoring",
+            Self::AwaitingSpecApproval => "awaiting_spec_approval",
+            Self::Decompose => "decompose",
+            Self::AwaitingPlanApproval => "awaiting_plan_approval",
+            Self::ParkedOnHumanBlocker => "parked_on_human_blocker",
+            Self::FrontierActive => "frontier_active",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+/// Terminal outcome of one cross-model `DecisionArbiter` topic arbitration (Spec §8.4, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DecisionArbiterOutcome {
+    /// Primary proposer and cross-family challenger converged within `<= max_rounds`.
+    Converged,
+    /// `max_rounds` (`<= 3`) exhausted without convergence; escalated as a typed
+    /// `DecisionRoundCapExceeded` `HumanOnlyBlocker` (or included in the Consolidated Checkpoint).
+    ImpasseEscalated { blocker: HumanOnlyBlocker },
+    /// Challenger raised a typed `HumanOnlyBlocker` requiring external human action.
+    HumanBlockerRaised { blocker: HumanOnlyBlocker },
+}
+
+/// Single proposal/challenge round audit record for cross-model `DecisionArbiter` (Spec §8.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionArbiterRoundRecord {
+    pub round: u32,
+    pub proposer_model: String,
+    pub proposer_family: ModelFamily,
+    pub challenger_model: String,
+    pub challenger_family: ModelFamily,
+    pub proposal_summary: String,
+    pub verdict: DecisionVerdict,
+    pub verdict_summary: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// Durable audit summary persisted after `run_decision_arbiter_rounds` completes (Spec §8.4, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionArbiterSummary {
+    pub topic: String,
+    pub rounds_used: u32,
+    pub max_rounds: u32,
+    pub proposer_model: String,
+    pub challenger_model: String,
+    pub outcome: DecisionArbiterOutcome,
+    pub transcript_summary: String,
+    #[serde(default)]
+    pub rounds: Vec<DecisionArbiterRoundRecord>,
+}
+
+/// Compact Ticket DAG entry included in a Level 2 Consolidated Checkpoint Review Package (Spec §8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointTicketNode {
+    pub node_slug: String,
+    pub issue_number: u64,
+    pub title: String,
+    #[serde(default)]
+    pub blocked_by_issue_numbers: Vec<u64>,
+    pub contract_sha256: String,
+}
+
+/// Consolidated Level 2 (`checkpoint`) Review Package cryptographically bound to
+/// `(planning_revision, plan_sha256)` (Spec §8.6, ADR-0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointReviewPackage {
+    pub feature_id: String,
+    pub planning_revision: u64,
+    pub plan_sha256: String,
+    pub spec_summary_md: String,
+    #[serde(default)]
+    pub wayfinder_decisions: Vec<String>,
+    #[serde(default)]
+    pub arbiter_summaries: Vec<DecisionArbiterSummary>,
+    #[serde(default)]
+    pub ticket_dag: Vec<CheckpointTicketNode>,
+    #[serde(default)]
+    pub setup_prerequisites: Vec<String>,
+    #[serde(default)]
+    pub assumptions_and_risks: Vec<String>,
+    pub limits: FeaturePlanningLimits,
+    pub plan_authorization: PlanAuthorization,
+    #[serde(default)]
+    pub pending_impasse_blockers: Vec<HumanOnlyBlocker>,
+}
+
+/// Clamp requested `max_decision_rounds` strictly into `1..=DEFAULT_MAX_DECISION_ROUNDS` (`1..=3`, Spec §8.4).
+pub const fn clamp_decision_rounds(requested: u32) -> u32 {
+    if requested == 0 {
+        1
+    } else if requested > DEFAULT_MAX_DECISION_ROUNDS {
+        DEFAULT_MAX_DECISION_ROUNDS
+    } else {
+        requested
+    }
+}
+
+/// Enforce mandatory cross-family independence between primary proposer and `DecisionArbiter`
+/// challenger (zero self-approval, and zero Claude calls under `NeonAstraHighV2`, ADR-0019).
+pub fn validate_arbiter_cross_family(
+    proposer_family: ModelFamily,
+    challenger_family: ModelFamily,
+    policy: RoutingPolicyVersion,
+) -> Result<(), String> {
+    if proposer_family == challenger_family {
+        return Err(format!(
+            "DecisionArbiter cross-family violation: proposer and challenger share family '{proposer_family:?}' (self-approval forbidden)"
+        ));
+    }
+    if policy == RoutingPolicyVersion::NeonAstraHighV2
+        && (proposer_family == ModelFamily::Claude || challenger_family == ModelFamily::Claude)
+    {
+        return Err(
+            "DecisionArbiter routing policy violation: Claude is forbidden under NeonAstraHighV2"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Build deterministic `(system_prompt, user_prompt)` for the primary proposer Run
+/// (Gemini Neon High) in round `round` of `max_rounds` (Spec §8.4).
+#[allow(clippy::too_many_arguments)]
+pub fn build_decision_proposer_prompts(
+    owner: &str,
+    repo: &str,
+    feature_id: &str,
+    topic: &str,
+    context_md: &str,
+    round: u32,
+    max_rounds: u32,
+    prior_objections: &[DecisionObjection],
+) -> (String, String) {
+    let system_prompt = format!(
+        "You are the primary architectural proposer (Gemini Neon High) for Feature Request '{feature_id}' \
+in {owner}/{repo} (round {round}/{max_rounds}). Propose a concrete, evidence-backed decision for \
+the topic, listing considered alternatives, codebase/primary-source evidence, constraints, and \
+explicit assumptions. NEVER override existing ADRs, security boundaries, Verification contracts, \
+or Project AutonomyMode. Do NOT create git commits; finish by calling submit_proposal(WayfinderTurn) \
+with action='resolve_ticket' and your structured decision in markdown_body."
+    );
+    let mut user_prompt = format!(
+        "# Feature Decision Proposal (Round {round}/{max_rounds})\n\n\
+- **Feature ID**: `{feature_id}`\n\
+- **Decision Topic**: {topic}\n\n\
+## Planning Context\n\n{context_md}\n"
+    );
+    if !prior_objections.is_empty() {
+        user_prompt.push_str("\n## Prior Cross-Model Challenger Objections (Must Address All)\n\n");
+        for obj in prior_objections {
+            let _ = writeln!(
+                &mut user_prompt,
+                "- **[{}] ({})**: {} — Required resolution: {}",
+                obj.id, obj.category, obj.summary, obj.required_resolution
+            );
+            if !obj.evidence.is_empty() {
+                let _ = writeln!(&mut user_prompt, "  - Evidence: {}", obj.evidence.join("; "));
+            }
+        }
+    }
+    (system_prompt, user_prompt)
+}
+
+/// Build deterministic `(system_prompt, user_prompt)` for the independent cross-family
+/// `AgentTaskRole::DecisionArbiter` challenger Run (Codex Astra 6.3 High, Spec §8.4, ADR-0019).
+#[allow(clippy::too_many_arguments)]
+pub fn build_decision_challenger_prompts(
+    owner: &str,
+    repo: &str,
+    feature_id: &str,
+    topic: &str,
+    proposer_model: &str,
+    proposal_summary: &str,
+    context_md: &str,
+    round: u32,
+    max_rounds: u32,
+) -> (String, String) {
+    let system_prompt = format!(
+        "You are executing AgentTaskRole::DecisionArbiter (independent cross-family challenger) \
+for Feature Request '{feature_id}' in {owner}/{repo} (round {round}/{max_rounds}). \
+Critically examine the proposal produced by '{proposer_model}' with clean context for contradictions, \
+missing evidence, unsafe assumptions, ADR conflicts, security regressions, or VerificationContract weakening. \
+HARD CONSTRAINTS: consensus can NEVER override existing ADRs, security boundaries, Verification contracts, \
+or Project AutonomyMode. Resolve ordinary engineering ambiguity with evidence; emit HumanOnlyBlocker \
+ONLY for genuine human-only prerequisites (credentials, interactive auth, privileged host ops, keychain, \
+external dashboards, billing, physical hardware) and NEVER solicit secrets in chat. \
+Finish by calling submit_proposal(DecisionVerdict) with Accept, Revise {{ objections }}, or HumanOnlyBlocker {{ blocker }}."
+    );
+    let user_prompt = format!(
+        "# Cross-Model Decision Cross-Examination (Round {round}/{max_rounds})\n\n\
+- **Feature ID**: `{feature_id}`\n\
+- **Decision Topic**: {topic}\n\
+- **Proposer Model**: `{proposer_model}`\n\n\
+## Candidate Decision Proposal\n\n{proposal_summary}\n\n\
+## Planning Context\n\n{context_md}\n"
+    );
+    (system_prompt, user_prompt)
+}
+
+/// Parse and structurally validate a raw JSON `DecisionVerdictProposal` (including nested
+/// `HumanOnlyBlocker::validate()` when `verdict` is `HumanOnlyBlocker`).
+pub fn parse_decision_verdict_proposal(raw_json: &str) -> Result<DecisionVerdictProposal, String> {
+    let parsed: DecisionVerdictProposal = serde_json::from_str(raw_json)
+        .map_err(|err| format!("invalid DecisionVerdictProposal JSON: {err}"))?;
+    if parsed.summary.trim().is_empty() {
+        return Err("DecisionVerdictProposal.summary must not be empty".into());
+    }
+    match &parsed.verdict {
+        DecisionVerdict::Accept => {}
+        DecisionVerdict::Revise { objections } => {
+            if objections.is_empty() {
+                return Err(
+                    "DecisionVerdict::Revise requires at least one concrete DecisionObjection"
+                        .into(),
+                );
+            }
+            for (idx, obj) in objections.iter().enumerate() {
+                if obj.id.trim().is_empty()
+                    || obj.summary.trim().is_empty()
+                    || obj.required_resolution.trim().is_empty()
+                {
+                    return Err(format!(
+                        "DecisionVerdict::Revise.objections[{idx}] requires non-empty id, summary, and required_resolution"
+                    ));
+                }
+            }
+        }
+        DecisionVerdict::HumanOnlyBlocker { blocker } => {
+            blocker
+                .validate()
+                .map_err(|errs| format!("invalid HumanOnlyBlocker: {}", errs.join("; ")))?;
+        }
+    }
+    Ok(parsed)
+}
+
+/// Build a typed `DecisionRoundCapExceeded` `HumanOnlyBlocker` when cross-model arbitration
+/// reaches `max_rounds` (`<= 3`) without convergence (Spec §8.4–§8.5, ADR-0019).
+#[allow(clippy::too_many_arguments)]
+pub fn build_impasse_blocker(
+    blocker_id: String,
+    feature_id: String,
+    workitem_id: String,
+    topic: &str,
+    rounds_used: u32,
+    last_objections: &[DecisionObjection],
+    planning_revision: u64,
+    created_at_ms: i64,
+) -> HumanOnlyBlocker {
+    let objection_brief = if last_objections.is_empty() {
+        "models did not converge within the round cap".to_string()
+    } else {
+        last_objections
+            .iter()
+            .map(|o| format!("[{}] {}", o.id, o.summary))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    HumanOnlyBlocker {
+        blocker_id: blocker_id.clone(),
+        feature_id,
+        workitem_id,
+        kind: HumanOnlyBlockerKind::DecisionRoundCapExceeded,
+        summary: format!(
+            "Cross-model DecisionArbiter reached {rounds_used}-round impasse on '{topic}': {objection_brief}"
+        ),
+        required_action: format!(
+            "Adjudicate decision '{topic}' via TSFConsole or CLI and confirm resolution for blocker '{blocker_id}'."
+        ),
+        verification: VerificationRequirement::OperatorConfirmation {
+            confirmation_key: format!("arbiter-impasse:{blocker_id}:rev-{planning_revision}"),
+        },
+        planning_revision: planning_revision.max(1) as i64,
+        created_at_ms,
+    }
+}
+
+/// Build a typed cap-exceeded `HumanOnlyBlocker` (`PlanningTurnCapExceeded`, `TicketCapExceeded`,
+/// or `ReplanCapExceeded`) with deterministic `OperatorConfirmation` verification (Spec §8.5).
+#[allow(clippy::too_many_arguments)]
+pub fn build_cap_exceeded_blocker(
+    blocker_id: String,
+    feature_id: String,
+    workitem_id: String,
+    kind: HumanOnlyBlockerKind,
+    summary: String,
+    required_action: String,
+    planning_revision: u64,
+    created_at_ms: i64,
+) -> HumanOnlyBlocker {
+    HumanOnlyBlocker {
+        blocker_id: blocker_id.clone(),
+        feature_id,
+        workitem_id,
+        kind,
+        summary,
+        required_action,
+        verification: VerificationRequirement::OperatorConfirmation {
+            confirmation_key: format!(
+                "cap-override:{}:{blocker_id}:rev-{planning_revision}",
+                kind.as_str()
+            ),
+        },
+        planning_revision: planning_revision.max(1) as i64,
+        created_at_ms,
+    }
+}
+
+/// Deterministically compute the canonical SHA-256 hash binding a feature plan's
+/// `(planning_revision, spec_summary_md, ticket_dag)` for `PlanAuthorization` (Spec §8.3, §8.6).
+pub fn compute_feature_plan_sha256(
+    planning_revision: u64,
+    spec_summary_md: &str,
+    ticket_dag: &[CheckpointTicketNode],
+) -> String {
+    let mut sorted = ticket_dag.to_vec();
+    sorted.sort_by(|a, b| {
+        a.issue_number
+            .cmp(&b.issue_number)
+            .then_with(|| a.node_slug.cmp(&b.node_slug))
+    });
+    for node in &mut sorted {
+        node.blocked_by_issue_numbers.sort_unstable();
+        node.blocked_by_issue_numbers.dedup();
+    }
+    let payload = serde_json::json!({
+        "planning_revision": planning_revision,
+        "spec_summary_md": spec_summary_md.trim(),
+        "ticket_dag": sorted,
+    });
+    let canonical = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_family_validation_rejects_self_approval_and_claude_under_v2() {
+        assert!(
+            validate_arbiter_cross_family(
+                ModelFamily::Gemini,
+                ModelFamily::OpenAi,
+                RoutingPolicyVersion::NeonAstraHighV2
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arbiter_cross_family(
+                ModelFamily::OpenAi,
+                ModelFamily::Gemini,
+                RoutingPolicyVersion::NeonAstraHighV2
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arbiter_cross_family(
+                ModelFamily::Gemini,
+                ModelFamily::Gemini,
+                RoutingPolicyVersion::NeonAstraHighV2
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arbiter_cross_family(
+                ModelFamily::Gemini,
+                ModelFamily::Claude,
+                RoutingPolicyVersion::NeonAstraHighV2
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn clamp_decision_rounds_enforces_1_to_3() {
+        assert_eq!(clamp_decision_rounds(0), 1);
+        assert_eq!(clamp_decision_rounds(1), 1);
+        assert_eq!(clamp_decision_rounds(2), 2);
+        assert_eq!(clamp_decision_rounds(3), 3);
+        assert_eq!(clamp_decision_rounds(99), 3);
+    }
+
+    #[test]
+    fn feature_plan_sha256_is_deterministic_regardless_of_node_order() {
+        let n1 = CheckpointTicketNode {
+            node_slug: "a".into(),
+            issue_number: 101,
+            title: "First".into(),
+            blocked_by_issue_numbers: vec![],
+            contract_sha256: "c1".into(),
+        };
+        let n2 = CheckpointTicketNode {
+            node_slug: "b".into(),
+            issue_number: 102,
+            title: "Second".into(),
+            blocked_by_issue_numbers: vec![101],
+            contract_sha256: "c2".into(),
+        };
+        let h1 = compute_feature_plan_sha256(1, "spec v1", &[n1.clone(), n2.clone()]);
+        let h2 = compute_feature_plan_sha256(1, "spec v1", &[n2, n1]);
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+    }
 }

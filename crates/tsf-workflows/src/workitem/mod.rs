@@ -11,6 +11,7 @@ mod check;
 pub mod climb;
 mod decompose;
 pub mod explore;
+pub mod feature_planning;
 mod implement;
 pub mod inception;
 mod mailbox;
@@ -59,6 +60,14 @@ use check::run_check_with_six_gate_triage;
 use climb::run_climb_issue_task;
 use decompose::{run_approve_plan_task, run_decompose_task};
 use explore::run_explore_task;
+pub use feature_planning::{
+    ApproveFeaturePlanSignal, ApproveFeatureStageSignal, ArbiterRoundsOutcome,
+    FEATURE_INVOLVEMENT_PATCH, FeaturePlanningState, FeaturePlanningStatus,
+    NotifyChildMergedSignal, ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal,
+    RequestFeatureStageChangesSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
+    run_decision_arbiter_rounds,
+};
+use feature_planning::{ParkedBranchBlocker, PendingStageDecision, advance_feature_planning_step};
 use implement::{publish_implement_effects, run_implement_task};
 pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
 use review::{
@@ -400,6 +409,9 @@ pub struct WorkItemCarryOverState {
     pub last_green_check_perf_sha: Option<String>,
     #[serde(default)]
     pub last_green_check_toolchain_fp: Option<String>,
+    /// Phase 3 Feature Request planning state (`Spec §8.1–§8.7`, `ADR-0019`).
+    #[serde(default)]
+    pub feature_planning: Option<FeaturePlanningState>,
 }
 
 /// Per-companion-repository PR and SHA state tracked inside a multi-repo primary
@@ -983,6 +995,8 @@ pub struct WorkItemWorkflow {
     pub(crate) last_green_check_base_sha: Option<String>,
     pub(crate) last_green_check_perf_sha: Option<String>,
     pub(crate) last_green_check_toolchain_fp: Option<String>,
+    // Phase 3 Feature Request planning, cross-model DecisionArbiter, HumanOnlyBlocker & frontier state (ADR-0019)
+    pub(crate) feature_planning: Option<FeaturePlanningState>,
 }
 
 #[allow(clippy::disallowed_types)]
@@ -1123,6 +1137,9 @@ impl WorkItemWorkflow {
         self.last_green_check_base_sha = carried.last_green_check_base_sha;
         self.last_green_check_perf_sha = carried.last_green_check_perf_sha;
         self.last_green_check_toolchain_fp = carried.last_green_check_toolchain_fp;
+        if self.feature_planning.is_none() {
+            self.feature_planning = carried.feature_planning;
+        }
     }
 
     fn export_carried_state(&self) -> WorkItemCarryOverState {
@@ -1238,6 +1255,7 @@ impl WorkItemWorkflow {
             last_green_check_base_sha: self.last_green_check_base_sha.clone(),
             last_green_check_perf_sha: self.last_green_check_perf_sha.clone(),
             last_green_check_toolchain_fp: self.last_green_check_toolchain_fp.clone(),
+            feature_planning: self.feature_planning.clone(),
         }
     }
 
@@ -2151,6 +2169,26 @@ impl WorkItemWorkflow {
                 continue;
             }
 
+            // 5f. Execute Phase 3 Feature Request planning state machine (short-circuits BEFORE
+            //     calling `ctx.patched("feature-involvement-v1")` so legacy non-feature histories
+            //     replay 100% identically without recording any extra patch marker!).
+            let has_feature_work = ctx.state(|s| {
+                !s.paused
+                    && !s.halted
+                    && s.quota_resume_at_ms.is_none()
+                    && s.feature_planning
+                        .as_ref()
+                        .is_some_and(FeaturePlanningState::has_pending_work)
+            });
+            if has_feature_work {
+                ctx.state_mut(|s| s.stall_deadline_ms = None);
+                let _ = advance_feature_planning_step(ctx, &input).await?;
+                if ctx.state(|s| s.closed) {
+                    break;
+                }
+                continue;
+            }
+
             // 5. Execute serialized `Implement` Task (at most 1 active child `run/<ulid>`).
             if let Some(issue_num) = ctx.state_mut(|s| s.pending_implement.take()) {
                 ctx.state_mut(|s| s.stall_deadline_ms = None);
@@ -2195,6 +2233,149 @@ impl WorkItemWorkflow {
     pub fn snapshot(&self, _ctx: &WorkflowContextView) -> WorkItemWorkflowSnapshot {
         self.snapshot_state(self.kind.unwrap_or(WorkItemKind::Delivery))
     }
+
+    /// Start Phase 3 Feature Request planning on this parent `WorkItemWorkflow` (Spec §8.1–§8.3).
+    #[signal(name = "start_feature_planning")]
+    pub fn start_feature_planning(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: StartFeaturePlanningSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        self.last_issue_number = Some(signal.feature_request.parent_issue_number);
+        self.feature_planning = Some(FeaturePlanningState::from_start_signal(signal));
+        self.phase_label = "feature_wayfinder".into();
+    }
+
+    /// Approve the current `hands_on` planning stage (`Wayfinder` or `SpecAuthoring`).
+    #[signal(name = "approve_feature_stage")]
+    pub fn approve_feature_stage(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ApproveFeatureStageSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        if let Some(fp) = &mut self.feature_planning {
+            fp.pending_stage_decisions.push(PendingStageDecision {
+                stage: signal.stage,
+                planning_revision: signal.planning_revision,
+                approved: true,
+                feedback: signal.note,
+            });
+        }
+    }
+
+    /// Request changes on the current `hands_on` planning stage (`Wayfinder` or `SpecAuthoring`).
+    #[signal(name = "request_feature_stage_changes")]
+    pub fn request_feature_stage_changes(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: RequestFeatureStageChangesSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        if let Some(fp) = &mut self.feature_planning {
+            fp.pending_stage_decisions.push(PendingStageDecision {
+                stage: signal.stage,
+                planning_revision: signal.planning_revision,
+                approved: false,
+                feedback: Some(signal.feedback),
+            });
+        }
+    }
+
+    /// Approve a Feature Request's Consolidated Checkpoint or Ticket DAG bound to `(planning_revision, plan_sha256)`.
+    #[signal(name = "approve_feature_plan")]
+    pub fn approve_feature_plan(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ApproveFeaturePlanSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        if let Some(fp) = &mut self.feature_planning {
+            fp.pending_plan_approvals.push(signal);
+        }
+    }
+
+    /// Request changes on a Feature Request's Consolidated Checkpoint Review Package (bounded by `max_replans`).
+    #[signal(name = "request_feature_plan_changes")]
+    pub fn request_feature_plan_changes(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: RequestFeaturePlanChangesSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        if let Some(fp) = &mut self.feature_planning {
+            fp.pending_plan_change_requests.push(signal);
+        }
+    }
+
+    /// Deliver an operator resolution for a parked `HumanOnlyBlocker` (verified before resume, Spec §8.5).
+    #[signal(name = "resolve_human_blocker")]
+    pub fn resolve_human_blocker(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ResolveHumanBlockerSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        if let Some(fp) = &mut self.feature_planning {
+            fp.pending_blocker_resolutions.push(signal);
+        }
+    }
+
+    /// Park a specific delivery child branch on a typed `HumanOnlyBlocker` at zero idle leases
+    /// while allowing independent parallel branches to continue (Spec §8.5).
+    #[signal(name = "park_feature_branch_blocker")]
+    pub fn park_feature_branch_blocker(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: ParkBranchBlockerSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        if let Some(fp) = &mut self.feature_planning
+            && signal.blocker.validate().is_ok()
+        {
+            let blocker_id = signal.blocker.blocker_id.clone();
+            if !fp.active_blockers.iter().any(|b| b.blocker_id == blocker_id) {
+                fp.active_blockers.push(signal.blocker);
+            }
+            if !fp
+                .parked_branches
+                .iter()
+                .any(|p| p.branch_issue_number == signal.branch_issue_number && p.blocker_id == blocker_id)
+            {
+                fp.parked_branches.push(ParkedBranchBlocker {
+                    branch_issue_number: signal.branch_issue_number,
+                    blocker_id,
+                });
+            }
+        }
+    }
+
+    /// Notify the parent Feature `WorkItemWorkflow` that a child ticket PR merged, triggering
+    /// verified default-branch merge verification and frontier reconciliation (Spec §8.3).
+    #[signal(name = "notify_child_merged")]
+    pub fn notify_child_merged(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        signal: NotifyChildMergedSignal,
+    ) {
+        self.received_signals = self.received_signals.saturating_add(1);
+        if let Some(fp) = &mut self.feature_planning {
+            fp.pending_child_merges.push(signal);
+        }
+    }
+
+    /// Query the current Phase 3 Feature Request planning, checkpoint, blocker, and frontier status.
+    #[query(name = "feature_planning_status")]
+    pub fn feature_planning_status(
+        &self,
+        _ctx: &WorkflowContextView,
+    ) -> Option<FeaturePlanningStatus> {
+        let project_autonomy = self.autonomy_mode.unwrap_or(AutonomyMode::HumanMerge);
+        self.feature_planning
+            .as_ref()
+            .map(|fp| fp.to_status(project_autonomy))
+    }
 }
 
 impl WorkItemWorkflow {
@@ -2220,6 +2401,13 @@ impl WorkItemWorkflow {
             || self.pending_clarification_resumed.is_some()
             || self.pending_rejected_clarification.is_some()
             || self.quota_resume_at_ms.is_some()
+            || (!self.paused
+                && !self.halted
+                && self.quota_resume_at_ms.is_none()
+                && self
+                    .feature_planning
+                    .as_ref()
+                    .is_some_and(FeaturePlanningState::has_pending_work))
             || self.closed
     }
 }
