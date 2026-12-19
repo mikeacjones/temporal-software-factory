@@ -4,9 +4,9 @@
 //! (Spec §3.1–§3.2, §5.3, ADR-0014 amended, ADR-0017).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use axum::Json;
@@ -54,27 +54,42 @@ impl AuthenticatedCaller {
     }
 }
 
-type ActiveDeviceStreams = BTreeMap<String, Vec<(u64, oneshot::Sender<()>)>>;
+#[derive(Debug)]
+struct RegisteredDeviceStream {
+    stream_id: u64,
+    revoked: Arc<AtomicBool>,
+    cancel_tx: oneshot::Sender<()>,
+    done_rx: oneshot::Receiver<()>,
+}
+
+type ActiveDeviceStreams = BTreeMap<String, Vec<RegisteredDeviceStream>>;
 
 /// Active SSE / long-poll stream registry owned by `tsf ingress` so device revocation
-/// immediately tears down every open stream belonging to the revoked `device_id` (Spec §3.2).
+/// immediately tears down every open stream belonging to the revoked `device_id` and awaits
+/// confirmed teardown completion before acknowledging revocation (Spec §3.2).
 #[derive(Debug, Default)]
 pub struct DeviceStreamRegistry {
     next_id: AtomicU64,
     active: Mutex<ActiveDeviceStreams>,
 }
 
-/// RAII registration guard that unregisters a stream on normal disconnect.
+/// RAII registration guard that unregisters a stream on exit and signals teardown completion
+/// to any awaiting revocation caller.
 pub struct ActiveStreamGuard {
     registry: Arc<DeviceStreamRegistry>,
     device_id: String,
     stream_id: u64,
+    pub revoked: Arc<AtomicBool>,
     pub cancel_rx: oneshot::Receiver<()>,
+    done_tx: Option<oneshot::Sender<()>>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self.registry.unregister(&self.device_id, self.stream_id);
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -86,42 +101,68 @@ impl DeviceStreamRegistry {
     /// Register a newly opened SSE or long-poll stream for `device_id`.
     pub fn register(self: &Arc<Self>, device_id: &str) -> ActiveStreamGuard {
         let stream_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let revoked = Arc::new(AtomicBool::new(false));
         let mut guard = self.active.lock().expect("stream registry mutex");
         guard
             .entry(device_id.to_string())
             .or_default()
-            .push((stream_id, tx));
+            .push(RegisteredDeviceStream {
+                stream_id,
+                revoked: Arc::clone(&revoked),
+                cancel_tx,
+                done_rx,
+            });
         ActiveStreamGuard {
             registry: Arc::clone(self),
             device_id: device_id.to_string(),
             stream_id,
-            cancel_rx: rx,
+            revoked,
+            cancel_rx,
+            done_tx: Some(done_tx),
         }
     }
 
     fn unregister(&self, device_id: &str, stream_id: u64) {
         let mut guard = self.active.lock().expect("stream registry mutex");
         if let Some(entries) = guard.get_mut(device_id) {
-            entries.retain(|(id, _)| *id != stream_id);
+            entries.retain(|entry| entry.stream_id != stream_id);
             if entries.is_empty() {
                 guard.remove(device_id);
             }
         }
     }
 
-    /// Immediately terminate every open SSE/long-poll stream for `device_id`, returning the
-    /// exact count of streams signalled for teardown.
-    pub fn terminate_device_streams(&self, device_id: &str) -> u64 {
+    /// Immediately terminate every open SSE/long-poll stream for `device_id` and await confirmed
+    /// teardown completion (up to `timeout`) before returning `(signalled_count, all_confirmed)`.
+    pub async fn terminate_device_streams_and_wait(
+        &self,
+        device_id: &str,
+        timeout: Duration,
+    ) -> (u64, bool) {
         let entries = {
             let mut guard = self.active.lock().expect("stream registry mutex");
             guard.remove(device_id).unwrap_or_default()
         };
         let count = entries.len() as u64;
-        for (_, tx) in entries {
-            let _ = tx.send(());
+        let mut done_waiters = Vec::with_capacity(entries.len());
+        for entry in entries {
+            entry.revoked.store(true, Ordering::Release);
+            let _ = entry.cancel_tx.send(());
+            done_waiters.push(entry.done_rx);
         }
-        count
+        if done_waiters.is_empty() {
+            return (0, true);
+        }
+        let all_confirmed = tokio::time::timeout(timeout, async move {
+            for rx in done_waiters {
+                let _ = rx.await;
+            }
+        })
+        .await
+        .is_ok();
+        (count, all_confirmed)
     }
 
     pub fn active_stream_count(&self, device_id: &str) -> usize {

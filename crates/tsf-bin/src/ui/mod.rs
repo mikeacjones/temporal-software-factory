@@ -14,13 +14,16 @@ pub mod qr;
 pub mod routes;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, patch, post};
+use temporalio_client::Client;
 use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_activities::webhook::{ProjectsProvider, WebhookProcessor};
 use tsf_adapters::console_auth::PairingChallengeStore;
@@ -31,9 +34,95 @@ use tsf_adapters::pr_inspect::PrInspectionGitHubSource;
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::CidrAllowlist;
 
+use crate::ctl_release::{
+    ReleaseCliError, ReleaseDispatchReport, ReleaseRestageArgs, ReleaseStageArgs,
+    dispatch_release_restage, dispatch_release_stage,
+};
+use crate::schedule::{ScheduleCliError, ScheduleReconcileReport, reconcile_project_schedules};
 pub use actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
 pub use auth::{AuthenticatedCaller, DeviceStreamRegistry};
+pub use console_routes::{
+    ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+    DefaultApprovalOperationExecutor,
+};
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
+
+type BoxUiFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Dispatcher for pre-tag release staging & restaging (`POST /api/v1/releases/...`).
+pub trait UiReleaseClient: Send + Sync {
+    fn stage_release<'a>(
+        &'a self,
+        args: ReleaseStageArgs,
+    ) -> BoxUiFuture<'a, Result<ReleaseDispatchReport, ReleaseCliError>>;
+
+    fn restage_release<'a>(
+        &'a self,
+        args: ReleaseRestageArgs,
+    ) -> BoxUiFuture<'a, Result<ReleaseDispatchReport, ReleaseCliError>>;
+}
+
+/// Live Temporal implementation of [`UiReleaseClient`] delegating to `ctl_release`.
+#[derive(Clone)]
+pub struct TemporalUiReleaseClient {
+    client: Client,
+    state_dir: PathBuf,
+}
+
+impl TemporalUiReleaseClient {
+    pub fn new(client: Client, state_dir: PathBuf) -> Self {
+        Self { client, state_dir }
+    }
+}
+
+impl UiReleaseClient for TemporalUiReleaseClient {
+    fn stage_release<'a>(
+        &'a self,
+        args: ReleaseStageArgs,
+    ) -> BoxUiFuture<'a, Result<ReleaseDispatchReport, ReleaseCliError>> {
+        Box::pin(async move { dispatch_release_stage(&self.client, &self.state_dir, &args).await })
+    }
+
+    fn restage_release<'a>(
+        &'a self,
+        args: ReleaseRestageArgs,
+    ) -> BoxUiFuture<'a, Result<ReleaseDispatchReport, ReleaseCliError>> {
+        Box::pin(async move { dispatch_release_restage(&self.client, &self.state_dir, &args).await })
+    }
+}
+
+/// Dispatcher for on-demand Temporal schedule reconciliation (`POST /local/v1/schedules/reconcile`).
+pub trait UiScheduleReconciler: Send + Sync {
+    fn reconcile_schedules<'a>(
+        &'a self,
+        project_filter: Option<String>,
+    ) -> BoxUiFuture<'a, Result<ScheduleReconcileReport, ScheduleCliError>>;
+}
+
+/// Live Temporal implementation of [`UiScheduleReconciler`] delegating to `schedule::reconcile_project_schedules`.
+#[derive(Clone)]
+pub struct TemporalUiScheduleReconciler {
+    client: Client,
+    state_dir: PathBuf,
+}
+
+impl TemporalUiScheduleReconciler {
+    pub fn new(client: Client, state_dir: PathBuf) -> Self {
+        Self { client, state_dir }
+    }
+}
+
+impl UiScheduleReconciler for TemporalUiScheduleReconciler {
+    fn reconcile_schedules<'a>(
+        &'a self,
+        project_filter: Option<String>,
+    ) -> BoxUiFuture<'a, Result<ScheduleReconcileReport, ScheduleCliError>> {
+        Box::pin(async move {
+            reconcile_project_schedules(&self.client, &self.state_dir, project_filter.as_deref())
+                .await
+        })
+    }
+}
 
 /// Configuration inputs for [`UiConsoleState`].
 pub struct UiConsoleConfig {
@@ -63,6 +152,12 @@ pub struct UiConsoleState {
     pub ruleset_reconciler: Option<Arc<dyn RulesetProtectionReconciler>>,
     pub app_ids_by_owner: BTreeMap<String, u64>,
     pub schedules: Option<Arc<dyn UiScheduleClient>>,
+    /// Dispatcher for real pre-tag release staging/restaging via Temporal.
+    pub release_client: Option<Arc<dyn UiReleaseClient>>,
+    /// Dispatcher for real on-demand Temporal schedule reconciliation.
+    pub schedule_reconciler: Option<Arc<dyn UiScheduleReconciler>>,
+    /// Explicit approval execution dispatcher keyed by `operation_id` and `manifest.operation`.
+    pub approval_executor: Arc<dyn ApprovalOperationExecutor>,
     /// Ingress-owned in-memory 120s single-use pairing challenges (never written to disk, Spec §3.2).
     pub pairing_challenges: Arc<PairingChallengeStore>,
     /// Ingress-owned active SSE / long-poll stream registry for immediate revocation teardown.
@@ -71,10 +166,23 @@ pub struct UiConsoleState {
     pub tls_spki_pin: Option<String>,
     /// Optional `ingress-control.sock` path used by `tsf console helper` to proxy pairing/revocation RPCs.
     pub ingress_control_socket: Option<PathBuf>,
+    /// Optional explicit reachable `(lan_host, port)` override for helper-generated pairing URIs.
+    pub lan_host_override: Option<(String, u16)>,
 }
 
 impl UiConsoleState {
     pub fn new(cfg: UiConsoleConfig) -> Self {
+        // Startup crash-recovery: transition any interrupted `approved_executing` approvals
+        // into `uncertain_reconciling` so callers reconcile by `operation_id` (Spec §1.6).
+        if let Ok(guard) = cfg.ledger.lock()
+            && let Ok(recovered) = guard.recover_interrupted_approvals(auth::current_unix_ms())
+            && !recovered.is_empty()
+        {
+            tracing::warn!(
+                count = recovered.len(),
+                "recovered interrupted approved_executing approvals into uncertain_reconciling"
+            );
+        }
         Self {
             ledger: cfg.ledger,
             projects: cfg.projects,
@@ -91,10 +199,14 @@ impl UiConsoleState {
             ruleset_reconciler: None,
             app_ids_by_owner: BTreeMap::new(),
             schedules: None,
+            release_client: None,
+            schedule_reconciler: None,
+            approval_executor: Arc::new(DefaultApprovalOperationExecutor),
             pairing_challenges: Arc::new(PairingChallengeStore::new()),
             stream_registry: Arc::new(DeviceStreamRegistry::new()),
             tls_spki_pin: None,
             ingress_control_socket: None,
+            lan_host_override: None,
         }
     }
 
@@ -160,6 +272,36 @@ impl UiConsoleState {
     /// Attach the `ingress-control.sock` path so `tsf console helper` proxies pairing & revocation RPCs.
     pub fn with_ingress_control_socket(mut self, socket_path: PathBuf) -> Self {
         self.ingress_control_socket = Some(socket_path);
+        self
+    }
+
+    /// Attach the Temporal release staging dispatcher (`POST /api/v1/releases/...`).
+    pub fn with_release_client(mut self, release_client: Arc<dyn UiReleaseClient>) -> Self {
+        self.release_client = Some(release_client);
+        self
+    }
+
+    /// Attach the Temporal schedule reconciler (`POST /local/v1/schedules/reconcile`).
+    pub fn with_schedule_reconciler(
+        mut self,
+        schedule_reconciler: Arc<dyn UiScheduleReconciler>,
+    ) -> Self {
+        self.schedule_reconciler = Some(schedule_reconciler);
+        self
+    }
+
+    /// Override the approval execution dispatcher (defaults to [`DefaultApprovalOperationExecutor`]).
+    pub fn with_approval_executor(
+        mut self,
+        approval_executor: Arc<dyn ApprovalOperationExecutor>,
+    ) -> Self {
+        self.approval_executor = approval_executor;
+        self
+    }
+
+    /// Explicitly configure reachable `(lan_host, port)` used for helper-generated pairing URIs.
+    pub fn with_lan_host_override(mut self, lan_host: impl Into<String>, port: u16) -> Self {
+        self.lan_host_override = Some((lan_host.into(), port));
         self
     }
 }

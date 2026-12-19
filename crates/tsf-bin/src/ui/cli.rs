@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +21,7 @@ use clap::{Args, Subcommand};
 use thiserror::Error;
 use tsf_activities::webhook::FileProjectsProvider;
 use tsf_adapters::console_auth::{
-    ConsoleAuthError, PairingChallengeStore, build_pair_v2_uri, ensure_console_tls_identity,
+    ConsoleAuthError, build_pair_v2_uri, ensure_console_tls_identity,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::ledger::{LedgerError, RunsLedger};
@@ -62,6 +62,9 @@ pub enum ConsoleCliError {
 
     #[error("ingress-control.sock IPC error: {0}")]
     ControlIpc(#[from] IngressControlError),
+
+    #[error("tsf ingress is not running (control socket '{}' unavailable); start `tsf ingress` before pairing or revoking devices", socket_path.display())]
+    IngressUnavailable { socket_path: PathBuf },
 
     #[error("local helper error: {0}")]
     Helper(#[from] HelperUdsError),
@@ -236,6 +239,11 @@ async fn run_console_pair(pair_args: ConsolePairArgs) -> Result<(), ConsoleCliEr
         .control_socket
         .clone()
         .unwrap_or_else(|| default_ingress_control_socket_path(&state_dir));
+    if !control_socket.exists() {
+        return Err(ConsoleCliError::IngressUnavailable {
+            socket_path: control_socket,
+        });
+    }
     let opener_bin = pair_args
         .opener
         .clone()
@@ -243,23 +251,8 @@ async fn run_console_pair(pair_args: ConsolePairArgs) -> Result<(), ConsoleCliEr
     let opener: Arc<dyn UrlSchemeOpener> = Arc::new(CommandUrlSchemeOpener::new(opener_bin));
     let mut stdout = std::io::stdout();
 
-    if control_socket.exists() {
-        return execute_console_pair_via_control_socket(
-            pair_args,
-            &control_socket,
-            Some(opener),
-            &mut stdout,
-        )
-        .await;
-    }
-
-    // Fallback when ingress isn't running yet (e.g. unit/offline rendering): generate an
-    // ephemeral v=2 challenge URI with real SPKI pin (still NEVER embedding any reusable token).
-    let mut kc = FactoryKeychain::in_dir(&state_dir);
-    if let Ok(exe) = std::env::current_exe() {
-        kc = kc.with_trusted_bin(exe);
-    }
-    execute_console_pair_with_store(pair_args, &kc, Some(opener), &mut stdout)
+    execute_console_pair_via_control_socket(pair_args, &control_socket, Some(opener), &mut stdout)
+        .await
 }
 
 async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliError> {
@@ -504,53 +497,6 @@ pub async fn execute_console_pair_via_control_socket(
     )
 }
 
-/// Testable offline execution core for `tsf console pair [--qr]` (always emits Phase 3 `v=2`
-/// single-use challenge + TLS SPKI pin URI — NEVER embeds `tsf-ui-operator-secret` or any
-/// reusable Bearer token!).
-pub fn execute_console_pair_with_store(
-    args: ConsolePairArgs,
-    _secret_store: &dyn SecretStore,
-    opener: Option<Arc<dyn UrlSchemeOpener>>,
-    out: &mut dyn Write,
-) -> Result<(), ConsoleCliError> {
-    let state_dir = match &args.state_dir {
-        Some(d) => d.clone(),
-        None => default_state_dir().map_err(|e| ConsoleCliError::StateDir(e.to_string()))?,
-    };
-    fs::create_dir_all(&state_dir)?;
-    let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
-
-    let (lan_host, port) = resolve_console_lan_host_and_port(&args, &state_dir);
-    let tls_identity = ensure_console_tls_identity(
-        &state_dir.join("tls"),
-        &[lan_host.clone(), "127.0.0.1".to_string()],
-        &["localhost".to_string()],
-    )?;
-    let store = PairingChallengeStore::new();
-    let challenge = store.create_challenge(
-        &args.name,
-        if args.qr {
-            Some(ConsoleDevicePlatform::Ios)
-        } else {
-            Some(ConsoleDevicePlatform::MacosLan)
-        },
-        &tls_identity.spki_pin_sha256,
-        &lan_host,
-        port,
-        crate::ui::auth::current_unix_ms(),
-    )?;
-
-    emit_pair_challenge_output(
-        &args,
-        &lan_host,
-        port,
-        &challenge.pair_uri,
-        &challenge.challenge,
-        opener,
-        out,
-    )
-}
-
 fn emit_pair_challenge_output(
     args: &ConsolePairArgs,
     lan_host: &str,
@@ -597,7 +543,7 @@ fn emit_pair_challenge_output(
     Ok(())
 }
 
-fn resolve_console_lan_host_and_port(args: &ConsolePairArgs, state_dir: &std::path::Path) -> (String, u16) {
+fn resolve_console_lan_host_and_port(args: &ConsolePairArgs, state_dir: &Path) -> (String, u16) {
     let host_cfg = fs::read_to_string(state_dir.join("host.toml"))
         .ok()
         .and_then(|raw| HostConfig::from_toml_str(&raw).ok());
@@ -627,6 +573,56 @@ fn resolve_console_lan_host_and_port(args: &ConsolePairArgs, state_dir: &std::pa
     let lan_host =
         select_console_lan_host(args.lan_host.as_deref(), ui_bind, &allowlist, &detected_ips);
     (lan_host, port)
+}
+
+/// Resolve the real detected/configured reachable LAN/WireGuard host and `:7334` port for
+/// helper-generated pairing URIs (returns `None` if only loopback is available).
+pub fn resolve_reachable_console_lan_host_and_port(
+    state_dir: Option<&Path>,
+) -> Option<(String, u16)> {
+    let host_cfg = state_dir
+        .and_then(|d| fs::read_to_string(d.join("host.toml")).ok())
+        .and_then(|raw| HostConfig::from_toml_str(&raw).ok());
+    let ui_bind = host_cfg
+        .as_ref()
+        .map(|c| c.ingress.ui_bind.as_str())
+        .unwrap_or("0.0.0.0:7334");
+    let port = parse_bind_port(ui_bind).unwrap_or(7334);
+    let cidrs = host_cfg
+        .as_ref()
+        .map(|c| c.ingress.ui_allowed_cidrs.clone())
+        .unwrap_or_else(|| {
+            vec![
+                "127.0.0.0/8".into(),
+                "192.168.3.0/24".into(),
+                "192.168.1.0/24".into(),
+            ]
+        });
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap_or_else(|_| {
+        CidrAllowlist::from_strings(&["127.0.0.0/8".into()]).expect("loopback CIDR")
+    });
+    let detected_ips = detect_active_ipv4_addrs();
+    let candidate = select_console_lan_host(None, ui_bind, &allowlist, &detected_ips);
+    if !is_loopback_host(&candidate) {
+        return Some((candidate, port));
+    }
+    if let Some(first_lan) = detected_ips
+        .into_iter()
+        .find(|ip| !ip.is_loopback() && !ip.is_unspecified())
+    {
+        return Some((first_lan.to_string(), port));
+    }
+    None
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let clean = strip_host_port(host);
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 /// Build the Phase 3 `tsf-console://pair?v=2&lan=<lan_ip>:<port>&local=127.0.0.1:<port>&challenge=<c>&pin=<spki_pin>` URI.
@@ -737,7 +733,7 @@ fn format_url_host(host: &str) -> String {
     }
 }
 
-fn detect_active_ipv4_addrs() -> Vec<Ipv4Addr> {
+pub fn detect_active_ipv4_addrs() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     // SAFETY: `getifaddrs` allocates a linked list of interface descriptors owned until `freeifaddrs`.
     unsafe {

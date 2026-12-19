@@ -9,13 +9,14 @@ use thiserror::Error;
 use tsf_policy::console_contracts::{
     APPROVAL_MANIFEST_TTL_MS, ApprovalDecision, ApprovalDecisionRequest, ApprovalManifest,
     ApprovalStatus, ApprovalVerificationError, AttachmentMode, CallerAuthority,
-    ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind,
-    ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState, FeatureSummaryDto,
-    HumanOnlyBlockerDto, ProposalKind, ProposalOrigin, RequiredAuthority, ResyncRequiredResponse,
-    SESSION_EVENT_SCHEMA_VERSION, SessionAttachmentDto, SessionEvent, SessionEventKind,
-    SessionExecutionMode, SessionProfile, SessionProposalDto, SessionState, SessionSummaryDto,
-    SessionTurnDto, SessionTurnState, WRITER_LEASE_TTL_MS,
+    CheckpointPackageDto, ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits,
+    ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState,
+    FeatureSummaryDto, HumanOnlyBlockerDto, ProposalKind, ProposalOrigin, RequiredAuthority,
+    ResyncRequiredResponse, SESSION_EVENT_SCHEMA_VERSION, SessionAttachmentDto, SessionEvent,
+    SessionEventKind, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionState,
+    SessionSummaryDto, SessionTurnDto, SessionTurnState, WRITER_LEASE_TTL_MS,
 };
+use tsf_policy::feature::VerificationRequirement;
 
 use crate::crypto::sha256_hex;
 use crate::keychain::random_hex;
@@ -64,6 +65,9 @@ pub enum SessionLedgerError {
     #[error("feature plan authorization conflict: {0}")]
     PlanConflict(String),
 
+    #[error("human-only blocker verification failed: {0}")]
+    BlockerVerificationFailed(String),
+
     #[error("event cursor out of retained range (resync_required)")]
     ResyncRequired(ResyncRequiredResponse),
 }
@@ -92,6 +96,8 @@ pub struct SessionListFilter {
     pub project_id: Option<String>,
     pub state: Option<SessionState>,
     pub limit: Option<usize>,
+    /// When true (remote paired callers), strictly excludes `host_onboarding` and `repo_onboarding`.
+    pub exclude_local_only_profiles: bool,
 }
 
 /// Parameters for attaching/renewing a writer lease or observer on a session.
@@ -125,6 +131,7 @@ pub struct CloseSessionOutcome {
 #[derive(Debug, Clone)]
 pub struct SubmitTurnParams {
     pub session_id: String,
+    pub caller_device_id: String,
     pub idempotency_key: String,
     pub prompt: String,
     pub harness: String,
@@ -285,29 +292,60 @@ pub fn scrub_secrets(input: &str) -> String {
     scrub_jwt_tokens(&s)
 }
 
+/// Recursively traverse a JSON value and redact every `Value::String` (including unescaped
+/// multiline PEM private key blocks and escaped `\n` PEM blocks) BEFORE serialization or storage.
+pub fn scrub_json_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(scrub_secrets(s)),
+        Value::Array(items) => Value::Array(items.iter().map(scrub_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), scrub_json_value(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn scrub_json_or_text(raw: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        let scrubbed = scrub_json_value(&parsed);
+        if let Ok(serialized) = serde_json::to_string(&scrubbed) {
+            return serialized;
+        }
+    }
+    scrub_secrets(raw)
+}
+
 fn scrub_pem_blocks(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("-----BEGIN ") {
         let after_begin = &rest[start..];
-        let Some(first_line_end) = after_begin.find('\n') else {
+        let header_body = &after_begin["-----BEGIN ".len()..];
+        let Some(header_close) = header_body.find("-----") else {
+            if header_body.to_ascii_uppercase().contains("PRIVATE KEY") {
+                out.push_str(&rest[..start]);
+                out.push_str("[REDACTED_PRIVATE_KEY]");
+                rest = "";
+            }
             break;
         };
-        if !after_begin[..first_line_end].contains("PRIVATE KEY") {
-            out.push_str(&rest[..start + first_line_end + 1]);
-            rest = &after_begin[first_line_end + 1..];
+        let label = &header_body[..header_close];
+        let header_end = "-----BEGIN ".len() + header_close + 5;
+        if !label.to_ascii_uppercase().contains("PRIVATE KEY") {
+            out.push_str(&rest[..start + header_end]);
+            rest = &after_begin[header_end..];
             continue;
         }
         out.push_str(&rest[..start]);
         out.push_str("[REDACTED_PRIVATE_KEY]");
-        if let Some(end_marker) = after_begin.find("-----END ") {
-            let tail = &after_begin[end_marker..];
+        let body_after_header = &after_begin[header_end..];
+        if let Some(end_marker) = body_after_header.find("-----END ") {
+            let tail = &body_after_header[end_marker + "-----END ".len()..];
             if let Some(end_close) = tail.find("-----") {
-                let after_tag = &tail[end_close + 5..];
-                if let Some(end_tail) = after_tag.find("-----") {
-                    rest = &after_tag[end_tail + 5..];
-                    continue;
-                }
+                rest = &tail[end_close + 5..];
+                continue;
             }
         }
         rest = "";
@@ -577,6 +615,9 @@ impl RunsLedger {
             sql.push_str(" AND s.state = ?");
             binds.push(st.as_db_str().to_string().into());
         }
+        if filter.exclude_local_only_profiles {
+            sql.push_str(" AND s.profile NOT IN ('host_onboarding','repo_onboarding')");
+        }
         let limit = filter.limit.unwrap_or(50).clamp(1, 200) as i64;
         sql.push_str(" ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT ?");
         binds.push(limit.into());
@@ -599,6 +640,13 @@ impl RunsLedger {
         let tx = ImmediateTx::begin(&self.conn)?;
         let session = load_session_summary_conn(&self.conn, &req.session_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(req.session_id.clone()))?;
+        if !session
+            .profile
+            .required_authority()
+            .is_satisfied_by(req.caller_authority)
+        {
+            return Err(SessionLedgerError::LocalUdsRequired);
+        }
         if session.state == SessionState::Closed {
             return Err(SessionLedgerError::TurnConflict(format!(
                 "session '{}' is closed",
@@ -865,7 +913,8 @@ impl RunsLedger {
         Ok(out)
     }
 
-    /// Submit a new Agent turn (fenced by `writer_revision`, idempotent on `(session_id, idempotency_key)`).
+    /// Submit a new Agent turn (fenced by active writer lease: `caller_device_id`,
+    /// `writer_revision`, and unexpired `writer_lease_exp_ms`; idempotent on `(session_id, idempotency_key)`).
     pub fn submit_interactive_turn(
         &self,
         req: &SubmitTurnParams,
@@ -879,13 +928,12 @@ impl RunsLedger {
                 req.session_id
             )));
         }
-        if req.writer_revision != session.writer_revision {
-            return Err(SessionLedgerError::WriterConflict {
-                current_writer_device_id: session.writer_device_id,
-                writer_revision: session.writer_revision,
-                lease_expires_at_ms: session.writer_lease_exp_ms,
-            });
-        }
+        verify_active_writer_lease(
+            &session,
+            &req.caller_device_id,
+            req.writer_revision,
+            req.now_ms,
+        )?;
 
         if let Some(existing) = self
             .conn
@@ -994,10 +1042,12 @@ impl RunsLedger {
         Ok(turn)
     }
 
-    /// Interrupt the currently active turn (`queued` or `running`) fenced by `writer_revision`.
+    /// Interrupt the currently active turn (`queued` or `running`) fenced by active writer lease
+    /// (`caller_device_id`, `writer_revision`, and unexpired `writer_lease_exp_ms`).
     pub fn interrupt_interactive_turn(
         &self,
         session_id: &str,
+        caller_device_id: &str,
         writer_revision: i64,
         interrupted_by: &str,
         now_ms: i64,
@@ -1005,13 +1055,7 @@ impl RunsLedger {
         let tx = ImmediateTx::begin(&self.conn)?;
         let session = load_session_summary_conn(&self.conn, session_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
-        if writer_revision != session.writer_revision {
-            return Err(SessionLedgerError::WriterConflict {
-                current_writer_device_id: session.writer_device_id,
-                writer_revision: session.writer_revision,
-                lease_expires_at_ms: session.writer_lease_exp_ms,
-            });
-        }
+        verify_active_writer_lease(&session, caller_device_id, writer_revision, now_ms)?;
 
         let active_turn_id: Option<String> = self
             .conn
@@ -1184,26 +1228,30 @@ impl RunsLedger {
         drop(stmt);
 
         let mut deleted_total = 0_usize;
-        for (sid, last_seq) in sessions {
+        for (sid, _last_seq) in sessions {
+            let max_removed_seq: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT MAX(seq) FROM interactive_events
+                     WHERE session_id = ?1 AND kind = 'assistant.delta'",
+                    params![sid],
+                    |r| r.get(0),
+                )?;
             let deleted = self.conn.execute(
                 "DELETE FROM interactive_events WHERE session_id = ?1 AND kind = 'assistant.delta'",
                 params![sid],
             )?;
             if deleted > 0 {
                 deleted_total += deleted;
-                let next_earliest: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT COALESCE(MIN(seq), ?2) FROM interactive_events WHERE session_id = ?1",
-                        params![sid, last_seq.saturating_add(1)],
-                        |r| r.get(0),
+                if let Some(max_removed) = max_removed_seq {
+                    let next_earliest = max_removed.saturating_add(1);
+                    self.conn.execute(
+                        "UPDATE interactive_sessions
+                         SET earliest_retained_seq = MAX(earliest_retained_seq, ?2)
+                         WHERE session_id = ?1",
+                        params![sid, next_earliest],
                     )?;
-                self.conn.execute(
-                    "UPDATE interactive_sessions
-                     SET earliest_retained_seq = MAX(earliest_retained_seq, ?2)
-                     WHERE session_id = ?1",
-                    params![sid, next_earliest],
-                )?;
+                }
             }
         }
         tx.commit()?;
@@ -1230,6 +1278,14 @@ impl RunsLedger {
             _ => {}
         }
 
+        let trimmed_principal = p.authorized_principal.trim();
+        if trimmed_principal.is_empty() || trimmed_principal == "*" {
+            return Err(SessionLedgerError::InvalidInput(
+                "approval authorized_principal must be a concrete non-empty, non-wildcard principal"
+                    .into(),
+            ));
+        }
+
         let tx = ImmediateTx::begin(&self.conn)?;
         if load_session_summary_conn(&self.conn, &p.session_id)?.is_none() {
             return Err(SessionLedgerError::NotFound(p.session_id.clone()));
@@ -1238,7 +1294,7 @@ impl RunsLedger {
         let proposal_id = mint_prefixed_id("prp")?;
         let approval_id = mint_prefixed_id("apr")?;
         let nonce = mint_prefixed_id("nce")?;
-        let clean_payload = scrub_secrets(&p.canonical_payload);
+        let clean_payload = scrub_json_or_text(&p.canonical_payload);
         let clean_diff = p.diff_text.as_deref().map(scrub_secrets);
         let clean_summary = scrub_secrets(&p.summary);
         let payload_sha256 = sha256_hex(clean_payload.as_bytes());
@@ -1401,13 +1457,12 @@ impl RunsLedger {
 
         let session = load_session_summary_conn(&self.conn, &req.session_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(req.session_id.clone()))?;
-        if req.request.writer_revision != session.writer_revision {
-            return Err(SessionLedgerError::WriterConflict {
-                current_writer_device_id: session.writer_device_id,
-                writer_revision: session.writer_revision,
-                lease_expires_at_ms: session.writer_lease_exp_ms,
-            });
-        }
+        verify_active_writer_lease(
+            &session,
+            &req.caller_device_id,
+            req.request.writer_revision,
+            req.now_ms,
+        )?;
 
         let mut record = load_approval_record_conn(&self.conn, &req.approval_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(req.approval_id.clone()))?;
@@ -1415,17 +1470,40 @@ impl RunsLedger {
             return Err(SessionLedgerError::NotFound(req.approval_id.clone()));
         }
 
-        // Idempotent retry by `decision_idemp_key` returns the already-claimed record cleanly.
+        // Validate authority, exact authenticated principal, and all cryptographic bindings
+        // BEFORE checking or returning any idempotent retry match (Spec §1.6).
+        record.manifest.verify_decision_bindings(
+            &req.request,
+            &req.caller_principal,
+            req.caller_authority,
+        )?;
+
+        // Idempotent retry by `decision_idemp_key` returns the already-claimed record cleanly
+        // ONLY after authority, principal, device, decision, and echo bindings have been verified.
         if !req.decision_idemp_key.is_empty()
             && record.decision_idemp_key.as_deref() == Some(req.decision_idemp_key.as_str())
         {
+            if record.decided_by_device.as_deref() != Some(req.caller_device_id.as_str()) {
+                return Err(SessionLedgerError::ApprovalVerification(
+                    ApprovalVerificationError::BindingMismatch {
+                        field: "authorized_principal",
+                    },
+                ));
+            }
+            let recorded_was_deny = record.manifest.status == ApprovalStatus::Denied;
+            let req_is_deny = req.request.decision == ApprovalDecision::Deny;
+            if recorded_was_deny != req_is_deny {
+                return Err(SessionLedgerError::ApprovalVerification(
+                    ApprovalVerificationError::BindingMismatch { field: "decision" },
+                ));
+            }
             let canonical_payload: String = self.conn.query_row(
                 "SELECT canonical_payload FROM interactive_proposals WHERE proposal_id = ?1",
                 params![record.manifest.proposal_id],
                 |r| r.get(0),
             )?;
             tx.commit()?;
-            if record.manifest.status == ApprovalStatus::Denied {
+            if recorded_was_deny {
                 return Ok(ClaimedApproval::Denied { record });
             }
             let op_id = record.operation_id.clone().unwrap_or_default();
@@ -1677,6 +1755,69 @@ impl RunsLedger {
         Ok(record)
     }
 
+    /// Startup crash recovery (Spec §1.6): transition any interrupted `approved_executing`
+    /// approvals into `uncertain_reconciling` so callers/operators reconcile by `operation_id`
+    /// instead of assuming execution succeeded or double-executing.
+    pub fn recover_interrupted_approvals(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<ApprovalRecord>, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT approval_id, operation_id FROM interactive_approvals
+             WHERE status = 'approved_executing'
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if rows.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+
+        let mut recovered = Vec::with_capacity(rows.len());
+        for (approval_id, op_id) in rows {
+            self.conn.execute(
+                "UPDATE interactive_approvals
+                 SET status = 'uncertain_reconciling',
+                     execution_result = COALESCE(
+                         execution_result,
+                         'startup recovery: process exited while approved_executing; marked uncertain_reconciling'
+                     )
+                 WHERE approval_id = ?1 AND status = 'approved_executing'",
+                params![approval_id],
+            )?;
+            if let Some(rec) = load_approval_record_conn(&self.conn, &approval_id)? {
+                if load_session_summary_conn(&self.conn, &rec.manifest.session_id)?.is_some() {
+                    let evt_payload = json!({
+                        "approval_id": approval_id,
+                        "operation_id": op_id,
+                        "decision": "approved",
+                        "decided_by_device_id": rec.decided_by_device,
+                        "status": "uncertain_reconciling",
+                    });
+                    let _ = append_event_in_tx(
+                        &self.conn,
+                        &rec.manifest.session_id,
+                        None,
+                        SessionEventKind::ApprovalResolved,
+                        &evt_payload,
+                        now_ms,
+                    );
+                }
+                recovered.push(rec);
+            }
+        }
+        tx.commit()?;
+        if !recovered.is_empty() {
+            self.notify_session_change();
+        }
+        Ok(recovered)
+    }
+
     /// Fetch an approval record by ID.
     pub fn get_approval(&self, approval_id: &str) -> Result<Option<ApprovalRecord>, SessionLedgerError> {
         load_approval_record_conn(&self.conn, approval_id)
@@ -1768,13 +1909,7 @@ impl RunsLedger {
         let tx = ImmediateTx::begin(&self.conn)?;
         let session = load_session_summary_conn(&self.conn, session_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
-        if writer_revision != session.writer_revision {
-            return Err(SessionLedgerError::WriterConflict {
-                current_writer_device_id: session.writer_device_id,
-                writer_revision: session.writer_revision,
-                lease_expires_at_ms: session.writer_lease_exp_ms,
-            });
-        }
+        verify_active_writer_lease(&session, closed_by_device_id, writer_revision, now_ms)?;
 
         // Interrupt any active turn.
         self.conn.execute(
@@ -1895,8 +2030,8 @@ impl RunsLedger {
     // -----------------------------------------------------------------------
 
     pub fn upsert_bootstrap_step(&self, row: &BootstrapStepRow) -> Result<(), SessionLedgerError> {
-        let clean_plan = row.plan_json.as_deref().map(scrub_secrets);
-        let clean_verify = row.verify_json.as_deref().map(scrub_secrets);
+        let clean_plan = row.plan_json.as_deref().map(scrub_json_or_text);
+        let clean_verify = row.verify_json.as_deref().map(scrub_json_or_text);
         let clean_err = row.error_message.as_deref().map(scrub_secrets);
         self.conn.execute(
             "INSERT INTO bootstrap_steps (
@@ -2082,14 +2217,83 @@ impl RunsLedger {
         Ok(out)
     }
 
-    /// Authorize a Feature Request plan bound to `(expected_planning_revision, expected_plan_sha256)`.
+    /// Persist a server-generated pending checkpoint package for a Feature Request revision
+    /// so `approve_feature_plan` can atomically verify `(planning_revision, plan_sha256, child_issue_numbers)`.
+    pub fn record_pending_feature_checkpoint(
+        &self,
+        checkpoint: &CheckpointPackageDto,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        if checkpoint.plan_sha256.trim().is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "checkpoint plan_sha256 must be non-empty".into(),
+            ));
+        }
+        let tx = ImmediateTx::begin(&self.conn)?;
+        ensure_feature_checkpoints_table_conn(&self.conn)?;
+        if self.get_feature_request(&checkpoint.feature_id)?.is_none() {
+            return Err(SessionLedgerError::NotFound(checkpoint.feature_id.clone()));
+        }
+        let scrubbed_checkpoint = scrub_json_value(
+            &serde_json::to_value(checkpoint)
+                .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?,
+        );
+        let checkpoint_json = serde_json::to_string(&scrubbed_checkpoint)
+            .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
+
+        self.conn.execute(
+            "INSERT INTO feature_checkpoints (
+                feature_id, planning_revision, plan_sha256, checkpoint_json, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(feature_id) DO UPDATE SET
+                planning_revision = excluded.planning_revision,
+                plan_sha256 = excluded.plan_sha256,
+                checkpoint_json = excluded.checkpoint_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                checkpoint.feature_id,
+                checkpoint.planning_revision as i64,
+                checkpoint.plan_sha256,
+                checkpoint_json,
+                now_ms,
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE feature_requests
+             SET planning_revision = ?2,
+                 plan_authorization_state = 'awaiting_operator',
+                 authorized_plan_sha256 = NULL,
+                 updated_at_ms = ?3
+             WHERE feature_id = ?1",
+            params![
+                checkpoint.feature_id,
+                checkpoint.planning_revision as i64,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(())
+    }
+
+    /// Load the pending server-generated checkpoint package for `feature_id`, if present.
+    pub fn get_pending_feature_checkpoint(
+        &self,
+        feature_id: &str,
+    ) -> Result<Option<CheckpointPackageDto>, SessionLedgerError> {
+        load_pending_feature_checkpoint_conn(&self.conn, feature_id)
+    }
+
+    /// Authorize a Feature Request plan bound strictly to a server-generated pending checkpoint's
+    /// `(planning_revision, plan_sha256, approved_child_issue_numbers)`.
     pub fn approve_feature_plan(
         &self,
         feature_id: &str,
         expected_planning_revision: u64,
         expected_plan_sha256: &str,
+        approved_child_issue_numbers: &[u64],
         now_ms: i64,
-    ) -> Result<FeatureSummaryDto, SessionLedgerError> {
+    ) -> Result<(FeatureSummaryDto, Vec<u64>), SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
         let existing = self
             .get_feature_request(feature_id)?
@@ -2106,7 +2310,36 @@ impl RunsLedger {
             ));
         }
 
-        self.conn.execute(
+        let Some(pending) = load_pending_feature_checkpoint_conn(&self.conn, feature_id)? else {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "no pending server-generated checkpoint exists for feature '{feature_id}'"
+            )));
+        };
+        if pending.planning_revision != expected_planning_revision {
+            return Err(SessionLedgerError::PlanConflict(format!(
+                "pending checkpoint revision {} does not match expected revision {}",
+                pending.planning_revision, expected_planning_revision
+            )));
+        }
+        if pending.plan_sha256 != expected_plan_sha256 {
+            return Err(SessionLedgerError::PlanConflict(
+                "expected_plan_sha256 does not match server-generated pending checkpoint".into(),
+            ));
+        }
+        let mut expected_children = pending.child_issue_numbers.clone();
+        expected_children.sort_unstable();
+        expected_children.dedup();
+        let mut supplied_children = approved_child_issue_numbers.to_vec();
+        supplied_children.sort_unstable();
+        supplied_children.dedup();
+        if expected_children != supplied_children {
+            return Err(SessionLedgerError::PlanConflict(
+                "approved_child_issue_numbers does not match server-generated pending checkpoint"
+                    .into(),
+            ));
+        }
+
+        let changed = self.conn.execute(
             "UPDATE feature_requests
              SET plan_authorization_state = 'operator_approved',
                  authorized_plan_sha256 = ?2,
@@ -2114,15 +2347,22 @@ impl RunsLedger {
              WHERE feature_id = ?1 AND planning_revision = ?4",
             params![
                 feature_id,
-                expected_plan_sha256,
+                pending.plan_sha256,
                 now_ms,
                 expected_planning_revision as i64,
             ],
         )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::PlanConflict(
+                "feature planning_revision changed concurrently".into(),
+            ));
+        }
         tx.commit()?;
         self.bump_ui_change();
-        self.get_feature_request(feature_id)?
-            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))
+        let updated = self
+            .get_feature_request(feature_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(feature_id.to_string()))?;
+        Ok((updated, pending.child_issue_numbers))
     }
 
     pub fn create_human_only_blocker(
@@ -2130,7 +2370,9 @@ impl RunsLedger {
         p: &CreateHumanOnlyBlockerParams,
     ) -> Result<HumanOnlyBlockerDto, SessionLedgerError> {
         let blocker_id = mint_prefixed_id("blk")?;
-        let verification_json = scrub_secrets(&p.verification.to_string());
+        let scrubbed_verification = scrub_json_value(&p.verification);
+        let verification_json = serde_json::to_string(&scrubbed_verification)
+            .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
         let summary = scrub_secrets(&p.summary);
         let required_action = scrub_secrets(&p.required_action);
         self.conn.execute(
@@ -2214,8 +2456,38 @@ impl RunsLedger {
         feature_id: &str,
         blocker_id: &str,
         resolved_by_principal: &str,
+        verification_evidence: &str,
         now_ms: i64,
     ) -> Result<HumanOnlyBlockerDto, SessionLedgerError> {
+        if verification_evidence.trim().is_empty() {
+            return Err(SessionLedgerError::BlockerVerificationFailed(
+                "cannot resolve human-only blocker without verified completion evidence".into(),
+            ));
+        }
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let existing = self
+            .get_human_only_blocker(blocker_id)?
+            .filter(|b| b.feature_id == feature_id)
+            .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))?;
+        if !matches!(
+            existing.status,
+            ConsoleHumanOnlyBlockerStatus::Open | ConsoleHumanOnlyBlockerStatus::Verifying
+        ) {
+            return Err(SessionLedgerError::BlockerVerificationFailed(format!(
+                "blocker '{blocker_id}' is already {:?}",
+                existing.status
+            )));
+        }
+        let requirement: VerificationRequirement =
+            serde_json::from_value(existing.verification.clone()).map_err(|err| {
+                SessionLedgerError::BlockerVerificationFailed(format!(
+                    "stored blocker verification requirement is invalid: {err}"
+                ))
+            })?;
+        requirement
+            .validate()
+            .map_err(SessionLedgerError::BlockerVerificationFailed)?;
+
         let changed = self.conn.execute(
             "UPDATE human_only_blockers
              SET status = 'resolved',
@@ -2225,8 +2497,11 @@ impl RunsLedger {
             params![blocker_id, feature_id, resolved_by_principal, now_ms],
         )?;
         if changed == 0 {
-            return Err(SessionLedgerError::NotFound(blocker_id.to_string()));
+            return Err(SessionLedgerError::BlockerVerificationFailed(format!(
+                "blocker '{blocker_id}' changed state concurrently"
+            )));
         }
+        tx.commit()?;
         self.bump_ui_change();
         self.get_human_only_blocker(blocker_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))
@@ -2402,6 +2677,66 @@ impl RunsLedger {
 // Internal SQL helpers
 // ---------------------------------------------------------------------------
 
+fn verify_active_writer_lease(
+    session: &SessionSummaryDto,
+    caller_device_id: &str,
+    expected_writer_revision: i64,
+    now_ms: i64,
+) -> Result<(), SessionLedgerError> {
+    let lease_active = session.writer_lease_exp_ms.is_some_and(|exp| exp > now_ms);
+    let is_holder = !caller_device_id.trim().is_empty()
+        && session.writer_device_id.as_deref() == Some(caller_device_id);
+    if !lease_active || !is_holder || expected_writer_revision != session.writer_revision {
+        return Err(SessionLedgerError::WriterConflict {
+            current_writer_device_id: session.writer_device_id.clone(),
+            writer_revision: session.writer_revision,
+            lease_expires_at_ms: session.writer_lease_exp_ms,
+        });
+    }
+    Ok(())
+}
+
+fn ensure_feature_checkpoints_table_conn(conn: &Connection) -> Result<(), SessionLedgerError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS feature_checkpoints (
+            feature_id        TEXT PRIMARY KEY REFERENCES feature_requests(feature_id) ON DELETE CASCADE,
+            planning_revision INTEGER NOT NULL,
+            plan_sha256       TEXT NOT NULL,
+            checkpoint_json   TEXT NOT NULL,
+            created_at_ms     INTEGER NOT NULL,
+            updated_at_ms     INTEGER NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+fn load_pending_feature_checkpoint_conn(
+    conn: &Connection,
+    feature_id: &str,
+) -> Result<Option<CheckpointPackageDto>, SessionLedgerError> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feature_checkpoints')",
+        [],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if !table_exists {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1",
+            params![feature_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(json_str) = raw else {
+        return Ok(None);
+    };
+    let dto: CheckpointPackageDto = serde_json::from_str(&json_str)
+        .map_err(|e| SessionLedgerError::InvalidInput(format!("corrupt checkpoint JSON: {e}")))?;
+    Ok(Some(dto))
+}
+
 fn append_event_in_tx(
     conn: &Connection,
     session_id: &str,
@@ -2422,11 +2757,9 @@ fn append_event_in_tx(
     };
     let next_seq = last_seq.saturating_add(1);
     let event_id = mint_prefixed_id("evt")?;
-    let raw_payload = serde_json::to_string(payload)
+    let scrubbed_value = scrub_json_value(payload);
+    let scrubbed_json = serde_json::to_string(&scrubbed_value)
         .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
-    let scrubbed_json = scrub_secrets(&raw_payload);
-    let scrubbed_value: Value =
-        serde_json::from_str(&scrubbed_json).unwrap_or_else(|_| json!({ "raw": scrubbed_json }));
 
     conn.execute(
         "INSERT INTO interactive_events (

@@ -18,12 +18,13 @@ use tsf_adapters::ledger_sessions::{
 };
 use tsf_policy::console_contracts::{
     APPROVAL_MANIFEST_TTL_MS, ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus,
-    ApprovalVerificationError, AttachmentMode, CallerAuthority, ConsoleDevicePlatform,
-    ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind,
-    ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState, ProposalKind, ProposalOrigin,
-    RequiredAuthority, SessionEventKind, SessionExecutionMode, SessionProfile, SessionState,
-    WRITER_LEASE_TTL_MS,
+    ApprovalVerificationError, AttachmentMode, CallerAuthority, CheckpointPackageDto,
+    ConsoleDevicePlatform, ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits,
+    ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState,
+    ProposalKind, ProposalOrigin, RequiredAuthority, SessionEventKind, SessionExecutionMode,
+    SessionProfile, SessionState, WRITER_LEASE_TTL_MS,
 };
+use tsf_policy::feature::VerificationRequirement;
 
 #[test]
 fn schema_v2_to_v3_migration_is_additive_idempotent_and_fk_clean() {
@@ -214,6 +215,31 @@ fn two_phase_approvals_crash_recovery_deterministic_proposals_and_365d_retention
         .unwrap_err();
     assert!(matches!(err_det_with_turn, SessionLedgerError::InvalidInput(_)));
 
+    // Empty or wildcard authorized_principal MUST fail at creation time.
+    for bad_principal in ["", "   ", "*"] {
+        let err = ledger
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: session.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::HostOperation,
+                operation: "onboarding.enroll".into(),
+                target: "host:projects.toml:demo".into(),
+                base_sha: None,
+                diff_text: None,
+                canonical_payload: r#"{"project_id":"demo"}"#.into(),
+                validation_evidence_sha256: None,
+                registry_revision: None,
+                policy_revision: None,
+                summary: "Invalid wildcard principal".into(),
+                authorized_principal: bad_principal.into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: t0 + 500,
+            })
+            .unwrap_err();
+        assert!(matches!(err, SessionLedgerError::InvalidInput(_)));
+    }
+
     // Deterministic wizard proposal (turn_id = None) succeeds with strict 15-minute TTL.
     let (proposal, manifest) = ledger
         .create_proposal_with_approval(&CreateProposalAndApprovalParams {
@@ -318,6 +344,45 @@ fn two_phase_approvals_crash_recovery_deterministic_proposals_and_365d_retention
         other => panic!("expected Executing, got {other:?}"),
     };
 
+    // Replay with the SAME idempotency key but WRONG authority, WRONG diff_sha256, or WRONG decision
+    // MUST be rejected BEFORE returning the idempotent retry match!
+    let err_idemp_remote = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            session_id: session.session_id.clone(),
+            approval_id: manifest.approval_id.clone(),
+            decision_idemp_key: "idemp-approve-1".into(),
+            caller_device_id: "dev_local_01".into(),
+            caller_principal: "device:dev_local_01".into(),
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            request: valid_decision.clone(),
+            now_ms: t0 + 3_100,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err_idemp_remote,
+        SessionLedgerError::ApprovalVerification(ApprovalVerificationError::InsufficientAuthority)
+    ));
+    let mut bad_idemp_decision = valid_decision.clone();
+    bad_idemp_decision.decision = ApprovalDecision::Deny;
+    let err_idemp_flip = ledger
+        .claim_approval_for_execution(&ClaimApprovalParams {
+            session_id: session.session_id.clone(),
+            approval_id: manifest.approval_id.clone(),
+            decision_idemp_key: "idemp-approve-1".into(),
+            caller_device_id: "dev_local_01".into(),
+            caller_principal: "device:dev_local_01".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            request: bad_idemp_decision,
+            now_ms: t0 + 3_200,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err_idemp_flip,
+        SessionLedgerError::ApprovalVerification(ApprovalVerificationError::BindingMismatch {
+            field: "decision"
+        })
+    ));
+
     // Replay with a DIFFERENT idempotency key is rejected as already_consumed.
     let err_replay = ledger
         .claim_approval_for_execution(&ClaimApprovalParams {
@@ -338,24 +403,12 @@ fn two_phase_approvals_crash_recovery_deterministic_proposals_and_365d_retention
         })
     ));
 
-    // Simulated crash/timeout during external side effect -> uncertain_reconciling -> reconciled executed.
-    let uncertain = ledger
-        .mark_approval_uncertain(
-            &manifest.approval_id,
-            &op_id,
-            "GitHub API timeout after push Bearer ghp_secret123456789",
-            t0 + 4_000,
-        )
-        .unwrap();
-    assert_eq!(uncertain.manifest.status, ApprovalStatus::UncertainReconciling);
-    assert!(
-        !uncertain
-            .execution_result
-            .as_deref()
-            .unwrap()
-            .contains("ghp_secret123456789"),
-        "secret must be scrubbed from execution_result"
-    );
+    // Startup recovery transitions interrupted `approved_executing` approvals into `uncertain_reconciling`.
+    let recovered = ledger.recover_interrupted_approvals(t0 + 4_000).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].manifest.approval_id, manifest.approval_id);
+    assert_eq!(recovered[0].manifest.status, ApprovalStatus::UncertainReconciling);
+    // Secret scrubbing on mark_approval_uncertain (on a fresh executing approval or via complete_approval_execution):
     let in_flight = ledger.list_uncertain_or_executing_approvals().unwrap();
     assert_eq!(in_flight.len(), 1);
     assert_eq!(in_flight[0].operation_id.as_deref(), Some(op_id.as_str()));
@@ -365,11 +418,19 @@ fn two_phase_approvals_crash_recovery_deterministic_proposals_and_365d_retention
             &manifest.approval_id,
             &op_id,
             true,
-            "reconciled: projects.toml updated",
+            "reconciled: projects.toml updated (scrub Bearer ghp_secret123456789)",
             t0 + 5_000,
         )
         .unwrap();
     assert_eq!(finalized.manifest.status, ApprovalStatus::Executed);
+    assert!(
+        !finalized
+            .execution_result
+            .as_deref()
+            .unwrap()
+            .contains("ghp_secret123456789"),
+        "secret must be scrubbed from execution_result"
+    );
 
     // Close session and prune 30-day closed sessions: approval & referenced proposal MUST survive!
     let closed = ledger
@@ -485,6 +546,7 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
     let stale_turn = ledger
         .submit_interactive_turn(&SubmitTurnParams {
             session_id: session.session_id.clone(),
+            caller_device_id: "dev_local_uds".into(),
             idempotency_key: "turn-stale".into(),
             prompt: "hello".into(),
             harness: "agy".into(),
@@ -501,10 +563,41 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
         }
     ));
 
+    // Observer device (even knowing current writer_revision=2!) CANNOT submit turn, interrupt, or close!
+    let observer_turn = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: session.session_id.clone(),
+            caller_device_id: "dev_iphone".into(),
+            idempotency_key: "turn-observer".into(),
+            prompt: "hijack".into(),
+            harness: "agy".into(),
+            model: None,
+            writer_revision: 2,
+            now_ms: t0 + 16_500,
+        })
+        .unwrap_err();
+    assert!(matches!(observer_turn, SessionLedgerError::WriterConflict { .. }));
+
+    // Expired writer lease CANNOT submit turn even with matching device_id and writer_revision!
+    let expired_turn = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: session.session_id.clone(),
+            caller_device_id: "dev_local_uds".into(),
+            idempotency_key: "turn-expired".into(),
+            prompt: "expired".into(),
+            harness: "agy".into(),
+            model: None,
+            writer_revision: 2,
+            now_ms: t0 + 15_000 + WRITER_LEASE_TTL_MS + 1,
+        })
+        .unwrap_err();
+    assert!(matches!(expired_turn, SessionLedgerError::WriterConflict { .. }));
+
     // Current writer_revision=2 turn succeeds and redacts secrets BEFORE persistence.
     let turn = ledger
         .submit_interactive_turn(&SubmitTurnParams {
             session_id: session.session_id.clone(),
+            caller_device_id: "dev_local_uds".into(),
             idempotency_key: "turn-1".into(),
             prompt: "Check token Bearer tsf_dev_abc1234567890 and sk-ant-api03-secretkey999 and ghp_mysecretpat12345"
                 .into(),
@@ -518,27 +611,41 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
     assert!(!turn.prompt_redacted.contains("sk-ant-api03"));
     assert!(!turn.prompt_redacted.contains("ghp_mysecretpat"));
 
-    // Emit assistant.delta events, close session, compact deltas, and verify 410 ResyncRequired.
-    ledger
+    // Observer cannot interrupt active turn; active writer can!
+    assert!(matches!(
+        ledger.interrupt_interactive_turn(&session.session_id, "dev_iphone", 2, "observer", t0 + 17_500),
+        Err(SessionLedgerError::WriterConflict { .. })
+    ));
+
+    // Emit assistant.delta containing a multiline PEM private key inside JSON, plus assistant.completed.
+    let pem_secret = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIG0xSECRETKEYBYTES9999999999\n-----END EC PRIVATE KEY-----";
+    let delta_evt = ledger
         .append_session_event(
             &session.session_id,
             Some(&turn.turn_id),
             SessionEventKind::AssistantDelta,
-            &json!({ "text": "chunk 1", "chunk_index": 0 }),
+            &json!({ "text": format!("leaked:\n{pem_secret}\ndone"), "nested": [pem_secret], "chunk_index": 0 }),
             t0 + 18_000,
         )
         .unwrap();
-    ledger
+    assert!(
+        !delta_evt.payload.to_string().contains("MHcCAQEEIG0xSECRETKEYBYTES"),
+        "multiline PEM private key inside JSON event must be completely redacted"
+    );
+    assert!(delta_evt.payload["text"].as_str().unwrap().contains("[REDACTED_PRIVATE_KEY]"));
+    assert_eq!(delta_evt.payload["nested"][0], "[REDACTED_PRIVATE_KEY]");
+
+    let completed_evt = ledger
         .append_session_event(
             &session.session_id,
             Some(&turn.turn_id),
             SessionEventKind::AssistantCompleted,
-            &json!({ "message_redacted": "done" }),
+            &json!({ "message_redacted": "preserved completed content" }),
             t0 + 19_000,
         )
         .unwrap();
 
-    // Cleanly detach writer lease, re-attach, and close.
+    // Cleanly detach writer lease: detached writer MUST fail to close until re-attaching!
     let detached = ledger
         .detach_session(
             &session.session_id,
@@ -549,10 +656,27 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
         )
         .unwrap();
     assert!(detached.detached && detached.writer_lease_released);
+    assert!(matches!(
+        ledger.close_interactive_session(&session.session_id, "dev_local_uds", 2, "detached", t0 + 20_500),
+        Err(SessionLedgerError::WriterConflict { .. })
+    ));
 
-    // Close session at t0 + 21_000.
+    // Re-attach as writer (bumps writer_revision to 3) and close session cleanly.
+    let reattached = ledger
+        .attach_session(&AttachSessionParams {
+            session_id: session.session_id.clone(),
+            device_id: "dev_local_uds".into(),
+            mode: AttachmentMode::Writer,
+            takeover: false,
+            expected_writer_revision: Some(2),
+            caller_authority: CallerAuthority::LocalMacUds,
+            now_ms: t0 + 20_800,
+        })
+        .unwrap();
+    assert_eq!(reattached.writer_revision, 3);
+
     ledger
-        .close_interactive_session(&session.session_id, "dev_local_uds", 2, "operator_closed", t0 + 21_000)
+        .close_interactive_session(&session.session_id, "dev_local_uds", 3, "operator_closed", t0 + 21_000)
         .unwrap();
     assert_eq!(
         ledger
@@ -563,18 +687,38 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
         SessionState::Closed
     );
 
-    // Manually delete seq 1..3 + run delta compaction to simulate 14-day compaction advancing earliest_retained_seq.
+    // Compact deltas: MUST preserve assistant.completed AND advance earliest_retained_seq past removed delta
+    // so stale cursors (after=1) deterministically receive 410 ResyncRequired!
     let deleted = ledger.compact_closed_session_deltas(t0 + 30_000).unwrap();
     assert_eq!(deleted, 1);
+    let after_compact_session = ledger
+        .get_interactive_session(&session.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_compact_session.earliest_retained_seq, delta_evt.seq + 1);
+    assert!(matches!(
+        ledger.list_session_events_after(&session.session_id, 1, 50),
+        Err(SessionLedgerError::ResyncRequired(_))
+    ));
+    let full_resync = ledger.list_session_events_after(&session.session_id, 0, 50).unwrap();
+    assert!(
+        full_resync
+            .events
+            .iter()
+            .any(|e| e.seq == completed_evt.seq && e.payload["message_redacted"] == "preserved completed content"),
+        "assistant.completed content must survive delta compaction"
+    );
 
-    // Verify PEM + JWT secret scrubbing directly.
+    // Verify PEM (both raw multiline and JSON-escaped `\n`) + JWT secret scrubbing directly.
     let scrubbed = scrub_secrets(
         "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG\n-----END PRIVATE KEY-----\n\
+         escaped=\"-----BEGIN RSA PRIVATE KEY-----\\nABCDEF123456\\n-----END RSA PRIVATE KEY-----\"\n\
          jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345",
     );
     assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"));
     assert!(scrubbed.contains("[REDACTED_JWT]"));
     assert!(!scrubbed.contains("MIIEvgIBADANBgkqhkiG"));
+    assert!(!scrubbed.contains("ABCDEF123456"));
 }
 
 #[test]
@@ -602,21 +746,58 @@ fn feature_requests_all_11_blockers_bootstrap_steps_devices_and_tls_spki() {
         ConsolePlanAuthorizationState::AwaitingOperator
     );
 
-    // Stale planning_revision rejected.
+    // Approving BEFORE a server-generated checkpoint is recorded MUST fail with PlanConflict!
     assert!(matches!(
-        ledger.approve_feature_plan(&feat.feature_id, 99, "planhash", t0 + 100),
+        ledger.approve_feature_plan(&feat.feature_id, 1, "arbitrary_client_digest", &[205], t0 + 50),
         Err(SessionLedgerError::PlanConflict(_))
     ));
-    let approved = ledger
-        .approve_feature_plan(&feat.feature_id, 1, "planhash_v1", t0 + 200)
+
+    // Record a server-generated pending checkpoint on feature_requests.
+    ledger
+        .record_pending_feature_checkpoint(
+            &CheckpointPackageDto {
+                feature_id: feat.feature_id.clone(),
+                planning_revision: 1,
+                plan_sha256: "planhash_v1".into(),
+                spec_summary_md: "## Spec".into(),
+                accepted_decisions: Vec::new(),
+                child_issue_numbers: vec![205, 206],
+                prerequisites: Vec::new(),
+                assumptions_and_risks: Vec::new(),
+                limits: ConsoleFeaturePlanningLimits::default(),
+            },
+            t0 + 75,
+        )
+        .unwrap();
+
+    // Stale planning_revision, mismatched digest, or mismatched child issues are rejected.
+    assert!(matches!(
+        ledger.approve_feature_plan(&feat.feature_id, 99, "planhash_v1", &[205, 206], t0 + 100),
+        Err(SessionLedgerError::PlanConflict(_))
+    ));
+    assert!(matches!(
+        ledger.approve_feature_plan(&feat.feature_id, 1, "wrong_digest", &[205, 206], t0 + 120),
+        Err(SessionLedgerError::PlanConflict(_))
+    ));
+    assert!(matches!(
+        ledger.approve_feature_plan(&feat.feature_id, 1, "planhash_v1", &[205], t0 + 140),
+        Err(SessionLedgerError::PlanConflict(_))
+    ));
+
+    let (approved, approved_children) = ledger
+        .approve_feature_plan(&feat.feature_id, 1, "planhash_v1", &[206, 205], t0 + 200)
         .unwrap();
     assert_eq!(
         approved.plan_authorization_state,
         ConsolePlanAuthorizationState::OperatorApproved
     );
     assert_eq!(approved.authorized_plan_sha256.as_deref(), Some("planhash_v1"));
+    assert_eq!(approved_children, vec![205, 206]);
 
     for kind in ConsoleHumanOnlyBlockerKind::ALL {
+        let req_ver = VerificationRequirement::OperatorConfirmation {
+            confirmation_key: format!("confirm-{}", kind.as_db_str()),
+        };
         let blk = ledger
             .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
                 feature_id: feat.feature_id.clone(),
@@ -624,14 +805,25 @@ fn feature_requests_all_11_blockers_bootstrap_steps_devices_and_tls_spki() {
                 kind,
                 summary: format!("Blocker for {:?}", kind),
                 required_action: "Complete manual step".into(),
-                verification: json!({ "kind": kind }),
+                verification: serde_json::to_value(&req_ver).unwrap(),
                 planning_revision: 1,
                 now_ms: t0 + 300,
             })
             .unwrap();
         assert_eq!(blk.status, ConsoleHumanOnlyBlockerStatus::Open);
+        // Empty verification evidence MUST be rejected.
+        assert!(matches!(
+            ledger.resolve_human_only_blocker(&feat.feature_id, &blk.blocker_id, "device:dev_local_01", "", t0 + 350),
+            Err(SessionLedgerError::BlockerVerificationFailed(_))
+        ));
         let resolved = ledger
-            .resolve_human_only_blocker(&feat.feature_id, &blk.blocker_id, "device:dev_local_01", t0 + 400)
+            .resolve_human_only_blocker(
+                &feat.feature_id,
+                &blk.blocker_id,
+                "device:dev_local_01",
+                "verified operator_confirmation",
+                t0 + 400,
+            )
             .unwrap();
         assert_eq!(resolved.status, ConsoleHumanOnlyBlockerStatus::Resolved);
     }

@@ -781,32 +781,23 @@ impl ApprovalManifest {
         created_at_ms.saturating_add(APPROVAL_MANIFEST_TTL_MS)
     }
 
-    /// Enforce strict authority, pending status, 15-minute TTL, principal binding, and full
-    /// cryptographic echo invariants (Spec §1.6).
-    pub fn verify_decision_echo(
+    /// Enforce strict authority, non-empty/non-wildcard principal binding, and full cryptographic
+    /// echo invariants independent of current status/expiry (used BEFORE idempotent retry matching).
+    pub fn verify_decision_bindings(
         &self,
         req: &ApprovalDecisionRequest,
         caller_principal: &str,
         caller_authority: CallerAuthority,
-        now_ms: i64,
     ) -> Result<(), ApprovalVerificationError> {
         if !self.required_authority.is_satisfied_by(caller_authority) {
             return Err(ApprovalVerificationError::InsufficientAuthority);
         }
-        if self.status != ApprovalStatus::Pending {
-            return Err(ApprovalVerificationError::AlreadyConsumed {
-                status: self.status,
-            });
-        }
-        if now_ms >= self.expires_at_ms {
-            return Err(ApprovalVerificationError::Expired {
-                expires_at_ms: self.expires_at_ms,
-                now_ms,
-            });
-        }
-        if !self.authorized_principal.is_empty()
-            && self.authorized_principal != "*"
-            && self.authorized_principal != caller_principal
+        let expected_principal = self.authorized_principal.trim();
+        let actual_principal = caller_principal.trim();
+        if expected_principal.is_empty()
+            || expected_principal == "*"
+            || actual_principal.is_empty()
+            || expected_principal != actual_principal
         {
             return Err(ApprovalVerificationError::BindingMismatch {
                 field: "authorized_principal",
@@ -839,6 +830,32 @@ impl ApprovalManifest {
             });
         }
         Ok(())
+    }
+
+    /// Enforce strict authority, pending status, 15-minute TTL, principal binding, and full
+    /// cryptographic echo invariants (Spec §1.6).
+    pub fn verify_decision_echo(
+        &self,
+        req: &ApprovalDecisionRequest,
+        caller_principal: &str,
+        caller_authority: CallerAuthority,
+        now_ms: i64,
+    ) -> Result<(), ApprovalVerificationError> {
+        if !self.required_authority.is_satisfied_by(caller_authority) {
+            return Err(ApprovalVerificationError::InsufficientAuthority);
+        }
+        if self.status != ApprovalStatus::Pending {
+            return Err(ApprovalVerificationError::AlreadyConsumed {
+                status: self.status,
+            });
+        }
+        if now_ms >= self.expires_at_ms {
+            return Err(ApprovalVerificationError::Expired {
+                expires_at_ms: self.expires_at_ms,
+                now_ms,
+            });
+        }
+        self.verify_decision_bindings(req, caller_principal, caller_authority)
     }
 }
 
@@ -1963,6 +1980,39 @@ mod tests {
                 )
                 .unwrap_err(),
             ApprovalVerificationError::BindingMismatch { field: "nonce" }
+        );
+
+        // Empty or wildcard authorized_principal MUST ALWAYS be rejected (never bypass principal binding!).
+        for bad_principal in ["", "   ", "*"] {
+            let mut bad_manifest = manifest.clone();
+            bad_manifest.authorized_principal = bad_principal.into();
+            assert_eq!(
+                bad_manifest
+                    .verify_decision_echo(
+                        &valid_req,
+                        "device:dev_local",
+                        CallerAuthority::LocalMacUds,
+                        created + 1000
+                    )
+                    .unwrap_err(),
+                ApprovalVerificationError::BindingMismatch {
+                    field: "authorized_principal"
+                },
+                "authorized_principal='{bad_principal}' must be rejected"
+            );
+        }
+        assert_eq!(
+            manifest
+                .verify_decision_echo(
+                    &valid_req,
+                    "device:dev_other",
+                    CallerAuthority::LocalMacUds,
+                    created + 1000
+                )
+                .unwrap_err(),
+            ApprovalVerificationError::BindingMismatch {
+                field: "authorized_principal"
+            }
         );
     }
 

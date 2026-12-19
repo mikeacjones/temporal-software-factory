@@ -5,16 +5,20 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hmac;
 use rusqlite::{OptionalExtension, params};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
+use tokio_rustls::TlsAcceptor;
 use tsf_policy::console_contracts::{
     CallerAuthority, ConsoleDeviceDto, ConsoleDevicePlatform, PAIRING_CHALLENGE_TTL_MS,
     PairChallengeResponse,
@@ -440,8 +444,96 @@ pub struct ConsoleTlsIdentity {
     pub spki_pin_sha256: String,
 }
 
+/// Detect local loopback (`127.0.0.1`, `::1`) plus active LAN / WireGuard interface IPs
+/// for inclusion as X.509 `subjectAltName` IP entries on `:7334`'s self-signed TLS leaf cert.
+pub fn detect_console_san_ips() -> Vec<String> {
+    let mut ips = vec!["127.0.0.1".to_string(), "::1".to_string()];
+    // SAFETY: `getifaddrs` allocates an interface linked list freed before returning.
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return ips;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let is_up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+            if is_up && !ifa.ifa_addr.is_null() {
+                let family = i32::from((*ifa.ifa_addr).sa_family);
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !ip.is_unspecified() {
+                        let s = ip.to_string();
+                        if !ips.contains(&s) {
+                            ips.push(s);
+                        }
+                    }
+                } else if family == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+                    if !ip.is_unspecified() && !is_link_local {
+                        let s = ip.to_string();
+                        if !ips.contains(&s) {
+                            ips.push(s);
+                        }
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    ips
+}
+
+/// Build a production `tokio_rustls::TlsAcceptor` from a provisioned [`ConsoleTlsIdentity`]
+/// using `aws_lc_rs` and HTTP/1.1 ALPN for `:7334` HTTPS + SSE termination (Spec §3.2).
+pub fn build_console_tls_acceptor(
+    identity: &ConsoleTlsIdentity,
+) -> Result<TlsAcceptor, ConsoleAuthError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&identity.cert_path)
+        .map_err(|e| {
+            ConsoleAuthError::Tls(format!(
+                "failed to open TLS certificate '{}': {e}",
+                identity.cert_path.display()
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            ConsoleAuthError::Tls(format!(
+                "failed to parse TLS certificate PEM '{}': {e}",
+                identity.cert_path.display()
+            ))
+        })?;
+    if certs.is_empty() {
+        return Err(ConsoleAuthError::Tls(format!(
+            "TLS certificate file '{}' contained no certificates",
+            identity.cert_path.display()
+        )));
+    }
+    let key = PrivateKeyDer::from_pem_file(&identity.key_path).map_err(|e| {
+        ConsoleAuthError::Tls(format!(
+            "failed to load TLS private key '{}': {e}",
+            identity.key_path.display()
+        ))
+    })?;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ConsoleAuthError::Tls(format!("rustls protocol version config failed: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| ConsoleAuthError::Tls(format!("rustls ServerConfig cert/key error: {e}")))?;
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
 /// Ensure a self-signed ECDSA P-256 TLS leaf certificate exists in `tls_dir` (`0700` dir,
-/// `0600` private key) and compute its canonical lowercase-hex SHA-256 SPKI pin.
+/// `0600` private key) with loopback (`127.0.0.1`, `::1`), `localhost`, and detected LAN/WireGuard
+/// IP SANs, and compute its canonical lowercase-hex SHA-256 SPKI pin.
 pub fn ensure_console_tls_identity(
     tls_dir: &Path,
     san_ips: &[String],
@@ -454,7 +546,22 @@ pub fn ensure_console_tls_identity(
     let key_path = tls_dir.join("server.key");
 
     if !cert_path.exists() || !key_path.exists() {
-        generate_ecdsa_leaf_cert(&cert_path, &key_path, san_ips, san_dns)?;
+        let mut merged_ips: Vec<String> = Vec::new();
+        for ip in ["127.0.0.1", "::1"] {
+            merged_ips.push(ip.to_string());
+        }
+        for ip in san_ips {
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() && !merged_ips.iter().any(|existing| existing == trimmed) {
+                merged_ips.push(trimmed.to_string());
+            }
+        }
+        for ip in detect_console_san_ips() {
+            if !merged_ips.iter().any(|existing| existing == &ip) {
+                merged_ips.push(ip);
+            }
+        }
+        generate_ecdsa_leaf_cert(&cert_path, &key_path, &merged_ips, san_dns)?;
     }
     let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
     let spki_pin_sha256 = compute_cert_spki_sha256_hex(&cert_path)?;
@@ -489,35 +596,34 @@ fn generate_ecdsa_leaf_cert(
     let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
 
     let mut alt_entries = Vec::new();
-    let mut ip_idx = 1_usize;
-    let mut seen_loopback = false;
+    let mut seen_ips: Vec<String> = Vec::new();
     for ip in san_ips {
         let trimmed = ip.trim();
-        if !trimmed.is_empty() {
-            if trimmed == "127.0.0.1" {
-                seen_loopback = true;
-            }
-            alt_entries.push(format!("IP.{ip_idx} = {trimmed}"));
-            ip_idx += 1;
+        if !trimmed.is_empty() && !seen_ips.iter().any(|s| s == trimmed) {
+            seen_ips.push(trimmed.to_string());
         }
     }
-    if !seen_loopback {
-        alt_entries.push(format!("IP.{ip_idx} = 127.0.0.1"));
+    for required_ip in ["127.0.0.1", "::1"] {
+        if !seen_ips.iter().any(|s| s == required_ip) {
+            seen_ips.push(required_ip.to_string());
+        }
     }
-    let mut dns_idx = 1_usize;
-    let mut seen_localhost = false;
+    for (idx, ip) in seen_ips.iter().enumerate() {
+        alt_entries.push(format!("IP.{} = {ip}", idx + 1));
+    }
+
+    let mut seen_dns: Vec<String> = Vec::new();
     for dns in san_dns {
         let trimmed = dns.trim();
-        if !trimmed.is_empty() {
-            if trimmed.eq_ignore_ascii_case("localhost") {
-                seen_localhost = true;
-            }
-            alt_entries.push(format!("DNS.{dns_idx} = {trimmed}"));
-            dns_idx += 1;
+        if !trimmed.is_empty() && !seen_dns.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+            seen_dns.push(trimmed.to_string());
         }
     }
-    if !seen_localhost {
-        alt_entries.push(format!("DNS.{dns_idx} = localhost"));
+    if !seen_dns.iter().any(|s| s.eq_ignore_ascii_case("localhost")) {
+        seen_dns.push("localhost".to_string());
+    }
+    for (idx, dns) in seen_dns.iter().enumerate() {
+        alt_entries.push(format!("DNS.{} = {dns}", idx + 1));
     }
 
     let cnf_path = cert_path.with_extension("cnf");
@@ -551,6 +657,36 @@ fn generate_ecdsa_leaf_cert(
     Ok(())
 }
 
+/// Extract the SubjectPublicKeyInfo (DER) of an in-memory DER X.509 certificate and compute
+/// lowercase SHA-256 hex (RFC 7469 pin).
+pub fn compute_der_cert_spki_sha256_hex(cert_der: &[u8]) -> Result<String, ConsoleAuthError> {
+    let openssl_bin = std::env::var_os("TSF_OPENSSL_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/openssl"));
+
+    let mut x509_child = Command::new(&openssl_bin)
+        .args(["x509", "-inform", "DER", "-pubkey", "-noout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ConsoleAuthError::Tls(format!("failed to spawn openssl x509: {e}")))?;
+    if let Some(mut stdin) = x509_child.stdin.take() {
+        use std::io::Write as _;
+        stdin.write_all(cert_der)?;
+    }
+    let pubkey_out = x509_child
+        .wait_with_output()
+        .map_err(|e| ConsoleAuthError::Tls(format!("openssl x509 wait failed: {e}")))?;
+    if !pubkey_out.status.success() {
+        return Err(ConsoleAuthError::Tls(format!(
+            "openssl x509 -inform DER -pubkey failed: {}",
+            String::from_utf8_lossy(&pubkey_out.stderr).trim()
+        )));
+    }
+    compute_pubkey_pem_spki_sha256_hex(&openssl_bin, &pubkey_out.stdout)
+}
+
 /// Extract the SubjectPublicKeyInfo (DER) of an X.509 certificate and compute lowercase SHA-256 hex.
 pub fn compute_cert_spki_sha256_hex(cert_path: &Path) -> Result<String, ConsoleAuthError> {
     let openssl_bin = std::env::var_os("TSF_OPENSSL_BIN")
@@ -570,7 +706,14 @@ pub fn compute_cert_spki_sha256_hex(cert_path: &Path) -> Result<String, ConsoleA
         )));
     }
 
-    let mut pkey_child = Command::new(&openssl_bin)
+    compute_pubkey_pem_spki_sha256_hex(&openssl_bin, &pubkey_out.stdout)
+}
+
+fn compute_pubkey_pem_spki_sha256_hex(
+    openssl_bin: &Path,
+    pubkey_pem: &[u8],
+) -> Result<String, ConsoleAuthError> {
+    let mut pkey_child = Command::new(openssl_bin)
         .args(["pkey", "-pubin", "-outform", "DER"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -579,7 +722,7 @@ pub fn compute_cert_spki_sha256_hex(cert_path: &Path) -> Result<String, ConsoleA
         .map_err(|e| ConsoleAuthError::Tls(format!("failed to spawn openssl pkey: {e}")))?;
     if let Some(mut stdin) = pkey_child.stdin.take() {
         use std::io::Write as _;
-        stdin.write_all(&pubkey_out.stdout)?;
+        stdin.write_all(pubkey_pem)?;
     }
     let der_out = pkey_child
         .wait_with_output()

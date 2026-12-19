@@ -16,28 +16,35 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::{IncomingStream, Listener};
 use clap::Args;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 use tsf_activities::webhook::{
     FileProjectsProvider, GitHubWebhookReplayer, IncomingWebhookDelivery, TemporalTriggerClient,
     WebhookProcessError, WebhookProcessOutcome, WebhookProcessor,
 };
 use tsf_activities::{OpsAlertSink, WebhookReplayExecutor};
-use tsf_adapters::console_auth::{ConsoleTlsIdentity, ensure_console_tls_identity};
+use tsf_adapters::console_auth::{
+    ConsoleAuthError, ConsoleTlsIdentity, build_console_tls_acceptor, detect_console_san_ips,
+    ensure_console_tls_identity,
+};
 use tsf_adapters::crypto::matching_webhook_secret_owners;
 use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::github::GitHubAppClient;
@@ -54,8 +61,8 @@ use crate::ui::ingress_control::{
     IngressControlError, default_ingress_control_socket_path, spawn_ingress_control_server,
 };
 use crate::ui::{
-    TemporalUiOrchestratorClient, TemporalUiScheduleClient, UiConsoleConfig, UiConsoleState,
-    build_console_router,
+    TemporalUiOrchestratorClient, TemporalUiReleaseClient, TemporalUiScheduleClient,
+    TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState, build_console_router,
 };
 use crate::worker::spawn_unix_shutdown_listener;
 
@@ -97,6 +104,15 @@ pub enum IngressError {
 
     #[error("ingress control IPC error: {0}")]
     ControlIpc(#[from] IngressControlError),
+
+    #[error("console TLS initialization error: {0}")]
+    Tls(String),
+}
+
+impl From<ConsoleAuthError> for IngressError {
+    fn from(err: ConsoleAuthError) -> Self {
+        Self::Tls(err.to_string())
+    }
 }
 
 /// CLI arguments for `tsf ingress`.
@@ -155,12 +171,120 @@ pub struct IngressRuntimeConfig {
     pub startup_replay_lookback_minutes: u32,
 }
 
-/// Optional TLS acceptor abstraction for `:7334` HTTPS termination (Spec §3.2).
+/// Production TLS acceptor abstraction for `:7334` HTTPS termination (Spec §3.2).
 ///
 /// Production hosts provision an ECDSA P-256 leaf certificate and RFC 7469 SPKI SHA-256 pin via
-/// [`ensure_console_tls_identity`]; callers with a configured TLS listener pass it here.
+/// [`ensure_console_tls_identity`] and terminate real TLS via [`tokio_rustls::TlsAcceptor`].
 pub trait ConsoleTlsAcceptor: Send + Sync {
     fn tls_identity(&self) -> &ConsoleTlsIdentity;
+    fn rustls_acceptor(&self) -> TlsAcceptor;
+}
+
+/// Concrete `rustls` / `tokio-rustls` TLS acceptor terminating `:7334` HTTPS connections.
+#[derive(Clone)]
+pub struct RustlsConsoleTlsAcceptor {
+    identity: ConsoleTlsIdentity,
+    acceptor: TlsAcceptor,
+}
+
+impl RustlsConsoleTlsAcceptor {
+    pub fn from_identity(identity: ConsoleTlsIdentity) -> Result<Self, IngressError> {
+        let acceptor = build_console_tls_acceptor(&identity)?;
+        Ok(Self { identity, acceptor })
+    }
+}
+
+impl ConsoleTlsAcceptor for RustlsConsoleTlsAcceptor {
+    fn tls_identity(&self) -> &ConsoleTlsIdentity {
+        &self.identity
+    }
+
+    fn rustls_acceptor(&self) -> TlsAcceptor {
+        self.acceptor.clone()
+    }
+}
+
+/// `axum::serve::Listener` wrapping a bound [`TcpListener`] and [`TlsAcceptor`] so `:7334`
+/// terminates real TLS with concurrent non-blocking per-connection handshakes.
+struct TlsTcpListener {
+    local_addr: SocketAddr,
+    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+}
+
+impl TlsTcpListener {
+    fn new(tcp_listener: TcpListener, local_addr: SocketAddr, acceptor: TlsAcceptor) -> Self {
+        let (tx, rx) = mpsc::channel(128);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    accept_res = tcp_listener.accept() => {
+                        match accept_res {
+                            Ok((tcp_stream, peer_addr)) => {
+                                let acceptor = acceptor.clone();
+                                let tx = tx.clone();
+                                tokio::spawn(async move {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        acceptor.accept(tcp_stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(tls_stream)) => {
+                                            let _ = tx.send((tls_stream, peer_addr)).await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::debug!(
+                                                peer = %peer_addr,
+                                                error = %err,
+                                                "rejected :7334 connection failing TLS handshake"
+                                            );
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!(
+                                                peer = %peer_addr,
+                                                "timed out :7334 TLS handshake"
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, ":7334 TCP accept error");
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self { local_addr, rx }
+    }
+}
+
+impl Listener for TlsTcpListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TlsPeerAddr(SocketAddr);
+
+impl Connected<IncomingStream<'_, TlsTcpListener>> for TlsPeerAddr {
+    fn connect_info(stream: IncomingStream<'_, TlsTcpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
 }
 
 /// Handle returned by [`run_ingress_servers`] once listeners are bound and serving.
@@ -201,30 +325,71 @@ pub fn build_ui_router_with_console(
         .layer(middleware::from_fn_with_state(state, enforce_ui_cidr))
 }
 
-/// Bind and serve both isolated listeners concurrently until `shutdown_rx` fires,
-/// optionally launching startup missed-delivery reconciliation.
+/// Bind and serve both isolated listeners concurrently (test-only plaintext `:7334` helper).
+/// Production daemons MUST use [`run_ingress_servers_with_tls`].
 pub async fn run_ingress_servers(
     cfg: IngressRuntimeConfig,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<BoundIngressServers, IngressError> {
-    run_ingress_servers_with_ui(cfg, None, shutdown_rx).await
+    run_ui_server_plaintext_for_test(cfg, None, None, shutdown_rx).await
 }
 
-/// Bind and serve both isolated listeners concurrently (`:7335` webhook + `:7334` Operator console).
+/// Bind and serve both isolated listeners concurrently (test-only plaintext `:7334` helper).
+/// Production daemons MUST use [`run_ingress_servers_with_tls`].
 pub async fn run_ingress_servers_with_ui(
     cfg: IngressRuntimeConfig,
     ui_console: Option<Arc<UiConsoleState>>,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<BoundIngressServers, IngressError> {
-    run_ingress_servers_with_ui_and_control(cfg, ui_console, None, shutdown_rx).await
+    run_ui_server_plaintext_for_test(cfg, ui_console, None, shutdown_rx).await
 }
 
-/// Bind and serve `:7335` webhook, `:7334` Operator console, and (optionally) `0600`
-/// `ingress-control.sock` IPC for cross-process pairing challenges and immediate SSE revocation.
+/// Bind and serve `:7335` webhook, `:7334` Operator console (plaintext HTTP), and `ingress-control.sock`.
+/// Strictly for existing plaintext unit tests — production `run_ingress_daemon` ALWAYS terminates
+/// real TLS via [`run_ingress_servers_with_tls`].
+pub async fn run_ui_server_plaintext_for_test(
+    cfg: IngressRuntimeConfig,
+    ui_console: Option<Arc<UiConsoleState>>,
+    control_socket_path: Option<PathBuf>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<BoundIngressServers, IngressError> {
+    run_ingress_servers_internal(cfg, ui_console, control_socket_path, None, shutdown_rx).await
+}
+
+/// Test-only alias preserving existing test call sites while keeping production strictly TLS-only.
 pub async fn run_ingress_servers_with_ui_and_control(
     cfg: IngressRuntimeConfig,
     ui_console: Option<Arc<UiConsoleState>>,
     control_socket_path: Option<PathBuf>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<BoundIngressServers, IngressError> {
+    run_ui_server_plaintext_for_test(cfg, ui_console, control_socket_path, shutdown_rx).await
+}
+
+/// Production entrypoint: bind and serve `:7335` webhook, `:7334` Operator console over **REAL TLS**
+/// (`tokio_rustls::TlsAcceptor`), and `0600` `ingress-control.sock` IPC. Never falls back to plaintext.
+pub async fn run_ingress_servers_with_tls(
+    cfg: IngressRuntimeConfig,
+    ui_console: Option<Arc<UiConsoleState>>,
+    control_socket_path: Option<PathBuf>,
+    tls_acceptor: Arc<dyn ConsoleTlsAcceptor>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<BoundIngressServers, IngressError> {
+    run_ingress_servers_internal(
+        cfg,
+        ui_console,
+        control_socket_path,
+        Some(tls_acceptor),
+        shutdown_rx,
+    )
+    .await
+}
+
+async fn run_ingress_servers_internal(
+    cfg: IngressRuntimeConfig,
+    ui_console: Option<Arc<UiConsoleState>>,
+    control_socket_path: Option<PathBuf>,
+    tls_acceptor: Option<Arc<dyn ConsoleTlsAcceptor>>,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<BoundIngressServers, IngressError> {
     let ui_allowed_cidrs = CidrAllowlist::from_strings(&cfg.ui_allowed_cidrs)?;
@@ -322,13 +487,40 @@ pub async fn run_ingress_servers_with_ui_and_control(
             let _ = wh_rx.await;
         });
 
-        let ui_srv = axum::serve(
-            ui_listener,
-            ui_router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = ui_rx.await;
-        });
+        let ui_srv = async move {
+            match tls_acceptor {
+                Some(tls) => {
+                    let tls_listener =
+                        TlsTcpListener::new(ui_listener, ui_addr, tls.rustls_acceptor());
+                    let tls_ui_router = ui_router.layer(middleware::from_fn(
+                        |ConnectInfo(TlsPeerAddr(peer)): ConnectInfo<TlsPeerAddr>,
+                         mut req: Request,
+                         next: Next| async move {
+                            req.extensions_mut().insert(ConnectInfo(peer));
+                            next.run(req).await
+                        },
+                    ));
+                    axum::serve(
+                        tls_listener,
+                        tls_ui_router.into_make_service_with_connect_info::<TlsPeerAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        let _ = ui_rx.await;
+                    })
+                    .await
+                }
+                None => {
+                    axum::serve(
+                        ui_listener,
+                        ui_router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        let _ = ui_rx.await;
+                    })
+                    .await
+                }
+            }
+        };
 
         let (wh_res, ui_res) = tokio::join!(wh_srv, ui_srv);
         if let Some(ctrl) = bound_control {
@@ -446,12 +638,29 @@ pub async fn run_ingress_daemon(
     }
     let processor = Arc::new(processor_builder);
 
+    let webhook_bind = args.webhook_bind.unwrap_or(host_cfg.ingress.webhook_bind);
+    let ui_bind = args.ui_bind.unwrap_or(host_cfg.ingress.ui_bind);
+
+    // Production `:7334` MUST provision ECDSA P-256 TLS leaf cert with loopback + LAN/WireGuard SANs
+    // and build a real `TlsAcceptor` — fail startup cleanly on any error (NEVER fall back to plaintext).
+    let mut san_ips = detect_console_san_ips();
+    if let Ok(sock) = ui_bind.parse::<SocketAddr>() {
+        let ip = sock.ip();
+        if !ip.is_unspecified() {
+            let ip_s = ip.to_string();
+            if !san_ips.contains(&ip_s) {
+                san_ips.push(ip_s);
+            }
+        }
+    }
     let tls_identity = ensure_console_tls_identity(
         &state_dir.join("tls"),
-        &["127.0.0.1".to_string()],
+        &san_ips,
         &["localhost".to_string()],
-    )
-    .ok();
+    )?;
+    let tls_spki_pin = tls_identity.spki_pin_sha256.clone();
+    let tls_acceptor: Arc<dyn ConsoleTlsAcceptor> =
+        Arc::new(RustlsConsoleTlsAcceptor::from_identity(tls_identity)?);
     let control_socket_path = default_ingress_control_socket_path(&state_dir);
 
     let ui_allowed_cidrs_parsed = CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
@@ -473,12 +682,18 @@ pub async fn run_ingress_daemon(
     ))
     .with_app_ids_by_owner(host_cfg.github.app_ids_by_owner())
     .with_schedules(Arc::new(TemporalUiScheduleClient::new(
+        temporal_client.clone(),
+        state_dir.clone(),
+    )))
+    .with_release_client(Arc::new(TemporalUiReleaseClient::new(
+        temporal_client.clone(),
+        state_dir.clone(),
+    )))
+    .with_schedule_reconciler(Arc::new(TemporalUiScheduleReconciler::new(
         temporal_client,
         state_dir,
-    )));
-    if let Some(tls) = &tls_identity {
-        ui_console_builder = ui_console_builder.with_tls_spki_pin(tls.spki_pin_sha256.clone());
-    }
+    )))
+    .with_tls_spki_pin(tls_spki_pin);
     if let Some(gh) = &gh_client {
         ui_console_builder = ui_console_builder.with_pr_github(
             Arc::clone(gh) as Arc<dyn tsf_adapters::pr_inspect::PrInspectionGitHubSource>
@@ -497,11 +712,8 @@ pub async fn run_ingress_daemon(
         _ => None,
     };
 
-    let webhook_bind = args.webhook_bind.unwrap_or(host_cfg.ingress.webhook_bind);
-    let ui_bind = args.ui_bind.unwrap_or(host_cfg.ingress.ui_bind);
-
     let shutdown_rx = spawn_unix_shutdown_listener();
-    let bound = run_ingress_servers_with_ui_and_control(
+    let bound = run_ingress_servers_with_tls(
         IngressRuntimeConfig {
             webhook_bind,
             ui_bind,
@@ -514,6 +726,7 @@ pub async fn run_ingress_daemon(
         },
         Some(ui_console),
         Some(control_socket_path),
+        tls_acceptor,
         shutdown_rx,
     )
     .await?;
@@ -521,7 +734,8 @@ pub async fn run_ingress_daemon(
     tracing::info!(
         webhook_addr = %bound.webhook_addr,
         ui_addr = %bound.ui_addr,
-        "tsf ingress dual listeners active"
+        tls = true,
+        "tsf ingress dual listeners active (TLS terminated on :7334)"
     );
 
     bound

@@ -4,13 +4,46 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tsf_activities::webhook::StaticProjectsProvider;
+use tsf_adapters::console_auth::ensure_console_tls_identity;
 use tsf_adapters::keychain::InMemorySecretStore;
+use tsf_adapters::ledger::RunsLedger;
 use tsf_bin::ui::cli::{
-    ConsolePairArgs, UrlSchemeOpener, build_console_pair_v2_uri, execute_console_pair_with_store,
-    percent_encode_query_component, select_console_lan_host,
+    ConsolePairArgs, UrlSchemeOpener, build_console_pair_v2_uri,
+    execute_console_pair_via_control_socket, percent_encode_query_component,
+    select_console_lan_host,
+};
+use tsf_bin::ui::ingress_control::{
+    default_ingress_control_socket_path, spawn_ingress_control_server,
 };
 use tsf_bin::ui::qr::{encode_qr_matrix, render_qr_unicode};
+use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
+use tsf_policy::config::ProjectsConfig;
+use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::CidrAllowlist;
+
+fn test_control_console_state(spki_pin: String) -> Arc<UiConsoleState> {
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let projects = Arc::new(StaticProjectsProvider::new(ProjectsConfig {
+        version: 1,
+        projects: Vec::new(),
+    }));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let allowlist = CidrAllowlist::from_strings(&["127.0.0.0/8".into()]).unwrap();
+    Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger,
+            projects,
+            secret_store: secrets,
+            ui_allowed_cidrs: allowlist,
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_tls_spki_pin(spki_pin),
+    )
+}
 
 struct RecordingUrlOpener {
     recorded_urls: Mutex<Vec<String>>,
@@ -43,28 +76,40 @@ impl UrlSchemeOpener for RecordingUrlOpener {
     }
 }
 
-#[test]
-fn tsf_console_pair_emits_v2_challenge_and_spki_pin_never_reusable_token_and_handles_missing_app() {
+#[tokio::test]
+async fn tsf_console_pair_emits_v2_challenge_and_spki_pin_never_reusable_token_and_handles_missing_app() {
     let dir = TempDir::new().unwrap();
-    let secrets = InMemorySecretStore::new();
+    let tls_id = ensure_console_tls_identity(
+        &dir.path().join("tls"),
+        &["127.0.0.1".into()],
+        &["localhost".into()],
+    )
+    .unwrap();
+    let control_sock = default_ingress_control_socket_path(dir.path());
+    let console = test_control_console_state(tls_id.spki_pin_sha256.clone());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let bound_ctrl =
+        spawn_ingress_control_server(control_sock.clone(), Arc::clone(&console), shutdown_rx)
+            .unwrap();
 
-    // 1. First run emits a v=2 single-use challenge + TLS SPKI pin deep link (ZERO reusable token!)
+    // 1. First run emits a live ingress-owned v=2 single-use challenge + TLS SPKI pin deep link (ZERO reusable token!)
     let opener = Arc::new(RecordingUrlOpener::succeeding());
     let mut stdout_buf = Vec::new();
-    execute_console_pair_with_store(
+    execute_console_pair_via_control_socket(
         ConsolePairArgs {
             qr: false,
             name: "Mac Studio".into(),
             lan_host: Some("192.168.1.201".into()),
             port: Some(7334),
             state_dir: Some(dir.path().to_path_buf()),
-            control_socket: None,
+            control_socket: Some(control_sock.clone()),
             opener: None,
         },
-        &secrets,
+        &control_sock,
         Some(opener.clone()),
         &mut stdout_buf,
     )
+    .await
     .unwrap();
 
     let urls = opener.recorded_urls.lock().unwrap().clone();
@@ -85,6 +130,19 @@ fn tsf_console_pair_emits_v2_challenge_and_spki_pin_never_reusable_token_and_han
         .and_then(|s| s.split('&').next())
         .unwrap();
     assert_eq!(challenge_val.len(), 64);
+
+    // Verify the challenge is genuinely redeemable in ingress's PairingChallengeStore!
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(
+        console
+            .pairing_challenges
+            .consume_challenge(challenge_val, now_ms)
+            .is_ok(),
+        "challenge emitted by `tsf console pair` must be owned and redeemable by ingress"
+    );
 
     // Zero .html trampoline files written anywhere in state_dir, and zero http:// URLs or challenges on stdout!
     for entry in fs::read_dir(dir.path()).unwrap().flatten() {
@@ -110,27 +168,28 @@ fn tsf_console_pair_emits_v2_challenge_and_spki_pin_never_reusable_token_and_han
         "No application knows how to open URL",
     ));
     let mut err_stdout = Vec::new();
-    let err = execute_console_pair_with_store(
+    let err = execute_console_pair_via_control_socket(
         ConsolePairArgs {
             qr: false,
             name: "Mac Studio".into(),
             lan_host: Some("192.168.1.201".into()),
             port: Some(7334),
             state_dir: Some(dir.path().to_path_buf()),
-            control_socket: None,
+            control_socket: Some(control_sock.clone()),
             opener: None,
         },
-        &secrets,
+        &control_sock,
         Some(failing_opener.clone()),
         &mut err_stdout,
     )
+    .await
     .expect_err("expected failure when TSFConsole.app is absent");
     let err_msg = err.to_string();
     assert!(
         err_msg.contains("TSFConsole.app") && err_msg.contains("--qr"),
         "error must guide operator to install TSFConsole.app or use --qr: {err_msg}"
     );
-    let failed_uri = &failing_opener.recorded_urls.lock().unwrap()[0];
+    let failed_uri = failing_opener.recorded_urls.lock().unwrap()[0].clone();
     let failed_challenge = failed_uri
         .split("challenge=")
         .nth(1)
@@ -140,10 +199,13 @@ fn tsf_console_pair_emits_v2_challenge_and_spki_pin_never_reusable_token_and_han
         !err_msg.contains(failed_challenge),
         "error output must redact challenge secret: {err_msg}"
     );
+
+    let _ = shutdown_tx.send(());
+    let _ = bound_ctrl.task.await;
 }
 
-#[test]
-fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_and_renders_v2_qr() {
+#[tokio::test]
+async fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_and_renders_v2_qr() {
     let allowlist = CidrAllowlist::from_strings(&[
         "127.0.0.0/8".into(),
         "192.168.3.0/24".into(),
@@ -206,23 +268,33 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_and_renders_v
     );
 
     let dir = TempDir::new().unwrap();
-    let secrets = InMemorySecretStore::new();
+    let control_sock = default_ingress_control_socket_path(dir.path());
+    let console = test_control_console_state(
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
+    );
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let bound_ctrl =
+        spawn_ingress_control_server(control_sock.clone(), Arc::clone(&console), shutdown_rx)
+            .unwrap();
     let mut qr_stdout = Vec::new();
-    execute_console_pair_with_store(
+    execute_console_pair_via_control_socket(
         ConsolePairArgs {
             qr: true,
             name: "iPhone".into(),
             lan_host: Some("192.168.1.201".into()),
             port: Some(7334),
             state_dir: Some(dir.path().to_path_buf()),
-            control_socket: None,
+            control_socket: Some(control_sock.clone()),
             opener: None,
         },
-        &secrets,
+        &control_sock,
         None,
         &mut qr_stdout,
     )
+    .await
     .unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = bound_ctrl.task.await;
 
     let rendered_out = String::from_utf8(qr_stdout).unwrap();
     assert!(rendered_out.contains("192.168.1.201:7334"));
@@ -246,10 +318,11 @@ fn tsf_console_pair_prefers_lan_192_168_101_subnet_percent_encodes_and_renders_v
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn cli_binary_tsf_console_pair_v2_and_qr_roundtrip_with_apple_vision_qr_decoder() {
+#[tokio::test]
+async fn cli_binary_tsf_console_pair_v2_and_qr_roundtrip_with_apple_vision_qr_decoder() {
     let dir = TempDir::new().unwrap();
     let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
     let signed_tsf = dir.path().join("tsf");
     fs::copy(env!("CARGO_BIN_EXE_tsf"), &signed_tsf).unwrap();
     fs::set_permissions(&signed_tsf, fs::Permissions::from_mode(0o755)).unwrap();
@@ -264,6 +337,41 @@ fn cli_binary_tsf_console_pair_v2_and_qr_roundtrip_with_apple_vision_qr_decoder(
         "legacy `tsf ui` subcommand must no longer exist"
     );
 
+    // 0b. Without a running `tsf ingress` (`ingress-control.sock` absent), `tsf console pair`
+    //     MUST fail cleanly instead of minting an unredeemable short-lived offline challenge!
+    let offline_pair = std::process::Command::new(&signed_tsf)
+        .args([
+            "console",
+            "pair",
+            "--qr",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--lan-host",
+            "192.168.1.201",
+            "--port",
+            "7334",
+        ])
+        .output()
+        .expect("run offline tsf console pair");
+    assert!(
+        !offline_pair.status.success(),
+        "tsf console pair must refuse to mint unusable offline challenges when ingress-control.sock is absent"
+    );
+
+    // Start live `ingress-control.sock` owned by ingress for the pairing subprocesses.
+    let tls_id = ensure_console_tls_identity(
+        &state_dir.join("tls"),
+        &["127.0.0.1".into()],
+        &["localhost".into()],
+    )
+    .unwrap();
+    let control_sock = default_ingress_control_socket_path(&state_dir);
+    let console = test_control_console_state(tls_id.spki_pin_sha256.clone());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let bound_ctrl =
+        spawn_ingress_control_server(control_sock.clone(), Arc::clone(&console), shutdown_rx)
+            .unwrap();
+
     // 1. Run `tsf console pair` subprocess with a fake LaunchServices opener capturing the v=2 URL
     let argv_log = dir.path().join("opener-argv.txt");
     let fake_opener = dir.path().join("fake-open.sh");
@@ -274,21 +382,30 @@ fn cli_binary_tsf_console_pair_v2_and_qr_roundtrip_with_apple_vision_qr_decoder(
     .unwrap();
     fs::set_permissions(&fake_opener, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let pair_out = std::process::Command::new(&signed_tsf)
-        .args([
-            "console",
-            "pair",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--lan-host",
-            "192.168.1.201",
-            "--port",
-            "7334",
-            "--opener",
-            fake_opener.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run tsf console pair");
+    let pair_out = tokio::task::spawn_blocking({
+        let signed_tsf = signed_tsf.clone();
+        let state_dir = state_dir.clone();
+        let fake_opener = fake_opener.clone();
+        move || {
+            std::process::Command::new(&signed_tsf)
+                .args([
+                    "console",
+                    "pair",
+                    "--state-dir",
+                    state_dir.to_str().unwrap(),
+                    "--lan-host",
+                    "192.168.1.201",
+                    "--port",
+                    "7334",
+                    "--opener",
+                    fake_opener.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run tsf console pair")
+        }
+    })
+    .await
+    .unwrap();
     assert!(
         pair_out.status.success(),
         "tsf console pair failed: {}",
@@ -307,23 +424,33 @@ fn cli_binary_tsf_console_pair_v2_and_qr_roundtrip_with_apple_vision_qr_decoder(
     assert!(!captured_uri.contains("token="));
 
     let spki_pin = captured_uri.split("&pin=").nth(1).unwrap().to_string();
-    assert_eq!(spki_pin.len(), 64);
+    assert_eq!(spki_pin, tls_id.spki_pin_sha256);
 
     // 2. Run `tsf console pair --qr` subprocess and decode the terminal Unicode QR art via Apple Vision
-    let qr_out = std::process::Command::new(&signed_tsf)
-        .args([
-            "console",
-            "pair",
-            "--qr",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--lan-host",
-            "192.168.1.201",
-            "--port",
-            "7334",
-        ])
-        .output()
-        .expect("run tsf console pair --qr");
+    let qr_out = tokio::task::spawn_blocking({
+        let signed_tsf = signed_tsf.clone();
+        let state_dir = state_dir.clone();
+        move || {
+            std::process::Command::new(&signed_tsf)
+                .args([
+                    "console",
+                    "pair",
+                    "--qr",
+                    "--state-dir",
+                    state_dir.to_str().unwrap(),
+                    "--lan-host",
+                    "192.168.1.201",
+                    "--port",
+                    "7334",
+                ])
+                .output()
+                .expect("run tsf console pair --qr")
+        }
+    })
+    .await
+    .unwrap();
+    let _ = shutdown_tx.send(());
+    let _ = bound_ctrl.task.await;
     assert!(
         qr_out.status.success(),
         "tsf console pair --qr failed: {}",

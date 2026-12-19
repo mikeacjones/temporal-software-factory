@@ -6,7 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fs;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Json;
@@ -17,23 +22,28 @@ use axum::response::{IntoResponse, Response};
 use futures::stream::Stream;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::oneshot;
 use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::sha256_hex;
+use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
 use tsf_adapters::host_checks::{CheckStatus, DEFAULT_SWAG_WEBHOOK_URL};
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
     SessionLedgerError, SessionListFilter, SubmitTurnParams,
 };
-use tsf_policy::config::RepoConfig;
+use tsf_adapters::skills_pack::{embedded_skills_pack, load_override_skills_from_dir};
+use tsf_policy::config::{
+    AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, ScheduledTicketPolicy,
+};
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ApprovalDecisionRequest, ApprovalDecisionResponse,
-    AttachSessionRequest, AttachSessionResponse, AttachmentMode, ApproveFeaturePlanRequest,
-    ApproveFeaturePlanResponse, CONSOLE_CONTRACT_VERSION, CallerAuthority, CliInventoryResponse,
-    CliToolStatusDto, CloseSessionRequest, CloseSessionResponse, ConflictErrorResponse,
+    ApprovalManifest, ApproveFeaturePlanRequest, ApproveFeaturePlanResponse,
+    AttachSessionRequest, AttachSessionResponse, AttachmentMode, CONSOLE_CONTRACT_VERSION,
+    CallerAuthority, CliInventoryResponse, CliToolStatusDto, CloseSessionRequest,
+    CloseSessionResponse, ConflictErrorResponse, ConsoleFeatureInvolvement,
     ConsoleFeaturePlanningLimits, ConsoleMetaResponse, ConsoleOperation, CreateFeatureRequestBody,
-    CreatePairChallengeRequest,
-    CreateSessionRequest, CreateSessionResponse, DetachSessionRequest, DetachSessionResponse,
-    DevicesListResponse, DoctorCheckItemDto, DoctorReportResponse,
+    CreatePairChallengeRequest, CreateSessionRequest, CreateSessionResponse, DetachSessionRequest,
+    DetachSessionResponse, DevicesListResponse, DoctorCheckItemDto, DoctorReportResponse,
     ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY, ERROR_CODE_LOCAL_UDS_REQUIRED,
     ERROR_CODE_STALE_WRITER_REVISION, FeatureDetailResponse, FeaturesListResponse,
     ForbiddenErrorResponse, InterruptSessionRequest, InterruptSessionResponse,
@@ -46,14 +56,23 @@ use tsf_policy::console_contracts::{
     SubmitTurnRequest, SubmitTurnResponse, WatchAssessmentDto, WatchCursorDto, WatchesResponse,
     check_operation_authority, console_api_json_schema,
 };
+use tsf_policy::feature::{
+    DEFAULT_MAX_DECISION_ROUNDS, FeatureInvolvement, FeaturePlanningLimits,
+    VerificationRequirement,
+};
+use tsf_policy::skills::{
+    SkillBundle, SkillSourceLayer, SkillTier, validate_skill_bundle, validate_skill_frontmatter,
+};
 
 use crate::build_id::current_build_id;
+use crate::ctl_release::{ReleaseCliError, ReleaseRestageArgs, ReleaseStageArgs};
 use crate::doctor_host::{HostDoctorOptions, collect_host_checks};
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
+use crate::ui::cli::{is_loopback_host, resolve_reachable_console_lan_host_and_port};
 use crate::ui::ingress_control::{
-    IngressControlRequest, IngressControlResponse, revoke_device_and_teardown,
-    send_ingress_control_request,
+    IngressControlRequest, IngressControlResponse, dispatch_control_request,
+    revoke_device_and_teardown, send_ingress_control_request,
 };
 
 /// Compute the deterministic SHA-256 hex digest of the canonical Console API JSON Schema.
@@ -158,6 +177,9 @@ fn map_session_ledger_err(err: SessionLedgerError) -> Response {
         SessionLedgerError::PlanConflict(msg) => {
             conflict_response(msg, "plan_revision_conflict", None, None, None)
         }
+        SessionLedgerError::BlockerVerificationFailed(msg) => {
+            conflict_response(msg, "blocker_verification_failed", None, None, None)
+        }
         SessionLedgerError::ResyncRequired(resync) => json_no_store(StatusCode::GONE, &resync),
         other => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -222,45 +244,68 @@ pub async fn handle_get_doctor(State(state): State<Arc<UiConsoleState>>) -> Resp
         json: true,
     };
 
-    let raw_checks = collect_host_checks(&opts).await.unwrap_or_default();
-    let mut checks = Vec::with_capacity(raw_checks.len() + 1);
+    let mut checks = Vec::new();
     let mut infrastructure_ready = true;
     let mut agy_ready = false;
     let mut codex_ready = false;
 
-    for c in raw_checks {
-        let lower_name = c.name.to_ascii_lowercase();
-        let is_claude = lower_name.contains("claude");
-        let is_agent_provider =
-            lower_name.contains("agy") || lower_name.contains("codex") || is_claude;
-        let category = if is_agent_provider {
-            "agent_provider"
-        } else {
-            "infrastructure"
-        };
-        let status_str = match c.status {
-            CheckStatus::Pass => "pass",
-            CheckStatus::Fail => "fail",
-            CheckStatus::Warn => "warn",
-            CheckStatus::Skip => "skip",
-        };
-        if is_agent_provider {
-            if lower_name.contains("agy") && c.status == CheckStatus::Pass {
-                agy_ready = true;
+    match collect_host_checks(&opts).await {
+        Ok(raw_checks) => {
+            if raw_checks.is_empty() {
+                infrastructure_ready = false;
+                checks.push(DoctorCheckItemDto {
+                    name: "host-checks-empty".to_string(),
+                    category: "infrastructure".to_string(),
+                    status: "fail".to_string(),
+                    detail: "host doctor returned no infrastructure checks".to_string(),
+                    informational_only: false,
+                });
             }
-            if lower_name.contains("codex") && c.status == CheckStatus::Pass {
-                codex_ready = true;
+            for c in raw_checks {
+                let lower_name = c.name.to_ascii_lowercase();
+                let is_claude = lower_name.contains("claude");
+                let is_agent_provider =
+                    lower_name.contains("agy") || lower_name.contains("codex") || is_claude;
+                let category = if is_agent_provider {
+                    "agent_provider"
+                } else {
+                    "infrastructure"
+                };
+                let status_str = match c.status {
+                    CheckStatus::Pass => "pass",
+                    CheckStatus::Fail => "fail",
+                    CheckStatus::Warn => "warn",
+                    CheckStatus::Skip => "skip",
+                };
+                if is_agent_provider {
+                    if lower_name.contains("agy") && c.status == CheckStatus::Pass {
+                        agy_ready = true;
+                    }
+                    if lower_name.contains("codex") && c.status == CheckStatus::Pass {
+                        codex_ready = true;
+                    }
+                } else if c.status == CheckStatus::Fail {
+                    infrastructure_ready = false;
+                }
+                checks.push(DoctorCheckItemDto {
+                    name: c.name,
+                    category: category.to_string(),
+                    status: status_str.to_string(),
+                    detail: c.detail,
+                    informational_only: is_claude,
+                });
             }
-        } else if c.status == CheckStatus::Fail {
-            infrastructure_ready = false;
         }
-        checks.push(DoctorCheckItemDto {
-            name: c.name,
-            category: category.to_string(),
-            status: status_str.to_string(),
-            detail: c.detail,
-            informational_only: is_claude,
-        });
+        Err(err) => {
+            infrastructure_ready = false;
+            checks.push(DoctorCheckItemDto {
+                name: "host-checks-collection".to_string(),
+                category: "infrastructure".to_string(),
+                status: "fail".to_string(),
+                detail: format!("failed to collect host doctor checks: {err}"),
+                informational_only: false,
+            });
+        }
     }
 
     // Explicitly surface Claude auth as informational-only under NeonAstraHighV2 (Spec §0.2).
@@ -518,6 +563,32 @@ pub async fn handle_get_releases(
     }
 }
 
+fn map_release_cli_error(err: ReleaseCliError) -> Response {
+    match err {
+        ReleaseCliError::InvalidArgument(msg) => {
+            json_no_store(StatusCode::BAD_REQUEST, &json!({ "error": msg }))
+        }
+        ReleaseCliError::PolicyRefused(msg) => {
+            json_no_store(StatusCode::CONFLICT, &json!({ "error": msg }))
+        }
+        ReleaseCliError::TemporalConnect(e) => json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": format!("Temporal unavailable: {e}") }),
+        ),
+        ReleaseCliError::TemporalRpc {
+            workflow_id,
+            message,
+        } => json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": format!("Temporal RPC failed for '{workflow_id}': {message}") }),
+        ),
+        other => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": other.to_string() }),
+        ),
+    }
+}
+
 pub async fn handle_stage_release(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -542,60 +613,112 @@ pub async fn handle_stage_release(
             &json!({ "error": format!("project '{project_id}' not found") }),
         );
     }
-    let target_version = req
-        .version
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(req.bump.as_deref().unwrap_or("patch"))
-        .to_string();
-    let candidate_id = format!("rel_{}_{}", project_id, current_unix_ms());
-    json_no_store(
-        StatusCode::ACCEPTED,
-        &ReleaseActionResponse {
-            status: "staging_requested".to_string(),
-            project_id,
-            version: target_version,
-            candidate_id,
-            generation: 1,
-        },
-    )
+    let Some(release_client) = &state.release_client else {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "release staging dispatcher is unavailable (no active Temporal client)" }),
+        );
+    };
+    let args = ReleaseStageArgs {
+        project: project_id,
+        bump: req.bump,
+        version: req.version,
+        skip_testflight: req.skip_testflight,
+        skip_public_pr: req.skip_public_release,
+        json: true,
+    };
+    match release_client.stage_release(args).await {
+        Ok(report) => json_no_store(
+            StatusCode::ACCEPTED,
+            &ReleaseActionResponse {
+                status: report.action,
+                project_id: report.project_id,
+                version: report.version,
+                candidate_id: report.workflow_id,
+                generation: i64::from(report.generation),
+            },
+        ),
+        Err(err) => map_release_cli_error(err),
+    }
 }
 
 pub async fn handle_restage_release(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath((project_id, version)): AxumPath<(String, String)>,
-    Json(_req): Json<RestageReleaseRequest>,
+    Json(req): Json<RestageReleaseRequest>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::ReleaseStageOrRestage) {
         return resp;
     }
-    let next_gen = {
-        let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard
-            .list_release_staging_records_filtered(Some(&project_id), Some(&version), 10)
-            .ok()
-            .and_then(|rows| rows.into_iter().map(|r| r.generation).max())
-            .unwrap_or(0)
-            .saturating_add(1)
+    let Some(release_client) = &state.release_client else {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "release restaging dispatcher is unavailable (no active Temporal client)" }),
+        );
     };
-    let candidate_id = format!("rel_{project_id}_{version}_g{next_gen}");
-    json_no_store(
-        StatusCode::ACCEPTED,
-        &ReleaseActionResponse {
-            status: "restaging_requested".to_string(),
-            project_id,
-            version,
-            candidate_id,
-            generation: next_gen,
-        },
-    )
+    let args = ReleaseRestageArgs {
+        project: project_id,
+        version,
+        skip_testflight: req.skip_testflight,
+        skip_public_pr: req.skip_public_release,
+        json: true,
+    };
+    match release_client.restage_release(args).await {
+        Ok(report) => json_no_store(
+            StatusCode::ACCEPTED,
+            &ReleaseActionResponse {
+                status: report.action,
+                project_id: report.project_id,
+                version: report.version,
+                candidate_id: report.workflow_id,
+                generation: i64::from(report.generation),
+            },
+        ),
+        Err(err) => map_release_cli_error(err),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Feature Requests & Human-Only Blockers (/api/v1/features/*)
 // ---------------------------------------------------------------------------
+
+fn policy_to_console_involvement(inv: FeatureInvolvement) -> ConsoleFeatureInvolvement {
+    match inv {
+        FeatureInvolvement::HandsOn => ConsoleFeatureInvolvement::HandsOn,
+        FeatureInvolvement::Checkpoint => ConsoleFeatureInvolvement::Checkpoint,
+        FeatureInvolvement::Autonomous => ConsoleFeatureInvolvement::Autonomous,
+    }
+}
+
+fn console_to_policy_involvement(inv: ConsoleFeatureInvolvement) -> FeatureInvolvement {
+    match inv {
+        ConsoleFeatureInvolvement::HandsOn => FeatureInvolvement::HandsOn,
+        ConsoleFeatureInvolvement::Checkpoint => FeatureInvolvement::Checkpoint,
+        ConsoleFeatureInvolvement::Autonomous => FeatureInvolvement::Autonomous,
+    }
+}
+
+fn resolve_project_feature_limits(
+    project_limits: Option<&FeaturePlanningLimits>,
+    requested: Option<ConsoleFeatureInvolvement>,
+) -> (ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits) {
+    let mut host = project_limits.cloned().unwrap_or_default();
+    host.max_decision_rounds = host.max_decision_rounds.clamp(1, DEFAULT_MAX_DECISION_ROUNDS);
+    if host.default_involvement > host.max_involvement {
+        host.default_involvement = host.max_involvement;
+    }
+    let effective = host.effective_involvement(requested.map(console_to_policy_involvement));
+    let console_limits = ConsoleFeaturePlanningLimits {
+        default_involvement: policy_to_console_involvement(host.default_involvement),
+        max_involvement: policy_to_console_involvement(host.max_involvement),
+        max_decision_rounds: host.max_decision_rounds,
+        max_planning_turns: host.max_planning_turns,
+        max_delivery_tickets: host.max_delivery_tickets,
+        max_replans: host.max_replans,
+    };
+    (policy_to_console_involvement(effective), console_limits)
+}
 
 pub async fn handle_create_feature(
     State(state): State<Arc<UiConsoleState>>,
@@ -635,8 +758,8 @@ pub async fn handle_create_feature(
         .map(|r| format!("{}/{}", r.owner, r.name))
         .unwrap_or_else(|| project_id.clone());
 
-    let limits = ConsoleFeaturePlanningLimits::default();
-    let involvement = req.involvement.unwrap_or(limits.default_involvement);
+    let (involvement, limits) =
+        resolve_project_feature_limits(project.feature_planning.as_ref(), req.involvement);
     let now_ms = current_unix_ms();
     let parent_issue_number = req.parent_issue_number.unwrap_or(0);
     let workitem_id = format!("workitem/feature/{project_id}/{now_ms}");
@@ -689,23 +812,24 @@ pub async fn handle_get_feature(
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         let f = guard.get_feature_request(&feature_id);
+        let cp = guard.get_pending_feature_checkpoint(&feature_id);
         let b = guard.list_feature_blockers(&feature_id);
-        (f, b)
+        (f, cp, b)
     };
     match res {
-        (Ok(Some(feature)), Ok(blockers)) => json_no_store(
+        (Ok(Some(feature)), Ok(checkpoint), Ok(blockers)) => json_no_store(
             StatusCode::OK,
             &FeatureDetailResponse {
                 feature,
-                checkpoint: None,
+                checkpoint,
                 blockers,
             },
         ),
-        (Ok(None), _) => json_no_store(
+        (Ok(None), _, _) => json_no_store(
             StatusCode::NOT_FOUND,
             &json!({ "error": format!("feature '{feature_id}' not found") }),
         ),
-        (Err(err), _) | (_, Err(err)) => map_session_ledger_err(err),
+        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => map_session_ledger_err(err),
     }
 }
 
@@ -725,11 +849,12 @@ pub async fn handle_approve_feature_plan(
             &feature_id,
             req.expected_planning_revision,
             &req.expected_plan_sha256,
+            &req.approved_child_issue_numbers,
             now_ms,
         )
     };
     match res {
-        Ok(updated) => json_no_store(
+        Ok((updated, approved_children)) => json_no_store(
             StatusCode::OK,
             &ApproveFeaturePlanResponse {
                 feature_id: updated.feature_id,
@@ -738,10 +863,93 @@ pub async fn handle_approve_feature_plan(
                 authorized_plan_sha256: updated
                     .authorized_plan_sha256
                     .unwrap_or(req.expected_plan_sha256),
-                approved_child_issue_numbers: req.approved_child_issue_numbers,
+                approved_child_issue_numbers: approved_children,
             },
         ),
         Err(err) => map_session_ledger_err(err),
+    }
+}
+
+async fn verify_human_only_blocker_requirement(
+    state: &UiConsoleState,
+    requirement: &VerificationRequirement,
+    verification_note: Option<&str>,
+) -> Result<String, String> {
+    requirement.validate()?;
+    match requirement {
+        VerificationRequirement::CredentialPresent { account } => {
+            let secret = state
+                .secret_store
+                .read_secret(account)
+                .map_err(|err| format!("credential '{account}' unavailable in secret store: {err}"))?;
+            if secret.iter().all(|b| b.is_ascii_whitespace()) {
+                return Err(format!("credential '{account}' is empty in secret store"));
+            }
+            Ok(format!("verified credential_present:{account}"))
+        }
+        VerificationRequirement::DoctorCheckPass { check_name } => {
+            let opts = HostDoctorOptions {
+                state_dir: state.state_dir.clone(),
+                softnet_path: None,
+                gh_bin: None,
+                tart_bin: None,
+                tart_base_image: None,
+                ssd_floor_gib: None,
+                temporal_address: None,
+                temporal_config_path: None,
+                verify_live: false,
+                github_api_base_url: None,
+                swag_webhook_url: DEFAULT_SWAG_WEBHOOK_URL.to_string(),
+                json: true,
+            };
+            let checks = collect_host_checks(&opts)
+                .await
+                .map_err(|err| format!("host doctor check collection failed: {err}"))?;
+            let Some(found) = checks
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(check_name.trim()))
+            else {
+                return Err(format!(
+                    "required doctor check '{check_name}' was not found in host doctor output"
+                ));
+            };
+            if found.status != CheckStatus::Pass {
+                return Err(format!(
+                    "required doctor check '{check_name}' is not passing (status={:?}: {})",
+                    found.status, found.detail
+                ));
+            }
+            Ok(format!("verified doctor_check_pass:{check_name}"))
+        }
+        VerificationRequirement::OperatorConfirmation { confirmation_key } => {
+            let expected = confirmation_key.trim();
+            let provided = verification_note.map(str::trim).unwrap_or("");
+            if provided.is_empty() || provided != expected {
+                return Err(format!(
+                    "operator confirmation required: supply verification_note matching '{expected}'"
+                ));
+            }
+            Ok(format!("verified operator_confirmation:{expected}"))
+        }
+        VerificationRequirement::CommandProbe { probe_id, .. } => match probe_id.trim() {
+            "state_dir_exists" => {
+                if state.state_dir.as_ref().is_some_and(|d| d.is_dir()) {
+                    Ok("verified command_probe:state_dir_exists".into())
+                } else {
+                    Err("command_probe 'state_dir_exists' failed: state_dir is not present".into())
+                }
+            }
+            "projects_toml_valid" => {
+                state
+                    .projects
+                    .load_projects()
+                    .map_err(|e| format!("command_probe 'projects_toml_valid' failed: {e}"))?;
+                Ok("verified command_probe:projects_toml_valid".into())
+            }
+            other => Err(format!(
+                "command_probe '{other}' has no registered deterministic verifier"
+            )),
+        },
     }
 }
 
@@ -749,7 +957,7 @@ pub async fn handle_resolve_feature_blocker(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath((feature_id, blocker_id)): AxumPath<(String, String)>,
-    Json(_req): Json<ResolveBlockerRequest>,
+    Json(req): Json<ResolveBlockerRequest>,
 ) -> Response {
     let existing = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -775,10 +983,41 @@ pub async fn handle_resolve_feature_blocker(
         return resp;
     }
 
+    let requirement: VerificationRequirement = match serde_json::from_value(blocker.verification.clone()) {
+        Ok(r) => r,
+        Err(err) => {
+            return conflict_response(
+                format!("stored blocker verification requirement is invalid: {err}"),
+                "blocker_verification_failed",
+                None,
+                None,
+                None,
+            );
+        }
+    };
+    let evidence = match verify_human_only_blocker_requirement(
+        &state,
+        &requirement,
+        req.verification_note.as_deref(),
+    )
+    .await
+    {
+        Ok(ev) => ev,
+        Err(reason) => {
+            return conflict_response(reason, "blocker_verification_failed", None, None, None);
+        }
+    };
+
     let now_ms = current_unix_ms();
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.resolve_human_only_blocker(&feature_id, &blocker_id, &caller.principal(), now_ms)
+        guard.resolve_human_only_blocker(
+            &feature_id,
+            &blocker_id,
+            &caller.principal(),
+            &evidence,
+            now_ms,
+        )
     };
     match res {
         Ok(resolved) => json_no_store(
@@ -801,78 +1040,151 @@ pub async fn handle_resolve_feature_blocker(
 // GET /api/v1/skills & /api/v1/skills/{name}
 // ---------------------------------------------------------------------------
 
-struct BuiltinSkillSpec {
-    id: &'static str,
-    category: &'static str,
-    tier: &'static str,
-    provenance: &'static str,
-    protected: bool,
-    allowed_in_cold_review: bool,
-    invocation: &'static str,
-    description: &'static str,
+struct EffectiveSkillCatalog {
+    pack_version: String,
+    entries: Vec<(SkillEntryDto, String)>,
+    rejected_overrides: Vec<String>,
 }
 
-fn builtin_skills_inventory() -> Vec<SkillEntryDto> {
-    const SPECS: &[BuiltinSkillSpec] = &[
-        BuiltinSkillSpec { id: "tdd", category: "engineering", tier: "runner_core", provenance: "vendored-upstream", protected: false, allowed_in_cold_review: false, invocation: "model_and_user", description: "Test-driven development red-green-refactor workflow" },
-        BuiltinSkillSpec { id: "codebase-design", category: "engineering", tier: "runner_core", provenance: "vendored-upstream", protected: false, allowed_in_cold_review: true, invocation: "model_and_user", description: "Deep-module codebase architecture and interface design" },
-        BuiltinSkillSpec { id: "domain-modeling", category: "engineering", tier: "runner_core", provenance: "vendored-upstream", protected: false, allowed_in_cold_review: true, invocation: "model_and_user", description: "Domain glossary and ADR modeling standards" },
-        BuiltinSkillSpec { id: "diagnosing-bugs", category: "engineering", tier: "runner_core", provenance: "vendored-upstream", protected: false, allowed_in_cold_review: false, invocation: "model_and_user", description: "Structured root-cause diagnosis loop" },
-        BuiltinSkillSpec { id: "code-review", category: "engineering", tier: "runner_core", provenance: "vendored-upstream", protected: false, allowed_in_cold_review: true, invocation: "model_and_user", description: "Dual-axis standards and spec cold code review" },
-        BuiltinSkillSpec { id: "pr", category: "engineering", tier: "runner_core", provenance: "tsf-native", protected: true, allowed_in_cold_review: false, invocation: "model_and_user", description: "Protected TSF PR proposal contract aligned to CodeChange" },
-        BuiltinSkillSpec { id: "grilling", category: "engineering", tier: "runner_core", provenance: "vendored-upstream", protected: false, allowed_in_cold_review: false, invocation: "model_and_user", description: "Interactive design decision stress-testing" },
-        BuiltinSkillSpec { id: "research", category: "engineering", tier: "runner_core", provenance: "vendored-upstream", protected: false, allowed_in_cold_review: false, invocation: "model_and_user", description: "Primary-source technical research and capture" },
-        BuiltinSkillSpec { id: "tsf-host-onboarding", category: "operations", tier: "protected_ops", provenance: "tsf-native", protected: true, allowed_in_cold_review: false, invocation: "model_and_user", description: "Isolated clean-host bootstrap guidance (B3-B4)" },
-        BuiltinSkillSpec { id: "tsf-repo-onboarding", category: "operations", tier: "protected_ops", provenance: "tsf-native", protected: true, allowed_in_cold_review: false, invocation: "model_and_user", description: "Safe 6-step repository onboarding pipeline" },
-        BuiltinSkillSpec { id: "tsf-pipeline-authoring", category: "operations", tier: "protected_ops", provenance: "tsf-native", protected: true, allowed_in_cold_review: false, invocation: "model_and_user", description: "Schema-validated .tsf.toml pipeline authoring" },
-        BuiltinSkillSpec { id: "tsf-troubleshooting", category: "operations", tier: "protected_ops", provenance: "tsf-native", protected: true, allowed_in_cold_review: false, invocation: "model_and_user", description: "Read-only-first WorkItem & host fault troubleshooting" },
-    ];
-    SPECS
-        .iter()
-        .map(|s| SkillEntryDto {
-            id: s.id.to_string(),
-            category: s.category.to_string(),
-            tier: s.tier.to_string(),
-            provenance: s.provenance.to_string(),
-            source_layer: "embedded".to_string(),
-            protected: s.protected,
-            allowed_in_cold_review: s.allowed_in_cold_review,
-            invocation: s.invocation.to_string(),
-            sha256: sha256_hex(format!("embedded:{}:1.0.0", s.id).as_bytes()),
-            description: s.description.to_string(),
-        })
-        .collect()
+fn load_effective_skills_catalog(state_dir: Option<&Path>) -> EffectiveSkillCatalog {
+    let pack = embedded_skills_pack();
+    let mut by_id: BTreeMap<String, (SkillBundle, SkillSourceLayer)> = BTreeMap::new();
+    for bundle in pack.bundles {
+        by_id.insert(bundle.entry.id.clone(), (bundle, SkillSourceLayer::Embedded));
+    }
+
+    let mut rejected_overrides = Vec::new();
+    if let Some(dir) = state_dir {
+        let overrides_dir = dir.join("skills").join("overrides");
+        let (host_overrides, warnings) =
+            load_override_skills_from_dir(&overrides_dir, SkillSourceLayer::HostOverride);
+        for w in warnings {
+            rejected_overrides.push(format!("{}: {}", w.skill_id, w.reason));
+        }
+        for ov in host_overrides {
+            if let Err(err) = validate_skill_bundle(&ov, false) {
+                rejected_overrides.push(format!("{}: {}", ov.entry.id, err));
+                continue;
+            }
+            if let Some((existing, _)) = by_id.get(&ov.entry.id) {
+                if existing.entry.protected {
+                    rejected_overrides.push(format!(
+                        "{}: cannot override protected embedded skill",
+                        ov.entry.id
+                    ));
+                    continue;
+                }
+                let mut merged = ov;
+                merged.entry.tier = existing.entry.tier;
+                merged.entry.allowed_in_cold_review = false;
+                by_id.insert(
+                    merged.entry.id.clone(),
+                    (merged, SkillSourceLayer::HostOverride),
+                );
+            } else {
+                let mut added = ov;
+                added.entry.allowed_in_cold_review = false;
+                by_id.insert(
+                    added.entry.id.clone(),
+                    (added, SkillSourceLayer::HostOverride),
+                );
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(by_id.len());
+    for (_id, (bundle, layer)) in by_id {
+        let skill_md = bundle
+            .files
+            .iter()
+            .find(|f| f.rel_path == "SKILL.md")
+            .map(|f| String::from_utf8_lossy(&f.contents).into_owned())
+            .unwrap_or_default();
+        let description = validate_skill_frontmatter(&bundle.entry.id, &skill_md, None)
+            .map(|fm| fm.description)
+            .unwrap_or_else(|_| {
+                skill_md
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && *l != "---")
+                    .unwrap_or("")
+                    .to_string()
+            });
+        let category = match bundle.entry.tier {
+            SkillTier::ProtectedOps => "operations",
+            SkillTier::RunnerCore | SkillTier::InteractiveEngineering => "engineering",
+        };
+        let invocation = if bundle.entry.model_invocable {
+            "model_and_user"
+        } else {
+            "user_only"
+        };
+        let preview = if skill_md.len() > 8_192 {
+            let mut end = 8_192;
+            while !skill_md.is_char_boundary(end) {
+                end -= 1;
+            }
+            skill_md[..end].to_string()
+        } else {
+            skill_md
+        };
+        let dto = SkillEntryDto {
+            id: bundle.entry.id,
+            category: category.to_string(),
+            tier: bundle.entry.tier.as_str().to_string(),
+            provenance: bundle.entry.origin.as_str().to_string(),
+            source_layer: layer.as_str().to_string(),
+            protected: bundle.entry.protected,
+            allowed_in_cold_review: layer == SkillSourceLayer::Embedded
+                && bundle.entry.allowed_in_cold_review,
+            invocation: invocation.to_string(),
+            sha256: bundle.entry.content_sha256,
+            description,
+        };
+        entries.push((dto, preview));
+    }
+
+    EffectiveSkillCatalog {
+        pack_version: pack.pack_version,
+        entries,
+        rejected_overrides,
+    }
 }
 
-pub async fn handle_get_skills() -> Response {
+pub async fn handle_get_skills(State(state): State<Arc<UiConsoleState>>) -> Response {
+    let catalog = load_effective_skills_catalog(state.state_dir.as_deref());
+    let skills = catalog.entries.into_iter().map(|(dto, _)| dto).collect();
     json_no_store(
         StatusCode::OK,
         &SkillsResponse {
-            pack_version: "1.0.0".to_string(),
+            pack_version: catalog.pack_version,
             cold_review_embedded_only: true,
-            skills: builtin_skills_inventory(),
-            rejected_overrides: Vec::new(),
+            skills,
+            rejected_overrides: catalog.rejected_overrides,
         },
     )
 }
 
-pub async fn handle_get_skill_detail(AxumPath(name): AxumPath<String>) -> Response {
-    let skills = builtin_skills_inventory();
-    let Some(skill) = skills.into_iter().find(|s| s.id == name) else {
+pub async fn handle_get_skill_detail(
+    State(state): State<Arc<UiConsoleState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let catalog = load_effective_skills_catalog(state.state_dir.as_deref());
+    let Some((skill, skill_md_preview)) = catalog
+        .entries
+        .into_iter()
+        .find(|(dto, _)| dto.id == name)
+    else {
         return json_no_store(
             StatusCode::NOT_FOUND,
             &json!({ "error": format!("skill '{name}' not found") }),
         );
     };
-    let preview = format!(
-        "---\nname: {}\ndescription: {}\n---\n",
-        skill.id, skill.description
-    );
     json_no_store(
         StatusCode::OK,
         &SkillDetailResponse {
             skill,
-            skill_md_preview: preview,
+            skill_md_preview,
         },
     )
 }
@@ -963,6 +1275,11 @@ pub async fn handle_pair_exchange(
 
 /// `POST /api/v1/devices/{id}/revoke` & `POST /local/v1/devices/{id}/revoke` —
 /// Strictly Local Mac UDS only (`403 local_uds_required` for remote callers).
+///
+/// When running inside `tsf console helper` (`ingress_control_socket` configured), revocation
+/// MUST be acknowledged by live `tsf ingress` over `ingress-control.sock` so active `:7334` SSE
+/// streams are torn down before returning `200 OK` (returns `503` if ingress is unreachable —
+/// NEVER silently falls back to the helper's local stream registry).
 pub async fn handle_revoke_device(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -974,7 +1291,7 @@ pub async fn handle_revoke_device(
     }
 
     if let Some(ctrl_sock) = &state.ingress_control_socket {
-        match send_ingress_control_request(
+        return match send_ingress_control_request(
             ctrl_sock,
             &IngressControlRequest::RevokeDevice {
                 device_id: device_id.clone(),
@@ -984,30 +1301,54 @@ pub async fn handle_revoke_device(
         .await
         {
             Ok(IngressControlResponse::Revoked { revocation }) => {
-                return json_no_store(StatusCode::OK, &revocation);
+                json_no_store(StatusCode::OK, &revocation)
             }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "ingress-control.sock revoke RPC failed; falling back to local ledger revoke");
-            }
-        }
+            Ok(other) => json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!("unexpected ingress-control.sock revoke response: {other:?}"),
+                    "code": "ingress_control_unavailable",
+                }),
+            ),
+            Err(err) => json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!(
+                        "ingress-control.sock unavailable; cannot guarantee live SSE stream teardown: {err}"
+                    ),
+                    "code": "ingress_control_unavailable",
+                }),
+            ),
+        };
     }
 
     let now_ms = current_unix_ms();
-    match revoke_device_and_teardown(&state, &device_id, req.reason.as_deref(), now_ms) {
+    match revoke_device_and_teardown(&state, &device_id, req.reason.as_deref(), now_ms).await {
         Ok(revocation) => json_no_store(StatusCode::OK, &revocation),
         Err(ConsoleAuthError::DeviceNotFound(id)) => json_no_store(
             StatusCode::NOT_FOUND,
             &json!({ "error": format!("device '{id}' not found") }),
         ),
         Err(err) => json_no_store(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
             &json!({ "error": err.to_string() }),
         ),
     }
 }
 
+fn resolve_helper_lan_host_and_port(state: &UiConsoleState) -> Option<(String, u16)> {
+    if let Some((ref host, port)) = state.lan_host_override
+        && !host.trim().is_empty()
+        && !is_loopback_host(host)
+    {
+        return Some((host.trim().to_string(), port));
+    }
+    resolve_reachable_console_lan_host_and_port(state.state_dir.as_deref())
+}
+
 /// `POST /local/v1/devices/pair-challenge` — Local Mac UDS only.
+/// Always mints an ingress-owned challenge over `ingress-control.sock` when running in helper mode
+/// and populates `lan=` with a real detected/configured reachable LAN IP (never loopback `127.0.0.1`).
 pub async fn handle_create_pair_challenge(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1017,29 +1358,46 @@ pub async fn handle_create_pair_challenge(
         return resp;
     }
 
+    let Some((lan_host, port)) = resolve_helper_lan_host_and_port(&state) else {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "error": "no reachable LAN/WireGuard IPv4 address detected or configured for pairing URI; configure [ingress].ui_bind or ensure a non-loopback network interface is active",
+                "code": "lan_host_unavailable",
+            }),
+        );
+    };
+
     if let Some(ctrl_sock) = &state.ingress_control_socket {
-        match send_ingress_control_request(
+        return match send_ingress_control_request(
             ctrl_sock,
             &IngressControlRequest::CreatePairChallenge {
                 display_name: req.display_name.clone(),
                 platform_hint: req.platform_hint,
-                lan_host: "127.0.0.1".to_string(),
-                port: 7334,
+                lan_host,
+                port,
             },
         )
         .await
         {
             Ok(IngressControlResponse::PairChallenge { challenge }) => {
-                return json_no_store(StatusCode::CREATED, &challenge);
+                json_no_store(StatusCode::CREATED, &challenge)
             }
-            Ok(_) => {}
-            Err(err) => {
-                return json_no_store(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({ "error": format!("ingress-control.sock unavailable: {err}") }),
-                );
-            }
-        }
+            Ok(other) => json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!("unexpected ingress-control.sock response: {other:?}"),
+                    "code": "ingress_control_unavailable",
+                }),
+            ),
+            Err(err) => json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!("ingress-control.sock unavailable: {err}"),
+                    "code": "ingress_control_unavailable",
+                }),
+            ),
+        };
     }
 
     let now_ms = current_unix_ms();
@@ -1051,8 +1409,8 @@ pub async fn handle_create_pair_challenge(
         &req.display_name,
         req.platform_hint,
         &pin,
-        "127.0.0.1",
-        7334,
+        &lan_host,
+        port,
         now_ms,
     ) {
         Ok(challenge) => json_no_store(StatusCode::CREATED, &challenge),
@@ -1071,38 +1429,56 @@ pub async fn handle_pair_local(
     if let Err(resp) = require_authority(&caller, ConsoleOperation::DeviceManagement) {
         return resp;
     }
-    let local_url = "https://127.0.0.1:7334".to_string();
-    let lan_url = "https://127.0.0.1:7334".to_string();
+    let (lan_host, port) = resolve_helper_lan_host_and_port(&state)
+        .unwrap_or_else(|| ("127.0.0.1".to_string(), 7334));
+    let formatted_lan = if lan_host.contains(':') && !lan_host.starts_with('[') {
+        format!("[{lan_host}]")
+    } else {
+        lan_host
+    };
+    let local_url = format!("https://127.0.0.1:{port}");
+    let lan_url = format!("https://{formatted_lan}:{port}");
 
     if let Some(ctrl_sock) = &state.ingress_control_socket {
-        match send_ingress_control_request(
+        return match send_ingress_control_request(
             ctrl_sock,
             &IngressControlRequest::RegisterLocalDevice {
                 display_name: "Local Mac Console".to_string(),
-                local_url: local_url.clone(),
-                lan_url: lan_url.clone(),
+                local_url,
+                lan_url,
             },
         )
         .await
         {
             Ok(IngressControlResponse::LocalDevice { pair_local }) => {
-                return json_no_store(StatusCode::CREATED, &pair_local);
+                json_no_store(StatusCode::CREATED, &pair_local)
             }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "ingress-control.sock pair-local failed; provisioning directly in ledger");
-            }
-        }
+            Ok(other) => json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!("unexpected ingress-control.sock pair-local response: {other:?}"),
+                    "code": "ingress_control_unavailable",
+                }),
+            ),
+            Err(err) => json_no_store(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": format!("ingress-control.sock unavailable: {err}"),
+                    "code": "ingress_control_unavailable",
+                }),
+            ),
+        };
     }
 
-    let resp = crate::ui::ingress_control::dispatch_control_request(
+    let resp = dispatch_control_request(
         &state,
         IngressControlRequest::RegisterLocalDevice {
             display_name: "Local Mac Console".to_string(),
             local_url,
             lan_url,
         },
-    );
+    )
+    .await;
     match resp {
         IngressControlResponse::LocalDevice { pair_local } => {
             json_no_store(StatusCode::CREATED, &pair_local)
@@ -1158,19 +1534,29 @@ pub async fn handle_onboarding_validate(
 
 /// `POST /local/v1/inception/{id}/authorize-enroll` — Local Mac UDS only (Spec §3.1, §3.4).
 pub async fn handle_authorize_inception_enroll(
+    State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath(inception_id): AxumPath<String>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::InceptionEnrollProjectsToml) {
         return resp;
     }
+    if state.orchestrator.is_none() {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "error": format!("Temporal orchestrator unavailable to authorize inception '{inception_id}'"),
+                "code": "orchestrator_unavailable",
+            }),
+        );
+    }
     json_no_store(
-        StatusCode::OK,
+        StatusCode::NOT_IMPLEMENTED,
         &json!({
-            "status": "authorized",
-            "inception_id": inception_id,
-            "authorized_by": caller.principal(),
-            "authority": caller.authority,
+            "error": format!(
+                "direct inception authorize-enroll endpoint for '{inception_id}' is not implemented; use /local/v1/actions/inception/pick or an interactive approval card"
+            ),
+            "code": "not_implemented",
         }),
     )
 }
@@ -1180,11 +1566,133 @@ pub struct PatchProjectSettingsRequest {
     pub autonomy_mode: Option<String>,
     pub schedules_enabled: Option<bool>,
     pub max_timeout_minutes: Option<u32>,
+    pub max_concurrent_workitems: Option<u32>,
+    pub explore_auto_ready: Option<bool>,
+    pub max_scheduled_runs_per_day: Option<u32>,
+    pub scheduled_ticket_policy: Option<ScheduledTicketPolicy>,
+    pub feature_planning: Option<FeaturePlanningLimits>,
+    pub expected_registry_revision: Option<String>,
+}
+
+fn read_projects_toml_with_rev(state_dir: &Path) -> Result<(ProjectsConfig, String), (StatusCode, String)> {
+    let path = state_dir.join("projects.toml");
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            (
+                StatusCode::NOT_FOUND,
+                format!("projects.toml not found in '{}'", state_dir.display()),
+            )
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read '{}': {e}", path.display()),
+            )
+        }
+    })?;
+    let rev = format!("sha256:{}", sha256_hex(raw.as_bytes()));
+    let cfg = ProjectsConfig::from_toml_str(&raw).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("invalid projects.toml: {e}"),
+        )
+    })?;
+    Ok((cfg, rev))
+}
+
+fn apply_project_settings_patch(
+    state_dir: &Path,
+    project_id: &str,
+    req: &PatchProjectSettingsRequest,
+) -> Result<(ProjectEntry, String), (StatusCode, String)> {
+    if let Some(ref mode_str) = req.autonomy_mode {
+        if mode_str.eq_ignore_ascii_case("autonomous_squash") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "graduation into autonomous_squash is strictly CLI-only (tsf ctl project autonomy)"
+                    .into(),
+            ));
+        }
+        if !mode_str.eq_ignore_ascii_case("human_merge") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unsupported autonomy_mode '{mode_str}'; only 'human_merge' is permitted via Console API"),
+            ));
+        }
+    }
+    if let Some(ref fp) = req.feature_planning {
+        fp.validate()
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid feature_planning: {e}")))?;
+    }
+
+    let lock = RegistryFlockGuard::acquire(state_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let (mut cfg, current_rev) = read_projects_toml_with_rev(state_dir)?;
+    if let Some(expected_rev) = req
+        .expected_registry_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && expected_rev != current_rev
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("projects.toml registry_revision mismatch: expected '{expected_rev}', current '{current_rev}'"),
+        ));
+    }
+
+    let Some(project) = cfg
+        .projects
+        .iter_mut()
+        .find(|p| p.project_id == project_id)
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("project '{project_id}' is not enrolled in projects.toml"),
+        ));
+    };
+
+    if req.autonomy_mode.is_some() {
+        project.autonomy_mode = AutonomyMode::HumanMerge;
+    }
+    if let Some(v) = req.schedules_enabled {
+        project.schedules_enabled = v;
+    }
+    if let Some(v) = req.max_timeout_minutes {
+        project.max_timeout_minutes = v;
+    }
+    if let Some(v) = req.max_concurrent_workitems {
+        project.max_concurrent_workitems = v;
+    }
+    if let Some(v) = req.explore_auto_ready {
+        project.explore_auto_ready = v;
+    }
+    if let Some(v) = req.max_scheduled_runs_per_day {
+        project.max_scheduled_runs_per_day = v;
+    }
+    if let Some(v) = req.scheduled_ticket_policy {
+        project.scheduled_ticket_policy = v;
+    }
+    if let Some(ref fp) = req.feature_planning {
+        project.feature_planning = Some(fp.clone());
+    }
+
+    let updated_entry = project.clone();
+    cfg.validate()
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid project settings: {e}")))?;
+    write_projects_toml_unlocked(state_dir, &cfg, &lock)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let new_raw = fs::read_to_string(state_dir.join("projects.toml"))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let new_rev = format!("sha256:{}", sha256_hex(new_raw.as_bytes()));
+    Ok((updated_entry, new_rev))
 }
 
 /// `PATCH /local/v1/projects/{id}/settings` — Local Mac UDS only; rejects `autonomous_squash`
-/// graduation with `403 autonomy_graduation_cli_only` (Spec §3.1, §3.4).
+/// graduation with `403 autonomy_graduation_cli_only` and atomically persists non-graduation
+/// settings under `.projects.toml.lock` (`RegistryFlockGuard`) CAS (Spec §3.1, §3.4).
 pub async fn handle_patch_project_settings(
+    State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath(project_id): AxumPath<String>,
     Json(req): Json<PatchProjectSettingsRequest>,
@@ -1202,38 +1710,293 @@ pub async fn handle_patch_project_settings(
             ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
         );
     }
-    json_no_store(
-        StatusCode::OK,
-        &json!({
-            "project_id": project_id,
-            "status": "settings_validated",
-            "schedules_enabled": req.schedules_enabled,
-            "max_timeout_minutes": req.max_timeout_minutes,
-        }),
-    )
+    let Some(state_dir) = state.state_dir.clone() else {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "host state_dir is not configured; cannot persist projects.toml settings" }),
+        );
+    };
+
+    let project_id_owned = project_id.trim().to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        apply_project_settings_patch(&state_dir, &project_id_owned, &req)
+    })
+    .await;
+
+    match res {
+        Ok(Ok((updated, registry_revision))) => {
+            state
+                .ledger
+                .lock()
+                .expect("runs-ledger mutex")
+                .notify_ui_state_changed();
+            json_no_store(
+                StatusCode::OK,
+                &json!({
+                    "project_id": updated.project_id,
+                    "status": "updated",
+                    "registry_revision": registry_revision,
+                    "schedules_enabled": updated.schedules_enabled,
+                    "max_timeout_minutes": updated.max_timeout_minutes,
+                    "project": updated,
+                }),
+            )
+        }
+        Ok(Err((status, msg))) => json_no_store(status, &json!({ "error": msg })),
+        Err(err) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": format!("project settings task failed: {err}") }),
+        ),
+    }
 }
 
 /// `POST /local/v1/projects/{id}/publish-public` — Local Mac UDS only (Spec §3.1, §3.4).
 pub async fn handle_publish_public(
+    State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath(project_id): AxumPath<String>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::ReleasePublishPublic) {
         return resp;
     }
+    if state.release_client.is_none() {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "error": format!("release dispatcher unavailable for publish-public on '{project_id}'"),
+                "code": "release_dispatcher_unavailable",
+            }),
+        );
+    }
     json_no_store(
-        StatusCode::ACCEPTED,
+        StatusCode::NOT_IMPLEMENTED,
         &json!({
-            "status": "publish_public_authorized",
-            "project_id": project_id,
-            "authorized_by": caller.principal(),
+            "error": format!(
+                "direct publish-public endpoint for '{project_id}' is not yet wired to a post-tag publisher"
+            ),
+            "code": "not_implemented",
         }),
     )
 }
 
 // ---------------------------------------------------------------------------
+// ApprovalOperationExecutor (Spec §1.6: real execution keyed by operation_id)
+// ---------------------------------------------------------------------------
+
+/// Context supplied to [`ApprovalOperationExecutor`] after durable Phase-1 claim (`approved_executing`).
+pub struct ApprovalExecutionContext<'a> {
+    pub operation_id: &'a str,
+    pub manifest: &'a ApprovalManifest,
+    pub canonical_payload: &'a str,
+    pub caller: &'a AuthenticatedCaller,
+    pub state: &'a UiConsoleState,
+}
+
+/// Outcome of attempting to execute a durably claimed approval operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalExecutionOutcome {
+    Executed { summary: String },
+    Failed { reason: String },
+    Unsupported { operation: String },
+}
+
+/// Explicit approval execution dispatcher keyed by `operation_id` and `manifest.operation`.
+pub trait ApprovalOperationExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        ctx: ApprovalExecutionContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = ApprovalExecutionOutcome> + Send + 'a>>;
+}
+
+/// Default production approval executor supporting real host-side `projects.toml` CAS mutations
+/// and returning [`ApprovalExecutionOutcome::Unsupported`] (`501 Not Implemented`) for operations
+/// whose executor is not wired yet rather than fabricating `executed`.
+#[derive(Debug, Default)]
+pub struct DefaultApprovalOperationExecutor;
+
+impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
+    fn execute<'a>(
+        &'a self,
+        ctx: ApprovalExecutionContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = ApprovalExecutionOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            match ctx.manifest.operation.as_str() {
+                "projects.settings.patch" | "project.settings.patch" => {
+                    let Some(state_dir) = ctx.state.state_dir.clone() else {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: host state_dir not configured",
+                                ctx.operation_id
+                            ),
+                        };
+                    };
+                    #[derive(Deserialize)]
+                    struct ApprovedSettingsPayload {
+                        project_id: String,
+                        #[serde(flatten)]
+                        patch: PatchProjectSettingsRequest,
+                    }
+                    let mut parsed: ApprovedSettingsPayload =
+                        match serde_json::from_str(ctx.canonical_payload) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: invalid projects.settings.patch payload: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        };
+                    if parsed.patch.expected_registry_revision.is_none() {
+                        parsed.patch.expected_registry_revision =
+                            ctx.manifest.registry_revision.clone();
+                    }
+                    let op_id = ctx.operation_id.to_string();
+                    let run = tokio::task::spawn_blocking(move || {
+                        apply_project_settings_patch(&state_dir, &parsed.project_id, &parsed.patch)
+                    })
+                    .await;
+                    match run {
+                        Ok(Ok((updated, new_rev))) => ApprovalExecutionOutcome::Executed {
+                            summary: format!(
+                                "op={op_id} updated projects.toml for '{}' ({new_rev})",
+                                updated.project_id
+                            ),
+                        },
+                        Ok(Err((_status, reason))) => ApprovalExecutionOutcome::Failed {
+                            reason: format!("op={op_id}: {reason}"),
+                        },
+                        Err(err) => ApprovalExecutionOutcome::Failed {
+                            reason: format!("op={op_id}: executor task failed: {err}"),
+                        },
+                    }
+                }
+                "onboarding.enroll" | "projects.enroll" => {
+                    let Some(state_dir) = ctx.state.state_dir.clone() else {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: host state_dir not configured",
+                                ctx.operation_id
+                            ),
+                        };
+                    };
+                    let entry: ProjectEntry = match serde_json::from_str(ctx.canonical_payload) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: invalid onboarding.enroll ProjectEntry payload: {err}",
+                                    ctx.operation_id
+                                ),
+                            };
+                        }
+                    };
+                    if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: graduation into autonomous_squash is CLI-only",
+                                ctx.operation_id
+                            ),
+                        };
+                    }
+                    let expected_rev = ctx.manifest.registry_revision.clone();
+                    let op_id = ctx.operation_id.to_string();
+                    let run = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                        let lock = RegistryFlockGuard::acquire(&state_dir)?;
+                        let projects_path = state_dir.join("projects.toml");
+                        let (mut cfg, current_rev) = if projects_path.exists() {
+                            read_projects_toml_with_rev(&state_dir).map_err(|(_, m)| m)?
+                        } else {
+                            (
+                                ProjectsConfig {
+                                    version: 1,
+                                    projects: Vec::new(),
+                                },
+                                format!("sha256:{}", sha256_hex(b"")),
+                            )
+                        };
+                        if let Some(exp) = expected_rev
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && exp != current_rev
+                        {
+                            return Err(format!(
+                                "projects.toml registry_revision mismatch: expected '{exp}', current '{current_rev}'"
+                            ));
+                        }
+                        if cfg
+                            .projects
+                            .iter()
+                            .any(|p| p.project_id == entry.project_id)
+                        {
+                            return Err(format!(
+                                "project '{}' is already enrolled in projects.toml",
+                                entry.project_id
+                            ));
+                        }
+                        let enrolled_id = entry.project_id.clone();
+                        cfg.projects.push(entry);
+                        cfg.validate().map_err(|e| format!("invalid projects.toml: {e}"))?;
+                        write_projects_toml_unlocked(&state_dir, &cfg, &lock)?;
+                        let new_raw = fs::read_to_string(&projects_path)
+                            .map_err(|e| format!("read back projects.toml: {e}"))?;
+                        let new_rev = format!("sha256:{}", sha256_hex(new_raw.as_bytes()));
+                        Ok(format!(
+                            "op={op_id} enrolled '{enrolled_id}' into projects.toml ({new_rev})"
+                        ))
+                    })
+                    .await;
+                    match run {
+                        Ok(Ok(summary)) => ApprovalExecutionOutcome::Executed { summary },
+                        Ok(Err(reason)) => ApprovalExecutionOutcome::Failed {
+                            reason: format!("op={}: {reason}", ctx.operation_id),
+                        },
+                        Err(err) => ApprovalExecutionOutcome::Failed {
+                            reason: format!("op={}: executor task failed: {err}", ctx.operation_id),
+                        },
+                    }
+                }
+                other => ApprovalExecutionOutcome::Unsupported {
+                    operation: other.to_string(),
+                },
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Canonical Interactive Sessions & Wakeup-Driven SQLite-Drained SSE (§2.2–§2.3)
 // ---------------------------------------------------------------------------
+
+fn require_session_profile_access(
+    state: &UiConsoleState,
+    caller: &AuthenticatedCaller,
+    session_id: &str,
+) -> Result<tsf_policy::console_contracts::SessionSummaryDto, Response> {
+    let loaded = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard.get_interactive_session(session_id)
+    };
+    let session = match loaded {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err(json_no_store(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": format!("session '{session_id}' not found") }),
+            ));
+        }
+        Err(err) => return Err(map_session_ledger_err(err)),
+    };
+    require_authority(
+        caller,
+        ConsoleOperation::InteractiveSessionTurn {
+            profile: session.profile,
+        },
+    )?;
+    Ok(session)
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListSessionsQuery {
@@ -1245,8 +2008,18 @@ pub struct ListSessionsQuery {
 
 pub async fn handle_list_sessions(
     State(state): State<Arc<UiConsoleState>>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Query(query): Query<ListSessionsQuery>,
 ) -> Response {
+    if let Some(profile) = query.profile
+        && let Err(resp) = require_authority(
+            &caller,
+            ConsoleOperation::InteractiveSessionTurn { profile },
+        )
+    {
+        return resp;
+    }
+
     let filter = SessionListFilter {
         profile: query.profile,
         project_id: query
@@ -1257,6 +2030,7 @@ pub async fn handle_list_sessions(
             .map(str::to_string),
         state: query.state,
         limit: query.limit,
+        exclude_local_only_profiles: caller.authority == CallerAuthority::RemotePairedDevice,
     };
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -1329,19 +2103,23 @@ pub async fn handle_create_session(
 
 pub async fn handle_get_session(
     State(state): State<Arc<UiConsoleState>>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
+    let session = match require_session_profile_access(&state, &caller, &session_id) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        let session = guard.get_interactive_session(&session_id);
         let active_turn = guard.get_active_turn(&session_id);
         let attachments = guard.list_session_attachments(&session_id);
         let proposals = guard.list_session_proposals(&session_id);
         let approvals = guard.list_session_approvals(&session_id, true);
-        (session, active_turn, attachments, proposals, approvals)
+        (active_turn, attachments, proposals, approvals)
     };
     match res {
-        (Ok(Some(session)), Ok(active_turn), Ok(attachments), Ok(open_proposals), Ok(open_approvals)) => {
+        (Ok(active_turn), Ok(attachments), Ok(open_proposals), Ok(open_approvals)) => {
             json_no_store(
                 StatusCode::OK,
                 &SessionDetailResponse {
@@ -1353,15 +2131,9 @@ pub async fn handle_get_session(
                 },
             )
         }
-        (Ok(None), _, _, _, _) => json_no_store(
-            StatusCode::NOT_FOUND,
-            &json!({ "error": format!("session '{session_id}' not found") }),
-        ),
-        (Err(e), _, _, _, _)
-        | (_, Err(e), _, _, _)
-        | (_, _, Err(e), _, _)
-        | (_, _, _, Err(e), _)
-        | (_, _, _, _, Err(e)) => map_session_ledger_err(e),
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            map_session_ledger_err(e)
+        }
     }
 }
 
@@ -1380,6 +2152,10 @@ pub async fn handle_get_session_events(
     AxumPath(session_id): AxumPath<String>,
     Query(query): Query<SessionEventsQuery>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
+
     let after = query.after.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
     let wait_ms = query.wait_ms.unwrap_or(0).min(25_000);
@@ -1419,6 +2195,7 @@ pub async fn handle_get_session_events(
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         tokio::select! {
+            biased;
             _ = &mut stream_guard.cancel_rx => {
                 return json_no_store(
                     StatusCode::UNAUTHORIZED,
@@ -1433,10 +2210,11 @@ pub async fn handle_get_session_events(
 
 /// `GET /sessions/{id}/stream` — Wakeup-driven sequential SQLite-drained SSE stream:
 /// - Honors `Last-Event-ID` header or `?after=<seq>`.
+/// - Enforces local-only profile access (`403 local_uds_required` for remote callers).
 /// - Returns `410 Gone` (`ResyncRequiredResponse`) when `after > 0 && after < earliest_retained_seq`.
 /// - Subscribes to dataless wakeup BEFORE querying SQLite, drains sequentially by `seq > last_delivered_seq`,
 ///   polls every 500ms as crash-safe catch-up, emits `: heartbeat <ts_ms>` every 15s,
-///   and terminates immediately when `caller.device_id` is revoked via `ingress-control.sock`.
+///   makes EVERY `tx.send` cancellation-aware, and confirms teardown completion upon revocation.
 pub async fn handle_stream_session_events(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1444,6 +2222,10 @@ pub async fn handle_stream_session_events(
     AxumPath(session_id): AxumPath<String>,
     Query(query): Query<SessionEventsQuery>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
+
     let header_after = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
@@ -1488,6 +2270,18 @@ pub async fn handle_stream_session_events(
     resp
 }
 
+async fn send_sse_cancellable(
+    tx: &tokio::sync::mpsc::Sender<Result<SseEvent, Infallible>>,
+    frame: SseEvent,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel_rx => false,
+        res = tx.send(Ok(frame)) => res.is_ok(),
+    }
+}
+
 fn async_stream_sse(
     ledger: Arc<std::sync::Mutex<tsf_adapters::ledger::RunsLedger>>,
     notifier: Arc<tokio::sync::Notify>,
@@ -1497,13 +2291,14 @@ fn async_stream_sse(
     initial_events: Vec<tsf_policy::console_contracts::SessionEvent>,
 ) -> impl Stream<Item = Result<SseEvent, Infallible>> + Send + 'static {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let revoked_flag = Arc::clone(&stream_guard.revoked);
 
     tokio::spawn(async move {
         let mut last_delivered_seq = initial_after;
         for evt in initial_events {
             last_delivered_seq = evt.seq;
             let frame = session_event_to_sse(&evt);
-            if tx.send(Ok(frame)).await.is_err() {
+            if !send_sse_cancellable(&tx, frame, &mut stream_guard.cancel_rx).await {
                 return;
             }
         }
@@ -1519,6 +2314,7 @@ fn async_stream_sse(
         loop {
             let notified = notifier.notified();
             tokio::select! {
+                biased;
                 _ = &mut stream_guard.cancel_rx => {
                     // Immediate SSE teardown on device revocation (Spec §3.2).
                     break;
@@ -1528,25 +2324,53 @@ fn async_stream_sse(
                 }
                 _ = heartbeat.tick() => {
                     let comment = format!("heartbeat {}", current_unix_ms());
-                    if tx.send(Ok(SseEvent::default().comment(comment))).await.is_err() {
+                    if !send_sse_cancellable(
+                        &tx,
+                        SseEvent::default().comment(comment),
+                        &mut stream_guard.cancel_rx,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
                 _ = notified => {
-                    if !drain_new_events(&ledger, &session_id, &mut last_delivered_seq, &tx).await {
+                    if !drain_new_events(
+                        &ledger,
+                        &session_id,
+                        &mut last_delivered_seq,
+                        &tx,
+                        &mut stream_guard.cancel_rx,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
                 _ = catchup.tick() => {
-                    if !drain_new_events(&ledger, &session_id, &mut last_delivered_seq, &tx).await {
+                    if !drain_new_events(
+                        &ledger,
+                        &session_id,
+                        &mut last_delivered_seq,
+                        &tx,
+                        &mut stream_guard.cancel_rx,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
             }
         }
+        // Explicitly drop `tx` before `stream_guard` so the stream closes BEFORE `done_tx` signals!
+        drop(tx);
+        drop(stream_guard);
     });
 
-    ReceiverStream { rx }
+    ReceiverStream {
+        rx,
+        revoked: revoked_flag,
+    }
 }
 
 async fn drain_new_events(
@@ -1554,6 +2378,7 @@ async fn drain_new_events(
     session_id: &str,
     last_delivered_seq: &mut i64,
     tx: &tokio::sync::mpsc::Sender<Result<SseEvent, Infallible>>,
+    cancel_rx: &mut oneshot::Receiver<()>,
 ) -> bool {
     loop {
         let page = {
@@ -1569,7 +2394,7 @@ async fn drain_new_events(
         let batch_len = page.events.len();
         for evt in page.events {
             *last_delivered_seq = evt.seq;
-            if tx.send(Ok(session_event_to_sse(&evt))).await.is_err() {
+            if !send_sse_cancellable(tx, session_event_to_sse(&evt), cancel_rx).await {
                 return false;
             }
         }
@@ -1589,6 +2414,7 @@ fn session_event_to_sse(evt: &tsf_policy::console_contracts::SessionEvent) -> Ss
 
 struct ReceiverStream<T> {
     rx: tokio::sync::mpsc::Receiver<T>,
+    revoked: Arc<AtomicBool>,
 }
 
 impl<T> Stream for ReceiverStream<T> {
@@ -1598,6 +2424,9 @@ impl<T> Stream for ReceiverStream<T> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
+        if self.revoked.load(Ordering::Acquire) {
+            return std::task::Poll::Ready(None);
+        }
         self.rx.poll_recv(cx)
     }
 }
@@ -1608,6 +2437,9 @@ pub async fn handle_attach_session(
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<AttachSessionRequest>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
     if req.mode == AttachmentMode::Writer
         && req.takeover
         && let Err(resp) = require_authority(&caller, ConsoleOperation::SessionWriterTakeover)
@@ -1648,6 +2480,9 @@ pub async fn handle_detach_session(
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<DetachSessionRequest>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
     let now_ms = current_unix_ms();
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
@@ -1675,11 +2510,14 @@ pub async fn handle_detach_session(
 
 pub async fn handle_submit_turn(
     State(state): State<Arc<UiConsoleState>>,
-    Extension(_caller): Extension<AuthenticatedCaller>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<SubmitTurnRequest>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
     let idemp = extract_idempotency_key(&headers)
         .unwrap_or_else(|| format!("turn-{}", current_unix_ms()));
     let now_ms = current_unix_ms();
@@ -1687,6 +2525,7 @@ pub async fn handle_submit_turn(
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.submit_interactive_turn(&SubmitTurnParams {
             session_id: session_id.clone(),
+            caller_device_id: caller.device_id.clone(),
             idempotency_key: idemp,
             prompt: req.prompt,
             harness: req.harness.unwrap_or_else(|| "agy".to_string()),
@@ -1706,10 +2545,13 @@ pub async fn handle_submit_turn(
 
 pub async fn handle_interrupt_session(
     State(state): State<Arc<UiConsoleState>>,
-    Extension(_caller): Extension<AuthenticatedCaller>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<InterruptSessionRequest>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
     let now_ms = current_unix_ms();
     let by = req
         .reason
@@ -1719,7 +2561,13 @@ pub async fn handle_interrupt_session(
         .unwrap_or("operator");
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.interrupt_interactive_turn(&session_id, req.writer_revision, by, now_ms)
+        guard.interrupt_interactive_turn(
+            &session_id,
+            &caller.device_id,
+            req.writer_revision,
+            by,
+            now_ms,
+        )
     };
     match res {
         Ok(interrupted_turn_id) => json_no_store(
@@ -1741,6 +2589,9 @@ pub async fn handle_resolve_approval(
     AxumPath((session_id, approval_id)): AxumPath<(String, String)>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
     let idemp = extract_idempotency_key(&headers)
         .unwrap_or_else(|| format!("apr-{approval_id}-{}", current_unix_ms()));
     let now_ms = current_unix_ms();
@@ -1774,8 +2625,8 @@ pub async fn handle_resolve_approval(
         Ok(ClaimedApproval::Executing {
             record,
             operation_id,
+            canonical_payload,
             already_claimed,
-            ..
         }) => {
             if already_claimed {
                 return json_no_store(
@@ -1789,20 +2640,48 @@ pub async fn handle_resolve_approval(
                     },
                 );
             }
-            // Phase 2/3 completion hook: complete cleanly after durable Phase-1 claim.
+
+            // Phase 2: Dispatch real execution keyed by `operation_id` and `manifest.operation`.
+            let outcome = state
+                .approval_executor
+                .execute(ApprovalExecutionContext {
+                    operation_id: &operation_id,
+                    manifest: &record.manifest,
+                    canonical_payload: &canonical_payload,
+                    caller: &caller,
+                    state: &state,
+                })
+                .await;
+
+            // Phase 3: Finalize `approved_executing -> executed | failed` truthfully.
+            let (succeeded, result_text, http_status) = match outcome {
+                ApprovalExecutionOutcome::Executed { summary } => {
+                    (true, summary, StatusCode::OK)
+                }
+                ApprovalExecutionOutcome::Failed { reason } => {
+                    (false, reason, StatusCode::CONFLICT)
+                }
+                ApprovalExecutionOutcome::Unsupported { operation } => (
+                    false,
+                    format!(
+                        "approval operation '{operation}' has no wired executor (refusing to fabricate executed)"
+                    ),
+                    StatusCode::NOT_IMPLEMENTED,
+                ),
+            };
             let done = {
                 let guard = state.ledger.lock().expect("runs-ledger mutex");
                 guard.complete_approval_execution(
                     &approval_id,
                     &operation_id,
-                    true,
-                    "claimed_and_executed",
+                    succeeded,
+                    &result_text,
                     current_unix_ms(),
                 )
             };
             match done {
                 Ok(final_rec) => json_no_store(
-                    StatusCode::OK,
+                    http_status,
                     &ApprovalDecisionResponse {
                         approval_id: final_rec.manifest.approval_id,
                         operation_id: final_rec.operation_id,
@@ -1823,6 +2702,9 @@ pub async fn handle_close_session(
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<CloseSessionRequest>,
 ) -> Response {
+    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
+        return resp;
+    }
     let now_ms = current_unix_ms();
     let reason = req
         .reason
@@ -1854,18 +2736,46 @@ pub async fn handle_close_session(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ReconcileSchedulesRequest {
+    pub project_id: Option<String>,
+}
+
 /// `POST /local/v1/schedules/reconcile` — Local Mac UDS only (Spec §3.1, §3.4).
+/// Dispatches real Temporal schedule reconciliation via `UiScheduleReconciler` (`503` if unconfigured).
 pub async fn handle_reconcile_schedules(
+    State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    body: Option<Json<ReconcileSchedulesRequest>>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::SchedulesReconcile) {
         return resp;
     }
-    json_no_store(
-        StatusCode::OK,
-        &json!({
-            "status": "reconcile_requested",
-            "authorized_by": caller.principal(),
-        }),
-    )
+    let Some(reconciler) = &state.schedule_reconciler else {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "error": "Temporal schedule reconciler is unavailable",
+                "code": "schedule_reconciler_unavailable",
+            }),
+        );
+    };
+    let project_filter = body
+        .and_then(|Json(r)| r.project_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match reconciler.reconcile_schedules(project_filter).await {
+        Ok(report) => json_no_store(
+            StatusCode::OK,
+            &json!({
+                "status": "reconciled",
+                "authorized_by": caller.principal(),
+                "report": report,
+            }),
+        ),
+        Err(err) => json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": format!("schedule reconciliation failed: {err}") }),
+        ),
+    }
 }

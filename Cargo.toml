@@ -50,6 +50,9 @@ httpdate = "1"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 libc = "0.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 security-framework = "3.7.0"
 security-framework-sys = "2.17.0"
 ssh-key = { version = "0.7.0", default-features = false, features = ["ed25519", "std"] }

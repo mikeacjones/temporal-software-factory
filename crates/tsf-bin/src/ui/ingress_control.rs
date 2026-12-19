@@ -11,6 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -172,7 +173,7 @@ async fn handle_control_connection(
     }
 
     let response = match serde_json::from_str::<IngressControlRequest>(line.trim()) {
-        Ok(req) => dispatch_control_request(&state, req),
+        Ok(req) => dispatch_control_request(&state, req).await,
         Err(err) => IngressControlResponse::Error {
             message: format!("invalid control request JSON: {err}"),
         },
@@ -186,7 +187,7 @@ async fn handle_control_connection(
 }
 
 /// Pure in-process dispatcher for `ingress-control.sock` RPCs (also used directly by tests).
-pub fn dispatch_control_request(
+pub async fn dispatch_control_request(
     state: &UiConsoleState,
     req: IngressControlRequest,
 ) -> IngressControlResponse {
@@ -254,7 +255,7 @@ pub fn dispatch_control_request(
             }
         }
         IngressControlRequest::RevokeDevice { device_id, reason } => {
-            match revoke_device_and_teardown(state, &device_id, reason.as_deref(), now_ms) {
+            match revoke_device_and_teardown(state, &device_id, reason.as_deref(), now_ms).await {
                 Ok(revocation) => IngressControlResponse::Revoked { revocation },
                 Err(err) => IngressControlResponse::Error {
                     message: err.to_string(),
@@ -278,10 +279,13 @@ pub fn dispatch_control_request(
     }
 }
 
+/// Default timeout for awaiting confirmed SSE/long-poll teardown on device revocation.
+pub const REVOCATION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Commit `revoked_at_ms` in `console_devices`, release all writer leases held by `device_id`,
-/// and **immediately terminate every active SSE / long-poll stream** belonging to `device_id`
-/// before returning the synchronous acknowledgement (Spec §3.2).
-pub fn revoke_device_and_teardown(
+/// and **immediately terminate and await confirmed teardown of every active SSE / long-poll stream**
+/// belonging to `device_id` before returning the synchronous acknowledgement (Spec §3.2).
+pub async fn revoke_device_and_teardown(
     state: &UiConsoleState,
     device_id: &str,
     reason: Option<&str>,
@@ -295,7 +299,18 @@ pub fn revoke_device_and_teardown(
             .unwrap_or(0);
         (dto, released)
     };
-    let closed_streams = state.stream_registry.terminate_device_streams(device_id);
+    let (closed_streams, all_confirmed) = state
+        .stream_registry
+        .terminate_device_streams_and_wait(device_id, REVOCATION_TEARDOWN_TIMEOUT)
+        .await;
+    if !all_confirmed {
+        return Err(ConsoleAuthError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out awaiting confirmed SSE stream teardown for revoked device '{device_id}'"
+            ),
+        )));
+    }
     Ok(RevokeDeviceResponse {
         device_id: revoked_dto.device_id,
         revoked: true,

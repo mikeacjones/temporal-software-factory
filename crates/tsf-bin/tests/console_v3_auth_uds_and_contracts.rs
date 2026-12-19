@@ -20,20 +20,31 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
+use tokio_rustls::TlsConnector;
 use tower::ServiceExt as _;
 use tsf_activities::webhook::{StaticProjectsProvider, WebhookProcessor, WebhookTriggerClient};
+use tsf_adapters::console_auth::{
+    compute_der_cert_spki_sha256_hex, ensure_console_tls_identity,
+};
 use tsf_adapters::keychain::{InMemorySecretStore, SecretStore};
 use tsf_adapters::ledger::RunsLedger;
-use tsf_adapters::ledger_sessions::CreateHumanOnlyBlockerParams;
+use tsf_adapters::ledger_sessions::{
+    AttachSessionParams, CreateHumanOnlyBlockerParams, CreateProposalAndApprovalParams,
+};
+use tsf_adapters::skills_pack::embedded_skills_pack;
 use tsf_bin::auth::DEFAULT_UI_SECRET_ACCOUNT;
 use tsf_bin::ctl_contract::{SchemaTarget, render_schema_json};
 use tsf_bin::ingress::{
-    IngressRuntimeConfig, UiListenerState, build_ui_router_with_console,
+    ConsoleTlsAcceptor, IngressRuntimeConfig, RustlsConsoleTlsAcceptor, UiListenerState,
+    build_ui_router_with_console, run_ingress_servers_with_tls,
     run_ingress_servers_with_ui_and_control,
 };
 use tsf_bin::ui::auth::LOCAL_CAPABILITY_HEADER;
@@ -44,19 +55,22 @@ use tsf_bin::ui::helper_uds::{
 };
 use tsf_bin::ui::ingress_control::{
     IngressControlRequest, IngressControlResponse, send_ingress_control_request,
+    spawn_ingress_control_server,
 };
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState};
 use tsf_policy::config::ProjectsConfig;
 use tsf_policy::console_contracts::{
-    ApprovalManifest, CallerAuthority, CheckpointPackageDto, CliInventoryResponse,
+    ApprovalManifest, AttachmentMode, CallerAuthority, CheckpointPackageDto, CliInventoryResponse,
     ConflictErrorResponse, ConsoleContractManifest, ConsoleDevicePlatform,
-    ConsoleHumanOnlyBlockerKind, ConsoleMetaResponse, DevicesListResponse, DoctorReportResponse,
-    ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY, ERROR_CODE_LEGACY_SECRET_RETIRED,
-    ERROR_CODE_LOCAL_UDS_REQUIRED, ERROR_CODE_RESYNC_REQUIRED, FeatureDetailResponse,
-    FeaturesListResponse, ForbiddenErrorResponse, HumanOnlyBlockerDto, OnboardingValidateResponse,
-    OpsStatusResponse, ReleasesResponse, ResyncRequiredResponse, SessionEventKind,
-    SessionsListResponse, SkillsResponse, WatchesResponse,
+    ConsoleFeaturePlanningLimits, ConsoleHumanOnlyBlockerKind, ConsoleMetaResponse,
+    DevicesListResponse, DoctorReportResponse, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
+    ERROR_CODE_LEGACY_SECRET_RETIRED, ERROR_CODE_LOCAL_UDS_REQUIRED, ERROR_CODE_RESYNC_REQUIRED,
+    FeatureDetailResponse, FeaturesListResponse, ForbiddenErrorResponse, HumanOnlyBlockerDto,
+    OnboardingValidateResponse, OpsStatusResponse, ProposalKind, ProposalOrigin, ReleasesResponse,
+    RequiredAuthority, ResyncRequiredResponse, SessionEventKind, SessionsListResponse,
+    SkillsResponse, WatchesResponse,
 };
+use tsf_policy::feature::VerificationRequirement;
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::CidrAllowlist;
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
@@ -404,7 +418,49 @@ async fn clean_cutover_rejects_legacy_secret_and_enforces_equal_remote_vs_local_
     assert_eq!(blk_resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(read_json_body(blk_resp).await["code"], ERROR_CODE_LOCAL_UDS_REQUIRED);
 
-    // Approve plan with matching revision succeeds over remote paired API.
+    // Approving BEFORE a server-generated checkpoint exists MUST be rejected with 409 Conflict!
+    let unbacked_approve = router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            &format!("/api/v1/features/{feature_id}/approve-plan"),
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &ios_auth),
+                ("content-type", "application/json"),
+            ],
+            serde_json::to_vec(&json!({
+                "expected_planning_revision": 1,
+                "expected_plan_sha256": "plan_sha_abc",
+                "approved_child_issue_numbers": [205, 206]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unbacked_approve.status(), StatusCode::CONFLICT);
+
+    // Record server-generated checkpoint and verify exact match succeeds over remote paired API.
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .record_pending_feature_checkpoint(
+                &CheckpointPackageDto {
+                    feature_id: feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: "plan_sha_abc".into(),
+                    spec_summary_md: "## Spec".into(),
+                    accepted_decisions: Vec::new(),
+                    child_issue_numbers: vec![205, 206],
+                    prerequisites: Vec::new(),
+                    assumptions_and_risks: Vec::new(),
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                1_797_695_002_000,
+            )
+            .unwrap();
+    }
     let approve_resp = router
         .clone()
         .oneshot(req_with_peer(
@@ -671,7 +727,8 @@ async fn ingress_control_pairing_live_sse_immediate_revocation_and_410_resync() 
     let after_rev_body: Value = after_rev.json().await.unwrap();
     assert_eq!(after_rev_body["code"], "device_revoked");
 
-    // 6. Test 410 Gone (resync_required) when after < earliest_retained_seq.
+    // 6. Test 410 Gone (resync_required) driven authentically by `compact_closed_session_deltas`
+    //    (ZERO manual SQLite UPDATE hacks!).
     let fresh_token = {
         let guard = ledger.lock().unwrap();
         let dev = guard
@@ -683,34 +740,42 @@ async fn ingress_control_pairing_live_sse_immediate_revocation_and_410_resync() 
                 1_797_695_010_000,
             )
             .unwrap();
-        // Close session and compact its assistant.delta + manually advance earliest_retained_seq to 5.
+        // Acquire writer lease (revoked device released its lease), append completed event, close, and compact!
+        let att = guard
+            .attach_session(&AttachSessionParams {
+                session_id: session_id.clone(),
+                device_id: dev.device.device_id.clone(),
+                mode: AttachmentMode::Writer,
+                takeover: false,
+                expected_writer_revision: Some(1),
+                caller_authority: CallerAuthority::RemotePairedDevice,
+                now_ms: 1_797_695_010_500,
+            })
+            .unwrap();
         guard
             .append_session_event(
                 &session_id,
                 None,
-                SessionEventKind::TurnCompleted,
-                &json!({ "status": "succeeded" }),
+                SessionEventKind::AssistantCompleted,
+                &json!({ "message_redacted": "completed response preserved" }),
                 1_797_695_011_000,
             )
             .unwrap();
         guard
-            .close_interactive_session(&session_id, &dev.device.device_id, 1, "operator_closed", 1_797_695_012_000)
+            .close_interactive_session(
+                &session_id,
+                &dev.device.device_id,
+                att.writer_revision,
+                "operator_closed",
+                1_797_695_012_000,
+            )
             .unwrap();
-        // Simulate compaction having pruned seq 1..2 by updating earliest_retained_seq directly via compact_closed_session_deltas.
-        let _ = guard.compact_closed_session_deltas(1_797_695_099_000).unwrap();
+        // Compaction removes seq=2 (`assistant.delta`), preserves `assistant.completed`, and advances
+        // `earliest_retained_seq` to 3 automatically!
+        let compacted = guard.compact_closed_session_deltas(1_797_695_099_000).unwrap();
+        assert_eq!(compacted, 1);
         dev.raw_token.to_string()
     };
-
-    // Advance earliest_retained_seq = 3 on SQLite (as 14-day delta compaction does) and assert
-    // BOTH `/events?after=1` and `/stream?after=1` (and `Last-Event-ID: 1`) return HTTP 410 Gone!
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute(
-            "UPDATE interactive_sessions SET earliest_retained_seq = 3 WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )
-        .unwrap();
-    }
 
     let events_410 = http_client
         .get(format!("{base_url}/api/v1/sessions/{session_id}/events?after=1"))
@@ -823,7 +888,8 @@ async fn console_helper_uds_enforces_0600_flock_capability_local_authority_and_s
     let meta: ConsoleMetaResponse = serde_json::from_slice(&body_meta).unwrap();
     assert_eq!(meta.caller_authority, CallerAuthority::LocalMacUds);
 
-    // 5. Local UDS can authorize inception enrollment, create host_onboarding sessions, and pair-local.
+    // 5. Local UDS can create host_onboarding sessions and pair-local; unwired orchestrator endpoints
+    //    honestly return 503 Service Unavailable instead of fabricating 200 OK.
     let (st_inc, _) = send_http1_over_uds(
         &sock_path,
         "POST",
@@ -833,7 +899,7 @@ async fn console_helper_uds_enforces_0600_flock_capability_local_authority_and_s
     )
     .await
     .unwrap();
-    assert_eq!(st_inc, 200);
+    assert_eq!(st_inc, 503);
 
     let (st_sess, _) = send_http1_over_uds(
         &sock_path,
@@ -978,4 +1044,835 @@ fn golden_console_contract_fixtures_match_rust_serializers_byte_for_byte_and_rou
         assert_eq!(evt["schema_version"], 1);
         assert_eq!(evt["kind"], expected_kind.as_str());
     }
+}
+
+#[derive(Debug)]
+struct CapturingSelfSignedVerifier {
+    captured_leaf_der: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl ServerCertVerifier for CapturingSelfSignedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.captured_leaf_der.lock().unwrap() = Some(end_entity.as_ref().to_vec());
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+#[tokio::test]
+async fn tls_7334_terminates_real_tls_with_ecdsa_cert_and_matching_spki_pin() {
+    let tmp = TempDir::new().unwrap();
+    let tls_identity = ensure_console_tls_identity(
+        &tmp.path().join("tls"),
+        &["127.0.0.1".into(), "::1".into()],
+        &["localhost".into()],
+    )
+    .unwrap();
+    let expected_pin = tls_identity.spki_pin_sha256.clone();
+    let tls_acceptor: Arc<dyn ConsoleTlsAcceptor> =
+        Arc::new(RustlsConsoleTlsAcceptor::from_identity(tls_identity).unwrap());
+
+    let cidrs = vec!["127.0.0.0/8".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let dev_token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "TLS Pin Client",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                Some(&expected_pin),
+                1_797_695_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+    let projects = Arc::new(StaticProjectsProvider::new(test_projects()));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let processor = Arc::new(WebhookProcessor::new(
+        Arc::clone(&ledger),
+        projects.clone(),
+        Arc::new(NoopTrigger),
+    ));
+    let console = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects,
+            secret_store: secrets,
+            ui_allowed_cidrs: allowlist,
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_tls_spki_pin(expected_pin.clone()),
+    );
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let bound = run_ingress_servers_with_tls(
+        IngressRuntimeConfig {
+            webhook_bind: "127.0.0.1:0".to_string(),
+            ui_bind: "127.0.0.1:0".to_string(),
+            trusted_webhook_proxies: vec!["127.0.0.1/32".to_string()],
+            ui_allowed_cidrs: cidrs,
+            webhook_secrets: Vec::new(),
+            processor,
+            startup_replayer: None,
+            startup_replay_lookback_minutes: 0,
+        },
+        Some(console),
+        None,
+        tls_acceptor,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    // 1. Plaintext HTTP against `:7334` MUST fail (server speaks real TLS only!).
+    let mut plain_tcp = TcpStream::connect(bound.ui_addr).await.unwrap();
+    let _ = plain_tcp
+        .write_all(format!("GET /ui/health HTTP/1.1\r\nHost: {}\r\n\r\n", bound.ui_addr).as_bytes())
+        .await;
+    let mut plain_resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), plain_tcp.read_to_end(&mut plain_resp)).await;
+    assert!(
+        !String::from_utf8_lossy(&plain_resp).starts_with("HTTP/1.1 200"),
+        "TLS listener on :7334 must NEVER serve plaintext HTTP responses"
+    );
+
+    // 2. Real TLS handshake using tokio-rustls verifies leaf cert SPKI pin == tls_identity.spki_pin_sha256
+    //    AND serves HTTPS GET /api/v1/meta over the TLS stream!
+    let captured_leaf = Arc::new(Mutex::new(None));
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(CapturingSelfSignedVerifier {
+        captured_leaf_der: Arc::clone(&captured_leaf),
+    }))
+    .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tcp = TcpStream::connect(bound.ui_addr).await.unwrap();
+    let server_name = ServerName::from(bound.ui_addr.ip());
+    let mut tls_stream = connector.connect(server_name, tcp).await.unwrap();
+
+    let leaf_der = captured_leaf
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("server must present leaf cert during TLS handshake");
+    let live_spki_pin = compute_der_cert_spki_sha256_hex(&leaf_der).unwrap();
+    assert_eq!(live_spki_pin, expected_pin);
+
+    let https_req = format!(
+        "GET /api/v1/meta HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {dev_token}\r\nConnection: close\r\n\r\n",
+        bound.ui_addr
+    );
+    tls_stream.write_all(https_req.as_bytes()).await.unwrap();
+    tls_stream.flush().await.unwrap();
+    let mut https_raw = Vec::new();
+    tls_stream.read_to_end(&mut https_raw).await.unwrap();
+    let https_text = String::from_utf8_lossy(&https_raw);
+    assert!(
+        https_text.starts_with("HTTP/1.1 200"),
+        "expected HTTPS 200 OK over TLS, got: {https_text}"
+    );
+    let body_part = https_text.split("\r\n\r\n").nth(1).unwrap();
+    let meta: ConsoleMetaResponse = serde_json::from_str(body_part).unwrap();
+    assert_eq!(meta.tls_spki_pin.as_deref(), Some(expected_pin.as_str()));
+
+    let _ = shutdown_tx.send(());
+    let _ = bound.server_task.await;
+}
+
+#[tokio::test]
+async fn p1_hardening_sessions_approvals_features_blockers_ops_skills_doctor_and_helper_ipc() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed real projects.toml with host-owned [projects.feature_planning] ceilings!
+    let projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "temporal-sdk-zig"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 30
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[projects.feature_planning]
+default_involvement = "hands_on"
+max_involvement = "checkpoint"
+max_decision_rounds = 2
+max_planning_turns = 15
+max_delivery_tickets = 10
+max_replans = 1
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "temporal-sdk-zig"
+role = "primary"
+"#;
+    fs::write(state_dir.join("projects.toml"), projects_toml).unwrap();
+    let initial_projects_cfg = ProjectsConfig::from_toml_str(projects_toml).unwrap();
+
+    let cidrs = vec!["127.0.0.0/8".to_string(), "192.168.1.0/24".to_string()];
+    let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
+    let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let remote_token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Remote iPad",
+                ConsoleDevicePlatform::Ipados,
+                CallerAuthority::RemotePairedDevice,
+                Some("pin-harden"),
+                1_797_695_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+    let remote_auth = format!("Bearer {remote_token}");
+
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(initial_projects_cfg)),
+            secret_store: Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            ui_allowed_cidrs: allowlist.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_tls_spki_pin("pin-harden".to_string())
+        .with_lan_host_override("192.168.1.201", 7334),
+    );
+    let remote_router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: allowlist,
+        }),
+        Some(Arc::clone(&state)),
+    );
+
+    // Spawn Local Mac UDS helper on console-local.sock pointing at an UNREACHABLE ingress-control.sock first.
+    let unreachable_ctrl = tmp.path().join("run").join("missing-ingress-control.sock");
+    let helper_state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(tsf_activities::webhook::FileProjectsProvider::new(
+                state_dir.join("projects.toml"),
+            )),
+            secret_store: Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.0/8".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 1_000,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_tls_spki_pin("pin-harden".to_string())
+        .with_ingress_control_socket(unreachable_ctrl.clone())
+        .with_lan_host_override("192.168.1.201", 7334),
+    );
+    let helper_sock = tmp.path().join("run").join("console-local.sock");
+    let helper_lock = tmp.path().join("run").join("console-local.lock");
+    let cap = Zeroizing::new("cap_harden_0123456789abcdef0123456789abcdef".to_string());
+    let (helper_tx, helper_rx) = oneshot::channel();
+    let helper_bound = spawn_console_helper_uds_server(
+        helper_sock.clone(),
+        helper_lock,
+        Arc::clone(&helper_state),
+        cap.clone(),
+        helper_rx,
+    )
+    .unwrap();
+    let mut local_hdrs = BTreeMap::new();
+    local_hdrs.insert(LOCAL_CAPABILITY_HEADER.to_string(), cap.to_string());
+
+    // 1. Finding 2: Remote callers CANNOT see or touch host_onboarding / repo_onboarding sessions!
+    let (st_host, body_host) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/sessions",
+        &local_hdrs,
+        Some(br#"{"profile":"host_onboarding","title":"Local Host Setup"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_host, 201);
+    let host_sid = serde_json::from_slice::<Value>(&body_host).unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_repo, body_repo) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/sessions",
+        &local_hdrs,
+        Some(br#"{"profile":"repo_onboarding","title":"Local Repo Onboard"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_repo, 201);
+    let repo_sid = serde_json::from_slice::<Value>(&body_repo).unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create a remote-allowed project_assist session too.
+    let pa_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/sessions",
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            br#"{"profile":"project_assist","title":"Remote Project Assist"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pa_resp.status(), StatusCode::CREATED);
+
+    // Remote GET /api/v1/sessions filters out local-only profiles!
+    let list_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/sessions",
+            "192.168.1.42",
+            &[("host", "192.168.1.201:7334"), ("authorization", &remote_auth)],
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed: SessionsListResponse = serde_json::from_value(read_json_body(list_resp).await).unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].title, "Remote Project Assist");
+
+    // Every single session endpoint on host_onboarding & repo_onboarding returns 403 local_uds_required for remote!
+    for sid in [&host_sid, &repo_sid] {
+        let remote_session_probes: Vec<(Method, String, Value)> = vec![
+            (Method::GET, format!("/api/v1/sessions/{sid}"), json!(null)),
+            (Method::GET, format!("/api/v1/sessions/{sid}/events"), json!(null)),
+            (Method::GET, format!("/api/v1/sessions/{sid}/stream"), json!(null)),
+            (Method::POST, format!("/api/v1/sessions/{sid}/attach"), json!({"mode":"observer","takeover":false})),
+            (Method::POST, format!("/api/v1/sessions/{sid}/detach"), json!({"attachment_id":"att_1"})),
+            (Method::POST, format!("/api/v1/sessions/{sid}/turns"), json!({"prompt":"hi","writer_revision":1})),
+            (Method::POST, format!("/api/v1/sessions/{sid}/interrupt"), json!({"writer_revision":1})),
+            (Method::POST, format!("/api/v1/sessions/{sid}/approvals/apr_1"), json!({
+                "decision":"approve","expected_nonce":"n","expected_diff_sha256":"d","writer_revision":1
+            })),
+            (Method::POST, format!("/api/v1/sessions/{sid}/close"), json!({"writer_revision":1})),
+        ];
+        for (method, path, payload) in remote_session_probes {
+            let body = if payload.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&payload).unwrap()
+            };
+            let r = remote_router
+                .clone()
+                .oneshot(req_with_peer(
+                    method.clone(),
+                    &path,
+                    "192.168.1.42",
+                    &[
+                        ("host", "192.168.1.201:7334"),
+                        ("authorization", &remote_auth),
+                        ("content-type", "application/json"),
+                    ],
+                    body,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 for {method} {path}");
+            assert_eq!(read_json_body(r).await["code"], ERROR_CODE_LOCAL_UDS_REQUIRED);
+        }
+    }
+
+    // 2. Finding 5: ApprovalOperationExecutor executes real projects.settings.patch & rejects unwired ops (501)!
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let (_, unwired_manifest) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: host_sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::HostOperation,
+                operation: "host.unwired_test_operation".into(),
+                target: "host:test".into(),
+                base_sha: None,
+                diff_text: None,
+                canonical_payload: r#"{"x":1}"#.into(),
+                validation_evidence_sha256: None,
+                registry_revision: None,
+                policy_revision: None,
+                summary: "Unwired op".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms,
+            })
+            .unwrap()
+    };
+    let unwired_body = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "expected_nonce": unwired_manifest.nonce,
+        "expected_diff_sha256": unwired_manifest.diff_sha256,
+        "writer_revision": 1
+    }))
+    .unwrap();
+    let (st_unwired, raw_unwired) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        &format!("/local/v1/sessions/{host_sid}/approvals/{}", unwired_manifest.approval_id),
+        &local_hdrs,
+        Some(&unwired_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_unwired, 501, "unwired approval operation must return 501 Not Implemented");
+    let unwired_json: Value = serde_json::from_slice(&raw_unwired).unwrap();
+    assert_eq!(unwired_json["status"], "failed");
+
+    let (_, settings_manifest) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: host_sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "host:projects.toml:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: Some("+max_timeout_minutes = 35\n".into()),
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 35
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: None,
+                policy_revision: None,
+                summary: "Raise timeout to 35m".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms,
+            })
+            .unwrap()
+    };
+    let settings_apr_body = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "expected_nonce": settings_manifest.nonce,
+        "expected_diff_sha256": settings_manifest.diff_sha256,
+        "writer_revision": 1
+    }))
+    .unwrap();
+    let (st_exec, raw_exec) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        &format!("/local/v1/sessions/{host_sid}/approvals/{}", settings_manifest.approval_id),
+        &local_hdrs,
+        Some(&settings_apr_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_exec, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&raw_exec).unwrap()["status"], "executed");
+    let updated_toml = fs::read_to_string(state_dir.join("projects.toml")).unwrap();
+    assert!(updated_toml.contains("max_timeout_minutes = 35"));
+
+    // 3. Finding 6 & 7: Helper with unreachable ingress-control.sock returns 503 on revoke & pair-challenge!
+    let (st_rev_503, _) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/devices/dev_any/revoke",
+        &local_hdrs,
+        Some(b"{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_rev_503, 503, "revoke MUST return 503 when ingress-control.sock is unreachable");
+
+    let (st_pair_503, _) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/devices/pair-challenge",
+        &local_hdrs,
+        Some(br#"{"display_name":"iPhone"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_pair_503, 503, "pair-challenge MUST return 503 when ingress-control.sock is unreachable");
+
+    // Now start live ingress-control.sock at `unreachable_ctrl` and verify pair-challenge uses REAL LAN IP!
+    let (ctrl_tx, ctrl_rx) = oneshot::channel();
+    let ctrl_bound =
+        spawn_ingress_control_server(unreachable_ctrl.clone(), Arc::clone(&state), ctrl_rx).unwrap();
+    let (st_pair_ok, body_pair_ok) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/devices/pair-challenge",
+        &local_hdrs,
+        Some(br#"{"display_name":"iPhone"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_pair_ok, 201);
+    let pair_json: Value = serde_json::from_slice(&body_pair_ok).unwrap();
+    let pair_uri = pair_json["pair_uri"].as_str().unwrap();
+    assert!(
+        pair_uri.contains("lan=192.168.1.201:7334"),
+        "helper pair-challenge URI must use real LAN IP, not loopback: {pair_uri}"
+    );
+    let _ = ctrl_tx.send(());
+    let _ = ctrl_bound.task.await;
+
+    // 4. Finding 10 & 12: Feature planning ceilings clamped + deterministic blocker verification!
+    let feat_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/features",
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            serde_json::to_vec(&json!({
+                "project_id": "temporal-sdk-zig",
+                "request": "Add feature with clamped involvement",
+                "involvement": "autonomous"
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(feat_resp.status(), StatusCode::CREATED);
+    let feat_json = read_json_body(feat_resp).await;
+    assert_eq!(feat_json["involvement"], "checkpoint", "involvement must clamp to max_involvement");
+    assert_eq!(feat_json["plan_authorization_state"], "awaiting_operator");
+    assert_eq!(feat_json["limits"]["max_decision_rounds"], 2);
+    assert_eq!(feat_json["limits"]["max_planning_turns"], 15);
+    let fid = feat_json["feature_id"].as_str().unwrap().to_string();
+    let wid = feat_json["workitem_id"].as_str().unwrap().to_string();
+
+    // CredentialPresent blocker fails 409 until credential is present, then succeeds 200!
+    let cred_blk = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: fid.clone(),
+                workitem_id: wid.clone(),
+                kind: ConsoleHumanOnlyBlockerKind::MissingCredential,
+                summary: "Missing ASC key".into(),
+                required_action: "Import key".into(),
+                verification: serde_json::to_value(VerificationRequirement::CredentialPresent {
+                    account: "tsf-asc-test-key".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_797_695_001_000,
+            })
+            .unwrap()
+    };
+    let fail_cred = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            &format!("/api/v1/features/{fid}/blockers/{}/resolve", cred_blk.blocker_id),
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            b"{}".to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fail_cred.status(), StatusCode::CONFLICT);
+    secrets.set_secret("tsf-asc-test-key", b"valid-key-material").unwrap();
+    let ok_cred = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            &format!("/api/v1/features/{fid}/blockers/{}/resolve", cred_blk.blocker_id),
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            b"{}".to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_cred.status(), StatusCode::OK);
+
+    // OperatorConfirmation blocker fails 409 with wrong note, succeeds 200 with exact confirmation_key!
+    let op_blk = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: fid.clone(),
+                workitem_id: wid,
+                kind: ConsoleHumanOnlyBlockerKind::DecisionRoundCapExceeded,
+                summary: "Cap exceeded".into(),
+                required_action: "Confirm override".into(),
+                verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                    confirmation_key: "override-cap-42".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_797_695_002_000,
+            })
+            .unwrap()
+    };
+    let fail_op = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            &format!("/api/v1/features/{fid}/blockers/{}/resolve", op_blk.blocker_id),
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            br#"{"verification_note":"wrong"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fail_op.status(), StatusCode::CONFLICT);
+    let ok_op = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            &format!("/api/v1/features/{fid}/blockers/{}/resolve", op_blk.blocker_id),
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            br#"{"verification_note":"override-cap-42"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_op.status(), StatusCode::OK);
+
+    // 5. Finding 13: Real PATCH /local/v1/projects/{id}/settings CAS write & honest 503 on unwired ops!
+    let (st_patch, body_patch) = send_http1_over_uds(
+        &helper_sock,
+        "PATCH",
+        "/local/v1/projects/temporal-sdk-zig/settings",
+        &local_hdrs,
+        Some(br#"{"schedules_enabled":true,"max_timeout_minutes":38}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_patch, 200);
+    let patch_json: Value = serde_json::from_slice(&body_patch).unwrap();
+    assert_eq!(patch_json["schedules_enabled"], true);
+    assert_eq!(patch_json["max_timeout_minutes"], 38);
+    let on_disk_after_patch = fs::read_to_string(state_dir.join("projects.toml")).unwrap();
+    assert!(on_disk_after_patch.contains("schedules_enabled = true"));
+    assert!(on_disk_after_patch.contains("max_timeout_minutes = 38"));
+
+    // Stale registry_revision CAS fails with 409!
+    let (st_cas_409, _) = send_http1_over_uds(
+        &helper_sock,
+        "PATCH",
+        "/local/v1/projects/temporal-sdk-zig/settings",
+        &local_hdrs,
+        Some(br#"{"schedules_enabled":false,"expected_registry_revision":"sha256:stale"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_cas_409, 409);
+
+    // Unwired /releases/stage, /releases/restage, /schedules/reconcile, /publish-public return 503!
+    let st_stage = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/releases/temporal-sdk-zig/stage",
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            br#"{"bump":"patch"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(st_stage.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (st_rec, _) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/schedules/reconcile",
+        &local_hdrs,
+        Some(b"{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_rec, 503);
+
+    // 6. Finding 14: GET /api/v1/skills serves all 22 real embedded skills + host overrides + protected rejection,
+    //    and GET /api/v1/doctor fails closed (infrastructure_ready=false) on host-check collection errors!
+    let ov_dir = state_dir.join("skills").join("overrides");
+    fs::create_dir_all(ov_dir.join("tdd")).unwrap();
+    fs::write(
+        ov_dir.join("tdd").join("SKILL.md"),
+        "---\nname: tdd\ndescription: Custom host TDD override\n---\n# Custom TDD\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ov_dir.join("pr")).unwrap();
+    fs::write(
+        ov_dir.join("pr").join("SKILL.md"),
+        "---\nname: pr\ndescription: Illegal protected override\n---\n# Hack\n",
+    )
+    .unwrap();
+
+    let skills_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/skills",
+            "192.168.1.42",
+            &[("host", "192.168.1.201:7334"), ("authorization", &remote_auth)],
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(skills_resp.status(), StatusCode::OK);
+    let skills_dto: SkillsResponse =
+        serde_json::from_value(read_json_body(skills_resp).await).unwrap();
+    let embedded = embedded_skills_pack();
+    assert_eq!(skills_dto.skills.len(), embedded.len());
+    assert_eq!(skills_dto.skills.len(), 22);
+    let tdd_entry = skills_dto.skills.iter().find(|s| s.id == "tdd").unwrap();
+    assert_eq!(tdd_entry.source_layer, "host_override");
+    assert!(!tdd_entry.allowed_in_cold_review);
+    let pr_entry = skills_dto.skills.iter().find(|s| s.id == "pr").unwrap();
+    assert_eq!(pr_entry.source_layer, "embedded");
+    assert_eq!(pr_entry.sha256, embedded.get("pr").unwrap().entry.content_sha256);
+    assert!(
+        skills_dto
+            .rejected_overrides
+            .iter()
+            .any(|r| r.contains("pr:") && r.contains("protected")),
+        "protected override attempt must be surfaced in rejected_overrides: {:?}",
+        skills_dto.rejected_overrides
+    );
+
+    let detail_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/skills/code-review",
+            "192.168.1.42",
+            &[("host", "192.168.1.201:7334"), ("authorization", &remote_auth)],
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json = read_json_body(detail_resp).await;
+    assert_eq!(
+        detail_json["skill"]["sha256"],
+        embedded.get("code-review").unwrap().entry.content_sha256
+    );
+    assert!(detail_json["skill_md_preview"].as_str().unwrap().len() > 100);
+
+    // Write malformed host.toml so collect_host_checks returns Err -> /api/v1/doctor MUST fail closed!
+    fs::write(state_dir.join("host.toml"), "[[[invalid toml").unwrap();
+    let doc_err_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::GET,
+            "/api/v1/doctor",
+            "192.168.1.42",
+            &[("host", "192.168.1.201:7334"), ("authorization", &remote_auth)],
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(doc_err_resp.status(), StatusCode::OK);
+    let doc_err: DoctorReportResponse =
+        serde_json::from_value(read_json_body(doc_err_resp).await).unwrap();
+    assert!(
+        !doc_err.infrastructure_ready,
+        "doctor MUST fail closed (infrastructure_ready=false) when collect_host_checks errors"
+    );
+    assert!(
+        doc_err
+            .checks
+            .iter()
+            .any(|c| c.name == "host-checks-collection" && c.status == "fail"),
+        "expected failing host-checks-collection check, got: {:?}",
+        doc_err.checks
+    );
+
+    let _ = helper_tx.send(());
+    let _ = helper_bound.server_task.await;
 }
