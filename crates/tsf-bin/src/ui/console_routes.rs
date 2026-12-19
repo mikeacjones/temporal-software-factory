@@ -827,12 +827,48 @@ async fn create_github_feature_parent_issue(
     gh_operator: Arc<dyn tsf_adapters::gh_operator::OperatorGitHubClient>,
     owner: String,
     repo: String,
+    feature_id: String,
+    workitem_id: String,
     request_body: String,
 ) -> Result<u64, String> {
     tokio::task::spawn_blocking(move || -> Result<u64, String> {
         gh_operator
             .verify_operator_identity()
             .map_err(|e| format!("operator GitHub identity verification failed: {e}"))?;
+        let gh_bin = if Path::new(tsf_adapters::host_checks::DEFAULT_GH_BIN).exists() {
+            tsf_adapters::host_checks::DEFAULT_GH_BIN
+        } else {
+            "gh"
+        };
+        let id_marker = format!("<!-- tsf-feature-request: id={feature_id} ");
+        // Check existing `tsf:feature` issues for our canonical `feature_id` marker before
+        // creating so retries/reclaims never produce duplicate GitHub parent issues (#2).
+        if let Ok(list_out) = Command::new(gh_bin)
+            .args([
+                "api",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28",
+                &format!("repos/{owner}/{repo}/issues?labels=tsf:feature&state=all&per_page=100"),
+            ])
+            .output()
+            && list_out.status.success()
+            && let Ok(serde_json::Value::Array(items)) =
+                serde_json::from_slice::<serde_json::Value>(&list_out.stdout)
+            && let Some(existing_num) = items.into_iter().find_map(|item| {
+                let body = item.get("body").and_then(serde_json::Value::as_str)?;
+                if body.contains(&id_marker) {
+                    item.get("number")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&n| n > 0)
+                } else {
+                    None
+                }
+            })
+        {
+            return Ok(existing_num);
+        }
         let first_line = request_body
             .lines()
             .map(str::trim)
@@ -845,16 +881,11 @@ async fn create_github_feature_parent_issue(
         };
         let payload = json!({
             "title": format!("Feature: {truncated}"),
-            "body": format!("<!-- tsf-feature-request -->\n\n{request_body}"),
+            "body": format!("<!-- tsf-feature-request: id={feature_id} workitem={workitem_id} -->\n\n{request_body}"),
             "labels": ["tsf:feature"],
         });
         let payload_bytes =
             serde_json::to_vec(&payload).map_err(|e| format!("serialize issue payload: {e}"))?;
-        let gh_bin = if Path::new(tsf_adapters::host_checks::DEFAULT_GH_BIN).exists() {
-            tsf_adapters::host_checks::DEFAULT_GH_BIN
-        } else {
-            "gh"
-        };
         let mut child = Command::new(gh_bin)
             .args([
                 "api",
@@ -965,7 +996,10 @@ pub async fn handle_create_feature(
     } else if requested_parent_issue_number > 0 {
         format!("workitem/{project_id}/issue/{requested_parent_issue_number}")
     } else if let Some(ref key) = idemp {
-        let key_hash = sha256_hex(key.as_bytes());
+        // Scope deterministic workflow ID by principal + idempotency key so two devices
+        // using the same Idempotency-Key in one project never collide on `workitem_id` (#4).
+        let scoped = format!("{}|{key}", caller.principal());
+        let key_hash = sha256_hex(scoped.as_bytes());
         format!("workitem/feature/{project_id}/{}", &key_hash[..16])
     } else {
         format!("workitem/feature/{project_id}/{now_ms}")
@@ -1004,8 +1038,10 @@ pub async fn handle_create_feature(
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.claim_feature_dispatch(&summary.feature_id, current_unix_ms())
     };
-    match dispatch_claim {
-        Ok(tsf_adapters::ledger_sessions::FeatureDispatchClaimState::Claimed) => {}
+    let claim_generation = match dispatch_claim {
+        Ok(tsf_adapters::ledger_sessions::FeatureDispatchClaimState::Claimed {
+            claim_generation,
+        }) => claim_generation,
         Ok(
             tsf_adapters::ledger_sessions::FeatureDispatchClaimState::ActiveProvisioning
             | tsf_adapters::ledger_sessions::FeatureDispatchClaimState::AlreadyDispatched,
@@ -1013,7 +1049,7 @@ pub async fn handle_create_feature(
             return json_no_store(StatusCode::CREATED, &summary);
         }
         Err(err) => return map_session_ledger_err(err),
-    }
+    };
 
     if !already_existed
         && summary.parent_issue_number == 0
@@ -1024,6 +1060,8 @@ pub async fn handle_create_feature(
             Arc::clone(gh),
             primary_owner.clone(),
             primary_repo.clone(),
+            summary.feature_id.clone(),
+            summary.workitem_id.clone(),
             request_body.clone(),
         )
         .await
@@ -1124,11 +1162,19 @@ pub async fn handle_create_feature(
         };
         if let Err(err) = orch.start_feature_workitem(wf_input, start_signal).await {
             let guard = state.ledger.lock().expect("runs-ledger mutex");
-            let _ = guard.set_feature_dispatch_state(
+            if let Err(db_err) = guard.set_feature_dispatch_state(
                 &summary.feature_id,
+                claim_generation,
                 "retry_needed",
                 current_unix_ms(),
-            );
+            ) {
+                tracing::warn!(
+                    feature_id = %summary.feature_id,
+                    claim_generation,
+                    error = %db_err,
+                    "failed to persist retry_needed dispatch state"
+                );
+            }
             return json_no_store(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({
@@ -1143,11 +1189,19 @@ pub async fn handle_create_feature(
     }
     {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        let _ = guard.set_feature_dispatch_state(
+        if let Err(db_err) = guard.set_feature_dispatch_state(
             &summary.feature_id,
+            claim_generation,
             "dispatched",
             current_unix_ms(),
-        );
+        ) {
+            tracing::warn!(
+                feature_id = %summary.feature_id,
+                claim_generation,
+                error = %db_err,
+                "failed to persist dispatched state"
+            );
+        }
     }
 
     json_no_store(StatusCode::CREATED, &summary)

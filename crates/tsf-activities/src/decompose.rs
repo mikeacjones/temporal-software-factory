@@ -433,24 +433,85 @@ fn parent_dag_snapshot_path_for_digest(
     ))
 }
 
-/// Extract the canonical `- live_dag_sha256: \`<hex>\`` digest embedded inside a pre-approval
-/// reauthorization checkpoint's `spec_summary_md` (which is cryptographically hashed into `plan_sha256`).
-fn extract_frozen_live_dag_sha256(spec_summary_md: &str) -> Option<String> {
-    const START_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:start -->";
-    const END_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:end -->";
-    let start = spec_summary_md.find(START_MARKER)?;
-    let end = spec_summary_md[start..].find(END_MARKER).map(|rel| start + rel)?;
-    let block = &spec_summary_md[start..end];
+const FROZEN_DAG_START_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:start -->";
+const FROZEN_DAG_END_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:end -->";
+
+/// Remove EVERY occurrence of `<!-- tsf-frozen-dag-snapshot:start -->...<!-- tsf-frozen-dag-snapshot:end -->`
+/// AND any stray marker tokens so agent-authored Markdown can never smuggle duplicate markers (#1).
+fn strip_all_frozen_dag_snapshot_markers(raw: &str) -> String {
+    let mut cur = raw.to_string();
+    loop {
+        if let Some(start) = cur.find(FROZEN_DAG_START_MARKER) {
+            let search_from = start + FROZEN_DAG_START_MARKER.len();
+            if let Some(rel_end) = cur[search_from..].find(FROZEN_DAG_END_MARKER) {
+                let end = search_from + rel_end + FROZEN_DAG_END_MARKER.len();
+                let before = cur[..start].trim_end();
+                let after = cur[end..].trim_start();
+                cur = if before.is_empty() {
+                    after.to_string()
+                } else if after.is_empty() {
+                    before.to_string()
+                } else {
+                    format!("{before}\n\n{after}")
+                };
+                continue;
+            }
+        }
+        break;
+    }
+    cur.replace(FROZEN_DAG_START_MARKER, "")
+        .replace(FROZEN_DAG_END_MARKER, "")
+        .trim()
+        .to_string()
+}
+
+/// Strictly extract the canonical `- live_dag_sha256: \`<64-hex>\`` digest from `spec_summary_md`.
+///
+/// Fails closed (`Err`) whenever duplicate, mismatched, or malformed snapshot markers exist
+/// (preventing marker-smuggling bypasses in agent-authored Markdown, #1). Returns `Ok(None)`
+/// ONLY when zero snapshot markers appear in `spec_summary_md`.
+fn extract_frozen_live_dag_sha256(spec_summary_md: &str) -> Result<Option<String>, String> {
+    let start_count = spec_summary_md.matches(FROZEN_DAG_START_MARKER).count();
+    let end_count = spec_summary_md.matches(FROZEN_DAG_END_MARKER).count();
+    if start_count == 0 && end_count == 0 {
+        return Ok(None);
+    }
+    if start_count != 1 || end_count != 1 {
+        return Err(format!(
+            "ambiguous frozen DAG snapshot markers in spec_summary_md (start_count={start_count}, end_count={end_count})"
+        ));
+    }
+    let start = spec_summary_md
+        .find(FROZEN_DAG_START_MARKER)
+        .expect("start_count == 1");
+    let end = spec_summary_md
+        .find(FROZEN_DAG_END_MARKER)
+        .expect("end_count == 1");
+    if end <= start {
+        return Err("malformed frozen DAG snapshot markers (end precedes start)".to_string());
+    }
+    let block = &spec_summary_md[start + FROZEN_DAG_START_MARKER.len()..end];
+    let mut found: Vec<String> = Vec::new();
     for line in block.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("- live_dag_sha256: `")
             && let Some(hex) = rest.strip_suffix('`')
-            && !hex.trim().is_empty()
         {
-            return Some(hex.trim().to_string());
+            let h = hex.trim();
+            if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                found.push(h.to_ascii_lowercase());
+            } else {
+                return Err(format!("invalid live_dag_sha256 digest '{h}' in snapshot marker"));
+            }
         }
     }
-    None
+    if found.len() != 1 {
+        return Err(format!(
+            "frozen DAG snapshot marker must contain exactly one valid live_dag_sha256 digest (found {})",
+            found.len()
+        ));
+    }
+    Ok(found.into_iter().next())
 }
 
 fn plan_auth_snapshot_path(state_dir: &Path, plan_sha256: &str) -> PathBuf {
@@ -551,10 +612,16 @@ pub fn sync_feature_ledger_state_with_ledger(
                     })?;
                 // Also pin the immutable plan-bound parent DAG snapshot for initial plans when
                 // `spec_summary_md` binds a `live_dag_sha256` from `publish_decompose_effects` (#1).
+                let expected_dag_sha =
+                    extract_frozen_live_dag_sha256(&package.spec_summary_md).map_err(|reason| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("RecordPendingCheckpoint failed closed: {reason}"),
+                        )))
+                    })?;
                 if let (Some(own), Some(rp), Some(expected_dag_sha)) = (
                     owner.as_deref().filter(|s| !s.trim().is_empty()),
                     repo.as_deref().filter(|s| !s.trim().is_empty()),
-                    extract_frozen_live_dag_sha256(&package.spec_summary_md),
+                    expected_dag_sha,
                 ) && parent_issue_number > 0
                 {
                     let plan_bound = parent_dag_snapshot_path_for_plan(
@@ -1642,7 +1709,13 @@ impl LiveDecomposeExecutor {
         // so live child titles, bodies, VerificationContracts, and `blocked_by` edges are verified!
         // Prefer the immutable plan-bound snapshot path when present so a later capture can NEVER
         // overwrite an earlier approved snapshot (#6).
-        let expected_dag_sha = extract_frozen_live_dag_sha256(&snap.spec_summary_md);
+        let expected_dag_sha =
+            extract_frozen_live_dag_sha256(&snap.spec_summary_md).map_err(|reason| {
+                (
+                    None,
+                    format!("post-approval DAG integrity failure: {reason}"),
+                )
+            })?;
         let plan_bound_parent_path = parent_dag_snapshot_path_for_plan(
             &self.cfg.state_dir,
             owner,
@@ -1704,7 +1777,7 @@ impl LiveDecomposeExecutor {
                 ),
             ));
         }
-        if let Some(expected_dag_sha) = extract_frozen_live_dag_sha256(&snap.spec_summary_md)
+        if let Some(expected_dag_sha) = expected_dag_sha
             && actual_parent_dag_sha != expected_dag_sha
         {
             return Err((
@@ -1858,31 +1931,12 @@ impl LiveDecomposeExecutor {
             children: snapshot_children.clone(),
         };
 
-        // Strip any prior canonical reauth digest block before appending the freshly frozen one so
-        // retries stay idempotent and the operator reviews + signs the exact child body hashes.
-        const START_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:start -->";
-        const END_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:end -->";
-        let base_spec = if let (Some(start), Some(end)) = (
-            package.spec_summary_md.find(START_MARKER),
-            package.spec_summary_md.find(END_MARKER),
-        ) {
-            if start < end {
-                let before = package.spec_summary_md[..start].trim_end();
-                let after = package.spec_summary_md[end + END_MARKER.len()..].trim_start();
-                if after.is_empty() {
-                    before.to_string()
-                } else {
-                    format!("{before}\n\n{after}")
-                }
-            } else {
-                package.spec_summary_md.trim_end().to_string()
-            }
-        } else {
-            package.spec_summary_md.trim_end().to_string()
-        };
+        // Strip ALL prior/smuggled snapshot marker pairs before appending the single canonical
+        // reauth digest block so agent-authored Markdown cannot inject duplicate markers (#1).
+        let base_spec = strip_all_frozen_dag_snapshot_markers(&package.spec_summary_md);
 
         let mut digest_lines = vec![
-            START_MARKER.to_string(),
+            FROZEN_DAG_START_MARKER.to_string(),
             "### Frozen Live DAG Snapshot (Pre-Approval Reauthorization)".to_string(),
             format!("- live_dag_sha256: `{live_dag_sha256}`"),
         ];
@@ -1895,7 +1949,7 @@ impl LiveDecomposeExecutor {
                 child.contract_sha256
             ));
         }
-        digest_lines.push(END_MARKER.to_string());
+        digest_lines.push(FROZEN_DAG_END_MARKER.to_string());
         let digest_block = digest_lines.join("\n");
         package.spec_summary_md = if base_spec.is_empty() {
             digest_block
@@ -1954,7 +2008,11 @@ impl LiveDecomposeExecutor {
         spec_summary_md: &str,
         ticket_dag: &[CheckpointTicketNode],
     ) -> Result<(), ActivityError> {
-        let expected_dag_sha = extract_frozen_live_dag_sha256(spec_summary_md);
+        let expected_dag_sha = extract_frozen_live_dag_sha256(spec_summary_md).map_err(|reason| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "RecordApprovedPlanSnapshot failed closed: {reason}"
+            ))))
+        })?;
         let plan_bound_snap_path = if !plan_sha256.trim().is_empty() {
             Some(parent_dag_snapshot_path_for_plan(
                 &self.cfg.state_dir,
@@ -2015,7 +2073,7 @@ impl LiveDecomposeExecutor {
                 )),
             )));
         }
-        if let Some(expected_dag_sha) = extract_frozen_live_dag_sha256(spec_summary_md)
+        if let Some(expected_dag_sha) = expected_dag_sha
             && actual_snap_dag_sha != expected_dag_sha
         {
             return Err(ActivityError::Application(Box::new(
@@ -4065,6 +4123,36 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
             if let Some(parent_issue_number) = existing_parent {
                 return Ok(EnsureFeatureParentIssueOutput {
                     parent_issue_number,
+                    base_branch: resolved_base_branch,
+                });
+            }
+
+            // GitHub-side idempotency (#2): before creating a new parent issue, scan open
+            // `tsf:feature` issues for our canonical `feature_id` marker so even if an eager
+            // HTTP creation succeeded right before stalling/crashing, we adopt that issue
+            // instead of creating a duplicate!
+            let id_marker = format!("<!-- tsf-feature-request: id={} ", input.feature_id);
+            let existing_on_github = self
+                .cfg
+                .github
+                .list_open_ops_issues(&input.owner, &input.repo, "tsf:feature")
+                .await
+                .map_err(|err| {
+                    github_error_to_activity_error("list_open_ops_issues(ensure_feature_parent)", err)
+                })?
+                .into_iter()
+                .find(|iss| iss.body.contains(&id_marker))
+                .map(|iss| iss.number)
+                .filter(|&n| n > 0);
+            if let Some(adopted_num) = existing_on_github {
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                let _ = guard.record_feature_parent_issue_number(
+                    &input.feature_id,
+                    adopted_num,
+                    current_unix_ms(),
+                );
+                return Ok(EnsureFeatureParentIssueOutput {
+                    parent_issue_number: adopted_num,
                     base_branch: resolved_base_branch,
                 });
             }

@@ -465,7 +465,7 @@ fn mint_prefixed_id(prefix: &str) -> Result<String, SessionLedgerError> {
 /// Durable feature workflow dispatch claim state (#3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureDispatchClaimState {
-    Claimed,
+    Claimed { claim_generation: i64 },
     ActiveProvisioning,
     AlreadyDispatched,
 }
@@ -3520,68 +3520,80 @@ impl RunsLedger {
             "CREATE TABLE IF NOT EXISTS feature_dispatch_claims (
                 feature_id TEXT PRIMARY KEY,
                 state TEXT NOT NULL,
+                claim_generation INTEGER NOT NULL DEFAULT 1,
                 updated_at_ms INTEGER NOT NULL
              );",
         )?;
+        // Upgrade existing table cleanly if created without `claim_generation`.
+        let _ = self.conn.execute(
+            "ALTER TABLE feature_dispatch_claims ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
         const STALE_PROVISIONING_MS: i64 = 30_000;
-        let existing: Option<(String, i64)> = self
+        let existing: Option<(String, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT state, updated_at_ms FROM feature_dispatch_claims WHERE feature_id = ?1",
+                "SELECT state, claim_generation, updated_at_ms FROM feature_dispatch_claims WHERE feature_id = ?1",
                 params![feature_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         match existing {
-            Some((state, _)) if state == "dispatched" => {
+            Some((state, _, _)) if state == "dispatched" => {
                 Ok(FeatureDispatchClaimState::AlreadyDispatched)
             }
-            Some((state, updated_at_ms))
+            Some((state, _, updated_at_ms))
                 if state == "provisioning"
                     && now_ms.saturating_sub(updated_at_ms) < STALE_PROVISIONING_MS =>
             {
                 Ok(FeatureDispatchClaimState::ActiveProvisioning)
             }
-            _ => {
+            other => {
+                let next_gen = other.map(|(_, g, _)| g.saturating_add(1)).unwrap_or(1);
                 self.conn.execute(
-                    "INSERT INTO feature_dispatch_claims (feature_id, state, updated_at_ms)
-                     VALUES (?1, 'provisioning', ?2)
+                    "INSERT INTO feature_dispatch_claims (feature_id, state, claim_generation, updated_at_ms)
+                     VALUES (?1, 'provisioning', ?2, ?3)
                      ON CONFLICT(feature_id) DO UPDATE SET
                         state = 'provisioning',
+                        claim_generation = excluded.claim_generation,
                         updated_at_ms = excluded.updated_at_ms",
-                    params![feature_id, now_ms],
+                    params![feature_id, next_gen, now_ms],
                 )?;
                 tx.commit()?;
-                Ok(FeatureDispatchClaimState::Claimed)
+                Ok(FeatureDispatchClaimState::Claimed {
+                    claim_generation: next_gen,
+                })
             }
         }
     }
 
-    /// Record final dispatch outcome (`'dispatched'` or `'retry_needed'`) for `feature_id` (#3).
+    /// Record final dispatch outcome (`'dispatched'` or `'retry_needed'`) fenced on
+    /// `claim_generation` so an expired claimant can NEVER overwrite a newer claimant's state (#3).
     pub fn set_feature_dispatch_state(
         &self,
         feature_id: &str,
+        claim_generation: i64,
         state: &str,
         now_ms: i64,
-    ) -> Result<(), SessionLedgerError> {
+    ) -> Result<bool, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS feature_dispatch_claims (
                 feature_id TEXT PRIMARY KEY,
                 state TEXT NOT NULL,
+                claim_generation INTEGER NOT NULL DEFAULT 1,
                 updated_at_ms INTEGER NOT NULL
              );",
         )?;
-        self.conn.execute(
-            "INSERT INTO feature_dispatch_claims (feature_id, state, updated_at_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(feature_id) DO UPDATE SET
-                state = excluded.state,
-                updated_at_ms = excluded.updated_at_ms",
-            params![feature_id, state, now_ms],
+        let changed = self.conn.execute(
+            "UPDATE feature_dispatch_claims
+             SET state = ?3,
+                 updated_at_ms = ?4
+             WHERE feature_id = ?1 AND claim_generation = ?2",
+            params![feature_id, claim_generation, state, now_ms],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Revert a `verifying` human-only blocker back to `open` when authoritative worker-side

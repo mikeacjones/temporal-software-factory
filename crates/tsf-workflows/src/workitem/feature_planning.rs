@@ -3133,24 +3133,33 @@ async fn execute_feature_decompose_stage(
     {
         const START_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:start -->";
         const END_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:end -->";
-        let base_spec = if let (Some(start), Some(end)) = (
-            spec_summary_md.find(START_MARKER),
-            spec_summary_md.find(END_MARKER),
-        ) {
-            if start < end {
-                let before = spec_summary_md[..start].trim_end();
-                let after = spec_summary_md[end + END_MARKER.len()..].trim_start();
-                if after.is_empty() {
-                    before.to_string()
-                } else {
-                    format!("{before}\n\n{after}")
+        // Strip ALL existing/smuggled snapshot marker pairs AND any stray marker tokens before
+        // appending the single canonical digest block (#1).
+        let mut stripped = spec_summary_md.clone();
+        loop {
+            if let Some(start) = stripped.find(START_MARKER) {
+                let search_from = start + START_MARKER.len();
+                if let Some(rel_end) = stripped[search_from..].find(END_MARKER) {
+                    let end = search_from + rel_end + END_MARKER.len();
+                    let before = stripped[..start].trim_end();
+                    let after = stripped[end..].trim_start();
+                    stripped = if before.is_empty() {
+                        after.to_string()
+                    } else if after.is_empty() {
+                        before.to_string()
+                    } else {
+                        format!("{before}\n\n{after}")
+                    };
+                    continue;
                 }
-            } else {
-                spec_summary_md.trim_end().to_string()
             }
-        } else {
-            spec_summary_md.trim_end().to_string()
-        };
+            break;
+        }
+        let base_spec = stripped
+            .replace(START_MARKER, "")
+            .replace(END_MARKER, "")
+            .trim()
+            .to_string();
         let digest_block = format!(
             "{START_MARKER}\n### Frozen Live DAG Snapshot\n- live_dag_sha256: `{dag_sha}`\n{END_MARKER}"
         );
