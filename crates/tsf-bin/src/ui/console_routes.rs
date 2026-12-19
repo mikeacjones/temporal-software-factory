@@ -964,6 +964,9 @@ pub async fn handle_create_feature(
         )
     } else if requested_parent_issue_number > 0 {
         format!("workitem/{project_id}/issue/{requested_parent_issue_number}")
+    } else if let Some(ref key) = idemp {
+        let key_hash = sha256_hex(key.as_bytes());
+        format!("workitem/feature/{project_id}/{}", &key_hash[..16])
     } else {
         format!("workitem/feature/{project_id}/{now_ms}")
     };
@@ -991,12 +994,25 @@ pub async fn handle_create_feature(
         Err(err) => return map_session_ledger_err(err),
     };
 
-    // #9: A losing concurrent or idempotent retry that observes `parent_issue_number == 0`
-    // MUST return immediately WITHOUT starting Temporal — the winning claimant is already
-    // provisioning the GitHub parent issue and starting Temporal, so launching a racing
-    // `EnsureFeatureParentIssue` workflow here would create a duplicate GitHub parent issue!
-    if already_existed && summary.parent_issue_number == 0 {
-        return json_no_store(StatusCode::CREATED, &summary);
+    // Durable dispatch claim (#3): preserves the original `feature_id` and deterministic
+    // `workitem_id` across retries without ever deleting an ambiguous claim!
+    // - `ActiveProvisioning` (<30s) or `AlreadyDispatched`: return `201 Created` immediately
+    //   without launching a racing workflow or duplicate GitHub issue.
+    // - `Claimed` (first creator OR retry after `retry_needed` / stale provisioning): proceed
+    //   with idempotent `signal_with_start_workflow` using the exact original `workitem_id`.
+    let dispatch_claim = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard.claim_feature_dispatch(&summary.feature_id, current_unix_ms())
+    };
+    match dispatch_claim {
+        Ok(tsf_adapters::ledger_sessions::FeatureDispatchClaimState::Claimed) => {}
+        Ok(
+            tsf_adapters::ledger_sessions::FeatureDispatchClaimState::ActiveProvisioning
+            | tsf_adapters::ledger_sessions::FeatureDispatchClaimState::AlreadyDispatched,
+        ) => {
+            return json_no_store(StatusCode::CREATED, &summary);
+        }
+        Err(err) => return map_session_ledger_err(err),
     }
 
     if !already_existed
@@ -1107,10 +1123,12 @@ pub async fn handle_create_feature(
             max_parallel_tickets: None,
         };
         if let Err(err) = orch.start_feature_workitem(wf_input, start_signal).await {
-            if !already_existed && summary.parent_issue_number == 0 {
-                let guard = state.ledger.lock().expect("runs-ledger mutex");
-                let _ = guard.delete_abandoned_feature_claim(&summary.feature_id);
-            }
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            let _ = guard.set_feature_dispatch_state(
+                &summary.feature_id,
+                "retry_needed",
+                current_unix_ms(),
+            );
             return json_no_store(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({
@@ -1122,6 +1140,14 @@ pub async fn handle_create_feature(
                 }),
             );
         }
+    }
+    {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        let _ = guard.set_feature_dispatch_state(
+            &summary.feature_id,
+            "dispatched",
+            current_unix_ms(),
+        );
     }
 
     json_no_store(StatusCode::CREATED, &summary)
@@ -1546,15 +1572,15 @@ pub async fn handle_resolve_feature_blocker(
         return resp;
     }
 
-    if blocker.status != ConsoleHumanOnlyBlockerStatus::Open {
-        let code = if blocker.status == ConsoleHumanOnlyBlockerStatus::Verifying {
-            "blocker_already_verifying"
-        } else {
-            "blocker_verification_failed"
-        };
+    // Reject terminal states (`Resolved` / `Cancelled`) upfront, while allowing `Verifying`
+    // blockers through to `mark_human_only_blocker_verifying` so its 60-second stale-crash
+    // reclamation logic is reachable over HTTP (still rejecting active <60s claims with 409) (#4).
+    if blocker.status != ConsoleHumanOnlyBlockerStatus::Open
+        && blocker.status != ConsoleHumanOnlyBlockerStatus::Verifying
+    {
         return conflict_response(
             format!("blocker '{blocker_id}' is already {:?}", blocker.status),
-            code,
+            "blocker_verification_failed",
             None,
             None,
             None,

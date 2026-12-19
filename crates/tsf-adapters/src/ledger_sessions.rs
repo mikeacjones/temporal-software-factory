@@ -462,6 +462,14 @@ fn mint_prefixed_id(prefix: &str) -> Result<String, SessionLedgerError> {
 // RunsLedger Schema v3 implementation
 // ---------------------------------------------------------------------------
 
+/// Durable feature workflow dispatch claim state (#3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureDispatchClaimState {
+    Claimed,
+    ActiveProvisioning,
+    AlreadyDispatched,
+}
+
 impl RunsLedger {
     /// Create a new Interactive Agent Session (idempotent on `idempotency_key`),
     /// allocate initial writer attachment (60s TTL, `writer_revision = 1`), and
@@ -3499,17 +3507,80 @@ impl RunsLedger {
             .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))
     }
 
-    /// Delete an abandoned unprovisioned (`parent_issue_number = 0`) feature claim when both
-    /// GitHub creation and Temporal workflow dispatch failed so retrying with the same
-    /// `Idempotency-Key` can succeed cleanly (#9).
-    pub fn delete_abandoned_feature_claim(&self, feature_id: &str) -> Result<(), SessionLedgerError> {
+    /// Outcome of attempting to acquire durable dispatch ownership for a newly claimed feature.
+    /// Keeps the original `feature_id` and `workitem_id` intact across retries so ambiguous
+    /// Temporal starts never spawn duplicate workflows or GitHub parent issues (#3).
+    pub fn claim_feature_dispatch(
+        &self,
+        feature_id: &str,
+        now_ms: i64,
+    ) -> Result<FeatureDispatchClaimState, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS feature_dispatch_claims (
+                feature_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );",
+        )?;
+        const STALE_PROVISIONING_MS: i64 = 30_000;
+        let existing: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT state, updated_at_ms FROM feature_dispatch_claims WHERE feature_id = ?1",
+                params![feature_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match existing {
+            Some((state, _)) if state == "dispatched" => {
+                Ok(FeatureDispatchClaimState::AlreadyDispatched)
+            }
+            Some((state, updated_at_ms))
+                if state == "provisioning"
+                    && now_ms.saturating_sub(updated_at_ms) < STALE_PROVISIONING_MS =>
+            {
+                Ok(FeatureDispatchClaimState::ActiveProvisioning)
+            }
+            _ => {
+                self.conn.execute(
+                    "INSERT INTO feature_dispatch_claims (feature_id, state, updated_at_ms)
+                     VALUES (?1, 'provisioning', ?2)
+                     ON CONFLICT(feature_id) DO UPDATE SET
+                        state = 'provisioning',
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![feature_id, now_ms],
+                )?;
+                tx.commit()?;
+                Ok(FeatureDispatchClaimState::Claimed)
+            }
+        }
+    }
+
+    /// Record final dispatch outcome (`'dispatched'` or `'retry_needed'`) for `feature_id` (#3).
+    pub fn set_feature_dispatch_state(
+        &self,
+        feature_id: &str,
+        state: &str,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS feature_dispatch_claims (
+                feature_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );",
+        )?;
         self.conn.execute(
-            "DELETE FROM feature_requests WHERE feature_id = ?1 AND parent_issue_number = 0",
-            params![feature_id],
+            "INSERT INTO feature_dispatch_claims (feature_id, state, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(feature_id) DO UPDATE SET
+                state = excluded.state,
+                updated_at_ms = excluded.updated_at_ms",
+            params![feature_id, state, now_ms],
         )?;
         tx.commit()?;
-        self.bump_ui_change();
         Ok(())
     }
 

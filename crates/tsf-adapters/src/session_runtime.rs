@@ -5204,7 +5204,8 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             )?;
 
             // Recheck cancellation and ledger eligibility IMMEDIATELY before spawning Docker
-            // so a turn interrupted during workspace/auth staging never launches a container (#11).
+            // so a turn interrupted during workspace/auth staging never launches a container (#11),
+            // without misclassifying real SQLite errors as operator interruptions (#5).
             if cancel.is_cancelled() {
                 return Ok(ExecuteTurnAttemptOutput {
                     stdout_lines: Vec::new(),
@@ -5220,24 +5221,44 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 });
             }
             if let Some(ledger) = &self.config.ledger {
-                let guard = ledger.lock().expect("runs-ledger mutex");
-                if guard
-                    .ensure_turn_active_for_spawn(&req.session_id, &req.turn_id)
-                    .is_err()
-                {
-                    return Ok(ExecuteTurnAttemptOutput {
-                        stdout_lines: Vec::new(),
-                        extracted_continuation_files: BTreeMap::new(),
-                        resume_failed_reason: None,
-                        cli_session_ref: None,
-                        interrupted: true,
-                        timed_out: false,
-                        yielded_reason: None,
-                        exit_code: None,
-                        stderr_tail: None,
-                        continuation_oversized: false,
-                    });
+                let check_res = {
+                    let guard = ledger.lock().expect("runs-ledger mutex");
+                    guard.ensure_turn_active_for_spawn(&req.session_id, &req.turn_id)
+                };
+                match check_res {
+                    Ok(()) => {}
+                    Err(SessionLedgerError::Conflict(_)) => {
+                        return Ok(ExecuteTurnAttemptOutput {
+                            stdout_lines: Vec::new(),
+                            extracted_continuation_files: BTreeMap::new(),
+                            resume_failed_reason: None,
+                            cli_session_ref: None,
+                            interrupted: true,
+                            timed_out: false,
+                            yielded_reason: None,
+                            exit_code: None,
+                            stderr_tail: None,
+                            continuation_oversized: false,
+                        });
+                    }
+                    Err(other) => {
+                        return Err(SessionRuntimeError::Ledger(other));
+                    }
                 }
+            }
+            if cancel.is_cancelled() {
+                return Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines: Vec::new(),
+                    extracted_continuation_files: BTreeMap::new(),
+                    resume_failed_reason: None,
+                    cli_session_ref: None,
+                    interrupted: true,
+                    timed_out: false,
+                    yielded_reason: None,
+                    exit_code: None,
+                    stderr_tail: None,
+                    continuation_oversized: false,
+                });
             }
 
             // 3. Spawn real ephemeral container with piped stdin/stdout/stderr.

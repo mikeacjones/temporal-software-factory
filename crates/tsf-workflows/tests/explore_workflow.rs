@@ -909,6 +909,7 @@ impl ScriptedExploreActivities {
             pinned_comment_id: Some(930),
             fault_code: None,
             fault_detail: None,
+            live_dag_sha256: None,
         })
     }
 

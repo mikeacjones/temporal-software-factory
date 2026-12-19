@@ -416,6 +416,23 @@ fn parent_dag_snapshot_path_for_plan(
     ))
 }
 
+/// Content-addressed immutable `FrozenParentDagSnapshot` path keyed by `(owner, repo, parent, live_dag_sha256)`
+/// written by `publish_decompose_effects` so initial plans bind every child body hash immutably (#1).
+fn parent_dag_snapshot_path_for_digest(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    parent_issue_number: u64,
+    live_dag_sha256: &str,
+) -> PathBuf {
+    state_dir.join("decompose-snapshots").join(format!(
+        "{}__{}__parent-{parent_issue_number}__dag-{}.json",
+        sanitize_snapshot_token(owner),
+        sanitize_snapshot_token(repo),
+        sanitize_snapshot_token(live_dag_sha256)
+    ))
+}
+
 /// Extract the canonical `- live_dag_sha256: \`<hex>\`` digest embedded inside a pre-approval
 /// reauthorization checkpoint's `spec_summary_md` (which is cryptographically hashed into `plan_sha256`).
 fn extract_frozen_live_dag_sha256(spec_summary_md: &str) -> Option<String> {
@@ -507,6 +524,9 @@ pub fn sync_feature_ledger_state_with_ledger(
             feature_id,
             planning_revision,
             package,
+            owner,
+            repo,
+            parent_issue_number,
             ..
         } => {
             if let Some(dir) = state_dir
@@ -529,6 +549,50 @@ pub fn sync_feature_ledger_state_with_ledger(
                             format!("failed to persist pending checkpoint plan snapshot: {err}"),
                         )))
                     })?;
+                // Also pin the immutable plan-bound parent DAG snapshot for initial plans when
+                // `spec_summary_md` binds a `live_dag_sha256` from `publish_decompose_effects` (#1).
+                if let (Some(own), Some(rp), Some(expected_dag_sha)) = (
+                    owner.as_deref().filter(|s| !s.trim().is_empty()),
+                    repo.as_deref().filter(|s| !s.trim().is_empty()),
+                    extract_frozen_live_dag_sha256(&package.spec_summary_md),
+                ) && parent_issue_number > 0
+                {
+                    let plan_bound = parent_dag_snapshot_path_for_plan(
+                        dir,
+                        own,
+                        rp,
+                        parent_issue_number,
+                        &package.plan_sha256,
+                    );
+                    if !plan_bound.exists() {
+                        let digest_bound = parent_dag_snapshot_path_for_digest(
+                            dir,
+                            own,
+                            rp,
+                            parent_issue_number,
+                            &expected_dag_sha,
+                        );
+                        let src = if digest_bound.exists() {
+                            Some(digest_bound)
+                        } else {
+                            let legacy = parent_dag_snapshot_path(dir, own, rp, parent_issue_number);
+                            legacy.exists().then_some(legacy)
+                        };
+                        if let Some(src_path) = src
+                            && let Ok(raw) = fs::read_to_string(&src_path)
+                            && let Ok(parsed) = serde_json::from_str::<FrozenParentDagSnapshot>(&raw)
+                            && compute_live_decompose_dag_sha256(&parsed.children) == expected_dag_sha
+                        {
+                            atomic_write_json_bytes(&plan_bound, raw.as_bytes()).map_err(|err| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "failed to pin plan-bound parent DAG snapshot: {err}"
+                                    )),
+                                ))
+                            })?;
+                        }
+                    }
+                }
             }
 
             let dto = CheckpointPackageDto {
@@ -1578,6 +1642,7 @@ impl LiveDecomposeExecutor {
         // so live child titles, bodies, VerificationContracts, and `blocked_by` edges are verified!
         // Prefer the immutable plan-bound snapshot path when present so a later capture can NEVER
         // overwrite an earlier approved snapshot (#6).
+        let expected_dag_sha = extract_frozen_live_dag_sha256(&snap.spec_summary_md);
         let plan_bound_parent_path = parent_dag_snapshot_path_for_plan(
             &self.cfg.state_dir,
             owner,
@@ -1585,8 +1650,19 @@ impl LiveDecomposeExecutor {
             parent_issue_number,
             expected_plan_sha,
         );
+        let digest_bound_parent_path = expected_dag_sha.as_deref().map(|dag_sha| {
+            parent_dag_snapshot_path_for_digest(
+                &self.cfg.state_dir,
+                owner,
+                repo,
+                parent_issue_number,
+                dag_sha,
+            )
+        });
         let parent_snap_path = if plan_bound_parent_path.exists() {
             plan_bound_parent_path
+        } else if let Some(dp) = digest_bound_parent_path.filter(|p| p.exists()) {
+            dp
         } else {
             parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number)
         };
@@ -1878,6 +1954,7 @@ impl LiveDecomposeExecutor {
         spec_summary_md: &str,
         ticket_dag: &[CheckpointTicketNode],
     ) -> Result<(), ActivityError> {
+        let expected_dag_sha = extract_frozen_live_dag_sha256(spec_summary_md);
         let plan_bound_snap_path = if !plan_sha256.trim().is_empty() {
             Some(parent_dag_snapshot_path_for_plan(
                 &self.cfg.state_dir,
@@ -1889,9 +1966,22 @@ impl LiveDecomposeExecutor {
         } else {
             None
         };
-        let parent_snap_path = match plan_bound_snap_path {
-            Some(p) if p.exists() => p,
-            _ => parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number),
+        let digest_bound_snap_path = expected_dag_sha.as_deref().map(|dag_sha| {
+            parent_dag_snapshot_path_for_digest(
+                &self.cfg.state_dir,
+                owner,
+                repo,
+                parent_issue_number,
+                dag_sha,
+            )
+        });
+        let parent_snap_path = if let Some(p) = plan_bound_snap_path.as_ref().filter(|p| p.exists())
+        {
+            p.clone()
+        } else if let Some(dp) = digest_bound_snap_path.as_ref().filter(|p| p.exists()) {
+            dp.clone()
+        } else {
+            parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number)
         };
         let raw_parent = fs::read_to_string(&parent_snap_path).map_err(|err| {
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
@@ -2022,6 +2112,17 @@ impl LiveDecomposeExecutor {
                     "RecordApprovedPlanSnapshot failed closed (post-approval DAG mutation): {reason}"
                 ))))
             })?;
+        // Pin verified snapshot under immutable plan-bound key if not already present (covers Autonomous).
+        if let Some(plan_path) = plan_bound_snap_path
+            && !plan_path.exists()
+            && let Ok(snap_bytes) = serde_json::to_vec_pretty(&parent_snap)
+        {
+            atomic_write_json_bytes(&plan_path, &snap_bytes).map_err(|err| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "RecordApprovedPlanSnapshot failed to pin plan-bound snapshot: {err}"
+                ))))
+            })?;
+        }
         Ok(())
     }
 
@@ -2634,6 +2735,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                 pinned_comment_id: None,
                                 fault_code: Some(FaultCode::SchemaProposalInvalid),
                                 fault_detail: Some(detail),
+                                live_dag_sha256: None,
                             });
                         }
                     };
@@ -2870,14 +2972,30 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             }
                         })
                         .collect();
+                    let parent_snapshot_dag_sha = compute_live_decompose_dag_sha256(&snapshot_children);
                     let parent_snapshot = FrozenParentDagSnapshot {
                         parent_issue_number: input.parent_issue_number,
-                        live_dag_sha256: compute_live_decompose_dag_sha256(&snapshot_children),
+                        live_dag_sha256: parent_snapshot_dag_sha.clone(),
                         children: snapshot_children,
                     };
                     let bytes = serde_json::to_vec_pretty(&parent_snapshot).map_err(|err| {
                         ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                             format!("failed to serialize frozen parent DAG snapshot: {err}"),
+                        )))
+                    })?;
+                    atomic_write_json_bytes(
+                        &parent_dag_snapshot_path_for_digest(
+                            &self.cfg.state_dir,
+                            &input.owner,
+                            &input.repo,
+                            input.parent_issue_number,
+                            &parent_snapshot_dag_sha,
+                        ),
+                        &bytes,
+                    )
+                    .map_err(|err| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("failed to persist digest-bound frozen parent DAG snapshot: {err}"),
                         )))
                     })?;
                     atomic_write_json_bytes(
@@ -3080,6 +3198,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         pinned_comment_id: Some(pinned_comment_id),
                         fault_code: None,
                         fault_detail: None,
+                        live_dag_sha256: Some(parent_snapshot_dag_sha),
                     })
                 }
 
@@ -3155,6 +3274,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         pinned_comment_id,
                         fault_code: None,
                         fault_detail: None,
+                        live_dag_sha256: None,
                     })
                 }
 
@@ -3248,6 +3368,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         pinned_comment_id,
                         fault_code: Some(*fault_code),
                         fault_detail: Some(message.clone()),
+                        live_dag_sha256: None,
                     })
                 }
             }
@@ -5899,7 +6020,11 @@ mod plan_auth_executor_tests {
 
         // --- #11C: Missing & corrupt FrozenParentDagSnapshot MUST fail closed on approve & reconcile ---
         let parent_snap = parent_dag_snapshot_path(tmp.path(), "o", "r", 50);
+        let plan_bound_snap = parent_dag_snapshot_path_for_plan(tmp.path(), "o", "r", 50, &plan_sha);
         fs::write(&parent_snap, "not-valid-json").expect("corrupt parent snapshot");
+        if plan_bound_snap.exists() {
+            fs::write(&plan_bound_snap, "not-valid-json").expect("corrupt plan-bound snapshot");
+        }
         assert!(
             exec.approve_decompose_plan(ApproveDecomposePlanInput {
                 run_id: RunId::from_parts(105, 1),
@@ -5923,7 +6048,8 @@ mod plan_auth_executor_tests {
             .await
             .is_err()
         );
-        fs::remove_file(&parent_snap).expect("remove parent snapshot");
+        let _ = fs::remove_file(&parent_snap);
+        let _ = fs::remove_file(&plan_bound_snap);
         let rec_missing_parent = exec
             .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
                 run_id: RunId::from_parts(106, 1),

@@ -1177,9 +1177,15 @@ async fn enter_legacy_snapshot_reauthorization(
 ) -> WorkflowResult<()> {
     let reauth_checkpoint_to_sync = ctx.state_mut(|s| {
         let fp = s.feature_planning.as_mut()?;
-        let plan_sha = fp.current_plan_sha256.clone().unwrap_or_else(|| {
-            compute_feature_plan_sha256(fp.planning_revision, &fp.spec_summary_md, &fp.ticket_dag)
-        });
+        // Advance `planning_revision` whenever entering reauthorization so any updated
+        // contracts/dependencies carry a strictly newer revision per Spec §8.6 (#2).
+        fp.planning_revision = fp.planning_revision.saturating_add(1);
+        fp.feature_request.planning_revision = fp.planning_revision;
+        let plan_sha = compute_feature_plan_sha256(
+            fp.planning_revision,
+            &fp.spec_summary_md,
+            &fp.ticket_dag,
+        );
         fp.current_plan_sha256 = Some(plan_sha.clone());
         fp.plan_authorization = PlanAuthorization::AwaitingOperator;
         fp.needs_legacy_snapshot_reauth = true;
@@ -1225,6 +1231,7 @@ async fn enter_legacy_snapshot_reauthorization(
         };
 
         let pkg = if let Some(existing) = &mut fp.checkpoint_package {
+            existing.planning_revision = fp.planning_revision;
             existing.plan_authorization = PlanAuthorization::AwaitingOperator;
             existing.plan_sha256 = plan_sha;
             if existing.verification_contracts.is_empty()
@@ -3115,6 +3122,52 @@ async fn execute_feature_decompose_stage(
         .filter(|n| !n.blocked_by_issue_numbers.is_empty())
         .map(|n| n.issue_number)
         .collect();
+    // Bind the frozen parent DAG snapshot's `live_dag_sha256` directly into `spec_summary_md`
+    // BEFORE computing `plan_sha256` so initial plans cryptographically commit to every child
+    // issue body hash just like reauthorization plans (Spec §8.3, #1).
+    let spec_summary_md = if let Some(dag_sha) = pub_out
+        .live_dag_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        const START_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:start -->";
+        const END_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:end -->";
+        let base_spec = if let (Some(start), Some(end)) = (
+            spec_summary_md.find(START_MARKER),
+            spec_summary_md.find(END_MARKER),
+        ) {
+            if start < end {
+                let before = spec_summary_md[..start].trim_end();
+                let after = spec_summary_md[end + END_MARKER.len()..].trim_start();
+                if after.is_empty() {
+                    before.to_string()
+                } else {
+                    format!("{before}\n\n{after}")
+                }
+            } else {
+                spec_summary_md.trim_end().to_string()
+            }
+        } else {
+            spec_summary_md.trim_end().to_string()
+        };
+        let digest_block = format!(
+            "{START_MARKER}\n### Frozen Live DAG Snapshot\n- live_dag_sha256: `{dag_sha}`\n{END_MARKER}"
+        );
+        let bound = if base_spec.is_empty() {
+            digest_block
+        } else {
+            format!("{base_spec}\n\n{digest_block}")
+        };
+        ctx.state_mut(|s| {
+            if let Some(fp) = &mut s.feature_planning {
+                fp.spec_summary_md = bound.clone();
+            }
+        });
+        bound
+    } else {
+        spec_summary_md
+    };
     let plan_sha256 = compute_feature_plan_sha256(planning_revision, &spec_summary_md, &ticket_dag);
     let verification_contracts: Vec<CheckpointTicketContract> = ticket_dag
         .iter()

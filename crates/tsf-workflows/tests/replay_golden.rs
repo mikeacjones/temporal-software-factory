@@ -1425,6 +1425,7 @@ mod compat_20406fa_feature_fixture {
                 pinned_comment_id: None,
                 fault_code: None,
                 fault_detail: None,
+                live_dag_sha256: None,
             })
         }
 
@@ -2510,6 +2511,7 @@ mod compat_d3fef61_feature_fixture {
                 pinned_comment_id: None,
                 fault_code: None,
                 fault_detail: None,
+                live_dag_sha256: None,
             })
         }
 

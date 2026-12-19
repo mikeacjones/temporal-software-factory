@@ -2312,6 +2312,11 @@ pub struct PublishDecomposeEffectsOutput {
     pub fault_code: Option<FaultCode>,
     #[serde(default)]
     pub fault_detail: Option<String>,
+    /// Canonical SHA-256 digest of the frozen parent DAG snapshot (`FrozenParentDagSnapshot`)
+    /// captured during `PublishDecomposeEffects` so initial plans bind every child body hash
+    /// cryptographically into `plan_sha256` (#1).
+    #[serde(default)]
+    pub live_dag_sha256: Option<String>,
 }
 
 /// Input to retryable `OrchestratorActivities::approve_decompose_plan` (`/tsf approve-plan`, `#49`).

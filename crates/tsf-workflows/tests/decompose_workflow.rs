@@ -133,6 +133,7 @@ impl DecomposeTestActivities {
             pinned_comment_id: Some(5001),
             fault_code: None,
             fault_detail: None,
+            live_dag_sha256: None,
         })
     }
 
