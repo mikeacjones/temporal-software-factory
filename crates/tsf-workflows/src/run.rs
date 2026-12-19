@@ -39,6 +39,11 @@ use crate::{
     ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE, RUNNER_MACOS_TASK_QUEUE, WorkflowTimingConfig,
 };
 
+/// Temporal patch ID activating `RoutingPolicyVersion::NeonAstraHighV2` (Gemini 4 Neon High +
+/// Codex Astra 6.3 High, dropping Claude from active factory routing) while keeping
+/// `codex-astra-routing-v1` and legacy dual-CLI histories replay-safe.
+pub const CODEX_ASTRA_HIGH_ROUTING_PATCH: &str = "codex-astra-high-routing-v2";
+
 /// Input payload for executing a deterministic `Check` Brake Run inside `RunWorkflow`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCheckTaskInput {
@@ -879,7 +884,9 @@ impl RunWorkflow {
 
             RunTaskKind::Agent(req) => {
                 let runner_queue = task_queue_for_pool(req.pool);
-                let routing_policy = if ctx.patched("codex-astra-routing-v1") {
+                let routing_policy = if ctx.patched(CODEX_ASTRA_HIGH_ROUTING_PATCH) {
+                    RoutingPolicyVersion::NeonAstraHighV2
+                } else if ctx.patched("codex-astra-routing-v1") {
                     RoutingPolicyVersion::CodexAstraMediumV1
                 } else {
                     RoutingPolicyVersion::LegacyDualCli
@@ -936,10 +943,11 @@ impl RunWorkflow {
                 let broker_context = *req.broker_context;
 
                 // 2. Execute paid Agent Run (`maximum_attempts = 1`, `15s` heartbeat / `60s` timeout).
-                //    Under `codex-astra-routing-v1`, if preflight determines `granted_cli_slot`
-                //    lacks quota headroom while `target_slot` is eligible, `ExecuteAgentRun` returns
-                //    immediately with `rebind_cli_slot = Some(target_slot)` (zero tokens spent) and
-                //    we atomically release & re-acquire strictly on `target_slot` before executing!
+                //    Under `codex-astra-high-routing-v2` / `codex-astra-routing-v1`, if preflight
+                //    determines `granted_cli_slot` lacks quota headroom while `target_slot` is
+                //    eligible, `ExecuteAgentRun` returns immediately with
+                //    `rebind_cli_slot = Some(target_slot)` (zero tokens spent) and we atomically
+                //    release & re-acquire strictly on `target_slot` before executing!
                 let mut agent_res = {
                     let agent_input = ExecuteAgentRunInput {
                         run_id: input.run_id,
@@ -985,7 +993,10 @@ impl RunWorkflow {
                         .await
                 };
 
-                if routing_policy == RoutingPolicyVersion::CodexAstraMediumV1
+                if matches!(
+                    routing_policy,
+                    RoutingPolicyVersion::CodexAstraMediumV1 | RoutingPolicyVersion::NeonAstraHighV2
+                )
                     && let Ok(ref out) = agent_res
                     && let Some(target_slot) = out.rebind_cli_slot
                     && target_slot != granted_cli_slot

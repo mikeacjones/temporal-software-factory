@@ -548,7 +548,9 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
         "+refs/pull/{}/head:refs/pull/{}/head",
         context.pr_number, context.pr_number
     )];
-    let routing_policy = if ctx.patched("codex-astra-routing-v1") {
+    let routing_policy = if ctx.patched(crate::run::CODEX_ASTRA_HIGH_ROUTING_PATCH) {
+        RoutingPolicyVersion::NeonAstraHighV2
+    } else if ctx.patched("codex-astra-routing-v1") {
         RoutingPolicyVersion::CodexAstraMediumV1
     } else {
         RoutingPolicyVersion::LegacyDualCli
@@ -769,9 +771,11 @@ anchoring every finding `(repo, path, start_line, end_line)` to changed lines in
                                     s.stall_deadline_ms = None;
                                 });
 
-                                let reviewed_by = if routing_policy
-                                    == RoutingPolicyVersion::CodexAstraMediumV1
-                                {
+                                let reviewed_by = if matches!(
+                                    routing_policy,
+                                    RoutingPolicyVersion::CodexAstraMediumV1
+                                        | RoutingPolicyVersion::NeonAstraHighV2
+                                ) {
                                     agent_out.observed_model_family.unwrap_or_else(|| {
                                         if agent_out.harness.is_some() || agent_out.model.is_some()
                                         {

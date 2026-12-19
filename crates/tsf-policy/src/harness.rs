@@ -103,14 +103,26 @@ impl QuotaPool {
 }
 
 /// Versioned routing policy carried into activity inputs so replaying legacy workflows retains
-/// their original candidate tables while new workflows under `ctx.patched("codex-astra-routing-v1")`
-/// route non-Gemini tiers to Codex (`gpt-6.3-astra` `medium`) (ADR-0006 amendment, `#91`).
+/// their original candidate tables while patched workflows advance cleanly:
+/// - `LegacyDualCli`: pre-upgrade dual-CLI (`agy` + `claude`).
+/// - `CodexAstraMediumV1`: `ctx.patched("codex-astra-routing-v1")` (`gpt-6.3-astra` `medium` + Carbon Heavy).
+/// - `NeonAstraHighV2`: `ctx.patched("codex-astra-high-routing-v2")` (Gemini 4 Neon High + Codex Astra 6.3 High, zero Claude).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingPolicyVersion {
     #[default]
     LegacyDualCli,
     CodexAstraMediumV1,
+    NeonAstraHighV2,
+}
+
+impl RoutingPolicyVersion {
+    /// Returns true for Codex-backed routing policies (`CodexAstraMediumV1` and `NeonAstraHighV2`)
+    /// that enforce coordinator-authoritative slot-aware rebind preflight and Gemini <-> OpenAI
+    /// cross-family pairing.
+    pub const fn uses_codex_slot_routing(self) -> bool {
+        matches!(self, Self::CodexAstraMediumV1 | Self::NeonAstraHighV2)
+    }
 }
 
 impl fmt::Display for QuotaPool {
@@ -496,6 +508,44 @@ pub fn tier_candidates_for_policy(
             } => vec![HarnessCandidate::new(
                 HarnessKind::Agy,
                 "gemini-4-carbon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            )],
+        },
+        RoutingPolicyVersion::NeonAstraHighV2 => match tier {
+            RoutingTier::Standard | RoutingTier::Heavy => vec![
+                HarnessCandidate::new(
+                    HarnessKind::Agy,
+                    "gemini-4-neon-high",
+                    ReasoningEffort::High,
+                    ModelFamily::Gemini,
+                    QuotaPool::AgyGemini,
+                ),
+                HarnessCandidate::new(
+                    HarnessKind::Codex,
+                    "gpt-6.3-astra",
+                    ReasoningEffort::High,
+                    ModelFamily::OpenAi,
+                    QuotaPool::CodexChatgpt,
+                ),
+            ],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Gemini,
+                heavy_origin: _,
+            } => vec![HarnessCandidate::new(
+                HarnessKind::Codex,
+                "gpt-6.3-astra",
+                ReasoningEffort::High,
+                ModelFamily::OpenAi,
+                QuotaPool::CodexChatgpt,
+            )],
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::OpenAi | ModelFamily::Claude,
+                heavy_origin: _,
+            } => vec![HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-neon-high",
                 ReasoningEffort::High,
                 ModelFamily::Gemini,
                 QuotaPool::AgyGemini,

@@ -56,7 +56,7 @@ use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::harness::{
     AgyInvocationSpec, ClaudeInvocationSpec, CodexInvocationSpec, CommandSpec, HarnessAvailability,
     HarnessCandidate, HarnessKind, HarnessOutcome, QuotaPool, QuotaReserves, QuotaSnapshot,
-    RoutingError, RoutingPolicyVersion, SlotSelectionOutcome, UsageStats, build_agy_command,
+    RoutingError, SlotSelectionOutcome, UsageStats, build_agy_command,
     build_claude_command, build_codex_command, select_harness_for_granted_slot,
     select_harness_for_policy, tier_candidates_for_policy,
 };
@@ -438,7 +438,7 @@ impl RunnerAgentRunExecutor {
         let availability = self
             .build_harness_availability(&input, started_at_ms as u64)
             .await;
-        let selected = if input.routing_policy_version == RoutingPolicyVersion::CodexAstraMediumV1
+        let selected = if input.routing_policy_version.uses_codex_slot_routing()
             && input.granted_cli_slot.is_some()
         {
             match select_harness_for_granted_slot(

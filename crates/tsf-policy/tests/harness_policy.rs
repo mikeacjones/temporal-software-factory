@@ -746,4 +746,217 @@ fn codex_astra_medium_v1_routing_replaces_claude_and_enforces_slot_rebind() {
     }
 }
 
+#[test]
+fn neon_astra_high_v2_routing_uses_neon_high_and_astra_high_without_claude() {
+    use tsf_policy::capacity::CliSlotKind;
+    use tsf_policy::harness::{
+        RoutingPolicyVersion, SlotSelectionOutcome, fallback_cli_slot_for_policy,
+        preferred_cli_slot_for_policy, select_harness_for_granted_slot, select_harness_for_policy,
+        tier_candidates_for_policy,
+    };
+
+    assert!(!RoutingPolicyVersion::LegacyDualCli.uses_codex_slot_routing());
+    assert!(RoutingPolicyVersion::CodexAstraMediumV1.uses_codex_slot_routing());
+    assert!(RoutingPolicyVersion::NeonAstraHighV2.uses_codex_slot_routing());
+
+    let expected_standard_and_heavy = vec![
+        (
+            HarnessKind::Agy,
+            "gemini-4-neon-high",
+            ReasoningEffort::High,
+            ModelFamily::Gemini,
+            QuotaPool::AgyGemini,
+        ),
+        (
+            HarnessKind::Codex,
+            "gpt-6.3-astra",
+            ReasoningEffort::High,
+            ModelFamily::OpenAi,
+            QuotaPool::CodexChatgpt,
+        ),
+    ];
+
+    // Standard tier: Agy gemini-4-neon-high / High -> fallback Codex gpt-6.3-astra / High, zero Claude
+    let std_cands =
+        tier_candidates_for_policy(RoutingTier::Standard, RoutingPolicyVersion::NeonAstraHighV2);
+    assert_eq!(
+        std_cands
+            .iter()
+            .map(|c| (c.harness, c.model.as_str(), c.effort, c.family, c.pool))
+            .collect::<Vec<_>>(),
+        expected_standard_and_heavy
+    );
+    assert_eq!(
+        preferred_cli_slot_for_policy(RoutingTier::Standard, RoutingPolicyVersion::NeonAstraHighV2),
+        CliSlotKind::Agy
+    );
+    assert_eq!(
+        fallback_cli_slot_for_policy(
+            RoutingTier::Standard,
+            RoutingPolicyVersion::NeonAstraHighV2,
+            CliSlotKind::Agy,
+        ),
+        Some(CliSlotKind::Codex)
+    );
+
+    // Heavy tier: Agy gemini-4-neon-high / High -> fallback Codex gpt-6.3-astra / High (never Carbon or Claude)
+    let heavy_cands =
+        tier_candidates_for_policy(RoutingTier::Heavy, RoutingPolicyVersion::NeonAstraHighV2);
+    assert_eq!(
+        heavy_cands
+            .iter()
+            .map(|c| (c.harness, c.model.as_str(), c.effort, c.family, c.pool))
+            .collect::<Vec<_>>(),
+        expected_standard_and_heavy
+    );
+    assert!(heavy_cands.iter().all(|c| !c.model.contains("carbon")));
+
+    // CrossFamilyBrake { coded_by: Gemini, .. } -> Codex gpt-6.3-astra / High (never Medium, never Claude)
+    for heavy_origin in [false, true] {
+        let brake_gemini = tier_candidates_for_policy(
+            RoutingTier::CrossFamilyBrake {
+                coded_by: ModelFamily::Gemini,
+                heavy_origin,
+            },
+            RoutingPolicyVersion::NeonAstraHighV2,
+        );
+        assert_eq!(brake_gemini.len(), 1);
+        assert_eq!(brake_gemini[0].harness, HarnessKind::Codex);
+        assert_eq!(brake_gemini[0].model, "gpt-6.3-astra");
+        assert_eq!(brake_gemini[0].effort, ReasoningEffort::High);
+        assert_eq!(brake_gemini[0].family, ModelFamily::OpenAi);
+        assert_eq!(brake_gemini[0].pool, QuotaPool::CodexChatgpt);
+        assert_eq!(
+            preferred_cli_slot_for_policy(
+                RoutingTier::CrossFamilyBrake {
+                    coded_by: ModelFamily::Gemini,
+                    heavy_origin,
+                },
+                RoutingPolicyVersion::NeonAstraHighV2,
+            ),
+            CliSlotKind::Codex
+        );
+    }
+
+    // CrossFamilyBrake { coded_by: OpenAi | Claude, .. } -> Agy gemini-4-neon-high / High
+    for coded_by in [ModelFamily::OpenAi, ModelFamily::Claude] {
+        for heavy_origin in [false, true] {
+            let brake_other = tier_candidates_for_policy(
+                RoutingTier::CrossFamilyBrake {
+                    coded_by,
+                    heavy_origin,
+                },
+                RoutingPolicyVersion::NeonAstraHighV2,
+            );
+            assert_eq!(brake_other.len(), 1);
+            assert_eq!(brake_other[0].harness, HarnessKind::Agy);
+            assert_eq!(brake_other[0].model, "gemini-4-neon-high");
+            assert_eq!(brake_other[0].effort, ReasoningEffort::High);
+            assert_eq!(brake_other[0].family, ModelFamily::Gemini);
+            assert_eq!(brake_other[0].pool, QuotaPool::AgyGemini);
+        }
+    }
+
+    // Zero Claude or Agy3p candidates anywhere in NeonAstraHighV2
+    let all_tiers = [
+        RoutingTier::Standard,
+        RoutingTier::Heavy,
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: false,
+        },
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Gemini,
+            heavy_origin: true,
+        },
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::OpenAi,
+            heavy_origin: false,
+        },
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::OpenAi,
+            heavy_origin: true,
+        },
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Claude,
+            heavy_origin: false,
+        },
+        RoutingTier::CrossFamilyBrake {
+            coded_by: ModelFamily::Claude,
+            heavy_origin: true,
+        },
+    ];
+    for tier in all_tiers {
+        for cand in tier_candidates_for_policy(tier, RoutingPolicyVersion::NeonAstraHighV2) {
+            assert_ne!(cand.harness, HarnessKind::Claude);
+            assert_ne!(cand.family, ModelFamily::Claude);
+            assert_ne!(cand.pool, QuotaPool::ClaudeMax);
+            assert_ne!(cand.pool, QuotaPool::Agy3p);
+            assert_eq!(cand.effort, ReasoningEffort::High);
+        }
+    }
+
+    // Slot-aware fallback: exhausting AgyGemini on Standard/Heavy requests RebindSlot(Codex) at High effort
+    let mut avail = healthy_availability();
+    let observed_ms = avail.quotas[&QuotaPool::AgyGemini].observed_at_ms;
+    avail.quotas.get_mut(&QuotaPool::AgyGemini).unwrap().rejected = true;
+    avail
+        .quotas
+        .get_mut(&QuotaPool::AgyGemini)
+        .unwrap()
+        .resets_at_ms = Some(observed_ms + 500_000);
+
+    for tier in [RoutingTier::Standard, RoutingTier::Heavy] {
+        let sel = select_harness_for_granted_slot(
+            tier,
+            &avail,
+            RoutingPolicyVersion::NeonAstraHighV2,
+            Some(CliSlotKind::Agy),
+            Some(observed_ms + 100_000),
+        )
+        .expect("fallback should request Codex slot rebind");
+        match sel {
+            SlotSelectionOutcome::RebindSlot {
+                target_slot,
+                candidate,
+            } => {
+                assert_eq!(target_slot, CliSlotKind::Codex);
+                assert_eq!(candidate.harness, HarnessKind::Codex);
+                assert_eq!(candidate.model, "gpt-6.3-astra");
+                assert_eq!(candidate.effort, ReasoningEffort::High);
+            }
+            other => panic!("expected RebindSlot(Codex), got {other:?}"),
+        }
+
+        let direct = select_harness_for_policy(
+            tier,
+            &avail,
+            RoutingPolicyVersion::NeonAstraHighV2,
+            Some(observed_ms + 100_000),
+        )
+        .expect("direct fallback should select Codex");
+        assert_eq!(direct.harness, HarnessKind::Codex);
+        assert_eq!(direct.model, "gpt-6.3-astra");
+        assert_eq!(direct.effort, ReasoningEffort::High);
+    }
+
+    // Auto-recovery once resets_at_ms elapses
+    let recovered = select_harness_for_granted_slot(
+        RoutingTier::Heavy,
+        &avail,
+        RoutingPolicyVersion::NeonAstraHighV2,
+        Some(CliSlotKind::Agy),
+        Some(observed_ms + 500_000),
+    )
+    .expect("expired AgyGemini rejection must auto-recover");
+    assert!(matches!(
+        recovered,
+        SlotSelectionOutcome::Execute(c)
+            if c.harness == HarnessKind::Agy
+                && c.model == "gemini-4-neon-high"
+                && c.effort == ReasoningEffort::High
+    ));
+}
+
+
 

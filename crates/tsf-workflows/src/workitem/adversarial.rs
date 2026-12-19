@@ -1006,7 +1006,9 @@ pub(crate) async fn run_adversarial_stage2_task(
         "+refs/pull/{}/head:refs/pull/{}/head",
         stage2_ctx.pr_number, stage2_ctx.pr_number
     )];
-    let routing_policy = if ctx.patched("codex-astra-routing-v1") {
+    let routing_policy = if ctx.patched(crate::run::CODEX_ASTRA_HIGH_ROUTING_PATCH) {
+        RoutingPolicyVersion::NeonAstraHighV2
+    } else if ctx.patched("codex-astra-routing-v1") {
         RoutingPolicyVersion::CodexAstraMediumV1
     } else {
         RoutingPolicyVersion::LegacyDualCli

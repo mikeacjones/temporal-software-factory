@@ -2137,3 +2137,236 @@ async fn agy_to_claude_fallback_holds_claude_slot_and_respects_max_concurrent_cl
 
     env.shutdown().await.unwrap();
 }
+
+type ObservedPolicySlotCall = (tsf_policy::harness::RoutingPolicyVersion, Option<CliSlotKind>);
+
+#[derive(Clone)]
+struct NeonAstraV2RebindActivities {
+    observed_calls: Arc<Mutex<Vec<ObservedPolicySlotCall>>>,
+}
+
+#[activities]
+#[allow(dead_code)]
+impl NeonAstraV2RebindActivities {
+    #[activity(definition = tsf_workflows::activities::ExecuteAgentRun)]
+    async fn execute_agent_run(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ExecuteAgentRunInput,
+    ) -> Result<ExecuteAgentRunOutput, ActivityError> {
+        let mut calls = self.observed_calls.lock().unwrap();
+        calls.push((input.routing_policy_version, input.granted_cli_slot));
+        let first_attempt = calls.len() == 1;
+        drop(calls);
+
+        if first_attempt {
+            // Simulate AgyGemini exhaustion preflight requesting an atomic slot rebind to Codex.
+            return Ok(ExecuteAgentRunOutput {
+                run_id: input.run_id,
+                succeeded: false,
+                harness: None,
+                model: None,
+                observed_model_family: None,
+                rebind_cli_slot: Some(CliSlotKind::Codex),
+                proposal: None,
+                failure_bucket: None,
+                fault_code: None,
+                error_detail: Some("rebind Agy -> Codex".into()),
+                quota_exhausted_reset_ms: None,
+                runner_failure: None,
+                disk_floor_refused: None,
+                bundle_path: None,
+                proposal_path: None,
+                transcript_path: None,
+                hooks_path: None,
+                manifest_path: None,
+                staged_artifact_ids: vec![],
+                discoveries_recorded: 0,
+                num_turns: 0,
+                usage: UsageStats::default(),
+                duration_ms: 0,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+            });
+        }
+
+        Ok(ExecuteAgentRunOutput {
+            run_id: input.run_id,
+            succeeded: true,
+            harness: Some(HarnessKind::Codex),
+            model: Some("gpt-6.3-astra".into()),
+            observed_model_family: Some(ModelFamily::OpenAi),
+            rebind_cli_slot: None,
+            proposal: None,
+            failure_bucket: None,
+            fault_code: None,
+            error_detail: None,
+            quota_exhausted_reset_ms: None,
+            runner_failure: None,
+            disk_floor_refused: None,
+            bundle_path: None,
+            proposal_path: None,
+            transcript_path: None,
+            hooks_path: None,
+            manifest_path: None,
+            staged_artifact_ids: vec![],
+            discoveries_recorded: 0,
+            num_turns: 1,
+            usage: UsageStats::default(),
+            duration_ms: 10,
+            started_at_ms: 3,
+            finished_at_ms: 13,
+        })
+    }
+}
+
+#[tokio::test]
+async fn run_workflow_selects_neon_astra_high_v2_and_rebinds_slot_to_codex() {
+    use tsf_policy::harness::RoutingPolicyVersion;
+
+    let env = WorkflowEnvironment::start_local(
+        LocalWorkflowEnvironmentOptions::builder()
+            .client_options(ClientOptions::new("factory").build())
+            .server_executable(EphemeralExe::ExistingPath(
+                "/opt/homebrew/bin/temporal".into(),
+            ))
+            .build(),
+    )
+    .await
+    .expect("start ephemeral Temporal");
+    let client = env.client().clone();
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+
+    let observed_calls = Arc::new(Mutex::new(Vec::new()));
+    let acts = NeonAstraV2RebindActivities {
+        observed_calls: observed_calls.clone(),
+    };
+
+    let orch_opts = WorkerOptions::new(ORCHESTRATOR_TASK_QUEUE)
+        .detect_nondeterministic_futures(true)
+        .register_workflow::<CapacityCoordinatorWorkflow>()
+        .unwrap()
+        .register_workflow::<RunWorkflow>()
+        .unwrap()
+        .register_activities(acts.clone())
+        .build();
+    let runner_opts = WorkerOptions::new(RUNNER_LINUX_TASK_QUEUE)
+        .register_activities(acts)
+        .build();
+
+    let mut orch_worker = Worker::new(&runtime, client.clone(), orch_opts).unwrap();
+    let mut runner_worker = Worker::new(&runtime, client.clone(), runner_opts).unwrap();
+    let orch_shutdown = orch_worker.shutdown_handle();
+    let runner_shutdown = runner_worker.shutdown_handle();
+
+    let run_id = RunId::from_parts(1_765_700_000_099, 99);
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let h1 = tokio::task::spawn_local(async move { orch_worker.run().await });
+            let h2 = tokio::task::spawn_local(async move { runner_worker.run().await });
+
+            let coord_handle = client
+                .start_workflow(
+                    CapacityCoordinatorWorkflow::run,
+                    CoordinatorInput {
+                        budget: CapacityBudget::default(),
+                        timing: WorkflowTimingConfig::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, COORDINATOR_WORKFLOW_ID)
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let run_handle = client
+                .start_workflow(
+                    RunWorkflow::run,
+                    RunWorkflowInput {
+                        run_id,
+                        workitem_id: Some("wi/neon-astra-v2".into()),
+                        project_id: "demo".into(),
+                        task_kind: RunTaskKind::Agent(RunAgentTaskInput {
+                            owner: "acme".into(),
+                            repo: "demo".into(),
+                            role: AgentTaskRole::Implement,
+                            tier: RoutingTier::Heavy,
+                            base_sha: "abc123".into(),
+                            head_sha: None,
+                            system_prompt: "sys".into(),
+                            prompt: "user".into(),
+                            context_markdown: None,
+                            pool: RunnerPool::LinuxStandard,
+                            timeout_minutes: None,
+                            extra_refspecs: vec![],
+                            immutable_globs: vec![],
+                            max_screenshots: None,
+                            agy_in_flight: 0,
+                            claude_in_flight: 0,
+                            cli_slot: None,
+                            broker_context: Box::default(),
+                            priority: LeasePriority::P3,
+                            max_project_workitems: 4,
+                            verification_contract: None,
+                            contract_sha256: None,
+                            autonomy_mode: AutonomyMode::HumanMerge,
+                        }),
+                        coordinator_workflow_id: Some(COORDINATOR_WORKFLOW_ID.into()),
+                        timing: WorkflowTimingConfig::default(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, run_id.workflow_id())
+                        .build(),
+                )
+                .await
+                .unwrap();
+
+            let out = run_handle.get_result(Default::default()).await.unwrap();
+            assert!(out.succeeded && out.lease_released);
+            assert_eq!(
+                out.agent_outcome.as_ref().and_then(|a| a.harness),
+                Some(HarnessKind::Codex)
+            );
+            assert_eq!(
+                out.agent_outcome
+                    .as_ref()
+                    .and_then(|a| a.model.as_deref()),
+                Some("gpt-6.3-astra")
+            );
+
+            let calls = observed_calls.lock().unwrap().clone();
+            assert_eq!(
+                calls,
+                vec![
+                    (
+                        RoutingPolicyVersion::NeonAstraHighV2,
+                        Some(CliSlotKind::Agy)
+                    ),
+                    (
+                        RoutingPolicyVersion::NeonAstraHighV2,
+                        Some(CliSlotKind::Codex)
+                    ),
+                ]
+            );
+
+            coord_handle
+                .signal(
+                    CapacityCoordinatorWorkflow::shutdown,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .unwrap();
+            let final_status = coord_handle.get_result(Default::default()).await.unwrap();
+            assert!(final_status.active_leases.is_empty());
+            assert_eq!(final_status.used_agy_slots, 0);
+            assert_eq!(final_status.used_codex_slots, 0);
+
+            orch_shutdown();
+            runner_shutdown();
+            let _ = h1.await;
+            let _ = h2.await;
+        })
+        .await;
+
+    env.shutdown().await.unwrap();
+}
