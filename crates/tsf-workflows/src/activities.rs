@@ -2363,6 +2363,10 @@ pub struct ApproveDecomposePlanOutput {
     pub blocked_issue_numbers: Vec<u64>,
     #[serde(default)]
     pub pinned_comment_id: Option<u64>,
+    /// Optional typed failure code when plan approval fails closed (e.g.
+    /// `LEGACY_PLAN_SNAPSHOT_MISSING_CODE` on upgraded legacy workflows lacking frozen snapshots).
+    #[serde(default)]
+    pub failure_code: Option<String>,
 }
 
 /// Input to `OrchestratorActivities::reconcile_feature_frontier` (Spec §8.3, §8.7, ADR-0019).
@@ -2463,6 +2467,14 @@ pub struct VerifyHumanBlockerOutput {
     pub detail: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Input to `OrchestratorActivities::sync_feature_ledger_state` syncing Temporal checkpoints,
 /// `HumanOnlyBlocker`s, verified blocker resolutions, and frozen plan snapshots into `RunsLedger`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2472,6 +2484,14 @@ pub enum SyncFeatureLedgerStateInput {
         feature_id: String,
         planning_revision: u64,
         package: Box<CheckpointReviewPackage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        parent_issue_number: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        capture_parent_dag_snapshot: bool,
     },
     RecordApprovedPlanSnapshot {
         feature_id: String,
@@ -2485,6 +2505,11 @@ pub enum SyncFeatureLedgerStateInput {
         ticket_dag: Vec<CheckpointTicketNode>,
         #[serde(default)]
         plan_authorization_state: Option<String>,
+    },
+    RecordFeatureStage {
+        feature_id: String,
+        planning_revision: u64,
+        stage: String,
     },
     RecordHumanOnlyBlocker {
         feature_id: String,
@@ -2518,6 +2543,10 @@ pub struct SyncFeatureLedgerStateOutput {
     pub ledger_blocker_id: Option<String>,
     #[serde(default)]
     pub detail: String,
+    /// Updated checkpoint review package returned when `RecordPendingCheckpoint` captured
+    /// live GitHub child bodies & `FrozenParentDagSnapshot` prior to operator reauthorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_checkpoint_package: Option<Box<CheckpointReviewPackage>>,
 }
 
 /// Input to `OrchestratorActivities::ensure_feature_parent_issue`.

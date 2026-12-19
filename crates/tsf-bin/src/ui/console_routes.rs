@@ -991,6 +991,14 @@ pub async fn handle_create_feature(
         Err(err) => return map_session_ledger_err(err),
     };
 
+    // #9: A losing concurrent or idempotent retry that observes `parent_issue_number == 0`
+    // MUST return immediately WITHOUT starting Temporal — the winning claimant is already
+    // provisioning the GitHub parent issue and starting Temporal, so launching a racing
+    // `EnsureFeatureParentIssue` workflow here would create a duplicate GitHub parent issue!
+    if already_existed && summary.parent_issue_number == 0 {
+        return json_no_store(StatusCode::CREATED, &summary);
+    }
+
     if !already_existed
         && summary.parent_issue_number == 0
         && !primary_owner.is_empty()
@@ -1248,13 +1256,18 @@ pub async fn handle_approve_feature_stage(
             None,
         );
     }
-    let pending_checkpoint_exists = {
+    let (pending_checkpoint_exists, recorded_stage) = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard
+        let cp_exists = guard
             .get_pending_feature_checkpoint(&feature_id)
             .ok()
             .flatten()
-            .is_some_and(|cp| cp.planning_revision == req.planning_revision)
+            .is_some_and(|cp| cp.planning_revision == req.planning_revision);
+        let stage_row = match guard.get_feature_planning_stage(&feature_id) {
+            Ok(st) => st,
+            Err(err) => return map_session_ledger_err(err),
+        };
+        (cp_exists, stage_row)
     };
     if pending_checkpoint_exists {
         return conflict_response(
@@ -1263,6 +1276,35 @@ pub async fn handle_approve_feature_stage(
                 feature.feature_id, req.planning_revision
             ),
             "plan_conflict",
+            None,
+            None,
+            None,
+        );
+    }
+    let (expected_awaiting_stage, next_stage_after_approval) = match stage {
+        FeaturePlanningStage::Wayfinder => ("awaiting_wayfinder_approval", "spec_authoring"),
+        FeaturePlanningStage::SpecAuthoring => ("awaiting_spec_approval", "decompose"),
+        _ => ("", ""),
+    };
+    let stage_ready = matches!(
+        recorded_stage.as_ref(),
+        Some((rev, current)) if *rev == req.planning_revision && current == expected_awaiting_stage
+    );
+    if !stage_ready {
+        let observed = recorded_stage
+            .as_ref()
+            .map(|(rev, st)| format!("rev {rev} stage '{st}'"))
+            .unwrap_or_else(|| "no awaiting stage recorded".to_string());
+        return conflict_response(
+            format!(
+                "stage '{}' is not ready for approval on feature '{}' rev {} (expected '{}', observed {})",
+                stage.as_str(),
+                feature.feature_id,
+                req.planning_revision,
+                expected_awaiting_stage,
+                observed
+            ),
+            "stage_not_ready",
             None,
             None,
             None,
@@ -1290,6 +1332,16 @@ pub async fn handle_approve_feature_stage(
                 }),
             );
         }
+    }
+
+    {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        let _ = guard.record_feature_planning_stage(
+            &feature.feature_id,
+            req.planning_revision,
+            next_stage_after_approval,
+            current_unix_ms(),
+        );
     }
 
     json_no_store(
@@ -1490,13 +1542,15 @@ pub async fn handle_resolve_feature_blocker(
         return resp;
     }
 
-    if !matches!(
-        blocker.status,
-        ConsoleHumanOnlyBlockerStatus::Open | ConsoleHumanOnlyBlockerStatus::Verifying
-    ) {
+    if blocker.status != ConsoleHumanOnlyBlockerStatus::Open {
+        let code = if blocker.status == ConsoleHumanOnlyBlockerStatus::Verifying {
+            "blocker_already_verifying"
+        } else {
+            "blocker_verification_failed"
+        };
         return conflict_response(
             format!("blocker '{blocker_id}' is already {:?}", blocker.status),
-            "blocker_verification_failed",
+            code,
             None,
             None,
             None,
@@ -1601,6 +1655,26 @@ pub async fn handle_resolve_feature_blocker(
                     .unwrap_or_else(|| caller.principal()),
                 resolved_at_ms: verifying.resolved_at_ms.unwrap_or(now_ms),
             },
+        );
+    }
+
+    // #17: Post-bootstrap B5+ hosts (`host.toml` or `ingress-control.sock` present) MUST NEVER
+    // mark a human-only blocker resolved in SQLite without Temporal worker verification!
+    let post_bootstrap_b5 = state
+        .ingress_control_socket
+        .as_deref()
+        .is_some_and(std::path::Path::exists)
+        || state.state_dir.as_deref().is_some_and(|sd| {
+            sd.join("host.toml").is_file()
+                || crate::ui::ingress_control::default_ingress_control_socket_path(sd).exists()
+        });
+    if post_bootstrap_b5 {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "error": "host is post-bootstrap (host.toml or ingress-control.sock detected); Temporal is required to verify and resolve human-only blockers",
+                "code": "temporal_required",
+            }),
         );
     }
 

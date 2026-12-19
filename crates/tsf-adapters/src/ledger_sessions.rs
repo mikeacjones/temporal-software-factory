@@ -2943,6 +2943,77 @@ impl RunsLedger {
         Ok(changed > 0)
     }
 
+    /// Persist the current Feature Planning workflow stage (e.g. `awaiting_wayfinder_approval`,
+    /// `awaiting_spec_approval`, `spec_authoring`, `decompose`) so HTTP `POST /approve-stage`
+    /// can fail closed with `409 Conflict` (`stage_not_ready`) on premature approvals (#16).
+    pub fn record_feature_planning_stage(
+        &self,
+        feature_id: &str,
+        planning_revision: u64,
+        stage: &str,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        let stage_trimmed = stage.trim();
+        if stage_trimmed.is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "stage must be non-empty".into(),
+            ));
+        }
+        let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS feature_planning_stages (
+                feature_id TEXT PRIMARY KEY,
+                planning_revision INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );",
+        )?;
+        if self.get_feature_request(feature_id)?.is_none() {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO feature_planning_stages (
+                feature_id, planning_revision, stage, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(feature_id) DO UPDATE SET
+                planning_revision = excluded.planning_revision,
+                stage = excluded.stage,
+                updated_at_ms = excluded.updated_at_ms",
+            params![feature_id, planning_revision as i64, stage_trimmed, now_ms],
+        )?;
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(true)
+    }
+
+    /// Read the most recently persisted Feature Planning workflow `(planning_revision, stage)`
+    /// for `feature_id`, if recorded.
+    pub fn get_feature_planning_stage(
+        &self,
+        feature_id: &str,
+    ) -> Result<Option<(u64, String)>, SessionLedgerError> {
+        let table_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feature_planning_stages')",
+            [],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if !table_exists {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT planning_revision, stage FROM feature_planning_stages WHERE feature_id = ?1",
+                params![feature_id],
+                |r| {
+                    let rev: i64 = r.get(0)?;
+                    let st: String = r.get(1)?;
+                    Ok((rev.max(0) as u64, st))
+                },
+            )
+            .optional()
+            .map_err(SessionLedgerError::from)
+    }
+
     /// Persist a server-generated pending checkpoint package for a Feature Request revision
     /// so `approve_feature_plan` can atomically verify `(planning_revision, plan_sha256, child_issue_numbers)`.
     pub fn record_pending_feature_checkpoint(
@@ -3301,11 +3372,8 @@ impl RunsLedger {
             .get_human_only_blocker(blocker_id)?
             .filter(|b| b.feature_id == feature_id)
             .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))?;
-        if !matches!(
-            existing.status,
-            ConsoleHumanOnlyBlockerStatus::Open | ConsoleHumanOnlyBlockerStatus::Verifying
-        ) {
-            return Err(SessionLedgerError::BlockerVerificationFailed(format!(
+        if existing.status != ConsoleHumanOnlyBlockerStatus::Open {
+            return Err(SessionLedgerError::Conflict(format!(
                 "blocker '{blocker_id}' is already {:?}",
                 existing.status
             )));
@@ -3324,12 +3392,12 @@ impl RunsLedger {
             "UPDATE human_only_blockers
              SET status = 'verifying',
                  resolved_by_principal = ?3
-             WHERE blocker_id = ?1 AND feature_id = ?2 AND status IN ('open','verifying')",
+             WHERE blocker_id = ?1 AND feature_id = ?2 AND status = 'open'",
             params![blocker_id, feature_id, resolved_by_principal],
         )?;
         if changed == 0 {
-            return Err(SessionLedgerError::BlockerVerificationFailed(format!(
-                "blocker '{blocker_id}' changed state concurrently"
+            return Err(SessionLedgerError::Conflict(format!(
+                "blocker '{blocker_id}' is already verifying or resolved"
             )));
         }
         tx.commit()?;
@@ -3351,7 +3419,7 @@ impl RunsLedger {
              SET status = 'open',
                  resolved_by_principal = NULL,
                  resolved_at_ms = NULL
-             WHERE blocker_id = ?1 AND feature_id = ?2 AND status IN ('open','verifying')",
+             WHERE blocker_id = ?1 AND feature_id = ?2 AND status = 'verifying'",
             params![blocker_id, feature_id],
         )?;
         tx.commit()?;

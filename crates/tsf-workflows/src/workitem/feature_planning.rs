@@ -81,6 +81,11 @@ pub const FEATURE_CAP_OVERRIDE_ADVANCE_PATCH: &str = "feature-cap-override-advan
 /// to `AwaitingPlanApproval` for explicit operator reauthorization.
 pub const FEATURE_LEGACY_REAUTH_SYNC_PATCH: &str = "feature-legacy-reauth-sync-v1";
 
+/// Temporal patch ID guarding `SyncFeatureLedgerState(RecordFeatureStage)` when `HandsOn`
+/// planning workflows enter or leave `AwaitingWayfinderApproval` / `AwaitingSpecApproval` so HTTP
+/// `POST /api/v1/features/{id}/approve-stage` rejects premature approvals with `409 Conflict`.
+pub const FEATURE_STAGE_LEDGER_SYNC_PATCH: &str = "feature-stage-ledger-sync-v1";
+
 /// Signal payload starting Feature Request planning on an extended parent `WorkItemWorkflow`
 /// (Spec §8.1–§8.3, ADR-0019).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +304,14 @@ pub struct FeaturePlanningState {
     /// reauthorization in `AwaitingPlanApproval`, re-queued once the operator re-approves.
     #[serde(default)]
     pub(crate) deferred_reauth_merge: Option<NotifyChildMergedSignal>,
+    /// All child PR merge notifications deferred while `plan_authorization == AwaitingOperator`
+    /// (deduplicated by `child_issue_number`), replayed onto frontier reconciliation on approval (#8).
+    #[serde(default)]
+    pub(crate) deferred_child_pr_merges: Vec<NotifyChildMergedSignal>,
+    /// Retained per-child `VerificationContract` entries captured during `Decompose` so
+    /// reconstructed reauthorization checkpoints preserve full contracts instead of `None` (#18).
+    #[serde(default)]
+    pub(crate) last_checkpoint_verification_contracts: Vec<CheckpointTicketContract>,
     /// Primary repository default branch resolved when provisioning a parent issue dynamically.
     #[serde(default)]
     pub resolved_base_branch: Option<String>,
@@ -373,6 +386,8 @@ impl FeaturePlanningState {
             system_cap_override_blocker_ids: Vec::new(),
             needs_legacy_snapshot_reauth: false,
             deferred_reauth_merge: None,
+            deferred_child_pr_merges: Vec::new(),
+            last_checkpoint_verification_contracts: Vec::new(),
             resolved_base_branch: None,
             last_observed_ticket_count: 0,
         }
@@ -381,11 +396,12 @@ impl FeaturePlanningState {
     /// Return `true` when the Feature Planning state machine has active work or queued signals
     /// to process immediately without waiting.
     pub fn has_pending_work(&self) -> bool {
+        let plan_authorized = !matches!(self.plan_authorization, PlanAuthorization::AwaitingOperator);
         if !self.pending_branch_blocker_signals.is_empty()
             || !self.pending_ledger_blocker_syncs.is_empty()
             || !self.pending_blocker_resolutions.is_empty()
-            || !self.pending_child_merges.is_empty()
-            || self.pending_frontier_reconcile
+            || (plan_authorized
+                && (!self.pending_child_merges.is_empty() || self.pending_frontier_reconcile))
             || !self.pending_stage_decisions.is_empty()
             || !self.pending_plan_approvals.is_empty()
             || !self.pending_plan_change_requests.is_empty()
@@ -618,9 +634,21 @@ async fn sync_and_park_human_blocker(
         },
     )
     .await?
-        && let Some(ledger_id) = out.ledger_blocker_id.filter(|id| !id.trim().is_empty())
     {
-        blocker.blocker_id = ledger_id;
+        if !out.synced {
+            ctx.state_mut(|s| {
+                if let Some(fp) = &mut s.feature_planning {
+                    fp.last_blocker_verification_error = Some(format!(
+                        "failed to sync human-only blocker '{}' to RunsLedger: {}",
+                        blocker.blocker_id, out.detail
+                    ));
+                }
+            });
+            return Ok(());
+        }
+        if let Some(ledger_id) = out.ledger_blocker_id.filter(|id| !id.trim().is_empty()) {
+            blocker.blocker_id = ledger_id;
+        }
     }
     ctx.state_mut(|s| {
         if let Some(fp) = &mut s.feature_planning {
@@ -1124,6 +1152,186 @@ fn render_arbiter_transcript(
     parts.join(" | ")
 }
 
+fn push_unique_child_merge(
+    queue: &mut Vec<NotifyChildMergedSignal>,
+    sig: NotifyChildMergedSignal,
+) {
+    if let Some(existing) = queue
+        .iter_mut()
+        .find(|m| m.child_issue_number == sig.child_issue_number)
+    {
+        *existing = sig;
+    } else {
+        queue.push(sig);
+    }
+}
+
+/// Build or refresh a consolidated `CheckpointReviewPackage` for legacy snapshot reauthorization,
+/// preserving retained full `VerificationContract` entries (#18), deferring any triggering merge
+/// without losing concurrent merges (#8), and syncing `RecordPendingCheckpoint` with pre-approval
+/// `FrozenParentDagSnapshot` capture BEFORE operator approval (#6, #7).
+async fn enter_legacy_snapshot_reauthorization(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    input: &WorkItemWorkflowInput,
+    deferred_merge: Option<NotifyChildMergedSignal>,
+) -> WorkflowResult<()> {
+    let reauth_checkpoint_to_sync = ctx.state_mut(|s| {
+        let fp = s.feature_planning.as_mut()?;
+        let plan_sha = fp.current_plan_sha256.clone().unwrap_or_else(|| {
+            compute_feature_plan_sha256(fp.planning_revision, &fp.spec_summary_md, &fp.ticket_dag)
+        });
+        fp.current_plan_sha256 = Some(plan_sha.clone());
+        fp.plan_authorization = PlanAuthorization::AwaitingOperator;
+        fp.needs_legacy_snapshot_reauth = true;
+        if let Some(prev) = fp.deferred_reauth_merge.take() {
+            push_unique_child_merge(&mut fp.deferred_child_pr_merges, prev);
+        }
+        if let Some(m) = deferred_merge {
+            push_unique_child_merge(&mut fp.deferred_child_pr_merges, m);
+        }
+        fp.last_plan_rejection_reason = Some(
+            "Legacy authorized plan lacks frozen DAG snapshot; re-approve consolidated checkpoint to capture immutable snapshot before resuming frontier promotion"
+                .into(),
+        );
+
+        let retained_by_issue: BTreeMap<u64, &CheckpointTicketContract> = fp
+            .last_checkpoint_verification_contracts
+            .iter()
+            .map(|c| (c.issue_number, c))
+            .collect();
+        let retained_by_slug: BTreeMap<&str, &CheckpointTicketContract> = fp
+            .last_checkpoint_verification_contracts
+            .iter()
+            .map(|c| (c.node_slug.as_str(), c))
+            .collect();
+        let build_contracts = |dag: &[CheckpointTicketNode]| -> Vec<CheckpointTicketContract> {
+            dag.iter()
+                .map(|n| {
+                    let retained = retained_by_issue
+                        .get(&n.issue_number)
+                        .copied()
+                        .or_else(|| retained_by_slug.get(n.node_slug.as_str()).copied());
+                    CheckpointTicketContract {
+                        node_slug: n.node_slug.clone(),
+                        issue_number: n.issue_number,
+                        title: n.title.clone(),
+                        contract_sha256: n.contract_sha256.clone(),
+                        blocked_by_issue_numbers: n.blocked_by_issue_numbers.clone(),
+                        verification_contract: retained
+                            .and_then(|c| c.verification_contract.clone()),
+                    }
+                })
+                .collect()
+        };
+
+        let pkg = if let Some(existing) = &mut fp.checkpoint_package {
+            existing.plan_authorization = PlanAuthorization::AwaitingOperator;
+            existing.plan_sha256 = plan_sha;
+            if existing.verification_contracts.is_empty()
+                || existing
+                    .verification_contracts
+                    .iter()
+                    .any(|c| c.verification_contract.is_none())
+            {
+                let refreshed = build_contracts(&fp.ticket_dag);
+                if !refreshed.is_empty() {
+                    let existing_by_num: BTreeMap<u64, VerificationContract> = existing
+                        .verification_contracts
+                        .iter()
+                        .filter_map(|c| {
+                            c.verification_contract
+                                .clone()
+                                .map(|vc| (c.issue_number, vc))
+                        })
+                        .collect();
+                    existing.verification_contracts = refreshed
+                        .into_iter()
+                        .map(|mut c| {
+                            if c.verification_contract.is_none() {
+                                c.verification_contract =
+                                    existing_by_num.get(&c.issue_number).cloned();
+                            }
+                            c
+                        })
+                        .collect();
+                }
+            }
+            existing.clone()
+        } else {
+            let risks = collect_checkpoint_assumptions_and_risks(
+                &fp.spec_summary_md,
+                &fp.wayfinder_decisions,
+                &fp.arbiter_summaries,
+                &fp.pending_impasse_blockers,
+                None,
+            );
+            let built = CheckpointReviewPackage {
+                feature_id: fp.feature_request.feature_id.clone(),
+                planning_revision: fp.planning_revision,
+                plan_sha256: plan_sha,
+                spec_summary_md: fp.spec_summary_md.clone(),
+                wayfinder_decisions: fp.wayfinder_decisions.clone(),
+                arbiter_summaries: fp.arbiter_summaries.clone(),
+                ticket_dag: fp.ticket_dag.clone(),
+                verification_contracts: build_contracts(&fp.ticket_dag),
+                setup_prerequisites: fp
+                    .active_blockers
+                    .iter()
+                    .map(|b| format!("{}: {}", b.kind.as_str(), b.required_action))
+                    .collect(),
+                assumptions_and_risks: risks,
+                limits: fp.feature_request.limits.clone(),
+                plan_authorization: PlanAuthorization::AwaitingOperator,
+                pending_impasse_blockers: fp.pending_impasse_blockers.clone(),
+            };
+            fp.checkpoint_package = Some(built.clone());
+            built
+        };
+        fp.stage = FeaturePlanningStage::AwaitingPlanApproval;
+        s.phase_label = "feature_awaiting_plan_approval".into();
+        Some((
+            fp.feature_request.feature_id.clone(),
+            fp.feature_request.parent_issue_number,
+            fp.planning_revision,
+            pkg,
+        ))
+    });
+
+    if let Some((feature_id, parent_issue_number, planning_revision, pkg)) =
+        reauth_checkpoint_to_sync
+        && ctx.patched(FEATURE_LEGACY_REAUTH_SYNC_PATCH)
+    {
+        let sync_out = sync_feature_ledger_state_activity(
+            ctx,
+            SyncFeatureLedgerStateInput::RecordPendingCheckpoint {
+                feature_id,
+                planning_revision,
+                package: Box::new(pkg),
+                owner: Some(input.owner.clone()),
+                repo: Some(input.repo.clone()),
+                parent_issue_number,
+                capture_parent_dag_snapshot: true,
+            },
+        )
+        .await?;
+        if let Some(updated_pkg) = sync_out.updated_checkpoint_package {
+            ctx.state_mut(|s| {
+                if let Some(fp) = &mut s.feature_planning {
+                    fp.spec_summary_md = updated_pkg.spec_summary_md.clone();
+                    fp.ticket_dag = updated_pkg.ticket_dag.clone();
+                    fp.current_plan_sha256 = Some(updated_pkg.plan_sha256.clone());
+                    if !updated_pkg.verification_contracts.is_empty() {
+                        fp.last_checkpoint_verification_contracts =
+                            updated_pkg.verification_contracts.clone();
+                    }
+                    fp.checkpoint_package = Some(*updated_pkg);
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Advance one step of the extended parent `WorkItemWorkflow` Feature Planning state machine
 /// (Spec §8.1–§8.7, ADR-0019).
 ///
@@ -1169,9 +1377,21 @@ pub(crate) async fn advance_feature_planning_step(
             },
         )
         .await?
-            && let Some(ledger_id) = out.ledger_blocker_id.filter(|id| !id.trim().is_empty())
         {
-            blocker.blocker_id = ledger_id;
+            if !out.synced {
+                ctx.state_mut(|s| {
+                    if let Some(fp) = &mut s.feature_planning {
+                        fp.last_blocker_verification_error = Some(format!(
+                            "failed to sync branch blocker '{}' to RunsLedger: {}",
+                            blocker.blocker_id, out.detail
+                        ));
+                    }
+                });
+                return Ok(true);
+            }
+            if let Some(ledger_id) = out.ledger_blocker_id.filter(|id| !id.trim().is_empty()) {
+                blocker.blocker_id = ledger_id;
+            }
         }
         ctx.state_mut(|s| {
             if let Some(fp) = &mut s.feature_planning {
@@ -1411,8 +1631,13 @@ pub(crate) async fn advance_feature_planning_step(
 
     // 2. Drain `notify_child_merged` or branch-unpark frontier reconciliations (even when
     //    another independent branch is parked on a branch-scoped `HumanOnlyBlocker`!).
+    //    #8: NEVER pop and discard incoming `pending_child_merges` while `plan_authorization` is
+    //    `PlanAuthorization::AwaitingOperator` (e.g. during legacy snapshot reauthorization)!
     let next_merge = ctx.state_mut(|s| {
         s.feature_planning.as_mut().and_then(|fp| {
+            if matches!(fp.plan_authorization, PlanAuthorization::AwaitingOperator) {
+                return None;
+            }
             if !fp.pending_child_merges.is_empty() {
                 Some(Some(fp.pending_child_merges.remove(0)))
             } else if fp.pending_frontier_reconcile {
@@ -1493,9 +1718,9 @@ pub(crate) async fn advance_feature_planning_step(
                         .as_deref()
                         .is_some_and(|d| d.contains(LEGACY_PLAN_SNAPSHOT_MISSING_CODE)));
 
-            let reauth_checkpoint_to_sync = ctx.state_mut(|s| {
+            let trigger_legacy_reauth = ctx.state_mut(|s| {
                 let Some(fp) = &mut s.feature_planning else {
-                    return None;
+                    return false;
                 };
                 fp.last_frontier_note = out.verification_detail.clone();
                 if out.merge_verified {
@@ -1533,98 +1758,14 @@ pub(crate) async fn advance_feature_planning_step(
                         fp.stage = FeaturePlanningStage::Completed;
                         s.phase_label = "feature_completed".into();
                     }
-                    None
-                } else if legacy_snapshot_missing {
-                    // Clean reauthorization path (#4): never silently bypass missing frozen
-                    // snapshots AND never deadlock upgraded legacy features — park cleanly in
-                    // `AwaitingPlanApproval` so the operator can re-approve the consolidated
-                    // checkpoint and capture immutable snapshots before resuming frontier promotion.
-                    let plan_sha = fp.current_plan_sha256.clone().unwrap_or_else(|| {
-                        compute_feature_plan_sha256(
-                            fp.planning_revision,
-                            &fp.spec_summary_md,
-                            &fp.ticket_dag,
-                        )
-                    });
-                    fp.current_plan_sha256 = Some(plan_sha.clone());
-                    fp.plan_authorization = PlanAuthorization::AwaitingOperator;
-                    fp.needs_legacy_snapshot_reauth = true;
-                    if let Some(m) = merge_opt {
-                        fp.deferred_reauth_merge = Some(m);
-                    }
-                    fp.last_plan_rejection_reason = Some(
-                        "Legacy authorized plan lacks frozen DAG snapshot; re-approve consolidated checkpoint to capture immutable snapshot before resuming frontier promotion"
-                            .into(),
-                    );
-                    let pkg = if let Some(existing) = &mut fp.checkpoint_package {
-                        existing.plan_authorization = PlanAuthorization::AwaitingOperator;
-                        existing.plan_sha256 = plan_sha;
-                        existing.clone()
-                    } else {
-                        let risks = collect_checkpoint_assumptions_and_risks(
-                            &fp.spec_summary_md,
-                            &fp.wayfinder_decisions,
-                            &fp.arbiter_summaries,
-                            &fp.pending_impasse_blockers,
-                            None,
-                        );
-                        let built = CheckpointReviewPackage {
-                            feature_id: fp.feature_request.feature_id.clone(),
-                            planning_revision: fp.planning_revision,
-                            plan_sha256: plan_sha,
-                            spec_summary_md: fp.spec_summary_md.clone(),
-                            wayfinder_decisions: fp.wayfinder_decisions.clone(),
-                            arbiter_summaries: fp.arbiter_summaries.clone(),
-                            ticket_dag: fp.ticket_dag.clone(),
-                            verification_contracts: fp
-                                .ticket_dag
-                                .iter()
-                                .map(|n| CheckpointTicketContract {
-                                    node_slug: n.node_slug.clone(),
-                                    issue_number: n.issue_number,
-                                    title: n.title.clone(),
-                                    contract_sha256: n.contract_sha256.clone(),
-                                    blocked_by_issue_numbers: n.blocked_by_issue_numbers.clone(),
-                                    verification_contract: None,
-                                })
-                                .collect(),
-                            setup_prerequisites: fp
-                                .active_blockers
-                                .iter()
-                                .map(|b| format!("{}: {}", b.kind.as_str(), b.required_action))
-                                .collect(),
-                            assumptions_and_risks: risks,
-                            limits: fp.feature_request.limits.clone(),
-                            plan_authorization: PlanAuthorization::AwaitingOperator,
-                            pending_impasse_blockers: fp.pending_impasse_blockers.clone(),
-                        };
-                        fp.checkpoint_package = Some(built.clone());
-                        built
-                    };
-                    fp.stage = FeaturePlanningStage::AwaitingPlanApproval;
-                    s.phase_label = "feature_awaiting_plan_approval".into();
-                    Some((
-                        fp.feature_request.feature_id.clone(),
-                        fp.planning_revision,
-                        pkg,
-                    ))
+                    false
                 } else {
-                    None
+                    legacy_snapshot_missing
                 }
             });
 
-            if let Some((feature_id, planning_revision, pkg)) = reauth_checkpoint_to_sync
-                && ctx.patched(FEATURE_LEGACY_REAUTH_SYNC_PATCH)
-            {
-                let _ = sync_feature_ledger_state_activity(
-                    ctx,
-                    SyncFeatureLedgerStateInput::RecordPendingCheckpoint {
-                        feature_id,
-                        planning_revision,
-                        package: Box::new(pkg),
-                    },
-                )
-                .await?;
+            if trigger_legacy_reauth {
+                enter_legacy_snapshot_reauthorization(ctx, input, merge_opt).await?;
             }
         }
         return Ok(true);
@@ -1636,17 +1777,16 @@ pub(crate) async fn advance_feature_planning_step(
             (!fp.pending_stage_decisions.is_empty()).then(|| fp.pending_stage_decisions.remove(0))
         })
     }) {
-        ctx.state_mut(|s| {
-            let Some(fp) = &mut s.feature_planning else {
-                return;
-            };
+        let stage_to_sync = ctx.state_mut(|s| {
+            let fp = s.feature_planning.as_mut()?;
             if stage_dec.planning_revision != fp.planning_revision {
                 fp.last_plan_rejection_reason = Some(format!(
                     "stale stage decision revision {} (current {})",
                     stage_dec.planning_revision, fp.planning_revision
                 ));
-                return;
+                return None;
             }
+            let prev_stage = fp.stage;
             if stage_dec.approved {
                 match (fp.stage, stage_dec.stage) {
                     (
@@ -1693,7 +1833,27 @@ pub(crate) async fn advance_feature_planning_step(
                     _ => {}
                 }
             }
+            (fp.stage != prev_stage).then(|| {
+                (
+                    fp.feature_request.feature_id.clone(),
+                    fp.planning_revision,
+                    fp.stage.as_str().to_string(),
+                )
+            })
         });
+        if let Some((feature_id, planning_revision, stage)) = stage_to_sync
+            && ctx.patched(FEATURE_STAGE_LEDGER_SYNC_PATCH)
+        {
+            let _ = maybe_sync_feature_ledger_state(
+                ctx,
+                SyncFeatureLedgerStateInput::RecordFeatureStage {
+                    feature_id,
+                    planning_revision,
+                    stage,
+                },
+            )
+            .await?;
+        }
         return Ok(true);
     }
 
@@ -1745,6 +1905,7 @@ pub(crate) async fn advance_feature_planning_step(
             fp.current_plan_sha256 = None;
             fp.needs_legacy_snapshot_reauth = false;
             fp.deferred_reauth_merge = None;
+            fp.deferred_child_pr_merges.clear();
             fp.last_plan_rejection_reason = None;
             fp.operator_feedback_history.push(change_req.feedback);
             fp.stage = FeaturePlanningStage::SpecAuthoring;
@@ -1914,14 +2075,27 @@ pub(crate) async fn advance_feature_planning_step(
             )
             .await?;
 
+            if out.failure_code.as_deref() == Some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE) {
+                enter_legacy_snapshot_reauthorization(ctx, input, None).await?;
+                return Ok(true);
+            }
+
             ctx.state_mut(|s| {
                 let Some(fp) = &mut s.feature_planning else {
                     return;
                 };
                 fp.needs_legacy_snapshot_reauth = false;
+                let mut replayed = Vec::new();
                 if let Some(deferred) = fp.deferred_reauth_merge.take() {
-                    fp.pending_child_merges.push(deferred);
+                    push_unique_child_merge(&mut replayed, deferred);
                 }
+                for deferred in std::mem::take(&mut fp.deferred_child_pr_merges) {
+                    push_unique_child_merge(&mut replayed, deferred);
+                }
+                for queued in std::mem::take(&mut fp.pending_child_merges) {
+                    push_unique_child_merge(&mut replayed, queued);
+                }
+                fp.pending_child_merges = replayed;
                 for num in &out.started_frontier_issue_numbers {
                     if !fp.dispatched_child_issues.contains(num) {
                         fp.dispatched_child_issues.push(*num);
@@ -2318,23 +2492,42 @@ async fn execute_feature_wayfinder_stage(
         }
     };
 
-    ctx.state_mut(|s| {
+    let hands_on_stage_sync = ctx.state_mut(|s| {
         s.completed_wayfinder_runs = s.completed_wayfinder_runs.saturating_add(1);
-        let Some(fp) = &mut s.feature_planning else {
-            return;
-        };
+        let fp = s.feature_planning.as_mut()?;
         fp.wayfinder_decisions.push(decision_summary);
         match involvement {
             FeatureInvolvement::HandsOn => {
                 fp.stage = FeaturePlanningStage::AwaitingWayfinderApproval;
                 s.phase_label = "feature_awaiting_wayfinder_approval".into();
+                Some((
+                    fp.feature_request.feature_id.clone(),
+                    fp.planning_revision,
+                    FeaturePlanningStage::AwaitingWayfinderApproval
+                        .as_str()
+                        .to_string(),
+                ))
             }
             FeatureInvolvement::Checkpoint | FeatureInvolvement::Autonomous => {
                 fp.stage = FeaturePlanningStage::DecisionArbitration;
                 s.phase_label = "feature_decision_arbitration".into();
+                None
             }
         }
     });
+    if let Some((feature_id, planning_revision, stage)) = hands_on_stage_sync
+        && ctx.patched(FEATURE_STAGE_LEDGER_SYNC_PATCH)
+    {
+        let _ = maybe_sync_feature_ledger_state(
+            ctx,
+            SyncFeatureLedgerStateInput::RecordFeatureStage {
+                feature_id,
+                planning_revision,
+                stage,
+            },
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -2616,22 +2809,41 @@ async fn execute_feature_spec_stage(
         }
     };
 
-    ctx.state_mut(|s| {
-        let Some(fp) = &mut s.feature_planning else {
-            return;
-        };
+    let hands_on_stage_sync = ctx.state_mut(|s| {
+        let fp = s.feature_planning.as_mut()?;
         fp.spec_summary_md = spec_md;
         match involvement {
             FeatureInvolvement::HandsOn => {
                 fp.stage = FeaturePlanningStage::AwaitingSpecApproval;
                 s.phase_label = "feature_awaiting_spec_approval".into();
+                Some((
+                    fp.feature_request.feature_id.clone(),
+                    fp.planning_revision,
+                    FeaturePlanningStage::AwaitingSpecApproval
+                        .as_str()
+                        .to_string(),
+                ))
             }
             FeatureInvolvement::Checkpoint | FeatureInvolvement::Autonomous => {
                 fp.stage = FeaturePlanningStage::Decompose;
                 s.phase_label = "feature_decompose".into();
+                None
             }
         }
     });
+    if let Some((feature_id, planning_revision, stage)) = hands_on_stage_sync
+        && ctx.patched(FEATURE_STAGE_LEDGER_SYNC_PATCH)
+    {
+        let _ = maybe_sync_feature_ledger_state(
+            ctx,
+            SyncFeatureLedgerStateInput::RecordFeatureStage {
+                feature_id,
+                planning_revision,
+                stage,
+            },
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -2904,6 +3116,17 @@ async fn execute_feature_decompose_stage(
         .map(|n| n.issue_number)
         .collect();
     let plan_sha256 = compute_feature_plan_sha256(planning_revision, &spec_summary_md, &ticket_dag);
+    let verification_contracts: Vec<CheckpointTicketContract> = ticket_dag
+        .iter()
+        .map(|n| CheckpointTicketContract {
+            node_slug: n.node_slug.clone(),
+            issue_number: n.issue_number,
+            title: n.title.clone(),
+            contract_sha256: n.contract_sha256.clone(),
+            blocked_by_issue_numbers: n.blocked_by_issue_numbers.clone(),
+            verification_contract: contracts_by_slug.get(&n.node_slug).cloned(),
+        })
+        .collect();
 
     match involvement {
         FeatureInvolvement::Autonomous => {
@@ -2963,6 +3186,21 @@ async fn execute_feature_decompose_stage(
             )
             .await?;
 
+            if approve_out.failure_code.as_deref() == Some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE) {
+                ctx.state_mut(|s| {
+                    s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
+                    s.decomposed_child_issues = child_issue_numbers;
+                    if let Some(fp) = &mut s.feature_planning {
+                        fp.ticket_dag = ticket_dag;
+                        fp.last_checkpoint_verification_contracts = verification_contracts;
+                        fp.current_plan_sha256 = Some(plan_sha256);
+                        fp.blocked_child_issues = blocked_children;
+                    }
+                });
+                enter_legacy_snapshot_reauthorization(ctx, input, None).await?;
+                return Ok(());
+            }
+
             ctx.state_mut(|s| {
                 s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
                 s.decomposed_child_issues = child_issue_numbers;
@@ -2970,6 +3208,7 @@ async fn execute_feature_decompose_stage(
                     return;
                 };
                 fp.ticket_dag = ticket_dag;
+                fp.last_checkpoint_verification_contracts = verification_contracts;
                 fp.current_plan_sha256 = Some(plan_sha256);
                 fp.plan_authorization = policy_auth;
                 for started in &approve_out.started_frontier_issue_numbers {
@@ -2992,20 +3231,10 @@ async fn execute_feature_decompose_stage(
                 s.decomposed_child_issues = child_issue_numbers;
                 let fp = s.feature_planning.as_mut()?;
                 fp.ticket_dag = ticket_dag.clone();
+                fp.last_checkpoint_verification_contracts = verification_contracts.clone();
                 fp.current_plan_sha256 = Some(plan_sha256.clone());
                 fp.blocked_child_issues = blocked_children;
                 fp.plan_authorization = PlanAuthorization::AwaitingOperator;
-                let verification_contracts: Vec<CheckpointTicketContract> = ticket_dag
-                    .iter()
-                    .map(|n| CheckpointTicketContract {
-                        node_slug: n.node_slug.clone(),
-                        issue_number: n.issue_number,
-                        title: n.title.clone(),
-                        contract_sha256: n.contract_sha256.clone(),
-                        blocked_by_issue_numbers: n.blocked_by_issue_numbers.clone(),
-                        verification_contract: contracts_by_slug.get(&n.node_slug).cloned(),
-                    })
-                    .collect();
                 let assumptions_and_risks = collect_checkpoint_assumptions_and_risks(
                     &fp.spec_summary_md,
                     &fp.wayfinder_decisions,
@@ -3044,6 +3273,10 @@ async fn execute_feature_decompose_stage(
                         feature_id,
                         planning_revision,
                         package: Box::new(pkg),
+                        owner: Some(input.owner.clone()),
+                        repo: Some(input.repo.clone()),
+                        parent_issue_number,
+                        capture_parent_dag_snapshot: false,
                     },
                 )
                 .await?;

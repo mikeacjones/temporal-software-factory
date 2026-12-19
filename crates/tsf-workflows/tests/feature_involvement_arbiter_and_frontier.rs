@@ -163,6 +163,13 @@ struct FeatureTestState {
     manually_closed_unmerged_issues: BTreeSet<u64>,
     /// When true, next `ReconcileFeatureFrontier` call fails closed with `legacy_plan_snapshot_missing`.
     fail_next_reconcile_legacy_snapshot_missing: bool,
+    /// When true, next `ApproveDecomposePlan` call fails closed with `legacy_plan_snapshot_missing` (#7).
+    fail_next_approve_legacy_snapshot_missing: bool,
+    /// When true, `RecordPendingCheckpoint` with `capture_parent_dag_snapshot: true` returns a
+    /// refreshed `updated_checkpoint_package` with body hashes & new `plan_sha256` (#6).
+    simulate_reauth_snapshot_refresh: bool,
+    /// When true, next `SyncFeatureLedgerState(RecordHumanOnlyBlocker)` returns `synced: false` (#15).
+    fail_next_blocker_sync_unsynced: bool,
     /// Optional delay during `SpecAuthoring` Run to test premature stage approval rejection (#13).
     spec_authoring_delay_ms: u64,
     /// Set to `true` once `SpecAuthoring` activity execution begins.
@@ -713,13 +720,26 @@ impl FeatureTestActivities {
         input: ApproveDecomposePlanInput,
     ) -> Result<ApproveDecomposePlanOutput, ActivityError> {
         let parent_issue_number = input.parent_issue_number;
-        self.state.lock().unwrap().approve_plan_calls.push(input);
+        let mut st = self.state.lock().unwrap();
+        st.approve_plan_calls.push(input);
+        if st.fail_next_approve_legacy_snapshot_missing {
+            st.fail_next_approve_legacy_snapshot_missing = false;
+            return Ok(ApproveDecomposePlanOutput {
+                parent_issue_number,
+                promoted_issue_numbers: vec![],
+                started_frontier_issue_numbers: vec![],
+                blocked_issue_numbers: vec![],
+                pinned_comment_id: None,
+                failure_code: Some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE.into()),
+            });
+        }
         Ok(ApproveDecomposePlanOutput {
             parent_issue_number,
             promoted_issue_numbers: vec![101, 102],
             started_frontier_issue_numbers: vec![101],
             blocked_issue_numbers: vec![102],
             pinned_comment_id: Some(7002),
+            failure_code: None,
         })
     }
 
@@ -848,9 +868,33 @@ impl FeatureTestActivities {
         input: SyncFeatureLedgerStateInput,
     ) -> Result<SyncFeatureLedgerStateOutput, ActivityError> {
         let mut st = self.state.lock().unwrap();
+        let mut synced = true;
+        let mut updated_checkpoint_package = None;
         let ledger_blocker_id = match &input {
+            SyncFeatureLedgerStateInput::RecordPendingCheckpoint {
+                planning_revision,
+                package,
+                capture_parent_dag_snapshot,
+                ..
+            } if *capture_parent_dag_snapshot && st.simulate_reauth_snapshot_refresh => {
+                let mut refreshed = (**package).clone();
+                refreshed.spec_summary_md.push_str(
+                    "\n\n### Frozen Live DAG Snapshot (Pre-Approval Reauthorization)\n- #101: body_sha256=mock-body-101\n- #102: body_sha256=mock-body-102",
+                );
+                refreshed.plan_sha256 = tsf_policy::feature::compute_feature_plan_sha256(
+                    *planning_revision,
+                    &refreshed.spec_summary_md,
+                    &refreshed.ticket_dag,
+                );
+                updated_checkpoint_package = Some(Box::new(refreshed));
+                None
+            }
             SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker { blocker, .. } => {
-                if let Some(prefix) = &st.rewrite_ledger_blocker_id_prefix {
+                if st.fail_next_blocker_sync_unsynced {
+                    st.fail_next_blocker_sync_unsynced = false;
+                    synced = false;
+                    None
+                } else if let Some(prefix) = &st.rewrite_ledger_blocker_id_prefix {
                     Some(format!("{prefix}{}", blocker.blocker_id))
                 } else {
                     Some(blocker.blocker_id.clone())
@@ -863,9 +907,14 @@ impl FeatureTestActivities {
         };
         st.ledger_sync_calls.push(input);
         Ok(SyncFeatureLedgerStateOutput {
-            synced: true,
+            synced,
             ledger_blocker_id,
-            detail: "mock synced".into(),
+            detail: if synced {
+                "mock synced".into()
+            } else {
+                "feature_id missing in RunsLedger".into()
+            },
+            updated_checkpoint_package,
         })
     }
 
@@ -3371,16 +3420,48 @@ async fn p3e_legacy_missing_snapshot_parks_for_reauth_and_resumes_after_reapprov
                 .checkpoint_package
                 .clone()
                 .expect("reauth checkpoint package synthesized");
+            // #18: Reconstructed reauthorization checkpoint MUST preserve full VerificationContract entries!
+            assert_eq!(pkg.verification_contracts.len(), 2);
+            assert!(
+                pkg.verification_contracts
+                    .iter()
+                    .all(|c| c.verification_contract.is_some()),
+                "reauth checkpoint must preserve full verification_contract entries instead of None"
+            );
             assert!(
                 state.lock().unwrap().ledger_sync_calls.iter().any(|op| {
-                    matches!(op, SyncFeatureLedgerStateInput::RecordPendingCheckpoint { .. })
+                    matches!(
+                        op,
+                        SyncFeatureLedgerStateInput::RecordPendingCheckpoint {
+                            capture_parent_dag_snapshot: true,
+                            ..
+                        }
+                    )
                 }),
-                "legacy snapshot missing must sync RecordPendingCheckpoint for operator re-approval"
+                "legacy snapshot missing must sync RecordPendingCheckpoint with pre-approval DAG snapshot capture"
             );
+
+            // #8: A SECOND `ChildPrMerged` arriving WHILE in `AwaitingPlanApproval` reauthorization
+            // MUST NOT be popped and discarded — BOTH #101 and #102 must reconcile after re-approval!
+            state.lock().unwrap().verified_merged_prs.insert(302);
+            handle
+                .signal(
+                    WorkItemWorkflow::notify_child_merged,
+                    NotifyChildMergedSignal {
+                        child_issue_number: 102,
+                        pr_number: 302,
+                        merged_commit_sha: Some("sha302".into()),
+                        target_branch: Some("main".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("notify child 102 merged during reauth");
+            tokio::time::sleep(Duration::from_millis(200)).await;
 
             // Operator explicitly re-approves consolidated checkpoint -> captures immutable
             // snapshot (`RecordApprovedPlanSnapshot`), re-runs `ApproveDecomposePlan`, and
-            // re-reconciles deferred child #101 merge to promote child #102!
+            // re-reconciles BOTH deferred #101 AND queued #102 to complete the feature!
             handle
                 .signal(
                     WorkItemWorkflow::approve_feature_plan,
@@ -3396,9 +3477,9 @@ async fn p3e_legacy_missing_snapshot_parks_for_reauth_and_resumes_after_reapprov
                 .expect("re-approve checkpoint");
 
             let resumed = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
-                st.stage == FeaturePlanningStage::FrontierActive
+                st.stage == FeaturePlanningStage::Completed
                     && st.merged_child_issues.contains(&101)
-                    && st.dispatched_child_issues.contains(&102)
+                    && st.merged_child_issues.contains(&102)
             })
             .await;
             assert!(matches!(
@@ -3549,6 +3630,148 @@ async fn p3e_sync_before_park_branch_blocker_and_complete_checkpoint_contracts_a
                 parked.active_blockers[0].blocker_id, "ledger-blk-raw-102",
                 "branch blocker must adopt canonical ledger_blocker_id from sync-before-park"
             );
+
+            // #15: If SyncFeatureLedgerState(RecordHumanOnlyBlocker) returns `synced: false`,
+            // the workflow MUST NOT silently park a branch with a phantom unresolvable blocker!
+            state.lock().unwrap().fail_next_blocker_sync_unsynced = true;
+            handle
+                .signal(
+                    WorkItemWorkflow::park_feature_branch_blocker,
+                    ParkBranchBlockerSignal {
+                        branch_issue_number: 101,
+                        blocker: HumanOnlyBlocker {
+                            blocker_id: "blk-unsynced-101".into(),
+                            feature_id: "feat-complete-cp-sync-park".into(),
+                            workitem_id: workitem_issue_workflow_id("mikeacjones", "demo", 101),
+                            kind: HumanOnlyBlockerKind::MissingCredential,
+                            summary: "Phantom unsynced blocker".into(),
+                            required_action: "Should not park".into(),
+                            verification: VerificationRequirement::CredentialPresent {
+                                account: "phantom-tok".into(),
+                            },
+                            planning_revision: 1,
+                            created_at_ms: 2001,
+                        },
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("send unsynced branch blocker");
+            let after_unsynced =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(15), |st| {
+                    st.last_blocker_verification_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("blk-unsynced-101"))
+                })
+                .await;
+            assert!(
+                !after_unsynced.parked_branch_issues.contains(&101),
+                "branch #101 must NOT be parked when RecordHumanOnlyBlocker returned synced: false"
+            );
+            assert!(
+                !after_unsynced
+                    .active_blockers
+                    .iter()
+                    .any(|b| b.blocker_id == "blk-unsynced-101"),
+                "unsynced phantom blocker must NOT enter active_blockers"
+            );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}
+
+/// Findings #6 & #7:
+/// When `ApproveDecomposePlan` returns `failure_code == "legacy_plan_snapshot_missing"`, the
+/// workflow transitions cleanly into `AwaitingPlanApproval`, calls `RecordPendingCheckpoint`
+/// with `capture_parent_dag_snapshot: true`, adopts the refreshed pre-approval `plan_sha256`
+/// committing to frozen child body hashes (plus full VerificationContracts #18), and resumes
+/// cleanly into `FrontierActive` once the operator approves the refreshed `plan_sha256`!
+#[tokio::test]
+async fn p3e_approve_decompose_plan_legacy_missing_snapshot_reauthorizes_with_body_hashes() {
+    run_with_local_env(
+        ArbiterScriptMode::ConvergeOnRound2,
+        |client, state| async move {
+            {
+                let mut st = state.lock().unwrap();
+                st.fail_next_approve_legacy_snapshot_missing = true;
+                st.simulate_reauth_snapshot_refresh = true;
+            }
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 525);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-approve-legacy-reauth",
+                            525,
+                            FeatureInvolvement::Autonomous,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "ApproveDecomposePlan legacy snapshot missing reauth".into(),
+                        decision_topics: vec![],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start approve legacy reauth workflow");
+
+            // ApproveDecomposePlan returned `legacy_plan_snapshot_missing` -> workflow parks
+            // cleanly in `AwaitingPlanApproval` with refreshed pre-approval checkpoint package!
+            let awaiting = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && st.plan_authorization == PlanAuthorization::AwaitingOperator
+                    && st
+                        .checkpoint_package
+                        .as_ref()
+                        .is_some_and(|p| p.spec_summary_md.contains("body_sha256=mock-body-101"))
+            })
+            .await;
+            let pkg = awaiting
+                .checkpoint_package
+                .clone()
+                .expect("refreshed pre-approval checkpoint package");
+            assert_eq!(pkg.verification_contracts.len(), 2);
+            assert!(
+                pkg.verification_contracts
+                    .iter()
+                    .all(|c| c.verification_contract.is_some()),
+                "reauth checkpoint after ApproveDecomposePlan missing snapshot must retain VerificationContracts"
+            );
+
+            // Operator approves the refreshed `plan_sha256` -> resumes into FrontierActive!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_plan,
+                    ApproveFeaturePlanSignal {
+                        planning_revision: pkg.planning_revision,
+                        plan_sha256: pkg.plan_sha256,
+                        approved_child_issue_numbers: vec![101, 102],
+                        operator_login: Some("mikeacjones".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("approve refreshed reauth plan");
+
+            let resumed = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::FrontierActive
+                    && matches!(st.plan_authorization, PlanAuthorization::OperatorApproved { .. })
+            })
+            .await;
+            assert!(resumed.dispatched_child_issues.contains(&101));
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

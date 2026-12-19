@@ -1440,6 +1440,7 @@ mod compat_20406fa_feature_fixture {
                 started_frontier_issue_numbers: vec![101],
                 blocked_issue_numbers: vec![],
                 pinned_comment_id: None,
+                failure_code: None,
             })
         }
     }
@@ -2272,6 +2273,10 @@ mod compat_d3fef61_feature_fixture {
                                     feature_id: start.feature_request.feature_id.clone(),
                                     planning_revision: 1,
                                     package: Box::new(pkg),
+                                    owner: None,
+                                    repo: None,
+                                    parent_issue_number: 0,
+                                    capture_parent_dag_snapshot: false,
                                 },
                                 ActivityOptions::with_start_to_close_timeout(Duration::from_secs(
                                     60,
@@ -2520,6 +2525,7 @@ mod compat_d3fef61_feature_fixture {
                 started_frontier_issue_numbers: vec![101],
                 blocked_issue_numbers: vec![],
                 pinned_comment_id: None,
+                failure_code: None,
             })
         }
 
@@ -2533,6 +2539,7 @@ mod compat_d3fef61_feature_fixture {
                 synced: true,
                 ledger_blocker_id: None,
                 detail: "synced".into(),
+                updated_checkpoint_package: None,
             })
         }
 

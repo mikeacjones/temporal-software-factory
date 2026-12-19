@@ -150,6 +150,7 @@ impl DecomposeTestActivities {
             started_frontier_issue_numbers: vec![101, 102],
             blocked_issue_numbers: vec![103],
             pinned_comment_id: Some(5002),
+            failure_code: None,
         })
     }
 

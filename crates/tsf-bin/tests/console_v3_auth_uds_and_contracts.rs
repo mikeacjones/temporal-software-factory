@@ -5129,7 +5129,51 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     .await;
     assert_eq!(st_stale_rev, StatusCode::CONFLICT);
 
-    // Valid `wayfinder` & `spec` stage approvals reach `signal_approve_feature_stage` cleanly!
+    // #16: Premature `wayfinder` & `spec` stage approvals BEFORE the workflow reaches
+    // `awaiting_wayfinder_approval` / `awaiting_spec_approval` MUST fail closed 409 `stage_not_ready`!
+    let (st_wf_early, body_wf_early) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "wayfinder", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(st_wf_early, StatusCode::CONFLICT, "body: {body_wf_early}");
+    assert_eq!(body_wf_early["code"], "stage_not_ready");
+
+    let (st_spec_early, body_spec_early) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "spec", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(st_spec_early, StatusCode::CONFLICT, "body: {body_spec_early}");
+    assert_eq!(body_spec_early["code"], "stage_not_ready");
+    assert!(orch.stages_approved.lock().unwrap().is_empty());
+
+    // Once workflow enters `awaiting_wayfinder_approval`, `spec` STILL rejects 409 while
+    // `wayfinder` succeeds 200 and signals Temporal (and a second immediate `wayfinder` rejects 409)!
+    ledger
+        .lock()
+        .unwrap()
+        .record_feature_planning_stage(
+            &ho_feature_id,
+            1,
+            "awaiting_wayfinder_approval",
+            1_700_000_000_650,
+        )
+        .unwrap();
+    let (st_spec_still_early, body_spec_still_early) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "spec", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(st_spec_still_early, StatusCode::CONFLICT);
+    assert_eq!(body_spec_still_early["code"], "stage_not_ready");
+
     let (st_wf_ok, body_wf_ok) = post_api(
         &router,
         &remote_token,
@@ -5138,6 +5182,27 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     )
     .await;
     assert_eq!(st_wf_ok, StatusCode::OK, "body: {body_wf_ok}");
+    let (st_wf_dup, body_wf_dup) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "wayfinder", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(st_wf_dup, StatusCode::CONFLICT);
+    assert_eq!(body_wf_dup["code"], "stage_not_ready");
+
+    // Once workflow enters `awaiting_spec_approval`, `spec` succeeds 200 cleanly!
+    ledger
+        .lock()
+        .unwrap()
+        .record_feature_planning_stage(
+            &ho_feature_id,
+            1,
+            "awaiting_spec_approval",
+            1_700_000_000_660,
+        )
+        .unwrap();
     let (st_spec_ok, body_spec_ok) = post_api(
         &router,
         &remote_token,
@@ -5474,10 +5539,12 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
         0
     );
 
-    // #15: Concurrent `POST /api/v1/features` requests with the SAME `Idempotency-Key` and
+    // #9: Concurrent `POST /api/v1/features` requests with the SAME `Idempotency-Key` and
     // omitted `parent_issue_number` claim SQLite (`BEGIN IMMEDIATE`) FIRST so AT MOST ONE
-    // winning creator invokes `gh_operator` (and falls back cleanly to `EnsureFeatureParentIssue`
-    // when GitHub creation fails instead of failing the request or duplicating issues)!
+    // winning creator invokes `gh_operator` AND starts Temporal — a losing concurrent claimant
+    // observing `parent_issue_number == 0` returns 201 immediately WITHOUT starting a racing
+    // Temporal workflow!
+    let started_before_concurrent = orch.started.lock().unwrap().len();
     let make_concurrent_req = || {
         Request::builder()
             .method(Method::POST)
@@ -5523,6 +5590,117 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
             .load(std::sync::atomic::Ordering::SeqCst),
         1,
         "exactly ONE winning creator must invoke gh_operator across concurrent idempotent creates"
+    );
+    assert_eq!(
+        orch.started.lock().unwrap().len(),
+        started_before_concurrent + 1,
+        "losing concurrent claimant with parent_issue_number == 0 must NOT start a racing Temporal workflow"
+    );
+
+    // #17: Concurrent blocker verification fencing (`open -> verifying` strictly fenced with 409)
+    //      AND post-bootstrap B5 guard (`503 temporal_required` when orchestrator is None)!
+    let fenced_blk = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: feature_id.clone(),
+                workitem_id: workitem_id.clone(),
+                kind: ConsoleHumanOnlyBlockerKind::ExternalDashboardSetup,
+                summary: "Concurrent verifying fence test".into(),
+                required_action: "Confirm fence-key".into(),
+                verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                    confirmation_key: "fence-key".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_700_000_000_900,
+            })
+            .unwrap()
+    };
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .mark_human_only_blocker_verifying(&feature_id, &fenced_blk.blocker_id, "mikeacjones", "ok")
+            .expect("first open -> verifying succeeds");
+        let second = guard.mark_human_only_blocker_verifying(
+            &feature_id,
+            &fenced_blk.blocker_id,
+            "mikeacjones",
+            "ok",
+        );
+        assert!(
+            matches!(second, Err(tsf_adapters::ledger_sessions::SessionLedgerError::Conflict(_))),
+            "second concurrent verifying transition must fail with Conflict, got {second:?}"
+        );
+    }
+    let (st_verifying_409, body_verifying_409) = post_api(
+        &router,
+        &remote_token,
+        &format!(
+            "/api/v1/features/{feature_id}/blockers/{}/resolve",
+            fenced_blk.blocker_id
+        ),
+        json!({ "verification_note": "fence-key" }),
+    )
+    .await;
+    assert_eq!(
+        st_verifying_409,
+        StatusCode::CONFLICT,
+        "HTTP resolve on already-verifying blocker must return 409: {body_verifying_409}"
+    );
+
+    // Reopen works ONLY on `verifying`, never on `resolved`!
+    {
+        let guard = ledger.lock().unwrap();
+        let reopened = guard
+            .reopen_human_only_blocker_after_failed_verification(&feature_id, &fenced_blk.blocker_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reopened.status,
+            tsf_policy::console_contracts::ConsoleHumanOnlyBlockerStatus::Open
+        );
+    }
+
+    // Post-bootstrap B5 (`host.toml` present) with `orchestrator: None` MUST return 503
+    // `temporal_required` instead of marking the blocker resolved in SQLite without Temporal!
+    let b5_tmp = tempfile::tempdir().unwrap();
+    std::fs::write(b5_tmp.path().join("host.toml"), "host_name = \"b5-host\"\n").unwrap();
+    let state_b5_no_orch = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::clone(&projects) as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(b5_tmp.path().to_path_buf()),
+    );
+    let router_b5_no_orch = tsf_bin::ui::build_console_router(state_b5_no_orch);
+    let (st_b5_503, body_b5_503) = post_api(
+        &router_b5_no_orch,
+        &remote_token,
+        &format!(
+            "/api/v1/features/{feature_id}/blockers/{}/resolve",
+            fenced_blk.blocker_id
+        ),
+        json!({ "verification_note": "fence-key" }),
+    )
+    .await;
+    assert_eq!(st_b5_503, StatusCode::SERVICE_UNAVAILABLE, "body: {body_b5_503}");
+    assert_eq!(body_b5_503["code"], "temporal_required");
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_human_only_blocker(&fenced_blk.blocker_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        tsf_policy::console_contracts::ConsoleHumanOnlyBlockerStatus::Open,
+        "post-B5 blocker must remain Open when Temporal is unavailable"
     );
 }
 
