@@ -6956,3 +6956,263 @@ async fn dynamic_post_bootstrap_temporal_detection_and_offline_interrupt_fail_cl
     assert_eq!(started.len(), 1);
     assert_eq!(started[0].turn_id, "turn_post_boot_live_temporal");
 }
+
+#[tokio::test]
+async fn empty_set_interrupt_and_close_never_signal_concurrent_turn_and_fence_returns_409() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use tsf_adapters::ledger_sessions::{CreateSessionParams, SessionLedgerError, SubmitTurnParams};
+    use tsf_bin::ui::{
+        DispatchSessionTurnRequest, SessionTurnDispatchError, SessionTurnDispatcher,
+    };
+    use tsf_policy::console_contracts::{
+        SessionExecutionMode, SessionProfile, SessionState, SessionTurnState,
+    };
+
+    type InterruptCallLog = Arc<Mutex<Vec<(String, Option<String>, String)>>>;
+
+    struct RecordingNoWildcardInterruptDispatcher {
+        interrupt_calls: InterruptCallLog,
+    }
+
+    impl SessionTurnDispatcher for RecordingNoWildcardInterruptDispatcher {
+        fn dispatch_turn<'a>(
+            &'a self,
+            _req: DispatchSessionTurnRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<(), SessionTurnDispatchError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn interrupt_turn<'a>(
+            &'a self,
+            session_id: &'a str,
+            turn_id: Option<&'a str>,
+            reason: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, SessionTurnDispatchError>> + Send + 'a>>
+        {
+            self.interrupt_calls.lock().unwrap().push((
+                session_id.to_string(),
+                turn_id.map(str::to_string),
+                reason.to_string(),
+            ));
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let remote_dev = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Empty Fence Mac",
+                ConsoleDevicePlatform::MacosLan,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                now_ms,
+            )
+            .unwrap()
+    };
+    let token = remote_dev.raw_token.to_string();
+
+    let (sid, writer_rev) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::ProjectAssist,
+                project_id: Some("demo-project".into()),
+                repo: None,
+                workitem_id: None,
+                pinned_sha: None,
+                harness: Some("agy".into()),
+                adapter_mode: "stream_json".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Empty-Set Fence Test".into(),
+                created_by_device: remote_dev.device.device_id.clone(),
+                caller_authority: CallerAuthority::RemotePairedDevice,
+                idempotency_key: Some("empty-fence-sess-1".into()),
+                now_ms,
+            })
+            .unwrap();
+        (sess.session_id, att.writer_revision)
+    };
+
+    let interrupt_calls = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = Arc::new(RecordingNoWildcardInterruptDispatcher {
+        interrupt_calls: Arc::clone(&interrupt_calls),
+    });
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects()))
+                as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_session_dispatcher(Arc::clone(&dispatcher) as Arc<dyn SessionTurnDispatcher>),
+    );
+    let router = tsf_bin::ui::build_console_router(state);
+
+    let send_post = |uri: String, body: Value| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("host", "127.0.0.1:7334")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(json!({})))
+        }
+    };
+
+    // 1. Idle session (`active_turn_ids == []`): `/interrupt` MUST NOT call
+    //    `dispatcher.interrupt_turn(&sid, None, ...)` (#10).
+    let (st_int, body_int) = send_post(
+        format!("/api/v1/sessions/{sid}/interrupt"),
+        json!({ "writer_revision": writer_rev, "reason": "idle_stop" }),
+    )
+    .await;
+    assert_eq!(st_int, StatusCode::OK, "body: {body_int}");
+    assert!(
+        interrupt_calls.lock().unwrap().is_empty(),
+        "empty-set /interrupt MUST NOT call dispatcher.interrupt_turn(..., None, ...): {:?}",
+        interrupt_calls.lock().unwrap()
+    );
+
+    // 2. Concurrent Turn B arrives right after empty discovery (`expected_active_turn_ids = &[]`):
+    //    SQLite fenced `/interrupt` and `/close` MUST both return `Conflict("active_turn_changed")`
+    //    without signaling Turn B, leaving Turn B queued and session unclosed (#10)!
+    let turn_b_id = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sid.clone(),
+                caller_device_id: remote_dev.device.device_id.clone(),
+                idempotency_key: "empty-fence-turn-b".into(),
+                prompt: "Concurrent Turn B".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: writer_rev,
+                now_ms: now_ms + 50,
+            })
+            .unwrap()
+            .turn_id
+    };
+    {
+        let guard = ledger.lock().unwrap();
+        let err_int = guard
+            .interrupt_interactive_turn_fenced(
+                &sid,
+                &remote_dev.device.device_id,
+                writer_rev,
+                &[],
+                "stale_empty_interrupt",
+                now_ms + 60,
+            )
+            .expect_err("empty-set fenced interrupt MUST return 409 conflict when Turn B arrived");
+        assert!(
+            matches!(err_int, SessionLedgerError::Conflict(ref msg) if msg.contains("active_turn_changed")),
+            "expected Conflict(active_turn_changed), got: {err_int:?}"
+        );
+
+        let err_close = guard
+            .close_interactive_session_fenced(
+                &sid,
+                &remote_dev.device.device_id,
+                writer_rev,
+                &[],
+                "stale_empty_close",
+                now_ms + 70,
+            )
+            .expect_err("empty-set fenced close MUST return 409 conflict when Turn B arrived");
+        assert!(
+            matches!(err_close, SessionLedgerError::Conflict(ref msg) if msg.contains("active_turn_changed")),
+            "expected Conflict(active_turn_changed), got: {err_close:?}"
+        );
+
+        let active = guard
+            .get_active_turn(&sid)
+            .unwrap()
+            .expect("Turn B MUST remain active and untouched");
+        assert_eq!(active.turn_id, turn_b_id);
+        assert_eq!(active.state, SessionTurnState::Queued);
+        let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+        assert_ne!(sess.state, SessionState::Closed);
+
+        // Complete Turn B so session is idle again before testing empty-set `/close` over HTTP.
+        guard
+            .mark_turn_completed(&sid, &turn_b_id, "done B", 10, None, None, now_ms + 80)
+            .unwrap();
+    }
+
+    // 3. Idle session (`active_turn_ids == []`): `/close` MUST NOT call
+    //    `dispatcher.interrupt_turn(&sid, None, ...)` (#10).
+    let (st_close, body_close) = send_post(
+        format!("/api/v1/sessions/{sid}/close"),
+        json!({ "writer_revision": writer_rev, "reason": "idle_close" }),
+    )
+    .await;
+    assert_eq!(st_close, StatusCode::OK, "body: {body_close}");
+    assert!(
+        interrupt_calls.lock().unwrap().is_empty(),
+        "empty-set /close MUST NOT call dispatcher.interrupt_turn(..., None, ...): {:?}",
+        interrupt_calls.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn lazy_temporal_ui_orchestrator_client_fails_closed_when_temporal_unreachable() {
+    use tsf_bin::ui::UiOrchestratorClient;
+    use tsf_bin::ui::actions::LazyTemporalUiOrchestratorClient;
+    use tsf_workflows::workitem::ResolveHumanBlockerSignal;
+
+    // Bind an ephemeral localhost port and drop it immediately so connection is guaranteed refused.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unused_addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+
+    let tmp = TempDir::new().unwrap();
+    let lazy = LazyTemporalUiOrchestratorClient::new(
+        Some(unused_addr.clone()),
+        "factory",
+        tmp.path().to_path_buf(),
+    )
+    .with_coordinator("factory-coordinator");
+
+    let err = lazy
+        .signal_resolve_human_blocker(
+            "feature-wf-1".to_string(),
+            ResolveHumanBlockerSignal {
+                blocker_id: "blk_1".to_string(),
+                resolution_note: "resolved".to_string(),
+                resolved_by_principal: Some("device:dev_local".to_string()),
+                verification_passed: true,
+            },
+        )
+        .await
+        .expect_err("LazyTemporalUiOrchestratorClient MUST return Err when Temporal is unreachable (#12)");
+    assert!(
+        err.contains("Temporal orchestrator") && err.contains(&unused_addr),
+        "expected clear unreachable error mentioning address '{unused_addr}', got: {err}"
+    );
+}

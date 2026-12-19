@@ -2876,6 +2876,10 @@ impl RunsLedger {
     }
 
     /// Transition a queued turn to `running` and commit `turn.started` BEFORE waking SSE listeners.
+    ///
+    /// Fails closed with [`SessionLedgerError::Conflict`] (`turn_already_terminal: ...`) if the
+    /// turn is no longer `'queued'` (e.g. already `'interrupted'`, `'failed'`, or `'completed'`)
+    /// or if the parent session is `'closed'` (#11).
     #[allow(clippy::too_many_arguments)]
     pub fn mark_turn_running(
         &self,
@@ -2891,15 +2895,27 @@ impl RunsLedger {
     ) -> Result<(), SessionLedgerError> {
         {
             let tx = ImmediateTx::begin(&self.conn)?;
-            self.conn.execute(
+            self.ensure_turn_queued_for_launch(session_id, turn_id)?;
+            let changed = self.conn.execute(
                 "UPDATE interactive_turns
                  SET state = 'running',
                      model = COALESCE(?2, model),
                      resumed_from_summary = CASE WHEN ?3 != 0 THEN 1 ELSE resumed_from_summary END,
                      started_at_ms = COALESCE(started_at_ms, ?4)
-                 WHERE turn_id = ?1 AND state IN ('queued','running')",
-                params![turn_id, model, i64::from(resumed_from_summary), now_ms],
+                 WHERE turn_id = ?1 AND session_id = ?5 AND state = 'queued'",
+                params![
+                    turn_id,
+                    model,
+                    i64::from(resumed_from_summary),
+                    now_ms,
+                    session_id
+                ],
             )?;
+            if changed == 0 {
+                return Err(SessionLedgerError::Conflict(format!(
+                    "turn_already_terminal: turn '{turn_id}' transitioned out of 'queued'"
+                )));
+            }
             self.conn.execute(
                 "UPDATE interactive_sessions
                  SET state = 'running',
@@ -3521,7 +3537,6 @@ impl TurnStreamCommitter {
     ) -> Result<(), SessionLedgerError> {
         if !self.summary.saw_turn_started {
             let kind = self.parser.adapter_kind();
-            self.summary.saw_turn_started = true;
             ledger.mark_turn_running(
                 &self.session_id,
                 &self.turn_id,
@@ -3533,6 +3548,7 @@ impl TurnStreamCommitter {
                 self.fallback_reason.as_deref(),
                 now_ms,
             )?;
+            self.summary.saw_turn_started = true;
             self.summary.committed_events += 1;
         }
         Ok(())
@@ -4696,48 +4712,44 @@ fn stage_provider_credentials_into_home(
     Ok(())
 }
 
-/// Stage an isolated read-only/scratch checkout for `DisposableRunner`, pinning to `req.pinned_sha`
+/// Stage an isolated read-only/scratch checkout for `DisposableRunner`, pinning to `pinned_sha`
 /// from `<state_dir>/mirrors/<owner>__<repo>.git` (or cloning an explicitly configured repo dir)
 /// so the container NEVER mounts a writable host repository directory.
-fn stage_isolated_workspace_checkout(
-    req: &ExecuteTurnAttemptRequest,
-    cfg: &DockerSessionContainerConfig,
+fn stage_isolated_workspace_checkout_owned(
+    repo: Option<&str>,
+    pinned_sha: Option<&str>,
+    state_dir: Option<&Path>,
+    workspace_checkout_dir: Option<&Path>,
     workspace_dest: &Path,
+    deadline: Instant,
 ) -> Result<Option<PathBuf>, SessionRuntimeError> {
-    let pinned_sha = req
-        .pinned_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let pinned_sha = pinned_sha.map(str::trim).filter(|s| !s.is_empty());
 
     // 1. Prefer authoritative host bare mirror (`<state_dir>/mirrors/<owner>__<repo>.git`).
     if let (Some(repo_slug), Some(state_dir)) = (
-        req.repo
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        cfg.state_dir.as_deref(),
-    ) && let Some((owner, repo)) = repo_slug.split_once('/')
+        repo.map(str::trim).filter(|s| !s.is_empty()),
+        state_dir,
+    ) && let Some((owner, repo_name)) = repo_slug.split_once('/')
     {
         let store = BareMirrorStore::in_state_dir(state_dir);
-        if let Ok(mirror_path) = store.repo_mirror_path(owner, repo)
+        if let Ok(mirror_path) = store.repo_mirror_path(owner, repo_name)
             && mirror_path.is_dir()
         {
-            clone_isolated_checkout(&mirror_path, workspace_dest, pinned_sha)?;
+            clone_isolated_checkout(&mirror_path, workspace_dest, pinned_sha, deadline)?;
             return Ok(Some(workspace_dest.to_path_buf()));
         }
     }
 
     // 2. Fallback to configured workspace_checkout_dir (cloning if pinned_sha requested, else
     // mounted strictly `:ro` so host repo files cannot be modified by the container).
-    if let Some(src_dir) = &cfg.workspace_checkout_dir {
+    if let Some(src_dir) = workspace_checkout_dir {
         if let Some(sha) = pinned_sha
             && src_dir.join(".git").exists()
         {
-            clone_isolated_checkout(src_dir, workspace_dest, Some(sha))?;
+            clone_isolated_checkout(src_dir, workspace_dest, Some(sha), deadline)?;
             return Ok(Some(workspace_dest.to_path_buf()));
         }
-        return Ok(Some(src_dir.clone()));
+        return Ok(Some(src_dir.to_path_buf()));
     }
 
     Ok(None)
@@ -4747,7 +4759,13 @@ fn clone_isolated_checkout(
     src_git_dir: &Path,
     dest_dir: &Path,
     pinned_sha: Option<&str>,
+    deadline: Instant,
 ) -> Result<(), SessionRuntimeError> {
+    if Instant::now() >= deadline {
+        return Err(SessionRuntimeError::Executor(
+            "workspace staging deadline exceeded before git clone".into(),
+        ));
+    }
     if dest_dir.exists() {
         let _ = fs::remove_dir_all(dest_dir);
     }
@@ -4765,6 +4783,11 @@ fn clone_isolated_checkout(
             "failed to stage isolated workspace checkout: {}",
             scrub_secrets(String::from_utf8_lossy(&clone_out.stderr).trim())
         )));
+    }
+    if Instant::now() >= deadline {
+        return Err(SessionRuntimeError::Executor(
+            "workspace staging deadline exceeded after git clone".into(),
+        ));
     }
     if let Some(sha) = pinned_sha {
         let co_out = std::process::Command::new("git")
@@ -4784,6 +4807,11 @@ fn clone_isolated_checkout(
                 scrub_secrets(String::from_utf8_lossy(&co_out.stderr).trim())
             )));
         }
+    }
+    if Instant::now() >= deadline {
+        return Err(SessionRuntimeError::Executor(
+            "workspace staging deadline exceeded before stripping git origin".into(),
+        ));
     }
     // Strip host origin path from staged `.git/config`.
     let _ = std::process::Command::new("git")
@@ -4830,15 +4858,62 @@ impl DockerSessionContainerExecutor {
         &self.config
     }
 
+    /// Maximum time allowed for `docker rm -f` teardown so a hung Docker daemon cannot outlive
+    /// the Temporal activity deadline (#13).
+    const DOCKER_TEARDOWN_MAX_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Short bounded teardown grace when `attempt_deadline` has already elapsed during streaming,
+    /// ensuring `docker rm -f` still gets a chance to stop the container without hanging (#13).
+    const DOCKER_TEARDOWN_MIN_GRACE: Duration = Duration::from_millis(500);
+    const DOCKER_TEARDOWN_EXPIRED_GRACE: Duration = Duration::from_secs(2);
+
+    fn teardown_budget_for_deadline(attempt_deadline: Instant, attempt_budget: Duration) -> Duration {
+        let remaining = attempt_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            attempt_budget
+                .min(Self::DOCKER_TEARDOWN_EXPIRED_GRACE)
+                .max(Self::DOCKER_TEARDOWN_MIN_GRACE)
+        } else {
+            remaining
+                .min(Self::DOCKER_TEARDOWN_MAX_TIMEOUT)
+                .max(Self::DOCKER_TEARDOWN_MIN_GRACE)
+        }
+    }
+
     async fn kill_docker_container(docker_bin: &Path, container_name: &str) -> Result<(), String> {
-        let out = TokioCommand::new(docker_bin)
+        Self::kill_docker_container_bounded(
+            docker_bin,
+            container_name,
+            Self::DOCKER_TEARDOWN_MAX_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn kill_docker_container_bounded(
+        docker_bin: &Path,
+        container_name: &str,
+        max_wait: Duration,
+    ) -> Result<(), String> {
+        let budget = max_wait.min(Self::DOCKER_TEARDOWN_MAX_TIMEOUT);
+        let child = TokioCommand::new(docker_bin)
             .args(["rm", "-f", container_name])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| format!("failed to run docker rm -f {container_name}: {e}"))?;
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("failed to spawn docker rm -f {container_name}: {e}"))?;
+        let out = match tokio::time::timeout(budget, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return Err(format!("failed to run docker rm -f {container_name}: {e}"));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "docker rm -f {container_name} timed out after {}ms",
+                    budget.as_millis()
+                ));
+            }
+        };
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !stderr.contains("No such container") {
@@ -4936,8 +5011,44 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     &st.home_dir,
                     req.adapter_kind,
                 )?;
+                let remaining_for_staging =
+                    attempt_deadline.saturating_duration_since(Instant::now());
+                if remaining_for_staging.is_zero() {
+                    return Ok(ExecuteTurnAttemptOutput {
+                        timed_out: true,
+                        ..Default::default()
+                    });
+                }
+                let stage_repo = req.repo.clone();
+                let stage_pinned_sha = req.pinned_sha.clone();
+                let stage_state_dir = self.config.state_dir.clone();
+                let stage_workspace_checkout = self.config.workspace_checkout_dir.clone();
+                let stage_dest = st.workspace_dir.clone();
+                let stage_task = tokio::task::spawn_blocking(move || {
+                    stage_isolated_workspace_checkout_owned(
+                        stage_repo.as_deref(),
+                        stage_pinned_sha.as_deref(),
+                        stage_state_dir.as_deref(),
+                        stage_workspace_checkout.as_deref(),
+                        &stage_dest,
+                        attempt_deadline,
+                    )
+                });
                 staged_workspace =
-                    stage_isolated_workspace_checkout(&req, &self.config, &st.workspace_dir)?;
+                    match tokio::time::timeout(remaining_for_staging, stage_task).await {
+                        Ok(Ok(res)) => res?,
+                        Ok(Err(join_err)) => {
+                            return Err(SessionRuntimeError::Executor(format!(
+                                "isolated workspace staging task failed: {join_err}"
+                            )));
+                        }
+                        Err(_elapsed) => {
+                            return Ok(ExecuteTurnAttemptOutput {
+                                timed_out: true,
+                                ..Default::default()
+                            });
+                        }
+                    };
                 if let Some(ref bundle) = req.restored_continuation {
                     stage_restored_continuation_dir(&st.continuation_dir, bundle)?;
                 }
@@ -5098,6 +5209,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| {
                     SessionRuntimeError::Executor(format!(
@@ -5384,18 +5496,32 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 Err(_elapsed) => {
                     timed_out = true;
                     drop(stdin_opt.take());
-                    let _ =
-                        Self::kill_docker_container(&self.config.docker_bin, &req.container_name)
-                            .await;
-                    let _ = child.kill().await;
+                    let teardown_budget =
+                        Self::teardown_budget_for_deadline(attempt_deadline, attempt_budget);
+                    let _ = Self::kill_docker_container_bounded(
+                        &self.config.docker_bin,
+                        &req.container_name,
+                        teardown_budget,
+                    )
+                    .await;
+                    let _ = child.start_kill();
                 }
                 Ok(Err(err)) => {
                     drop(stdin_opt.take());
-                    let _ =
-                        Self::kill_docker_container(&self.config.docker_bin, &req.container_name)
-                            .await;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let teardown_budget =
+                        Self::teardown_budget_for_deadline(attempt_deadline, attempt_budget);
+                    let _ = Self::kill_docker_container_bounded(
+                        &self.config.docker_bin,
+                        &req.container_name,
+                        teardown_budget,
+                    )
+                    .await;
+                    let _ = child.start_kill();
+                    let wait_budget = attempt_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Self::DOCKER_TEARDOWN_EXPIRED_GRACE)
+                        .max(Duration::from_millis(200));
+                    let _ = tokio::time::timeout(wait_budget, child.wait()).await;
                     if let Some(broker) = broker_guard.take() {
                         broker.shutdown().await;
                     }
@@ -5404,30 +5530,81 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 Ok(Ok(())) => {
                     if interrupted || yielded_reason.is_some() {
                         drop(stdin_opt.take());
-                        let _ = Self::kill_docker_container(
+                        let teardown_budget =
+                            Self::teardown_budget_for_deadline(attempt_deadline, attempt_budget);
+                        let _ = Self::kill_docker_container_bounded(
                             &self.config.docker_bin,
                             &req.container_name,
+                            teardown_budget,
                         )
                         .await;
-                        let _ = child.kill().await;
+                        let _ = child.start_kill();
                     }
                 }
             }
 
-            let status = child.wait().await.map_err(|e| {
-                SessionRuntimeError::Executor(format!("failed waiting on session container: {e}"))
-            })?;
-            let stderr_raw = match stderr_task {
-                Some(h) => {
-                    if timed_out || interrupted || yielded_reason.is_some() {
-                        match tokio::time::timeout(Duration::from_millis(200), h).await {
-                            Ok(Ok(s)) => s,
-                            _ => String::new(),
+            // Bound final `child.wait()` under `attempt_deadline` with `start_kill()` fallback so
+            // a hung container exit after stdout EOF cannot outlive the turn deadline (#13).
+            let status_opt: Option<std::process::ExitStatus> =
+                if timed_out || interrupted || yielded_reason.is_some() {
+                    let wait_budget = attempt_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Self::DOCKER_TEARDOWN_EXPIRED_GRACE)
+                        .max(Duration::from_millis(200));
+                    match tokio::time::timeout(wait_budget, child.wait()).await {
+                        Ok(Ok(s)) => Some(s),
+                        Ok(Err(_)) | Err(_) => {
+                            let _ = child.start_kill();
+                            None
                         }
-                    } else {
-                        h.await.unwrap_or_default()
                     }
-                }
+                } else {
+                    let wait_budget = attempt_deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(wait_budget, child.wait()).await {
+                        Ok(Ok(s)) => Some(s),
+                        Ok(Err(e)) => {
+                            return Err(SessionRuntimeError::Executor(format!(
+                                "failed waiting on session container: {e}"
+                            )));
+                        }
+                        Err(_elapsed) => {
+                            timed_out = true;
+                            let teardown_budget = Self::teardown_budget_for_deadline(
+                                attempt_deadline,
+                                attempt_budget,
+                            );
+                            let _ = Self::kill_docker_container_bounded(
+                                &self.config.docker_bin,
+                                &req.container_name,
+                                teardown_budget,
+                            )
+                            .await;
+                            let _ = child.start_kill();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(300),
+                                child.wait(),
+                            )
+                            .await;
+                            None
+                        }
+                    }
+                };
+            let stderr_budget = if timed_out || interrupted || yielded_reason.is_some() {
+                Duration::from_millis(200)
+            } else {
+                attempt_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Self::DOCKER_TEARDOWN_EXPIRED_GRACE)
+                    .max(Duration::from_millis(200))
+            };
+            let stderr_raw = match stderr_task {
+                Some(mut h) => match tokio::time::timeout(stderr_budget, &mut h).await {
+                    Ok(Ok(s)) => s,
+                    _ => {
+                        h.abort();
+                        String::new()
+                    }
+                },
                 None => String::new(),
             };
             let stderr_tail = {
@@ -5485,13 +5662,13 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     interrupted: true,
                     timed_out: false,
                     yielded_reason: None,
-                    exit_code: status.code(),
+                    exit_code: status_opt.and_then(|s| s.code()),
                     stderr_tail,
                     continuation_oversized: false,
                 });
             }
 
-            let exit_code = Some(status.code().unwrap_or(-1));
+            let exit_code = Some(status_opt.and_then(|s| s.code()).unwrap_or(-1));
 
             // 5. Capture allowlisted continuation files AFTER exit (DisposableRunner only, when exit_code == 0).
             let (extracted_continuation_files, continuation_oversized) = if exit_code == Some(0)
@@ -5921,26 +6098,55 @@ impl InteractiveSessionRuntime {
         };
         let turn_deadline = Instant::now() + overall_timeout;
 
-        // 1. Inspect session metadata + prior continuation coordinates & verify continuation_sha256.
-        let (cont_meta, has_prior_turns, session_project_id, session_repo, session_pinned_sha, session_principal) = {
+        // 1. Verify in SQLite that the turn is STILL `'queued'` and the parent session is NOT
+        //    `'closed'` BEFORE staging or launching any container (#11), then inspect session
+        //    metadata + prior continuation coordinates & verify continuation_sha256.
+        let (cont_meta, has_prior_turns, session_project_id, session_repo, session_pinned_sha, session_principal, prelaunch_terminal) = {
             let guard = self
                 .ledger
                 .lock()
                 .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
             let meta = guard.get_session_continuation_meta(&req.session_id)?;
-            let prior = guard.session_has_prior_turns(&req.session_id, &req.turn_id)?;
-            let session = guard.get_interactive_session(&req.session_id)?;
-            let (project_id, repo, pinned_sha, principal) = match session {
-                Some(s) => (
-                    s.project_id,
-                    s.repo,
-                    s.pinned_sha,
-                    Some(format!("device:{}", s.created_by_device)),
-                ),
-                None => (None, None, None, None),
+            let terminal = match guard.ensure_turn_queued_for_launch(&req.session_id, &req.turn_id) {
+                Ok(()) => false,
+                Err(SessionLedgerError::Conflict(ref msg))
+                    if msg.starts_with("turn_already_terminal:") =>
+                {
+                    true
+                }
+                Err(err) => return Err(SessionRuntimeError::Ledger(err)),
             };
-            (meta, prior, project_id, repo, pinned_sha, principal)
+            if terminal {
+                (meta, false, None, None, None, None, true)
+            } else {
+                let prior = guard.session_has_prior_turns(&req.session_id, &req.turn_id)?;
+                let session = guard.get_interactive_session(&req.session_id)?;
+                let (project_id, repo, pinned_sha, principal) = match session {
+                    Some(s) => (
+                        s.project_id,
+                        s.repo,
+                        s.pinned_sha,
+                        Some(format!("device:{}", s.created_by_device)),
+                    ),
+                    None => (None, None, None, None),
+                };
+                (meta, prior, project_id, repo, pinned_sha, principal, false)
+            }
         };
+        if prelaunch_terminal {
+            return Ok(RunInteractiveTurnOutcome {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                state: SessionTurnState::Interrupted,
+                cli_session_ref: cont_meta.cli_session_ref,
+                continuation_sha256: cont_meta.continuation_sha256,
+                resumed_from_summary: false,
+                fallback_reason: None,
+                committed_events: 0,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
+            });
+        }
 
         let restore_outcome = self.continuations.load_and_verify_bundle(
             &req.session_id,
@@ -6012,6 +6218,34 @@ impl InteractiveSessionRuntime {
 
         loop {
             attempt_num += 1;
+            // Re-check SQLite before launching each attempt so a queued turn interrupted
+            // concurrently (including before a continuation-fallback retry) never launches a
+            // container or writes `turn.started` (#11).
+            {
+                let guard = self.ledger.lock().map_err(|_| {
+                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                })?;
+                match guard.ensure_turn_queued_for_launch(&req.session_id, &req.turn_id) {
+                    Ok(()) => {}
+                    Err(SessionLedgerError::Conflict(ref msg))
+                        if msg.starts_with("turn_already_terminal:") =>
+                    {
+                        return Ok(RunInteractiveTurnOutcome {
+                            session_id: req.session_id.clone(),
+                            turn_id: req.turn_id.clone(),
+                            state: SessionTurnState::Interrupted,
+                            cli_session_ref: cont_meta.cli_session_ref,
+                            continuation_sha256: cont_meta.continuation_sha256,
+                            resumed_from_summary,
+                            fallback_reason,
+                            committed_events: 0,
+                            yielded_awaiting_operator: false,
+                            yield_reason: None,
+                        });
+                    }
+                    Err(err) => return Err(SessionRuntimeError::Ledger(err)),
+                }
+            }
             let remaining_timeout = turn_deadline.saturating_duration_since(Instant::now());
             if remaining_timeout.is_zero() {
                 attempt_out = ExecuteTurnAttemptOutput {
@@ -6060,13 +6294,15 @@ impl InteractiveSessionRuntime {
             )
             .with_initial_context(req.model.clone(), cli_session_ref.clone());
 
+            let cancel_on_terminal = cancel.clone();
             let exec_fut =
                 self.executor
                     .execute_attempt_streaming(attempt_req, cancel.clone(), line_tx);
             let consume_fut = async move {
                 let mut stream_err: Option<SessionRuntimeError> = None;
+                let mut turn_already_terminal = false;
                 while let Some(line) = line_rx.recv().await {
-                    if stream_err.is_some() {
+                    if stream_err.is_some() || turn_already_terminal {
                         continue;
                     }
                     match ledger_for_stream.lock() {
@@ -6074,7 +6310,16 @@ impl InteractiveSessionRuntime {
                             if let Err(err) =
                                 live_committer.ingest_line(&guard, &line, current_unix_ms())
                             {
-                                stream_err = Some(SessionRuntimeError::Ledger(err));
+                                if matches!(
+                                    err,
+                                    SessionLedgerError::Conflict(ref msg)
+                                        if msg.starts_with("turn_already_terminal:")
+                                ) {
+                                    turn_already_terminal = true;
+                                    cancel_on_terminal.cancel("turn_already_terminal");
+                                } else {
+                                    stream_err = Some(SessionRuntimeError::Ledger(err));
+                                }
                             }
                         }
                         Err(_) => {
@@ -6084,11 +6329,26 @@ impl InteractiveSessionRuntime {
                         }
                     }
                 }
-                (live_committer, stream_err)
+                (live_committer, stream_err, turn_already_terminal)
             };
 
-            let (exec_res, (finished_committer, stream_err)) = tokio::join!(exec_fut, consume_fut);
+            let (exec_res, (finished_committer, stream_err, turn_already_terminal)) =
+                tokio::join!(exec_fut, consume_fut);
             committer = finished_committer;
+            if turn_already_terminal {
+                return Ok(RunInteractiveTurnOutcome {
+                    session_id: req.session_id.clone(),
+                    turn_id: req.turn_id.clone(),
+                    state: SessionTurnState::Interrupted,
+                    cli_session_ref: cont_meta.cli_session_ref,
+                    continuation_sha256: cont_meta.continuation_sha256,
+                    resumed_from_summary,
+                    fallback_reason,
+                    committed_events: committer.summary().committed_events,
+                    yielded_awaiting_operator: false,
+                    yield_reason: None,
+                });
+            }
             attempt_out = exec_res?;
             if let Some(err) = stream_err {
                 return Err(err);
@@ -6259,6 +6519,28 @@ impl InteractiveSessionRuntime {
                         ));
                     }
                 }
+            } else {
+                // Yielded turn captured zero allowlisted continuation files (or no cli_session_ref):
+                // explicitly invalidate any prior-turn continuation bundle + DB digest so stale
+                // prior-turn metadata is NEVER retained across a yield (#14).
+                tracing::info!(
+                    session_id = %req.session_id,
+                    turn_id = %req.turn_id,
+                    "yielded turn captured no continuation files; clearing prior continuation metadata for summary fallback"
+                );
+                let _ = self.continuations.clear_bundle(&req.session_id);
+                {
+                    let guard = self.ledger.lock().map_err(|_| {
+                        SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                    })?;
+                    guard.clear_session_continuation(&req.session_id, finished_ms)?;
+                }
+                final_cli_ref = None;
+                saved_sha = None;
+                fallback_reason = Some(
+                    "continuation_empty_on_yield: yielded turn produced zero allowlisted continuation files; transcript summary fallback armed for next turn"
+                        .to_string(),
+                );
             }
             let final_msg = committer.summary().final_message.clone();
             {

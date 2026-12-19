@@ -12,8 +12,10 @@
 //!    blocking on `tsf worker` during `40m` phased deploy drains.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_lc_rs::rand::fill as random_fill;
 use axum::Json;
@@ -56,6 +58,7 @@ use tsf_workflows::workitem::{
 };
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
+use crate::temporal::connect_temporal_client;
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 
@@ -328,6 +331,283 @@ impl UiOrchestratorClient for TemporalUiOrchestratorClient {
                 )
                 .await
                 .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Lazily reconnecting Temporal gRPC implementation of [`UiOrchestratorClient`].
+///
+/// Holds `(temporal_address, namespace, state_dir)` plus a `tokio::sync::Mutex<Option<TemporalUiOrchestratorClient>>`
+/// so a long-lived `tsf console helper` started before B5 automatically connects to Temporal
+/// once `:7333` comes up (and reconnects after transient transport failures), NEVER silently
+/// bypassing Temporal after B5 (#12).
+pub struct LazyTemporalUiOrchestratorClient {
+    temporal_address: Option<String>,
+    namespace: String,
+    profile: String,
+    state_dir: PathBuf,
+    timing: WorkflowTimingConfig,
+    coordinator_workflow_id: Option<String>,
+    client: tokio::sync::Mutex<Option<TemporalUiOrchestratorClient>>,
+}
+
+impl LazyTemporalUiOrchestratorClient {
+    const LAZY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    pub fn new(
+        temporal_address: Option<String>,
+        namespace: impl Into<String>,
+        state_dir: PathBuf,
+    ) -> Self {
+        Self {
+            temporal_address,
+            namespace: namespace.into(),
+            profile: "factory".to_string(),
+            state_dir,
+            timing: WorkflowTimingConfig::production(),
+            coordinator_workflow_id: None,
+            client: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = profile.into();
+        self
+    }
+
+    pub fn with_timing(mut self, timing: WorkflowTimingConfig) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    pub fn with_coordinator(mut self, coordinator_workflow_id: impl Into<String>) -> Self {
+        self.coordinator_workflow_id = Some(coordinator_workflow_id.into());
+        self
+    }
+
+    pub fn with_initial_client(self, client: Client) -> Self {
+        let mut wrapped = TemporalUiOrchestratorClient::new(client).with_timing(self.timing);
+        if let Some(ref coord) = self.coordinator_workflow_id {
+            wrapped = wrapped.with_coordinator(coord.clone());
+        }
+        Self {
+            client: tokio::sync::Mutex::new(Some(wrapped)),
+            ..self
+        }
+    }
+
+    async fn resolve_client(&self) -> Result<TemporalUiOrchestratorClient, String> {
+        {
+            let guard = self.client.lock().await;
+            if let Some(existing) = guard.as_ref() {
+                return Ok(existing.clone());
+            }
+        }
+
+        let connected = if let Some(ref addr) = self.temporal_address {
+            match tokio::time::timeout(
+                Self::LAZY_CONNECT_TIMEOUT,
+                connect_temporal_client(Some(addr.as_str()), Some(self.namespace.as_str()), &self.profile),
+            )
+            .await
+            {
+                Ok(Ok(client)) => client,
+                Ok(Err(err)) => {
+                    return Err(format!(
+                        "Temporal orchestrator unreachable at '{addr}' (namespace='{}', state_dir='{}'): {err}",
+                        self.namespace,
+                        self.state_dir.display()
+                    ));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "Temporal orchestrator connection timed out at '{addr}' (namespace='{}', state_dir='{}')",
+                        self.namespace,
+                        self.state_dir.display()
+                    ));
+                }
+            }
+        } else {
+            let first = tokio::time::timeout(
+                Self::LAZY_CONNECT_TIMEOUT,
+                connect_temporal_client(None, Some(self.namespace.as_str()), &self.profile),
+            )
+            .await;
+            match first {
+                Ok(Ok(client)) => client,
+                first_err => {
+                    let fallback = tokio::time::timeout(
+                        Self::LAZY_CONNECT_TIMEOUT,
+                        connect_temporal_client(
+                            Some("127.0.0.1:7333"),
+                            Some(self.namespace.as_str()),
+                            &self.profile,
+                        ),
+                    )
+                    .await;
+                    match fallback {
+                        Ok(Ok(client)) => client,
+                        Ok(Err(err)) => {
+                            let first_detail = match first_err {
+                                Ok(Err(e)) => e.to_string(),
+                                Err(_) => "timed out".to_string(),
+                                Ok(Ok(_)) => unreachable!(),
+                            };
+                            return Err(format!(
+                                "Temporal orchestrator unreachable (profile='{}': {first_detail}; fallback '127.0.0.1:7333': {err}; namespace='{}', state_dir='{}')",
+                                self.profile,
+                                self.namespace,
+                                self.state_dir.display()
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "Temporal orchestrator connection timed out (profile='{}', fallback='127.0.0.1:7333', namespace='{}', state_dir='{}')",
+                                self.profile,
+                                self.namespace,
+                                self.state_dir.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut wrapped = TemporalUiOrchestratorClient::new(connected).with_timing(self.timing);
+        if let Some(ref coord) = self.coordinator_workflow_id {
+            wrapped = wrapped.with_coordinator(coord.clone());
+        }
+        let mut guard = self.client.lock().await;
+        *guard = Some(wrapped.clone());
+        Ok(wrapped)
+    }
+
+    async fn clear_cached_client(&self) {
+        *self.client.lock().await = None;
+    }
+}
+
+impl UiOrchestratorClient for LazyTemporalUiOrchestratorClient {
+    fn start_inception_workflow<'a>(
+        &'a self,
+        input: WorkItemWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client.start_inception_workflow(input).await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
+        })
+    }
+
+    fn pick_inception_slug<'a>(
+        &'a self,
+        workflow_id: String,
+        choice: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client.pick_inception_slug(workflow_id, choice).await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
+        })
+    }
+
+    fn start_feature_workitem<'a>(
+        &'a self,
+        input: WorkItemWorkflowInput,
+        signal: StartFeaturePlanningSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client.start_feature_workitem(input, signal).await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
+        })
+    }
+
+    fn signal_approve_feature_stage<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeatureStageSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client.signal_approve_feature_stage(workflow_id, signal).await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
+        })
+    }
+
+    fn signal_approve_feature_plan<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeaturePlanSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client.signal_approve_feature_plan(workflow_id, signal).await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
+        })
+    }
+
+    fn signal_request_feature_plan_changes<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: RequestFeaturePlanChangesSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client
+                .signal_request_feature_plan_changes(workflow_id, signal)
+                .await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
+        })
+    }
+
+    fn signal_resolve_human_blocker<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ResolveHumanBlockerSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client
+                .signal_resolve_human_blocker(workflow_id, signal)
+                .await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
+        })
+    }
+
+    fn signal_notify_child_merged<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: NotifyChildMergedSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.resolve_client().await?;
+            let res = client.signal_notify_child_merged(workflow_id, signal).await;
+            if res.is_err() {
+                self.clear_cached_client().await;
+            }
+            res
         })
     }
 }

@@ -4568,3 +4568,510 @@ fn bootstrap_proposal_envelope_enforces_host_onboarding_target_confinement() {
     assert!(targets.contains(&"host:docker_daemon-1"));
     assert_eq!(targets.len(), 3);
 }
+
+#[tokio::test]
+async fn already_interrupted_or_closed_queued_turn_skips_container_launch_and_rejects_mark_turn_running()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tsf_adapters::ledger_sessions::SessionLedgerError;
+
+    struct CountingExecutor {
+        launches: Arc<AtomicUsize>,
+        interrupt_before_stdout: Option<(Arc<Mutex<RunsLedger>>, String, String)>,
+    }
+
+    impl SessionTurnExecutor for CountingExecutor {
+        fn execute_attempt<'a>(
+            &'a self,
+            _req: ExecuteTurnAttemptRequest,
+            _cancel: TurnCancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ExecuteTurnAttemptOutput, SessionRuntimeError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            let race = self.interrupt_before_stdout.clone();
+            Box::pin(async move {
+                if let Some((ledger, sid, tid)) = race {
+                    let guard = ledger.lock().unwrap();
+                    let _ = guard
+                        .mark_turn_interrupted_runtime(&sid, &tid, "race_stop", false, 1_765_300_005_000)
+                        .unwrap();
+                }
+                Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines: vec![
+                        r#"{"event":"init","conversation_id":"conv_should_not_start","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                        r#"{"event":"result","conversation_id":"conv_should_not_start","result":{"response":"Should never commit"}}"#.into(),
+                    ],
+                    exit_code: Some(0),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    // Case A: Queued turn interrupted BEFORE `execute_turn` runs -> 0 container launches,
+    // `mark_turn_running` returns `Conflict("turn_already_terminal: ...")`, 0 `turn.started` events (#11).
+    {
+        let (tmp, ledger) = open_temp_ledger();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let rt = InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            tmp.path(),
+            Arc::new(CountingExecutor {
+                launches: Arc::clone(&launches),
+                interrupt_before_stdout: None,
+            }),
+        );
+        let (sid, tid) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::ProjectAssist,
+            SessionExecutionMode::DisposableRunner,
+            "agy",
+            "Queued turn interrupted before launch",
+            "pre-launch-int-1",
+        );
+        {
+            let guard = ledger.lock().unwrap();
+            let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+            guard
+                .interrupt_interactive_turn_fenced(
+                    &sid,
+                    "dev_local_1",
+                    sess.writer_revision,
+                    std::slice::from_ref(&tid),
+                    "operator",
+                    1_765_300_005_000,
+                )
+                .unwrap();
+
+            let err = guard
+                .mark_turn_running(
+                    &sid,
+                    &tid,
+                    "agy",
+                    Some("gemini-4-neon-high"),
+                    "stream_json",
+                    None,
+                    false,
+                    None,
+                    1_765_300_006_000,
+                )
+                .expect_err("mark_turn_running MUST reject already-interrupted turn");
+            assert!(
+                matches!(err, SessionLedgerError::Conflict(ref msg) if msg.contains("turn_already_terminal")),
+                "expected Conflict(turn_already_terminal), got: {err:?}"
+            );
+        }
+
+        let out = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                run_id: None,
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                harness: "agy".into(),
+                adapter_mode: Some("stream_json".into()),
+                model: None,
+                prompt: "Queued turn interrupted before launch".into(),
+                timeout_secs: None,
+            })
+            .await
+            .expect("already-interrupted turn exits cleanly without error");
+        assert_eq!(out.state, SessionTurnState::Interrupted);
+        assert_eq!(out.committed_events, 0);
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "ZERO container launches may occur for an already-interrupted queued turn (#11)"
+        );
+
+        let guard = ledger.lock().unwrap();
+        let events = guard.list_session_events_after(&sid, 0, 50).unwrap().events;
+        assert!(
+            !events.iter().any(|e| e.kind == SessionEventKind::TurnStarted),
+            "must NOT commit turn.started for an already-interrupted turn: {events:?}"
+        );
+        let turns = guard.list_session_turns(&sid).unwrap();
+        assert_eq!(turns[0].state, SessionTurnState::Interrupted);
+    }
+
+    // Case B: Session closed BEFORE `execute_turn` runs -> 0 container launches, 0 `turn.started` (#11).
+    {
+        let (tmp, ledger) = open_temp_ledger();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let rt = InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            tmp.path(),
+            Arc::new(CountingExecutor {
+                launches: Arc::clone(&launches),
+                interrupt_before_stdout: None,
+            }),
+        );
+        let (sid, tid) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::ProjectAssist,
+            SessionExecutionMode::DisposableRunner,
+            "agy",
+            "Queued turn on closed session",
+            "pre-launch-close-1",
+        );
+        {
+            let guard = ledger.lock().unwrap();
+            let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+            guard
+                .close_interactive_session_fenced(
+                    &sid,
+                    "dev_local_1",
+                    sess.writer_revision,
+                    std::slice::from_ref(&tid),
+                    "closed_before_launch",
+                    1_765_300_007_000,
+                )
+                .unwrap();
+        }
+        let out = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                run_id: None,
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                harness: "agy".into(),
+                adapter_mode: Some("stream_json".into()),
+                model: None,
+                prompt: "Queued turn on closed session".into(),
+                timeout_secs: None,
+            })
+            .await
+            .expect("closed-session turn exits cleanly");
+        assert_eq!(out.state, SessionTurnState::Interrupted);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        let guard = ledger.lock().unwrap();
+        let events = guard.list_session_events_after(&sid, 0, 50).unwrap().events;
+        assert!(!events.iter().any(|e| e.kind == SessionEventKind::TurnStarted));
+    }
+
+    // Case C: Turn interrupted concurrently right AFTER launch check, BEFORE `turn.started` ->
+    // `mark_turn_running` rejects it and `execute_turn_inner` exits cleanly as Interrupted with
+    // zero `turn.started` or `turn.failed` events (#11).
+    {
+        let (tmp, ledger) = open_temp_ledger();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let (sid, tid) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::ProjectAssist,
+            SessionExecutionMode::DisposableRunner,
+            "agy",
+            "Turn interrupted right before stdout",
+            "race-int-stdout-1",
+        );
+        let rt = InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            tmp.path(),
+            Arc::new(CountingExecutor {
+                launches: Arc::clone(&launches),
+                interrupt_before_stdout: Some((Arc::clone(&ledger), sid.clone(), tid.clone())),
+            }),
+        );
+        let out = rt
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                run_id: None,
+                profile: SessionProfile::ProjectAssist,
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                harness: "agy".into(),
+                adapter_mode: Some("stream_json".into()),
+                model: None,
+                prompt: "Turn interrupted right before stdout".into(),
+                timeout_secs: None,
+            })
+            .await
+            .expect("mid-start interrupted turn exits cleanly");
+        assert_eq!(out.state, SessionTurnState::Interrupted);
+        let guard = ledger.lock().unwrap();
+        let events = guard.list_session_events_after(&sid, 0, 50).unwrap().events;
+        assert!(
+            !events.iter().any(|e| e.kind == SessionEventKind::TurnStarted),
+            "late stdout MUST NOT commit turn.started after turn became interrupted"
+        );
+        assert!(
+            !events.iter().any(|e| e.kind == SessionEventKind::TurnFailed),
+            "late stdout rejection MUST NOT commit turn.failed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn docker_container_lifecycle_bounds_hung_child_wait_and_hung_teardown_under_turn_deadline() {
+    let (tmp, ledger) = open_temp_ledger();
+    let fake_docker = tmp.path().join("fake-docker-hung-wait-and-rm.sh");
+    // Emits turn/started, closes stdout immediately (so streaming loop sees EOF), then sleeps
+    // 30s before exiting (simulating a hung `child.wait()`). Meanwhile `docker rm -f` ALSO
+    // sleeps 30s (simulating a hung Docker daemon during teardown).
+    fs::write(
+        &fake_docker,
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "rm" ]; then
+  sleep 30
+  exit 0
+fi
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex-hung-wait"}}'
+IFS= read -r _
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_hung_wait"}}}'
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_hung_wait","model":"gpt-6.3-astra"}}'
+exec 1>&-
+exec 2>&-
+sleep 30
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Hung wait and teardown",
+        "hung-lifecycle-1",
+    );
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_turn_timeout(Duration::from_millis(300)),
+        )),
+    );
+
+    let start = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        rt.execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Hung wait and teardown".into(),
+            timeout_secs: None,
+        }),
+    )
+    .await
+    .expect("bounded lifecycle MUST finish well before 30s hung wait/rm (#13)")
+    .expect("timeout returns Failed outcome");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "elapsed={:?}",
+        start.elapsed()
+    );
+    assert_eq!(out.state, SessionTurnState::Failed);
+    let turns = ledger.lock().unwrap().list_session_turns(&sid).unwrap();
+    assert_eq!(turns[0].failure_bucket.as_deref(), Some("timeout_exceeded"));
+}
+
+#[tokio::test]
+async fn turn_yield_empty_continuation_capture_clears_stale_digest() {
+    use tsf_adapters::session_runtime::TurnYieldReason;
+
+    struct EmptyYieldCaptureExecutor {
+        step: Arc<Mutex<u8>>,
+        seen_resumed_from_summary: Arc<Mutex<Vec<bool>>>,
+    }
+    impl SessionTurnExecutor for EmptyYieldCaptureExecutor {
+        fn execute_attempt<'a>(
+            &'a self,
+            req: ExecuteTurnAttemptRequest,
+            _cancel: TurnCancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ExecuteTurnAttemptOutput, SessionRuntimeError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.seen_resumed_from_summary
+                .lock()
+                .unwrap()
+                .push(req.resumed_from_summary);
+            let step = {
+                let mut g = self.step.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            Box::pin(async move {
+                match step {
+                    1 => {
+                        let mut files = BTreeMap::new();
+                        files.insert("transcript.jsonl".into(), "{\"turn\":1}\n".into());
+                        Ok(ExecuteTurnAttemptOutput {
+                            stdout_lines: vec![
+                                r#"{"event":"init","conversation_id":"conv_empty_yield_1","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                                r#"{"event":"result","conversation_id":"conv_empty_yield_1","result":{"response":"Turn 1 done."}}"#.into(),
+                            ],
+                            extracted_continuation_files: files,
+                            exit_code: Some(0),
+                            ..Default::default()
+                        })
+                    }
+                    2 => Ok(ExecuteTurnAttemptOutput {
+                        stdout_lines: vec![
+                            r#"{"event":"init","conversation_id":"conv_empty_yield_1","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                            r#"{"event":"agent_response","agent_response":{"text_delta":"Awaiting operator..."}}"#.into(),
+                        ],
+                        // Zero allowed continuation files captured on yield (#14)!
+                        extracted_continuation_files: BTreeMap::new(),
+                        yielded_reason: Some(TurnYieldReason::QuestionRequested),
+                        continuation_oversized: false,
+                        ..Default::default()
+                    }),
+                    _ => Ok(ExecuteTurnAttemptOutput {
+                        stdout_lines: vec![
+                            r#"{"event":"init","conversation_id":"conv_empty_yield_3","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                            r#"{"event":"result","conversation_id":"conv_empty_yield_3","result":{"response":"Turn 3 resumed from summary."}}"#.into(),
+                        ],
+                        exit_code: Some(0),
+                        ..Default::default()
+                    }),
+                }
+            })
+        }
+    }
+
+    let (tmp, ledger) = open_temp_ledger();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(EmptyYieldCaptureExecutor {
+            step: Arc::new(Mutex::new(0)),
+            seen_resumed_from_summary: Arc::clone(&seen),
+        }),
+    );
+
+    let (sid, tid1) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "agy",
+        "Turn 1",
+        "empty-yield-1",
+    );
+    let out1 = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid1,
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: None,
+            prompt: "Turn 1".into(),
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(out1.continuation_sha256.is_some());
+
+    let tid2 = {
+        let guard = ledger.lock().unwrap();
+        let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+        guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sid.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "empty-yield-2".into(),
+                prompt: "Turn 2 yields with zero captured continuation files".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: sess.writer_revision,
+                now_ms: 1_765_300_005_000,
+            })
+            .unwrap()
+            .turn_id
+    };
+    let out2 = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid2,
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: None,
+            prompt: "Turn 2 yields with zero captured continuation files".into(),
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(out2.state, SessionTurnState::Completed);
+    assert!(out2.yielded_awaiting_operator);
+    assert_eq!(
+        out2.continuation_sha256, None,
+        "empty capture on yield MUST clear stale continuation_sha256 (#14)"
+    );
+    assert_eq!(
+        out2.cli_session_ref, None,
+        "empty capture on yield MUST clear stale cli_session_ref (#14)"
+    );
+    {
+        let guard = ledger.lock().unwrap();
+        let meta = guard.get_session_continuation_meta(&sid).unwrap();
+        assert_eq!(meta.continuation_sha256, None);
+        assert_eq!(meta.cli_session_ref, None);
+    }
+
+    let tid3 = {
+        let guard = ledger.lock().unwrap();
+        let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+        guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sid.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "empty-yield-3".into(),
+                prompt: "Turn 3 after empty yield".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: sess.writer_revision,
+                now_ms: 1_765_300_010_000,
+            })
+            .unwrap()
+            .turn_id
+    };
+    let out3 = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid3,
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: None,
+            prompt: "Turn 3 after empty yield".into(),
+            timeout_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        out3.resumed_from_summary,
+        "Turn 3 MUST resume from transcript summary after empty yield cleared prior digest (#14)"
+    );
+    assert_eq!(*seen.lock().unwrap(), vec![false, false, true]);
+}

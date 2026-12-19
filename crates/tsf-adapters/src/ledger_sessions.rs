@@ -1306,6 +1306,53 @@ impl RunsLedger {
             .map_err(SessionLedgerError::from)
     }
 
+    /// Verify inside SQLite that `turn_id` for `session_id` is still `'queued'` and the parent
+    /// session is NOT `'closed'` before launching a container or committing `turn.started` (#11).
+    ///
+    /// Returns [`SessionLedgerError::Conflict`] (`turn_already_terminal: ...`) if the turn is
+    /// already `'interrupted'`, `'failed'`, `'completed'`, or `'running'`, or if the session is
+    /// `'closed'`.
+    pub fn ensure_turn_queued_for_launch(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<(), SessionLedgerError> {
+        let session_state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM interactive_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session_state) = session_state else {
+            return Err(SessionLedgerError::NotFound(session_id.to_string()));
+        };
+        if session_state == "closed" {
+            return Err(SessionLedgerError::Conflict(format!(
+                "turn_already_terminal: session '{session_id}' is closed"
+            )));
+        }
+
+        let turn_state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM interactive_turns WHERE turn_id = ?1 AND session_id = ?2",
+                params![turn_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(turn_state) = turn_state else {
+            return Err(SessionLedgerError::NotFound(turn_id.to_string()));
+        };
+        if turn_state != "queued" {
+            return Err(SessionLedgerError::Conflict(format!(
+                "turn_already_terminal: turn '{turn_id}' is '{turn_state}', expected 'queued'"
+            )));
+        }
+        Ok(())
+    }
+
     /// Commit a sequential `SessionEvent` (`schema_version = 1`) into `interactive_events`
     /// with secret redaction, committing BEFORE sending any dataless wakeup (Spec §2.2).
     pub fn append_session_event(

@@ -43,12 +43,13 @@ use crate::ui::ingress_control::{
     IngressControlError, IngressControlRequest, IngressControlResponse,
     default_ingress_control_socket_path, send_ingress_control_request,
 };
+use crate::ui::actions::LazyTemporalUiOrchestratorClient;
 use crate::ui::console_routes::{BoxTemporalTurnClientFuture, TemporalTurnClientConnector};
 use crate::ui::qr::{QrError, encode_qr_matrix, render_qr_unicode};
 use crate::ui::{
     InteractiveTurnWorkflowClient, LiveSessionTurnDispatcher, TemporalInteractiveTurnClient,
-    TemporalUiOrchestratorClient, TemporalUiReleaseClient, TemporalUiScheduleClient,
-    TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
+    TemporalUiReleaseClient, TemporalUiScheduleClient, TemporalUiScheduleReconciler,
+    UiConsoleConfig, UiConsoleState,
 };
 use crate::worker::spawn_unix_shutdown_listener;
 
@@ -380,13 +381,24 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
                 .with_coordinator(COORDINATOR_WORKFLOW_ID),
         ));
     }
-    state_builder = state_builder.with_session_dispatcher(Arc::new(session_dispatcher));
+    // Always wire a lazily reconnecting `LazyTemporalUiOrchestratorClient` so even a helper
+    // launched during pre-Temporal bootstrap (B0-B4) automatically connects to Temporal once
+    // B5 brings up `:7333` and NEVER silently bypasses Temporal after B5 (#12).
+    let mut lazy_orchestrator = LazyTemporalUiOrchestratorClient::new(
+        args.address.clone(),
+        args.namespace.clone(),
+        state_dir.clone(),
+    )
+    .with_profile(args.profile.clone())
+    .with_coordinator(COORDINATOR_WORKFLOW_ID);
+    if let Some(ref client) = temporal_client {
+        lazy_orchestrator = lazy_orchestrator.with_initial_client(client.clone());
+    }
+    state_builder = state_builder
+        .with_session_dispatcher(Arc::new(session_dispatcher))
+        .with_orchestrator(Arc::new(lazy_orchestrator));
     if let Some(client) = temporal_client {
         state_builder = state_builder
-            .with_orchestrator(Arc::new(
-                TemporalUiOrchestratorClient::new(client.clone())
-                    .with_coordinator(COORDINATOR_WORKFLOW_ID),
-            ))
             .with_schedules(Arc::new(TemporalUiScheduleClient::new(
                 client.clone(),
                 state_dir.clone(),

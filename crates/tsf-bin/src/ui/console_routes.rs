@@ -6038,7 +6038,16 @@ pub async fn handle_submit_turn(
         Err(err) => return map_session_ledger_err(err),
     };
 
-    if turn.state == tsf_policy::console_contracts::SessionTurnState::Queued
+    let should_dispatch = if turn.state == tsf_policy::console_contracts::SessionTurnState::Queued {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard
+            .ensure_turn_queued_for_launch(&session_id, &turn.turn_id)
+            .is_ok()
+    } else {
+        false
+    };
+
+    if should_dispatch
         && let Some(dispatcher) = &state.session_dispatcher
         && let Err(err) = dispatcher
             .dispatch_turn(DispatchSessionTurnRequest {
@@ -6126,12 +6135,15 @@ pub async fn handle_interrupt_session(
     };
     let expected_turn_id = active_turn_ids.last().cloned();
 
-    // 2. Signal Temporal / local runtime FIRST and propagate transport/server errors as 503
-    //    (ignoring only `NotFound` / already-finished workflows) so SQLite never falsely claims
-    //    interrupted while the worker keeps running!
+    // 2. Signal Temporal / local runtime FIRST ONLY for each explicitly observed active turn ID
+    //    and propagate transport/server errors as 503 (ignoring only `NotFound` / already-finished
+    //    workflows) so SQLite never falsely claims interrupted while the worker keeps running.
+    //    When `active_turn_ids` is empty, do NOT call `dispatcher.interrupt_turn(..., None, ...)`
+    //    because re-discovering active turns inside the dispatcher could cancel a newly arrived
+    //    replacement turn B before SQLite's fenced commit returns 409 `active_turn_changed` (#10).
     if let Some(dispatcher) = &state.session_dispatcher {
-        if active_turn_ids.is_empty() {
-            if let Err(err) = dispatcher.interrupt_turn(&session_id, None, by).await {
+        for tid in &active_turn_ids {
+            if let Err(err) = dispatcher.interrupt_turn(&session_id, Some(tid), by).await {
                 let code = match err {
                     SessionTurnDispatchError::TemporalRequired(_) => "temporal_required",
                     _ => "interrupt_signal_failed",
@@ -6143,22 +6155,6 @@ pub async fn handle_interrupt_session(
                         "code": code,
                     }),
                 );
-            }
-        } else {
-            for tid in &active_turn_ids {
-                if let Err(err) = dispatcher.interrupt_turn(&session_id, Some(tid), by).await {
-                    let code = match err {
-                        SessionTurnDispatchError::TemporalRequired(_) => "temporal_required",
-                        _ => "interrupt_signal_failed",
-                    };
-                    return json_no_store(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &json!({
-                            "error": err.to_string(),
-                            "code": code,
-                        }),
-                    );
-                }
             }
         }
     }
@@ -6438,14 +6434,17 @@ pub async fn handle_close_session(
         }
     };
 
-    // 2. Signal `InteractiveTurnWorkflow::interrupt_turn` for every active turn BEFORE
-    //    transitioning the session to `closed` in SQLite; if Temporal returns a transport/server
-    //    error (anything other than `NotFound`), surface `503` rather than claiming closed while
-    //    the worker keeps running!
+    // 2. Signal `InteractiveTurnWorkflow::interrupt_turn` ONLY for each explicitly observed active
+    //    turn BEFORE transitioning the session to `closed` in SQLite; if Temporal returns a
+    //    transport/server error (anything other than `NotFound`), surface `503` rather than
+    //    claiming closed while the worker keeps running.
+    //    When `active_turn_ids` is empty, do NOT call `dispatcher.interrupt_turn(..., None, ...)`
+    //    so a concurrently arrived replacement turn B is never signaled before SQLite's fenced
+    //    commit returns 409 `active_turn_changed` (#10).
     if let Some(dispatcher) = &state.session_dispatcher {
-        if active_turn_ids.is_empty() {
+        for tid in &active_turn_ids {
             if let Err(err) = dispatcher
-                .interrupt_turn(&session_id, None, "session_closed")
+                .interrupt_turn(&session_id, Some(tid), "session_closed")
                 .await
             {
                 let code = match err {
@@ -6459,25 +6458,6 @@ pub async fn handle_close_session(
                         "code": code,
                     }),
                 );
-            }
-        } else {
-            for tid in &active_turn_ids {
-                if let Err(err) = dispatcher
-                    .interrupt_turn(&session_id, Some(tid), "session_closed")
-                    .await
-                {
-                    let code = match err {
-                        SessionTurnDispatchError::TemporalRequired(_) => "temporal_required",
-                        _ => "close_interrupt_failed",
-                    };
-                    return json_no_store(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &json!({
-                            "error": err.to_string(),
-                            "code": code,
-                        }),
-                    );
-                }
             }
         }
     }
