@@ -45,8 +45,8 @@ use crate::ui::ingress_control::{
 };
 use crate::ui::qr::{QrError, encode_qr_matrix, render_qr_unicode};
 use crate::ui::{
-    TemporalUiOrchestratorClient, TemporalUiReleaseClient, TemporalUiScheduleClient,
-    TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
+    LiveSessionTurnDispatcher, TemporalUiOrchestratorClient, TemporalUiReleaseClient,
+    TemporalUiScheduleClient, TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
 };
 use crate::worker::spawn_unix_shutdown_listener;
 
@@ -303,6 +303,32 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
     .ok()
     .map(|id| id.spki_pin_sha256);
 
+    let mut caps = tsf_adapters::session_runtime::SessionConcurrencyCaps::default();
+    let parsed_host_cfg = fs::read_to_string(state_dir.join("host.toml"))
+        .ok()
+        .and_then(|raw_host| HostConfig::from_toml_str(&raw_host).ok());
+    if let Some(ref host_cfg) = parsed_host_cfg {
+        caps = tsf_adapters::session_runtime::SessionConcurrencyCaps {
+            max_concurrent_agy: host_cfg.capacity.max_concurrent_agy as usize,
+            max_concurrent_codex: host_cfg.capacity.max_concurrent_codex as usize,
+            max_concurrent_claude: host_cfg.capacity.max_concurrent_claude as usize,
+        };
+    }
+    let session_runtime = Arc::new(
+        tsf_adapters::session_runtime::InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            &state_dir,
+            Arc::new(
+                tsf_adapters::session_runtime::RunnerSessionTurnExecutor::new(Arc::new(
+                    tsf_adapters::runner::DockerRunner::new(
+                        tsf_adapters::runner::DockerRunnerConfig::default(),
+                    ),
+                )),
+            ),
+        )
+        .with_concurrency_caps(caps),
+    );
+
     let mut state_builder = UiConsoleState::new(UiConsoleConfig {
         ledger,
         projects,
@@ -313,14 +339,13 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         default_long_poll_timeout_ms: 25_000,
     })
     .with_state_dir(state_dir.clone())
+    .with_session_dispatcher(Arc::new(LiveSessionTurnDispatcher::new(session_runtime)))
     .with_ingress_control_socket(control_socket)
     .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
     .with_ruleset_reconciler(Arc::new(
         tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
     ));
-    if let Ok(raw_host) = fs::read_to_string(state_dir.join("host.toml"))
-        && let Ok(host_cfg) = HostConfig::from_toml_str(&raw_host)
-    {
+    if let Some(host_cfg) = parsed_host_cfg {
         state_builder = state_builder.with_app_ids_by_owner(host_cfg.github.app_ids_by_owner());
     }
 

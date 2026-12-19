@@ -493,6 +493,8 @@ pub fn write_initial_active_run_lease(
         runner_kind: runner_kind.to_string(),
         runner_id: runner_id.to_string(),
         created_at_ms: started_at_ms.max(0) as u64,
+        owner_workflow_id: None,
+        run_kind: None,
     };
     let _ = write_active_run_lease(cache_dir, &lease);
     lease

@@ -61,8 +61,9 @@ use crate::ui::ingress_control::{
     IngressControlError, default_ingress_control_socket_path, spawn_ingress_control_server,
 };
 use crate::ui::{
-    TemporalUiOrchestratorClient, TemporalUiReleaseClient, TemporalUiScheduleClient,
-    TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState, build_console_router,
+    LiveSessionTurnDispatcher, TemporalUiOrchestratorClient, TemporalUiReleaseClient,
+    TemporalUiScheduleClient, TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
+    build_console_router,
 };
 use crate::worker::spawn_unix_shutdown_listener;
 
@@ -663,6 +664,25 @@ pub async fn run_ingress_daemon(
         Arc::new(RustlsConsoleTlsAcceptor::from_identity(tls_identity)?);
     let control_socket_path = default_ingress_control_socket_path(&state_dir);
 
+    let session_runtime = Arc::new(
+        tsf_adapters::session_runtime::InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            &state_dir,
+            Arc::new(
+                tsf_adapters::session_runtime::RunnerSessionTurnExecutor::new(Arc::new(
+                    tsf_adapters::runner::DockerRunner::new(
+                        tsf_adapters::runner::DockerRunnerConfig::default(),
+                    ),
+                )),
+            ),
+        )
+        .with_concurrency_caps(tsf_adapters::session_runtime::SessionConcurrencyCaps {
+            max_concurrent_agy: host_cfg.capacity.max_concurrent_agy as usize,
+            max_concurrent_codex: host_cfg.capacity.max_concurrent_codex as usize,
+            max_concurrent_claude: host_cfg.capacity.max_concurrent_claude as usize,
+        }),
+    );
+
     let ui_allowed_cidrs_parsed = CidrAllowlist::from_strings(&host_cfg.ingress.ui_allowed_cidrs)?;
     let mut ui_console_builder = UiConsoleState::new(UiConsoleConfig {
         ledger,
@@ -674,6 +694,7 @@ pub async fn run_ingress_daemon(
         default_long_poll_timeout_ms: 25_000,
     })
     .with_state_dir(state_dir.clone())
+    .with_session_dispatcher(Arc::new(LiveSessionTurnDispatcher::new(session_runtime)))
     .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
     .with_webhook_processor(Arc::clone(&processor))
     .with_orchestrator(ui_orchestrator)

@@ -10,20 +10,35 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::Command as TokioCommand;
 use tsf_policy::id::RunId;
 use tsf_policy::inception::workitem_inception_workflow_id;
 
+use crate::ledger::RunsLedger;
+
 /// Grace window (`2 minutes = 120,000 ms`) during which freshly spawned resources are never reaped (ADR-0008).
 pub const ORPHAN_GRACE_WINDOW_MS: u64 = 2 * 60 * 1000;
 
 /// Prefix of bare-mirror staging refs cleaned up by `ReconcileOrphanResources`.
 pub const TSF_STAGING_REF_PREFIX: &str = "refs/tsf-staging/";
+
+/// Canonical `run_kind` value for atomic factory workitem runs.
+pub const RUN_KIND_WORKITEM: &str = "workitem";
+
+/// Canonical `run_kind` value for interactive session turn runs (`session-turn/<session_id>/<turn_id>`).
+pub const RUN_KIND_SESSION_TURN: &str = "session_turn";
+
+/// Docker label carrying the owning workflow ID (e.g. `run/<ulid>` or `session-turn/<sid>/<tid>`).
+pub const DOCKER_LABEL_OWNER_WORKFLOW_ID: &str = "tsf.owner_workflow_id";
+
+/// Docker label carrying the run kind (`"workitem"` | `"session_turn"`).
+pub const DOCKER_LABEL_RUN_KIND: &str = "tsf.run_kind";
 
 #[derive(Debug, Error)]
 pub enum ReaperError {
@@ -66,6 +81,47 @@ pub trait WorkflowStatusFence: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<RunWorkflowFenceStatus, FenceError>> + Send + 'a>>;
 }
 
+/// Optional secondary fence checking whether a `session-turn/<session_id>/<turn_id>`
+/// workflow still holds an active (`queued` | `running`) lease in `runs-ledger.db`
+/// (e.g. pre-Temporal bootstrap or locally dispatched interactive turns).
+pub trait SessionTurnLeaseFence: Send + Sync {
+    fn is_session_turn_active(&self, owner_workflow_id: &str) -> Result<bool, FenceError>;
+}
+
+/// [`RunsLedger`]-backed [`SessionTurnLeaseFence`] checking `interactive_turns` for active turns.
+pub struct LedgerSessionTurnFence {
+    ledger: Arc<Mutex<RunsLedger>>,
+}
+
+impl LedgerSessionTurnFence {
+    pub fn new(ledger: Arc<Mutex<RunsLedger>>) -> Self {
+        Self { ledger }
+    }
+}
+
+impl SessionTurnLeaseFence for LedgerSessionTurnFence {
+    fn is_session_turn_active(&self, owner_workflow_id: &str) -> Result<bool, FenceError> {
+        let guard = self
+            .ledger
+            .lock()
+            .map_err(|e| FenceError::TemporalUnavailable(format!("runs-ledger mutex poisoned: {e}")))?;
+        let count: i64 = guard
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM interactive_turns
+                 WHERE workflow_id = ?1 AND state IN ('queued','running')",
+                params![owner_workflow_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                FenceError::TemporalUnavailable(format!(
+                    "failed to query interactive_turns for '{owner_workflow_id}': {e}"
+                ))
+            })?;
+        Ok(count > 0)
+    }
+}
+
 /// Ephemeral `~/Library/Caches/tsf/active-runs/<ulid>/lease.json` written while a Runner executes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveRunLease {
@@ -76,13 +132,21 @@ pub struct ActiveRunLease {
     pub runner_kind: String,
     pub runner_id: String,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub owner_workflow_id: Option<String>,
+    #[serde(default)]
+    pub run_kind: Option<String>,
 }
 
 /// One labeled factory-managed Docker container discovered via `docker ps -a --filter label=tsf.managed=true`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedContainer {
     pub name: String,
     pub run_id: RunId,
+    #[serde(default)]
+    pub owner_workflow_id: Option<String>,
+    #[serde(default)]
+    pub run_kind: Option<String>,
 }
 
 /// One `refs/tsf-staging/<ulid>` ref discovered inside a host bare git mirror.
@@ -198,10 +262,11 @@ pub trait OrphanResourceBackend: Send + Sync {
     }
 }
 
-/// Fail-closed Temporal-fenced orphan resource sweeper (ADR-0008).
+/// Fail-closed Temporal-fenced orphan resource sweeper (ADR-0008, ADR-0017).
 pub struct OrphanReaper {
     fence: Arc<dyn WorkflowStatusFence>,
     backend: Arc<dyn OrphanResourceBackend>,
+    session_turn_fence: Option<Arc<dyn SessionTurnLeaseFence>>,
     grace_window_ms: u64,
 }
 
@@ -213,6 +278,7 @@ impl OrphanReaper {
         Self {
             fence,
             backend,
+            session_turn_fence: None,
             grace_window_ms: ORPHAN_GRACE_WINDOW_MS,
         }
     }
@@ -222,14 +288,30 @@ impl OrphanReaper {
         self
     }
 
+    /// Attach a secondary [`SessionTurnLeaseFence`] (e.g. [`LedgerSessionTurnFence`]) so live
+    /// locally-dispatched or pre-Temporal `session-turn/*` workloads are never reaped even when
+    /// Temporal reports `NotFound`.
+    pub fn with_session_turn_fence(
+        mut self,
+        session_turn_fence: Arc<dyn SessionTurnLeaseFence>,
+    ) -> Self {
+        self.session_turn_fence = Some(session_turn_fence);
+        self
+    }
+
     /// Execute one fail-closed reconciliation sweep anchored at `now_ms`.
     ///
-    /// If `DescribeWorkflowExecution("run/<ulid>")` returns [`FenceError::TemporalUnavailable`]
-    /// for ANY candidate, aborts immediately BEFORE performing any destructive cleanup!
+    /// Resolves each candidate's owning workflow ID from `owner_workflow_id` (falling back to the
+    /// legacy `run/<ulid>` derivation when absent for backward compatibility) so live
+    /// `session-turn/<session_id>/<turn_id>` containers/VMs/leases are never reaped while
+    /// genuinely orphaned resources past the grace window are reaped cleanly.
+    ///
+    /// If `DescribeWorkflowExecution` returns [`FenceError::TemporalUnavailable`] for ANY
+    /// candidate, aborts immediately BEFORE performing any destructive cleanup!
     pub async fn reconcile_at(&self, now_ms: u64) -> Result<OrphanReconcileReport, ReaperError> {
         let mut report = OrphanReconcileReport::default();
 
-        // 1. Scan all 5 resource classes (read-only phase)
+        // 1. Scan all resource classes (read-only phase)
         let containers = self
             .backend
             .list_managed_docker_containers()
@@ -261,46 +343,103 @@ impl OrphanReaper {
             .await
             .map_err(ReaperError::Backend)?;
 
-        // 2. Collect unique RunIds whose age >= grace_window_ms and fence EVERY one BEFORE reaping anything!
-        let mut candidates: BTreeMap<RunId, ()> = BTreeMap::new();
+        // Build lookup of known owning workflow IDs by RunId from active leases & container labels
+        // so sibling resources sharing the same RunId (e.g. Tart VMs, active-run scratch,
+        // coordinator leases) inherit the exact owning workflow ID (such as `session-turn/<sid>/<tid>`).
+        let mut known_owners: BTreeMap<RunId, String> = BTreeMap::new();
+        for entry in &active_dirs {
+            if let Some(owner) = entry
+                .lease
+                .as_ref()
+                .and_then(|l| normalized_non_empty(l.owner_workflow_id.as_deref()))
+            {
+                known_owners.insert(entry.run_id, owner.to_string());
+            }
+        }
+        for c in &containers {
+            if let Some(owner) = normalized_non_empty(c.owner_workflow_id.as_deref()) {
+                known_owners
+                    .entry(c.run_id)
+                    .or_insert_with(|| owner.to_string());
+            }
+        }
+
+        // 2. Collect unique owning workflow IDs whose age >= grace_window_ms and fence EVERY one BEFORE reaping anything!
+        let mut candidate_workflows: BTreeMap<String, ()> = BTreeMap::new();
+
+        let mut container_owners: Vec<Option<String>> = Vec::with_capacity(containers.len());
         for c in &containers {
             if is_within_grace(c.run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
                 report.skipped_grace_window += 1;
+                container_owners.push(None);
             } else {
-                candidates.insert(c.run_id, ());
+                let wf_id = resolve_owner_workflow_id(
+                    c.run_id,
+                    c.owner_workflow_id.as_deref(),
+                    &known_owners,
+                );
+                candidate_workflows.insert(wf_id.clone(), ());
+                container_owners.push(Some(wf_id));
             }
         }
+
+        let mut tart_owners: Vec<Option<String>> = Vec::with_capacity(tart_vms.len());
         for vm in &tart_vms {
             if let Some(run_id) = parse_tsf_runner_name(vm) {
                 if is_within_grace(run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
                     report.skipped_grace_window += 1;
+                    tart_owners.push(None);
                 } else {
-                    candidates.insert(run_id, ());
+                    let wf_id = resolve_owner_workflow_id(run_id, None, &known_owners);
+                    candidate_workflows.insert(wf_id.clone(), ());
+                    tart_owners.push(Some(wf_id));
                 }
+            } else {
+                tart_owners.push(None);
             }
         }
+
+        let mut staging_owners: Vec<Option<String>> = Vec::with_capacity(staging_refs.len());
         for r in &staging_refs {
             if is_within_grace(r.run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
                 report.skipped_grace_window += 1;
+                staging_owners.push(None);
             } else {
-                candidates.insert(r.run_id, ());
+                let wf_id = resolve_owner_workflow_id(r.run_id, None, &known_owners);
+                candidate_workflows.insert(wf_id.clone(), ());
+                staging_owners.push(Some(wf_id));
             }
         }
+
+        let mut active_dir_owners: Vec<Option<String>> = Vec::with_capacity(active_dirs.len());
         for entry in &active_dirs {
             let effective_ts = entry.run_id.timestamp_ms().max(entry.mtime_ms);
             if is_within_grace(effective_ts, now_ms, self.grace_window_ms) {
                 report.skipped_grace_window += 1;
+                active_dir_owners.push(None);
             } else {
-                candidates.insert(entry.run_id, ());
+                let explicit = entry
+                    .lease
+                    .as_ref()
+                    .and_then(|l| l.owner_workflow_id.as_deref());
+                let wf_id = resolve_owner_workflow_id(entry.run_id, explicit, &known_owners);
+                candidate_workflows.insert(wf_id.clone(), ());
+                active_dir_owners.push(Some(wf_id));
             }
         }
+
+        let mut lease_owners: Vec<Option<String>> = Vec::with_capacity(coord_leases.len());
         for run_id in &coord_leases {
             if is_within_grace(run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
                 report.skipped_grace_window += 1;
+                lease_owners.push(None);
             } else {
-                candidates.insert(*run_id, ());
+                let wf_id = resolve_owner_workflow_id(*run_id, None, &known_owners);
+                candidate_workflows.insert(wf_id.clone(), ());
+                lease_owners.push(Some(wf_id));
             }
         }
+
         let mut inception_candidates: BTreeMap<String, ()> = BTreeMap::new();
         for res in &inception_reservations {
             if is_within_grace(res.reserved_at_ms, now_ms, self.grace_window_ms) {
@@ -311,24 +450,38 @@ impl OrphanReaper {
         }
 
         // Fail-closed fencing phase: abort sweep on ANY Temporal gRPC transport failure.
-        let mut reapable: BTreeMap<RunId, bool> = BTreeMap::new();
-        for run_id in candidates.keys().copied() {
-            let wf_id = run_id.workflow_id();
+        let mut reapable_workflows: BTreeMap<String, bool> = BTreeMap::new();
+        for wf_id in candidate_workflows.keys() {
             let status = self
                 .fence
-                .describe_run_workflow(&wf_id)
+                .describe_run_workflow(wf_id)
                 .await
                 .map_err(|e| ReaperError::FailClosed(e.to_string()))?;
             match status {
                 RunWorkflowFenceStatus::Running => {
                     report.skipped_running += 1;
-                    reapable.insert(run_id, false);
+                    reapable_workflows.insert(wf_id.clone(), false);
                 }
                 RunWorkflowFenceStatus::Terminal | RunWorkflowFenceStatus::NotFound => {
-                    reapable.insert(run_id, true);
+                    // For `session-turn/*` workloads, also consult optional active-turn ledger fence
+                    // so locally-dispatched / pre-Temporal interactive turns are never reaped while active.
+                    if wf_id.starts_with("session-turn/")
+                        && let Some(turn_fence) = &self.session_turn_fence
+                    {
+                        let active = turn_fence
+                            .is_session_turn_active(wf_id)
+                            .map_err(|e| ReaperError::FailClosed(e.to_string()))?;
+                        if active {
+                            report.skipped_running += 1;
+                            reapable_workflows.insert(wf_id.clone(), false);
+                            continue;
+                        }
+                    }
+                    reapable_workflows.insert(wf_id.clone(), true);
                 }
             }
         }
+
         let mut reapable_inceptions: BTreeMap<String, bool> = BTreeMap::new();
         for inception_id in inception_candidates.keys() {
             let wf_id = workitem_inception_workflow_id(inception_id);
@@ -348,16 +501,21 @@ impl OrphanReaper {
             }
         }
 
-        let is_reapable = |run_id: RunId| reapable.get(&run_id).copied().unwrap_or(false);
+        let is_owner_reapable = |owner_opt: &Option<String>| {
+            owner_opt
+                .as_deref()
+                .and_then(|wf| reapable_workflows.get(wf).copied())
+                .unwrap_or(false)
+        };
 
-        // 3. Destructive cleanup phase (only for verified Terminal / NotFound runs older than 2m)
+        // 3. Destructive cleanup phase (only for verified Terminal / NotFound workflows older than grace window)
         let current_boot = self
             .backend
             .current_boot_session_uuid()
             .unwrap_or_default();
 
-        for entry in active_dirs {
-            if !is_reapable(entry.run_id) {
+        for (entry, owner_opt) in active_dirs.into_iter().zip(active_dir_owners.iter()) {
+            if !is_owner_reapable(owner_opt) {
                 continue;
             }
             if let Some(lease) = &entry.lease
@@ -376,30 +534,33 @@ impl OrphanReaper {
             }
         }
 
-        for c in containers {
-            if is_reapable(c.run_id) && self.backend.remove_docker_container(&c.name).await.is_ok()
+        for (c, owner_opt) in containers.into_iter().zip(container_owners.iter()) {
+            if is_owner_reapable(owner_opt)
+                && self.backend.remove_docker_container(&c.name).await.is_ok()
             {
                 report.reaped_containers.push(c.name);
             }
         }
 
-        for vm in tart_vms {
-            if let Some(run_id) = parse_tsf_runner_name(&vm)
-                && is_reapable(run_id)
+        for (vm, owner_opt) in tart_vms.into_iter().zip(tart_owners.iter()) {
+            if is_owner_reapable(owner_opt)
                 && self.backend.remove_tart_vm(&vm).await.is_ok()
             {
                 report.reaped_tart_vms.push(vm);
             }
         }
 
-        for entry in staging_refs {
-            if is_reapable(entry.run_id) && self.backend.delete_staging_ref(&entry).await.is_ok() {
+        for (entry, owner_opt) in staging_refs.into_iter().zip(staging_owners.iter()) {
+            if is_owner_reapable(owner_opt)
+                && self.backend.delete_staging_ref(&entry).await.is_ok()
+            {
                 report.deleted_staging_refs.push(entry.ref_name);
             }
         }
 
-        for run_id in coord_leases {
-            if is_reapable(run_id) && self.backend.release_coordinator_lease(run_id).await.is_ok()
+        for (run_id, owner_opt) in coord_leases.into_iter().zip(lease_owners.iter()) {
+            if is_owner_reapable(owner_opt)
+                && self.backend.release_coordinator_lease(run_id).await.is_ok()
             {
                 report.released_leases.push(run_id);
             }
@@ -426,14 +587,41 @@ impl OrphanReaper {
     }
 }
 
+fn normalized_non_empty(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Resolve the owning workflow ID to fence against:
+/// 1. Explicit `owner_workflow_id` on the resource (e.g. `session-turn/<sid>/<tid>` or `workitem/...`),
+/// 2. Known `owner_workflow_id` associated with the same `run_id` from active-run lease / container labels,
+/// 3. Legacy `run/<ulid>` derivation for backward compatibility.
+pub fn resolve_owner_workflow_id(
+    run_id: RunId,
+    explicit_owner_workflow_id: Option<&str>,
+    known_owners: &BTreeMap<RunId, String>,
+) -> String {
+    if let Some(explicit) = normalized_non_empty(explicit_owner_workflow_id) {
+        return explicit.to_string();
+    }
+    if let Some(known) = known_owners
+        .get(&run_id)
+        .and_then(|s| normalized_non_empty(Some(s.as_str())))
+    {
+        return known.to_string();
+    }
+    run_id.workflow_id()
+}
+
 fn is_within_grace(resource_ts_ms: u64, now_ms: u64, grace_ms: u64) -> bool {
     now_ms.saturating_sub(resource_ts_ms) < grace_ms
 }
 
-/// Extract a [`RunId`] from a canonical `tsf-run-<ulid>` Docker container or Tart VM name.
+/// Extract a [`RunId`] from a canonical `tsf-run-<ulid>` or `tsf-session-<ulid>` Docker container or Tart VM name.
 pub fn parse_tsf_runner_name(name: &str) -> Option<RunId> {
     let trimmed = name.trim().trim_start_matches('/');
-    let rest = trimmed.strip_prefix("tsf-run-")?;
+    let rest = trimmed
+        .strip_prefix("tsf-run-")
+        .or_else(|| trimmed.strip_prefix("tsf-session-"))?;
     rest.parse::<RunId>().ok()
 }
 
@@ -724,6 +912,49 @@ pub fn list_active_run_directories(
     Ok(entries)
 }
 
+/// Parse tab-delimited `docker ps --format` output carrying `tsf.run_id`,
+/// `tsf.owner_workflow_id`, `tsf.run_kind`, and legacy/alias `tsf.workflow_id` labels.
+pub fn parse_managed_docker_ps_output(stdout: &str) -> Vec<ManagedContainer> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\t');
+        let name = parts.next().unwrap_or("").trim();
+        let label_run_id = parts.next().unwrap_or("").trim();
+        let label_owner_wf = parts.next().unwrap_or("").trim();
+        let label_run_kind = parts.next().unwrap_or("").trim();
+        let label_legacy_wf = parts.next().unwrap_or("").trim();
+        let run_id = label_run_id
+            .parse::<RunId>()
+            .ok()
+            .or_else(|| parse_tsf_runner_name(name));
+        if let Some(run_id) = run_id {
+            let owner_workflow_id = if !label_owner_wf.is_empty() {
+                Some(label_owner_wf.to_string())
+            } else if !label_legacy_wf.is_empty() {
+                Some(label_legacy_wf.to_string())
+            } else {
+                None
+            };
+            let run_kind = if !label_run_kind.is_empty() {
+                Some(label_run_kind.to_string())
+            } else {
+                None
+            };
+            out.push(ManagedContainer {
+                name: name.to_string(),
+                run_id,
+                owner_workflow_id,
+                run_kind,
+            });
+        }
+    }
+    out
+}
+
 /// List all Docker containers carrying `label=tsf.managed=true`.
 pub async fn list_host_managed_docker_containers(
     docker_bin: &Path,
@@ -735,7 +966,7 @@ pub async fn list_host_managed_docker_containers(
             "--filter",
             "label=tsf.managed=true",
             "--format",
-            "{{.Names}}\t{{.Label \"tsf.run_id\"}}",
+            "{{.Names}}\t{{.Label \"tsf.run_id\"}}\t{{.Label \"tsf.owner_workflow_id\"}}\t{{.Label \"tsf.run_kind\"}}\t{{.Label \"tsf.workflow_id\"}}",
         ])
         .output()
         .await
@@ -745,27 +976,9 @@ pub async fn list_host_managed_docker_containers(
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
 
-    let mut out = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split('\t');
-        let name = parts.next().unwrap_or("").trim();
-        let label_run_id = parts.next().unwrap_or("").trim();
-        let run_id = label_run_id
-            .parse::<RunId>()
-            .ok()
-            .or_else(|| parse_tsf_runner_name(name));
-        if let Some(run_id) = run_id {
-            out.push(ManagedContainer {
-                name: name.to_string(),
-                run_id,
-            });
-        }
-    }
-    Ok(out)
+    Ok(parse_managed_docker_ps_output(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Force-remove a Docker container (`docker rm -f <name>`).
@@ -795,7 +1008,7 @@ pub async fn list_host_tart_vms() -> Result<Vec<String>, String> {
     let vms = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
-        .filter(|name| name.starts_with("tsf-run-"))
+        .filter(|name| name.starts_with("tsf-run-") || name.starts_with("tsf-session-"))
         .map(str::to_string)
         .collect();
     Ok(vms)
@@ -816,4 +1029,72 @@ pub async fn remove_host_tart_vm(name: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_managed_docker_ps_output_extracts_owner_workflow_id_and_run_kind() {
+        let run_a = RunId::from_parts(1_765_300_000_000, 1);
+        let run_b = RunId::from_parts(1_765_300_000_000, 2);
+        let run_c = RunId::from_parts(1_765_300_000_000, 3);
+        let stdout = format!(
+            "tsf-session-{run_a}\t{run_a}\tsession-turn/ses_1/trn_1\tsession_turn\t\n\
+             tsf-run-{run_b}\t{run_b}\t\tworkitem\tworkitem/proj/42\n\
+             tsf-run-{run_c}\t{run_c}\n"
+        );
+        let parsed = parse_managed_docker_ps_output(&stdout);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0].owner_workflow_id.as_deref(),
+            Some("session-turn/ses_1/trn_1")
+        );
+        assert_eq!(parsed[0].run_kind.as_deref(), Some(RUN_KIND_SESSION_TURN));
+        assert_eq!(
+            parsed[1].owner_workflow_id.as_deref(),
+            Some("workitem/proj/42")
+        );
+        assert_eq!(parsed[1].run_kind.as_deref(), Some(RUN_KIND_WORKITEM));
+        assert_eq!(parsed[2].owner_workflow_id, None);
+        assert_eq!(parsed[2].run_kind, None);
+    }
+
+    #[test]
+    fn active_run_lease_serde_is_backward_compatible() {
+        let run_id = RunId::from_parts(1_765_300_000_000, 7);
+        let legacy_json = serde_json::json!({
+            "run_id": run_id,
+            "pgid": 1234,
+            "boot_session_uuid": "BOOT-1",
+            "pbi_start_tvsec": 1765300000,
+            "runner_kind": "docker",
+            "runner_id": run_id.runner_name(),
+            "created_at_ms": 1765300000000u64,
+        });
+        let lease: ActiveRunLease = serde_json::from_value(legacy_json).expect("legacy parse");
+        assert_eq!(lease.owner_workflow_id, None);
+        assert_eq!(lease.run_kind, None);
+    }
+
+    #[test]
+    fn resolve_owner_workflow_id_prefers_explicit_then_known_then_legacy_run_id() {
+        let run_id = RunId::from_parts(1_765_300_000_000, 9);
+        let mut known = BTreeMap::new();
+        known.insert(run_id, "session-turn/ses_a/trn_b".to_string());
+
+        assert_eq!(
+            resolve_owner_workflow_id(run_id, Some("session-turn/ses_x/trn_y"), &known),
+            "session-turn/ses_x/trn_y"
+        );
+        assert_eq!(
+            resolve_owner_workflow_id(run_id, None, &known),
+            "session-turn/ses_a/trn_b"
+        );
+        assert_eq!(
+            resolve_owner_workflow_id(run_id, None, &BTreeMap::new()),
+            run_id.workflow_id()
+        );
+    }
 }

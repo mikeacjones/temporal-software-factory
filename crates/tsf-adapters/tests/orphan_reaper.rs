@@ -44,6 +44,8 @@ fn verify_and_kill_process_group_guards_against_reboot_and_recycled_pids() {
         runner_kind: "docker".into(),
         runner_id: "tsf-run-test".into(),
         created_at_ms: 1_765_300_000_000,
+        owner_workflow_id: None,
+        run_kind: None,
     };
 
     // 1. Reboot (mismatched boot_session_uuid) -> never killpg
@@ -279,14 +281,20 @@ async fn reaper_fails_closed_when_temporal_unreachable_and_enforces_2m_grace_and
                 ManagedContainer {
                     name: old_orphan.runner_name(),
                     run_id: old_orphan,
+                    owner_workflow_id: None,
+                    run_kind: None,
                 },
                 ManagedContainer {
                     name: old_running.runner_name(),
                     run_id: old_running,
+                    owner_workflow_id: None,
+                    run_kind: None,
                 },
                 ManagedContainer {
                     name: young_orphan.runner_name(),
                     run_id: young_orphan,
+                    owner_workflow_id: None,
+                    run_kind: None,
                 },
             ],
             tart_vms: vec![old_orphan.runner_name(), old_running.runner_name()],
@@ -313,6 +321,8 @@ async fn reaper_fails_closed_when_temporal_unreachable_and_enforces_2m_grace_and
                     runner_kind: "docker".into(),
                     runner_id: old_orphan.runner_name(),
                     created_at_ms: now_ms - 180_000,
+                    owner_workflow_id: None,
+                    run_kind: None,
                 }),
                 mtime_ms: now_ms - 180_000,
             }],
@@ -442,6 +452,8 @@ fn real_bare_mirror_staging_refs_and_active_run_lease_files_roundtrip() {
         runner_kind: "docker".into(),
         runner_id: run_id.runner_name(),
         created_at_ms: 1_765_300_000_000,
+        owner_workflow_id: None,
+        run_kind: None,
     };
     let active_dir = write_active_run_lease(tmp.path(), &lease).expect("write lease.json");
     assert!(active_dir.join("lease.json").exists());
@@ -463,6 +475,8 @@ fn verify_and_kill_refuses_to_kill_own_pid_or_pgid() {
             runner_kind: "docker".into(),
             runner_id: run_id.runner_name(),
             created_at_ms: 1_765_300_000_000,
+            owner_workflow_id: None,
+            run_kind: None,
         };
         let mut kill_invoked = false;
         let decision = verify_and_kill_process_group(

@@ -36,6 +36,9 @@ use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
     CreateProposalAndApprovalParams, SessionLedgerError, SessionListFilter, SubmitTurnParams,
 };
+use tsf_adapters::session_runtime::{
+    InteractiveSessionRuntime, RunInteractiveTurnRequest, SessionRuntimeError,
+};
 use tsf_adapters::skills_pack::{embedded_skills_pack, load_override_skills_from_dir};
 use tsf_policy::config::{
     AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole, ScheduledTicketPolicy,
@@ -4735,6 +4738,157 @@ pub async fn handle_detach_session(
     }
 }
 
+/// Request handed to [`SessionTurnDispatcher::dispatch_turn`] after a turn is durably queued.
+#[derive(Debug, Clone)]
+pub struct DispatchSessionTurnRequest {
+    pub session_id: String,
+    pub turn_id: String,
+    pub profile: SessionProfile,
+    pub execution_mode: SessionExecutionMode,
+    pub harness: String,
+    pub adapter_mode: Option<String>,
+    pub model: Option<String>,
+    pub prompt: String,
+}
+
+/// Errors returned by [`SessionTurnDispatcher`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTurnDispatchError {
+    BareHostForbidden(String),
+    ConcurrencyCapExceeded {
+        harness: String,
+        active: usize,
+        cap: usize,
+    },
+    DispatchFailed(String),
+}
+
+impl std::fmt::Display for SessionTurnDispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BareHostForbidden(msg) => write!(f, "{msg}"),
+            Self::ConcurrencyCapExceeded {
+                harness,
+                active,
+                cap,
+            } => write!(
+                f,
+                "interactive concurrency cap exceeded for harness '{harness}' ({active}/{cap})"
+            ),
+            Self::DispatchFailed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionTurnDispatchError {}
+
+/// Injectable asynchronous session turn dispatcher wired onto [`UiConsoleState`].
+pub trait SessionTurnDispatcher: Send + Sync {
+    fn dispatch_turn<'a>(
+        &'a self,
+        req: DispatchSessionTurnRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionTurnDispatchError>> + Send + 'a>>;
+
+    fn interrupt_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+        turn_id: Option<&'a str>,
+        reason: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, SessionTurnDispatchError>> + Send + 'a>>;
+}
+
+/// Live [`SessionTurnDispatcher`] backed by [`InteractiveSessionRuntime`].
+///
+/// Validates execution mode and per-harness concurrency synchronously before spawning turn
+/// execution onto Tokio, and routes `/interrupt` and `/close` to cooperative cancellation +
+/// disposable container teardown.
+pub struct LiveSessionTurnDispatcher {
+    runtime: Arc<InteractiveSessionRuntime>,
+}
+
+impl LiveSessionTurnDispatcher {
+    pub fn new(runtime: Arc<InteractiveSessionRuntime>) -> Self {
+        Self { runtime }
+    }
+
+    pub fn runtime(&self) -> &Arc<InteractiveSessionRuntime> {
+        &self.runtime
+    }
+}
+
+impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
+    fn dispatch_turn<'a>(
+        &'a self,
+        req: DispatchSessionTurnRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionTurnDispatchError>> + Send + 'a>> {
+        let runtime = Arc::clone(&self.runtime);
+        Box::pin(async move {
+            // Idempotent retry: turn already running under this runtime handle.
+            if runtime
+                .active_turn_workflow_id(&req.session_id, &req.turn_id)
+                .is_some()
+            {
+                return Ok(());
+            }
+            let run_req = RunInteractiveTurnRequest {
+                session_id: req.session_id,
+                turn_id: req.turn_id,
+                profile: req.profile,
+                execution_mode: req.execution_mode,
+                harness: req.harness,
+                adapter_mode: req.adapter_mode,
+                model: req.model,
+                prompt: req.prompt,
+            };
+            let (cancel, container_name) =
+                runtime
+                    .check_and_register_turn(&run_req)
+                    .map_err(|err| match err {
+                        SessionRuntimeError::BareHostExecutionForbidden { .. } => {
+                            SessionTurnDispatchError::BareHostForbidden(err.to_string())
+                        }
+                        SessionRuntimeError::ConcurrencyCapExceeded {
+                            harness,
+                            active,
+                            cap,
+                        } => SessionTurnDispatchError::ConcurrencyCapExceeded {
+                            harness,
+                            active,
+                            cap,
+                        },
+                        other => SessionTurnDispatchError::DispatchFailed(other.to_string()),
+                    })?;
+
+            tokio::spawn(async move {
+                if let Err(err) = runtime
+                    .execute_turn_with_registered_handle(run_req, cancel, container_name)
+                    .await
+                {
+                    tracing::warn!(error = %err, "interactive session turn execution failed");
+                }
+            });
+            Ok(())
+        })
+    }
+
+    fn interrupt_turn<'a>(
+        &'a self,
+        session_id: &'a str,
+        turn_id: Option<&'a str>,
+        reason: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, SessionTurnDispatchError>> + Send + 'a>> {
+        let runtime = Arc::clone(&self.runtime);
+        let session_id = session_id.to_string();
+        let turn_id = turn_id.map(str::to_string);
+        let reason = reason.to_string();
+        Box::pin(async move {
+            Ok(runtime
+                .interrupt_active_turn(&session_id, turn_id.as_deref(), &reason)
+                .await)
+        })
+    }
+}
+
 pub async fn handle_submit_turn(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -4742,12 +4896,20 @@ pub async fn handle_submit_turn(
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<SubmitTurnRequest>,
 ) -> Response {
-    if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
-        return resp;
-    }
+    let session = match require_session_profile_access(&state, &caller, &session_id) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let idemp = extract_idempotency_key(&headers)
         .unwrap_or_else(|| format!("turn-{}", current_unix_ms()));
     let now_ms = current_unix_ms();
+    let prompt_raw = req.prompt.clone();
+    let effective_harness = req
+        .harness
+        .clone()
+        .or_else(|| session.harness.clone())
+        .unwrap_or_else(|| "agy".to_string());
+    let model_opt = req.model.clone();
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.submit_interactive_turn(&SubmitTurnParams {
@@ -4755,19 +4917,63 @@ pub async fn handle_submit_turn(
             caller_device_id: caller.device_id.clone(),
             idempotency_key: idemp,
             prompt: req.prompt,
-            harness: req.harness.unwrap_or_else(|| "agy".to_string()),
+            harness: effective_harness.clone(),
             model: req.model,
             writer_revision: req.writer_revision,
             now_ms,
         })
     };
-    match res {
-        Ok(turn) => json_no_store(
-            StatusCode::ACCEPTED,
-            &SubmitTurnResponse { session_id, turn },
-        ),
-        Err(err) => map_session_ledger_err(err),
+    let turn = match res {
+        Ok(turn) => turn,
+        Err(err) => return map_session_ledger_err(err),
+    };
+
+    if turn.state == tsf_policy::console_contracts::SessionTurnState::Queued
+        && let Some(dispatcher) = &state.session_dispatcher
+        && let Err(err) = dispatcher
+            .dispatch_turn(DispatchSessionTurnRequest {
+                session_id: session_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                profile: session.profile,
+                execution_mode: session.execution_mode,
+                harness: effective_harness,
+                adapter_mode: Some(session.adapter_mode.clone()),
+                model: model_opt,
+                prompt: prompt_raw,
+            })
+            .await
+    {
+        let err_msg = err.to_string();
+        {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            let _ = guard.mark_turn_failed(
+                &session_id,
+                &turn.turn_id,
+                "dispatch_rejected",
+                None,
+                &err_msg,
+                true,
+                current_unix_ms(),
+            );
+        }
+        let (status, code) = match err {
+            SessionTurnDispatchError::BareHostForbidden(_) => {
+                (StatusCode::BAD_REQUEST, "bare_host_execution_forbidden")
+            }
+            SessionTurnDispatchError::ConcurrencyCapExceeded { .. } => {
+                (StatusCode::TOO_MANY_REQUESTS, "concurrency_cap_exceeded")
+            }
+            SessionTurnDispatchError::DispatchFailed(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "turn_dispatch_failed")
+            }
+        };
+        return json_no_store(status, &json!({ "error": err_msg, "code": code }));
     }
+
+    json_no_store(
+        StatusCode::ACCEPTED,
+        &SubmitTurnResponse { session_id, turn },
+    )
 }
 
 pub async fn handle_interrupt_session(
@@ -4797,14 +5003,21 @@ pub async fn handle_interrupt_session(
         )
     };
     match res {
-        Ok(interrupted_turn_id) => json_no_store(
-            StatusCode::OK,
-            &InterruptSessionResponse {
-                session_id,
-                interrupted_turn_id,
-                state: SessionState::Idle,
-            },
-        ),
+        Ok(interrupted_turn_id) => {
+            if let Some(dispatcher) = &state.session_dispatcher {
+                let _ = dispatcher
+                    .interrupt_turn(&session_id, interrupted_turn_id.as_deref(), by)
+                    .await;
+            }
+            json_no_store(
+                StatusCode::OK,
+                &InterruptSessionResponse {
+                    session_id,
+                    interrupted_turn_id,
+                    state: SessionState::Idle,
+                },
+            )
+        }
         Err(err) => map_session_ledger_err(err),
     }
 }
@@ -5046,15 +5259,22 @@ pub async fn handle_close_session(
         )
     };
     match res {
-        Ok(out) => json_no_store(
-            StatusCode::OK,
-            &CloseSessionResponse {
-                session_id: out.session_id,
-                state: SessionState::Closed,
-                expired_approval_ids: out.expired_approval_ids,
-                closed_at_ms: out.closed_at_ms,
-            },
-        ),
+        Ok(out) => {
+            if let Some(dispatcher) = &state.session_dispatcher {
+                let _ = dispatcher
+                    .interrupt_turn(&session_id, None, "session_closed")
+                    .await;
+            }
+            json_no_store(
+                StatusCode::OK,
+                &CloseSessionResponse {
+                    session_id: out.session_id,
+                    state: SessionState::Closed,
+                    expired_approval_ids: out.expired_approval_ids,
+                    closed_at_ms: out.closed_at_ms,
+                },
+            )
+        }
         Err(err) => map_session_ledger_err(err),
     }
 }
@@ -5100,5 +5320,320 @@ pub async fn handle_reconcile_schedules(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({ "error": format!("schedule reconciliation failed: {err}") }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod session_dispatch_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tempfile::TempDir;
+    use tower::ServiceExt as _;
+    use tsf_activities::webhook::ProjectsProvider;
+    use tsf_adapters::keychain::InMemorySecretStore;
+    use tsf_adapters::ledger::RunsLedger;
+    use tsf_adapters::session_runtime::{
+        ExecuteTurnAttemptOutput, ExecuteTurnAttemptRequest, InteractiveSessionRuntime,
+        SessionRuntimeError, SessionTurnExecutor, TurnCancellationToken,
+    };
+    use tsf_policy::config::ProjectsConfig;
+    use tsf_policy::console_contracts::{
+        CallerAuthority, ConsoleDevicePlatform, SessionEventKind,
+    };
+    use tsf_policy::harness::QuotaReserves;
+    use tsf_policy::webhook::CidrAllowlist;
+
+    use super::*;
+    use crate::ui::{UiConsoleConfig, UiConsoleState, build_console_router};
+
+    struct EmptyProjectsProvider;
+    impl ProjectsProvider for EmptyProjectsProvider {
+        fn load_projects(&self) -> Result<ProjectsConfig, String> {
+            Ok(ProjectsConfig {
+                version: 1,
+                projects: Vec::new(),
+            })
+        }
+    }
+
+    struct SlowOrFastExecutor {
+        block_until_cancel: bool,
+        killed_containers: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SessionTurnExecutor for SlowOrFastExecutor {
+        fn execute_attempt<'a>(
+            &'a self,
+            _req: ExecuteTurnAttemptRequest,
+            cancel: TurnCancellationToken,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> + Send + 'a>,
+        > {
+            let should_block = self.block_until_cancel;
+            Box::pin(async move {
+                if should_block {
+                    cancel.cancelled().await;
+                    return Ok(ExecuteTurnAttemptOutput {
+                        interrupted: true,
+                        ..Default::default()
+                    });
+                }
+                Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines: vec![
+                        r#"{"event":"init","conversation_id":"conv_dispatch_1","init":{"model":"gemini-4-neon-high"}}"#.into(),
+                        r#"{"event":"agent_response","agent_response":{"text_delta":"Working on it..."}}"#.into(),
+                        r#"{"event":"result","conversation_id":"conv_dispatch_1","result":{"response":"Done via dispatcher."}}"#.into(),
+                    ],
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn kill_container<'a>(
+            &'a self,
+            container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.killed_containers
+                .lock()
+                .unwrap()
+                .push(container_name.to_string());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn setup_state(
+        block_until_cancel: bool,
+    ) -> (
+        TempDir,
+        Arc<UiConsoleState>,
+        String,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+        ));
+        let token = {
+            let guard = ledger.lock().unwrap();
+            let provisioned = guard
+                .provision_console_device(
+                    "Test Mac",
+                    ConsoleDevicePlatform::MacosLan,
+                    CallerAuthority::RemotePairedDevice,
+                    None,
+                    current_unix_ms(),
+                )
+                .unwrap();
+            provisioned.raw_token.to_string()
+        };
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let executor = Arc::new(SlowOrFastExecutor {
+            block_until_cancel,
+            killed_containers: Arc::clone(&killed),
+        });
+        let runtime = Arc::new(InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            tmp.path(),
+            executor,
+        ));
+        let state = Arc::new(
+            UiConsoleState::new(UiConsoleConfig {
+                ledger,
+                projects: Arc::new(EmptyProjectsProvider),
+                secret_store: Arc::new(InMemorySecretStore::default()),
+                ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+                quota_reserves: QuotaReserves::default(),
+                poll_interval_ms: 50,
+                default_long_poll_timeout_ms: 1000,
+            })
+            .with_state_dir(tmp.path().to_path_buf())
+            .with_session_dispatcher(Arc::new(LiveSessionTurnDispatcher::new(runtime))),
+        );
+        (tmp, state, token, killed)
+    }
+
+    async fn send_json(
+        router: &axum::Router,
+        method: Method,
+        uri: &str,
+        token: &str,
+        idemp: Option<&str>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1:7334");
+        if let Some(k) = idemp {
+            builder = builder.header("idempotency-key", k);
+        }
+        let req = builder
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn post_sessions_turns_dispatches_and_commits_stream_events() {
+        let (_tmp, state, token, _killed) = setup_state(false);
+        let router = build_console_router(Arc::clone(&state));
+
+        let (st, created) = send_json(
+            &router,
+            Method::POST,
+            "/api/v1/sessions",
+            &token,
+            Some("create-1"),
+            json!({
+                "profile": "project_assist",
+                "title": "Dispatch test",
+                "preferred_harness": "agy"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let session_id = created["session"]["session_id"].as_str().unwrap().to_string();
+        let writer_rev = created["writer_lease"]["writer_revision"].as_i64().unwrap();
+
+        let (st_turn, turn_resp) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/turns"),
+            &token,
+            Some("turn-1"),
+            json!({
+                "prompt": "Explain pipeline",
+                "harness": "agy",
+                "writer_revision": writer_rev
+            }),
+        )
+        .await;
+        assert_eq!(st_turn, StatusCode::ACCEPTED);
+        assert!(turn_resp["turn"]["turn_id"].as_str().is_some());
+
+        // Wait briefly for async dispatched turn to stream and complete
+        let mut completed = false;
+        for _ in 0..40 {
+            let page = {
+                let guard = state.ledger.lock().unwrap();
+                guard
+                    .list_session_events_after(&session_id, 0, 100)
+                    .unwrap()
+            };
+            if page
+                .events
+                .iter()
+                .any(|e| e.kind == SessionEventKind::TurnCompleted)
+            {
+                assert!(
+                    page.events
+                        .iter()
+                        .any(|e| e.kind == SessionEventKind::TurnStarted)
+                );
+                assert!(
+                    page.events
+                        .iter()
+                        .any(|e| e.kind == SessionEventKind::AssistantDelta)
+                );
+                assert!(
+                    page.events
+                        .iter()
+                        .any(|e| e.kind == SessionEventKind::AssistantCompleted)
+                );
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(completed, "dispatched turn did not complete in time");
+    }
+
+    #[tokio::test]
+    async fn post_sessions_interrupt_cancels_active_turn_kills_container_and_commits_event() {
+        let (_tmp, state, token, killed) = setup_state(true);
+        let router = build_console_router(Arc::clone(&state));
+
+        let (st, created) = send_json(
+            &router,
+            Method::POST,
+            "/api/v1/sessions",
+            &token,
+            Some("create-int-1"),
+            json!({
+                "profile": "project_assist",
+                "title": "Interrupt test",
+                "preferred_harness": "agy"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let session_id = created["session"]["session_id"].as_str().unwrap().to_string();
+        let writer_rev = created["writer_lease"]["writer_revision"].as_i64().unwrap();
+
+        let (st_turn, turn_resp) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/turns"),
+            &token,
+            Some("turn-int-1"),
+            json!({
+                "prompt": "Run long analysis",
+                "harness": "agy",
+                "writer_revision": writer_rev
+            }),
+        )
+        .await;
+        assert_eq!(st_turn, StatusCode::ACCEPTED);
+        let turn_id = turn_resp["turn"]["turn_id"].as_str().unwrap().to_string();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let (st_int, int_resp) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/v1/sessions/{session_id}/interrupt"),
+            &token,
+            None,
+            json!({
+                "writer_revision": writer_rev,
+                "reason": "operator"
+            }),
+        )
+        .await;
+        assert_eq!(st_int, StatusCode::OK);
+        assert_eq!(
+            int_resp["interrupted_turn_id"].as_str(),
+            Some(turn_id.as_str())
+        );
+
+        // Give background task a moment to finish cancellation cleanup
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(killed.lock().unwrap().len(), 1);
+
+        let guard = state.ledger.lock().unwrap();
+        let page = guard
+            .list_session_events_after(&session_id, 0, 100)
+            .unwrap();
+        let interrupted_events: Vec<_> = page
+            .events
+            .iter()
+            .filter(|e| e.kind == SessionEventKind::TurnInterrupted)
+            .collect();
+        assert_eq!(
+            interrupted_events.len(),
+            1,
+            "expected exactly one turn.interrupted event"
+        );
     }
 }

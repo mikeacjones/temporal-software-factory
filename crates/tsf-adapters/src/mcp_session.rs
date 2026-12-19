@@ -1,0 +1,1766 @@
+//! Dedicated `tsf-mcp-session` stdio JSON-RPC 2.0 MCP server for Interactive Agent Sessions
+//! (Spec §1.2–§1.4, §2.3–§2.4, ADR-0017).
+//!
+//! Security & authority invariants:
+//! - Enforces the exact 4-profile trust allowlist (`host_onboarding`/`host_bootstrap`,
+//!   `repo_onboarding`, `pipeline_authoring`, `project_assist`) fail-closed on both
+//!   `tools/list` and `tools/call`.
+//! - Confines `session_read_file`, `session_search_code`, and `session_git_diff` strictly to
+//!   the canonicalized `workspace_root` (rejecting `..`, absolute paths, NUL bytes, and
+//!   symlinks escaping `workspace_root`).
+//! - `session_propose_action` ONLY creates durable `interactive_proposals` (`origin='agent_turn'`,
+//!   `turn_id` bound) + 15-minute `interactive_approvals` rows in `RunsLedger` — it NEVER
+//!   executes host mutations directly.
+//! - Scrubs secrets from every tool response and persisted proposal/event via `scrub_secrets`
+//!   and `scrub_json_value`.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig};
+use tsf_policy::console_contracts::{
+    ACTIVE_ROUTING_POLICY_VERSION, ProposalKind, ProposalOrigin, RequiredAuthority,
+    SessionEventKind, SessionProfile,
+};
+
+use crate::crypto::sha256_hex;
+use crate::keychain::random_hex;
+use crate::ledger::RunsLedger;
+use crate::ledger_sessions::{
+    CreateProposalAndApprovalParams, scrub_json_value, scrub_secrets,
+};
+use crate::time::current_unix_ms;
+
+/// MCP protocol version advertised during JSON-RPC `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Maximum file bytes returned by `session_read_file` (`64 KiB`).
+pub const MAX_SESSION_READ_FILE_BYTES: usize = 64 * 1024;
+
+/// Maximum git diff bytes returned by `session_git_diff` (`64 KiB`).
+pub const MAX_SESSION_GIT_DIFF_BYTES: usize = 64 * 1024;
+
+/// Maximum code search matches returned by `session_search_code`.
+pub const MAX_SESSION_SEARCH_RESULTS: usize = 100;
+
+/// Maximum per-file size scanned by `session_search_code` (`512 KiB`).
+const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
+
+// Canonical tool names exposed by `tsf-mcp-session`.
+pub const TOOL_SESSION_READ_FILE: &str = "session_read_file";
+pub const TOOL_SESSION_SEARCH_CODE: &str = "session_search_code";
+pub const TOOL_SESSION_GIT_STATUS: &str = "session_git_status";
+pub const TOOL_SESSION_GIT_DIFF: &str = "session_git_diff";
+pub const TOOL_SESSION_GET_OPS_STATUS: &str = "session_get_ops_status";
+pub const TOOL_SESSION_GET_DOCTOR: &str = "session_get_doctor";
+pub const TOOL_SESSION_GET_WATCHES: &str = "session_get_watches";
+pub const TOOL_SESSION_GET_RELEASES: &str = "session_get_releases";
+pub const TOOL_SESSION_GET_FEATURES: &str = "session_get_features";
+pub const TOOL_SESSION_RUN_VALIDATION: &str = "session_run_validation";
+pub const TOOL_SESSION_PROPOSE_ACTION: &str = "session_propose_action";
+pub const TOOL_SESSION_REQUEST_QUESTION: &str = "session_request_question";
+
+/// Complete catalog of all 12 `tsf-mcp-session` tools.
+pub const ALL_SESSION_MCP_TOOLS: [&str; 12] = [
+    TOOL_SESSION_READ_FILE,
+    TOOL_SESSION_SEARCH_CODE,
+    TOOL_SESSION_GIT_STATUS,
+    TOOL_SESSION_GIT_DIFF,
+    TOOL_SESSION_GET_OPS_STATUS,
+    TOOL_SESSION_GET_DOCTOR,
+    TOOL_SESSION_GET_WATCHES,
+    TOOL_SESSION_GET_RELEASES,
+    TOOL_SESSION_GET_FEATURES,
+    TOOL_SESSION_RUN_VALIDATION,
+    TOOL_SESSION_PROPOSE_ACTION,
+    TOOL_SESSION_REQUEST_QUESTION,
+];
+
+/// JSON-RPC 2.0 error code for a tool call disallowed by the session's active trust profile.
+pub const JSONRPC_ERR_PROFILE_DENIED: i64 = -32003;
+/// JSON-RPC 2.0 error code for a workspace confinement / path traversal violation.
+pub const JSONRPC_ERR_PATH_CONFINEMENT: i64 = -32004;
+/// JSON-RPC 2.0 error code for invalid params (`-32602`).
+pub const JSONRPC_ERR_INVALID_PARAMS: i64 = -32602;
+/// JSON-RPC 2.0 error code for method not found (`-32601`).
+pub const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
+/// JSON-RPC 2.0 error code for parse error (`-32700`).
+pub const JSONRPC_ERR_PARSE_ERROR: i64 = -32700;
+/// JSON-RPC 2.0 error code for internal/tool execution failure (`-32603`).
+pub const JSONRPC_ERR_INTERNAL: i64 = -32603;
+
+#[derive(Debug, Error)]
+pub enum McpSessionError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("invalid profile '{0}'")]
+    InvalidProfile(String),
+}
+
+/// Parse a session trust profile string, accepting both canonical `host_onboarding` and
+/// `host_bootstrap` alias.
+pub fn parse_session_profile_str(raw: &str) -> Option<SessionProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "host_onboarding" | "host_bootstrap" => Some(SessionProfile::HostOnboarding),
+        "repo_onboarding" => Some(SessionProfile::RepoOnboarding),
+        "pipeline_authoring" => Some(SessionProfile::PipelineAuthoring),
+        "project_assist" => Some(SessionProfile::ProjectAssist),
+        _ => None,
+    }
+}
+
+/// Exact 4-profile trust allowlist for `tsf-mcp-session` (Spec §1.2, §1.4).
+///
+/// - `HostOnboarding` (`host_bootstrap`): zero repo filesystem/git access; only host ops/doctor,
+///   config validation, typed proposals, and operator questions.
+/// - `RepoOnboarding`: disposable checkout read/search/git, config validation, config proposals,
+///   and operator questions (zero host doctor/ops/watches/releases/features).
+/// - `PipelineAuthoring`: disposable checkout read/search/git, ops/watches/releases/features,
+///   config validation, config proposals, and operator questions (zero host doctor).
+/// - `ProjectAssist`: disposable checkout read/search/git, ops/doctor/watches/releases/features,
+///   escalation proposals, and operator questions (zero config validation).
+pub const fn allowed_tools_for_profile(profile: SessionProfile) -> &'static [&'static str] {
+    match profile {
+        SessionProfile::HostOnboarding => &[
+            TOOL_SESSION_GET_OPS_STATUS,
+            TOOL_SESSION_GET_DOCTOR,
+            TOOL_SESSION_RUN_VALIDATION,
+            TOOL_SESSION_PROPOSE_ACTION,
+            TOOL_SESSION_REQUEST_QUESTION,
+        ],
+        SessionProfile::RepoOnboarding => &[
+            TOOL_SESSION_READ_FILE,
+            TOOL_SESSION_SEARCH_CODE,
+            TOOL_SESSION_GIT_STATUS,
+            TOOL_SESSION_GIT_DIFF,
+            TOOL_SESSION_RUN_VALIDATION,
+            TOOL_SESSION_PROPOSE_ACTION,
+            TOOL_SESSION_REQUEST_QUESTION,
+        ],
+        SessionProfile::PipelineAuthoring => &[
+            TOOL_SESSION_READ_FILE,
+            TOOL_SESSION_SEARCH_CODE,
+            TOOL_SESSION_GIT_STATUS,
+            TOOL_SESSION_GIT_DIFF,
+            TOOL_SESSION_GET_OPS_STATUS,
+            TOOL_SESSION_GET_WATCHES,
+            TOOL_SESSION_GET_RELEASES,
+            TOOL_SESSION_GET_FEATURES,
+            TOOL_SESSION_RUN_VALIDATION,
+            TOOL_SESSION_PROPOSE_ACTION,
+            TOOL_SESSION_REQUEST_QUESTION,
+        ],
+        SessionProfile::ProjectAssist => &[
+            TOOL_SESSION_READ_FILE,
+            TOOL_SESSION_SEARCH_CODE,
+            TOOL_SESSION_GIT_STATUS,
+            TOOL_SESSION_GIT_DIFF,
+            TOOL_SESSION_GET_OPS_STATUS,
+            TOOL_SESSION_GET_DOCTOR,
+            TOOL_SESSION_GET_WATCHES,
+            TOOL_SESSION_GET_RELEASES,
+            TOOL_SESSION_GET_FEATURES,
+            TOOL_SESSION_PROPOSE_ACTION,
+            TOOL_SESSION_REQUEST_QUESTION,
+        ],
+    }
+}
+
+/// Returns `true` iff `tool_name` is permitted under `profile`.
+pub fn is_tool_allowed_for_profile(profile: SessionProfile, tool_name: &str) -> bool {
+    allowed_tools_for_profile(profile).contains(&tool_name)
+}
+
+/// Returns `true` iff `proposal_kind` is permitted under `profile`.
+pub const fn is_proposal_kind_allowed_for_profile(
+    profile: SessionProfile,
+    kind: ProposalKind,
+) -> bool {
+    match profile {
+        SessionProfile::HostOnboarding => {
+            matches!(kind, ProposalKind::HostOperation | ProposalKind::ConfigChange)
+        }
+        SessionProfile::RepoOnboarding | SessionProfile::PipelineAuthoring => {
+            matches!(kind, ProposalKind::ConfigChange)
+        }
+        SessionProfile::ProjectAssist => {
+            matches!(
+                kind,
+                ProposalKind::ConfigChange | ProposalKind::FeatureCheckpoint
+            )
+        }
+    }
+}
+
+/// Immutable context binding one `tsf-mcp-session` instance to a session, turn, and trust profile.
+#[derive(Debug, Clone)]
+pub struct McpSessionContext {
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub profile: SessionProfile,
+    pub project_id: Option<String>,
+    pub workspace_root: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    pub authorized_principal: String,
+}
+
+impl McpSessionContext {
+    pub fn new(
+        session_id: impl Into<String>,
+        profile: SessionProfile,
+        authorized_principal: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            turn_id: None,
+            profile,
+            project_id: None,
+            workspace_root: None,
+            state_dir: None,
+            authorized_principal: authorized_principal.into(),
+        }
+    }
+
+    pub fn with_turn_id(mut self, turn_id: impl Into<String>) -> Self {
+        self.turn_id = Some(turn_id.into());
+        self
+    }
+
+    pub fn with_project_id(mut self, project_id: impl Into<String>) -> Self {
+        self.project_id = Some(project_id.into());
+        self
+    }
+
+    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(workspace_root.into());
+        self
+    }
+
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+}
+
+/// Dedicated `tsf-mcp-session` stdio JSON-RPC 2.0 MCP server.
+pub struct McpSessionServer {
+    ctx: McpSessionContext,
+    ledger: Arc<Mutex<RunsLedger>>,
+}
+
+impl McpSessionServer {
+    pub fn new(ctx: McpSessionContext, ledger: Arc<Mutex<RunsLedger>>) -> Self {
+        Self { ctx, ledger }
+    }
+
+    pub fn context(&self) -> &McpSessionContext {
+        &self.ctx
+    }
+
+    /// Serve line-delimited JSON-RPC 2.0 MCP messages over async stdio streams until EOF.
+    pub async fn serve_stdio<R, W>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<(), McpSessionError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str::<Value>(trimmed) {
+                Ok(req) => self.handle_jsonrpc_request(&req),
+                Err(err) => Some(jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_ERR_PARSE_ERROR,
+                    format!("invalid JSON-RPC payload: {err}"),
+                    Some(json!({ "code": "parse_error" })),
+                )),
+            };
+            if let Some(resp) = response {
+                let mut encoded = serde_json::to_string(&resp)?;
+                encoded.push('\n');
+                writer.write_all(encoded.as_bytes()).await?;
+                writer.flush().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Serve line-delimited JSON-RPC 2.0 MCP messages over blocking stdio (`std::io::stdin` /
+    /// `std::io::stdout`) until EOF.
+    pub fn serve_stdio_blocking<R, W>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<(), McpSessionError>
+    where
+        R: std::io::BufRead,
+        W: std::io::Write,
+    {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str::<Value>(trimmed) {
+                Ok(req) => self.handle_jsonrpc_request(&req),
+                Err(err) => Some(jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_ERR_PARSE_ERROR,
+                    format!("invalid JSON-RPC payload: {err}"),
+                    Some(json!({ "code": "parse_error" })),
+                )),
+            };
+            if let Some(resp) = response {
+                let mut encoded = serde_json::to_string(&resp)?;
+                encoded.push('\n');
+                writer.write_all(encoded.as_bytes())?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatch a single JSON-RPC 2.0 request value. Returns `None` for notifications (no `id`).
+    pub fn handle_jsonrpc_request(&self, req: &Value) -> Option<Value> {
+        let id = req.get("id").cloned();
+        let method = match req.get("method").and_then(Value::as_str) {
+            Some(m) => m,
+            None => {
+                return id.map(|id_val| {
+                    jsonrpc_error(
+                        id_val,
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "missing string 'method' field".to_string(),
+                        Some(json!({ "code": "invalid_request" })),
+                    )
+                });
+            }
+        };
+
+        // JSON-RPC notifications (no `id` field) produce no response.
+        let id_val = id?;
+
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        match method {
+            "initialize" => Some(jsonrpc_result(
+                id_val,
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "tsf-mcp-session",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "session": {
+                        "session_id": self.ctx.session_id,
+                        "turn_id": self.ctx.turn_id,
+                        "profile": self.ctx.profile.as_db_str(),
+                    }
+                }),
+            )),
+            "ping" => Some(jsonrpc_result(id_val, json!({}))),
+            "tools/list" => {
+                let tools: Vec<Value> = allowed_tools_for_profile(self.ctx.profile)
+                    .iter()
+                    .map(|name| tool_descriptor_json(name))
+                    .collect();
+                Some(jsonrpc_result(id_val, json!({ "tools": tools })))
+            }
+            "tools/call" => Some(self.handle_tools_call(id_val, &params)),
+            other => Some(jsonrpc_error(
+                id_val,
+                JSONRPC_ERR_METHOD_NOT_FOUND,
+                format!("unsupported JSON-RPC method '{other}'"),
+                Some(json!({ "code": "method_not_found", "method": other })),
+            )),
+        }
+    }
+
+    fn handle_tools_call(&self, id: Value, params: &Value) -> Value {
+        let Some(tool_name) = params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "tools/call requires non-empty string 'name'".to_string(),
+                Some(json!({ "code": "invalid_params" })),
+            );
+        };
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+        // Fail closed on unknown tools OR tools outside this session's active profile.
+        if !ALL_SESSION_MCP_TOOLS.contains(&tool_name) {
+            return jsonrpc_error(
+                id,
+                JSONRPC_ERR_METHOD_NOT_FOUND,
+                format!("unknown session MCP tool '{tool_name}'"),
+                Some(json!({
+                    "code": "unknown_tool",
+                    "tool": tool_name,
+                    "profile": self.ctx.profile.as_db_str(),
+                })),
+            );
+        }
+
+        let call_id = random_hex(6)
+            .map(|h| format!("call_{}", h.as_str()))
+            .unwrap_or_else(|_| format!("call_{}", current_unix_ms()));
+        let started = Instant::now();
+        let now_ms = current_unix_ms();
+
+        if !is_tool_allowed_for_profile(self.ctx.profile, tool_name) {
+            self.record_tool_event(
+                SessionEventKind::ToolCompleted,
+                &json!({
+                    "turn_id": self.ctx.turn_id,
+                    "call_id": call_id,
+                    "tool_name": tool_name,
+                    "status": "denied",
+                    "duration_ms": 0,
+                    "result_summary": format!(
+                        "tool '{tool_name}' is not allowed for profile '{}'",
+                        self.ctx.profile.as_db_str()
+                    ),
+                }),
+                now_ms,
+            );
+            return jsonrpc_error(
+                id,
+                JSONRPC_ERR_PROFILE_DENIED,
+                format!(
+                    "tool '{tool_name}' is not allowed for session profile '{}'",
+                    self.ctx.profile.as_db_str()
+                ),
+                Some(json!({
+                    "code": "profile_tool_denied",
+                    "tool": tool_name,
+                    "profile": self.ctx.profile.as_db_str(),
+                })),
+            );
+        }
+
+        let args_summary = summarize_scrubbed_json(&args, 512);
+        self.record_tool_event(
+            SessionEventKind::ToolStarted,
+            &json!({
+                "turn_id": self.ctx.turn_id,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "source": "tsf_mcp",
+                "args_summary": args_summary,
+            }),
+            now_ms,
+        );
+
+        let result = match tool_name {
+            TOOL_SESSION_READ_FILE => self.tool_read_file(&args),
+            TOOL_SESSION_SEARCH_CODE => self.tool_search_code(&args),
+            TOOL_SESSION_GIT_STATUS => self.tool_git_status(),
+            TOOL_SESSION_GIT_DIFF => self.tool_git_diff(&args),
+            TOOL_SESSION_GET_OPS_STATUS => self.tool_get_ops_status(),
+            TOOL_SESSION_GET_DOCTOR => self.tool_get_doctor(),
+            TOOL_SESSION_GET_WATCHES => self.tool_get_watches(&args),
+            TOOL_SESSION_GET_RELEASES => self.tool_get_releases(&args),
+            TOOL_SESSION_GET_FEATURES => self.tool_get_features(&args),
+            TOOL_SESSION_RUN_VALIDATION => self.tool_run_validation(&args),
+            TOOL_SESSION_PROPOSE_ACTION => self.tool_propose_action(&args),
+            TOOL_SESSION_REQUEST_QUESTION => self.tool_request_question(&args),
+            _ => Err(ToolCallFailure::new(
+                JSONRPC_ERR_METHOD_NOT_FOUND,
+                "unknown_tool",
+                format!("unknown tool '{tool_name}'"),
+            )),
+        };
+
+        let duration_ms = started.elapsed().as_millis() as i64;
+        let finished_ms = current_unix_ms();
+
+        match result {
+            Ok(payload) => {
+                let scrubbed = scrub_json_value(&payload);
+                let result_summary = summarize_scrubbed_json(&scrubbed, 512);
+                self.record_tool_event(
+                    SessionEventKind::ToolCompleted,
+                    &json!({
+                        "turn_id": self.ctx.turn_id,
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "status": "ok",
+                        "duration_ms": duration_ms,
+                        "result_summary": result_summary,
+                    }),
+                    finished_ms,
+                );
+                let text = serde_json::to_string(&scrubbed).unwrap_or_else(|_| "{}".to_string());
+                jsonrpc_result(
+                    id,
+                    json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": text,
+                            }
+                        ],
+                        "structuredContent": scrubbed,
+                        "isError": false,
+                    }),
+                )
+            }
+            Err(err) => {
+                let clean_msg = scrub_secrets(&err.message);
+                let status = if err.jsonrpc_code == JSONRPC_ERR_PROFILE_DENIED
+                    || err.jsonrpc_code == JSONRPC_ERR_PATH_CONFINEMENT
+                {
+                    "denied"
+                } else {
+                    "error"
+                };
+                self.record_tool_event(
+                    SessionEventKind::ToolCompleted,
+                    &json!({
+                        "turn_id": self.ctx.turn_id,
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "status": status,
+                        "duration_ms": duration_ms,
+                        "result_summary": clean_msg,
+                    }),
+                    finished_ms,
+                );
+                jsonrpc_error(
+                    id,
+                    err.jsonrpc_code,
+                    clean_msg,
+                    Some(json!({
+                        "code": err.error_code,
+                        "tool": tool_name,
+                        "profile": self.ctx.profile.as_db_str(),
+                    })),
+                )
+            }
+        }
+    }
+
+    fn record_tool_event(&self, kind: SessionEventKind, payload: &Value, now_ms: i64) {
+        if let Ok(guard) = self.ledger.lock() {
+            let _ = guard.append_session_event(
+                &self.ctx.session_id,
+                self.ctx.turn_id.as_deref(),
+                kind,
+                payload,
+                now_ms,
+            );
+        }
+    }
+
+    fn require_workspace_root(&self) -> Result<PathBuf, ToolCallFailure> {
+        let Some(root) = self.ctx.workspace_root.as_deref() else {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_PATH_CONFINEMENT,
+                "workspace_not_configured",
+                "workspace_root is not configured for this session",
+            ));
+        };
+        fs::canonicalize(root).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_PATH_CONFINEMENT,
+                "workspace_root_invalid",
+                format!("failed to canonicalize workspace_root: {e}"),
+            )
+        })
+    }
+
+    fn tool_read_file(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        #[derive(Deserialize)]
+        struct ReadFileArgs {
+            path: String,
+            #[serde(default)]
+            start_line: Option<usize>,
+            #[serde(default)]
+            end_line: Option<usize>,
+            #[serde(default)]
+            max_bytes: Option<usize>,
+        }
+        let parsed: ReadFileArgs = serde_json::from_value(args.clone()).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                format!("invalid session_read_file arguments: {e}"),
+            )
+        })?;
+        let canonical_root = self.require_workspace_root()?;
+        let target = resolve_confined_workspace_path(&canonical_root, &parsed.path, false)?;
+        let meta = fs::metadata(&target).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INTERNAL,
+                "read_failed",
+                format!("failed to stat '{}': {e}", parsed.path),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "not_a_file",
+                format!("path '{}' is not a regular file", parsed.path),
+            ));
+        }
+
+        let max_bytes = parsed
+            .max_bytes
+            .unwrap_or(MAX_SESSION_READ_FILE_BYTES)
+            .clamp(1, MAX_SESSION_READ_FILE_BYTES);
+        let raw_bytes = fs::read(&target).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INTERNAL,
+                "read_failed",
+                format!("failed to read '{}': {e}", parsed.path),
+            )
+        })?;
+        let full_text = String::from_utf8_lossy(&raw_bytes);
+
+        let lines: Vec<&str> = full_text.lines().collect();
+        let total_lines = lines.len();
+        let start = parsed.start_line.unwrap_or(1).max(1);
+        let end = parsed.end_line.unwrap_or(total_lines).min(total_lines);
+
+        let sliced = if total_lines == 0 || start > end {
+            String::new()
+        } else {
+            lines[(start - 1)..end].join("\n")
+        };
+
+        let scrubbed = scrub_secrets(&sliced);
+        let (content, truncated) = truncate_utf8(&scrubbed, max_bytes);
+
+        Ok(json!({
+            "path": parsed.path,
+            "start_line": start,
+            "end_line": end,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "content": content,
+        }))
+    }
+
+    fn tool_search_code(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        #[derive(Deserialize)]
+        struct SearchArgs {
+            query: String,
+            #[serde(default)]
+            path: Option<String>,
+            #[serde(default)]
+            max_results: Option<usize>,
+        }
+        let parsed: SearchArgs = serde_json::from_value(args.clone()).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                format!("invalid session_search_code arguments: {e}"),
+            )
+        })?;
+        let needle = parsed.query.trim();
+        if needle.is_empty() {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                "search query must be non-empty",
+            ));
+        }
+        let canonical_root = self.require_workspace_root()?;
+        let search_base = match parsed.path.as_deref().map(str::trim) {
+            None | Some("") | Some(".") => canonical_root.clone(),
+            Some(rel) => resolve_confined_workspace_path(&canonical_root, rel, true)?,
+        };
+        let max_results = parsed
+            .max_results
+            .unwrap_or(50)
+            .clamp(1, MAX_SESSION_SEARCH_RESULTS);
+
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        search_directory_confined(
+            &canonical_root,
+            &search_base,
+            needle,
+            max_results,
+            &mut matches,
+            &mut truncated,
+        );
+
+        Ok(json!({
+            "query": scrub_secrets(needle),
+            "matches": matches,
+            "match_count": matches.len(),
+            "truncated": truncated,
+        }))
+    }
+
+    fn tool_git_status(&self) -> Result<Value, ToolCallFailure> {
+        let canonical_root = self.require_workspace_root()?;
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&canonical_root)
+            .args(["status", "--porcelain=v1", "-b"])
+            .output()
+            .map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "git_exec_failed",
+                    format!("failed to invoke git status: {e}"),
+                )
+            })?;
+        if !out.status.success() {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INTERNAL,
+                "git_status_failed",
+                scrub_secrets(String::from_utf8_lossy(&out.stderr).trim()),
+            ));
+        }
+        let raw = scrub_secrets(&String::from_utf8_lossy(&out.stdout));
+        let mut branch = None;
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            if let Some(b) = line.strip_prefix("## ") {
+                branch = Some(b.trim().to_string());
+            } else if !line.trim().is_empty() {
+                entries.push(line.to_string());
+            }
+        }
+        Ok(json!({
+            "branch": branch,
+            "clean": entries.is_empty(),
+            "entries": entries,
+        }))
+    }
+
+    fn tool_git_diff(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        #[derive(Deserialize, Default)]
+        struct GitDiffArgs {
+            #[serde(default)]
+            path: Option<String>,
+            #[serde(default)]
+            base_ref: Option<String>,
+            #[serde(default)]
+            staged: bool,
+            #[serde(default)]
+            max_bytes: Option<usize>,
+        }
+        let parsed: GitDiffArgs = serde_json::from_value(args.clone()).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                format!("invalid session_git_diff arguments: {e}"),
+            )
+        })?;
+        let canonical_root = self.require_workspace_root()?;
+
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(&canonical_root).arg("diff");
+        if parsed.staged {
+            cmd.arg("--cached");
+        }
+        if let Some(base_ref) = parsed.base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            if base_ref.starts_with('-')
+                || base_ref.contains('\0')
+                || !base_ref
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '^'))
+            {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_git_ref",
+                    format!("unsafe base_ref '{base_ref}'"),
+                ));
+            }
+            cmd.arg(base_ref);
+        }
+        if let Some(rel_path) = parsed.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let confined = resolve_confined_workspace_path(&canonical_root, rel_path, true)?;
+            let stripped = confined
+                .strip_prefix(&canonical_root)
+                .map_err(|_| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_PATH_CONFINEMENT,
+                        "path_outside_workspace",
+                        format!("path '{rel_path}' escapes workspace root"),
+                    )
+                })?
+                .to_path_buf();
+            cmd.arg("--").arg(stripped);
+        }
+
+        let out = cmd.output().map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INTERNAL,
+                "git_exec_failed",
+                format!("failed to invoke git diff: {e}"),
+            )
+        })?;
+        if !out.status.success() {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INTERNAL,
+                "git_diff_failed",
+                scrub_secrets(String::from_utf8_lossy(&out.stderr).trim()),
+            ));
+        }
+
+        let max_bytes = parsed
+            .max_bytes
+            .unwrap_or(MAX_SESSION_GIT_DIFF_BYTES)
+            .clamp(1, MAX_SESSION_GIT_DIFF_BYTES);
+        let scrubbed = scrub_secrets(&String::from_utf8_lossy(&out.stdout));
+        let (diff, truncated) = truncate_utf8(&scrubbed, max_bytes);
+
+        Ok(json!({
+            "diff": diff,
+            "truncated": truncated,
+            "empty": diff.is_empty(),
+        }))
+    }
+
+    fn tool_get_ops_status(&self) -> Result<Value, ToolCallFailure> {
+        let (total_runs, active_turns, open_sessions, pending_approvals) = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned",
+                )
+            })?;
+            let total_runs: i64 = guard
+                .conn
+                .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+                .unwrap_or(0);
+            let active_turns: i64 = guard
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM interactive_turns WHERE state IN ('queued','running')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let open_sessions: i64 = guard
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM interactive_sessions WHERE state != 'closed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let pending_approvals: i64 = guard
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM interactive_approvals WHERE status = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (total_runs, active_turns, open_sessions, pending_approvals)
+        };
+
+        Ok(json!({
+            "service_healthy": true,
+            "routing_policy_version": ACTIVE_ROUTING_POLICY_VERSION,
+            "total_runs": total_runs,
+            "active_interactive_turns": active_turns,
+            "open_sessions": open_sessions,
+            "pending_approvals": pending_approvals,
+            "checked_at_ms": current_unix_ms(),
+        }))
+    }
+
+    fn tool_get_doctor(&self) -> Result<Value, ToolCallFailure> {
+        let ledger_integrity = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned",
+                )
+            })?;
+            guard
+                .check_integrity_and_foreign_keys()
+                .map(|(status, fk_errs)| (status == "ok" && fk_errs.is_empty(), status))
+                .unwrap_or((false, "error".to_string()))
+        };
+
+        let mut checks = vec![json!({
+            "name": "runs-ledger-integrity",
+            "category": "infrastructure",
+            "status": if ledger_integrity.0 { "pass" } else { "fail" },
+            "detail": ledger_integrity.1,
+            "informational_only": false,
+        })];
+
+        if let Some(state_dir) = &self.ctx.state_dir {
+            let host_toml = state_dir.join("host.toml");
+            let host_ok = fs::read_to_string(&host_toml)
+                .ok()
+                .and_then(|raw| HostConfig::from_toml_str(&raw).ok())
+                .is_some();
+            checks.push(json!({
+                "name": "host-config",
+                "category": "infrastructure",
+                "status": if host_ok { "pass" } else { "warn" },
+                "detail": if host_ok { "host.toml valid" } else { "host.toml missing or invalid" },
+                "informational_only": false,
+            }));
+
+            let projects_toml = state_dir.join("projects.toml");
+            let projects_ok = fs::read_to_string(&projects_toml)
+                .ok()
+                .and_then(|raw| ProjectsConfig::from_toml_str(&raw).ok())
+                .is_some();
+            checks.push(json!({
+                "name": "projects-registry",
+                "category": "infrastructure",
+                "status": if projects_ok { "pass" } else { "warn" },
+                "detail": if projects_ok { "projects.toml valid" } else { "projects.toml missing or invalid" },
+                "informational_only": false,
+            }));
+        }
+
+        checks.push(json!({
+            "name": "claude-cli-optional",
+            "category": "agent_provider",
+            "status": "skip",
+            "detail": "Claude CLI retired from default NeonAstraHighV2 routing (optional opt-in only)",
+            "informational_only": true,
+        }));
+
+        Ok(json!({
+            "infrastructure_ready": ledger_integrity.0,
+            "routing_policy_version": ACTIVE_ROUTING_POLICY_VERSION,
+            "checks": checks,
+            "checked_at_ms": current_unix_ms(),
+        }))
+    }
+
+    fn tool_get_watches(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        let project = args
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.ctx.project_id.as_deref());
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(50)
+            .clamp(1, 200);
+
+        let (cursors, assessments) = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned",
+                )
+            })?;
+            let cursors = guard
+                .list_upstream_watch_cursors(project)
+                .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?;
+            let assessments = guard
+                .list_upstream_watch_assessments(project, limit)
+                .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?;
+            (cursors, assessments)
+        };
+
+        Ok(json!({
+            "cursors": cursors,
+            "assessments": assessments,
+        }))
+    }
+
+    fn tool_get_releases(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        let project = args
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.ctx.project_id.as_deref());
+        let version = args
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(50)
+            .clamp(1, 200);
+
+        let releases = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned",
+                )
+            })?;
+            guard
+                .list_release_staging_records_filtered(project, version, limit)
+                .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?
+        };
+
+        Ok(json!({ "releases": releases }))
+    }
+
+    fn tool_get_features(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        let project = args
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.ctx.project_id.as_deref());
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(50)
+            .clamp(1, 200);
+
+        let features = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned",
+                )
+            })?;
+            guard
+                .list_feature_requests(project, limit)
+                .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?
+        };
+
+        Ok(json!({ "features": features }))
+    }
+
+    fn tool_run_validation(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        #[derive(Deserialize)]
+        struct ValidationArgs {
+            target_kind: String,
+            content: String,
+        }
+        let parsed: ValidationArgs = serde_json::from_value(args.clone()).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                format!("invalid session_run_validation arguments: {e}"),
+            )
+        })?;
+        let mut errors = Vec::new();
+        let kind = parsed.target_kind.trim().to_ascii_lowercase();
+        match kind.as_str() {
+            "repo_config" | "repo_tsf_toml" | "tsf_toml" => {
+                if let Err(err) = RepoConfig::from_toml_str(&parsed.content) {
+                    errors.push(scrub_secrets(&err.to_string()));
+                }
+            }
+            "projects_config" | "projects_toml" | "host_projects_toml" => {
+                if let Err(err) = ProjectsConfig::from_toml_str(&parsed.content) {
+                    errors.push(scrub_secrets(&err.to_string()));
+                }
+            }
+            "host_config" | "host_toml" => {
+                if let Err(err) = HostConfig::from_toml_str(&parsed.content) {
+                    errors.push(scrub_secrets(&err.to_string()));
+                }
+            }
+            other => {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "unsupported_validation_target",
+                    format!(
+                        "unsupported target_kind '{other}'; expected repo_config, projects_config, or host_config"
+                    ),
+                ));
+            }
+        }
+
+        let valid = errors.is_empty();
+        let evidence = valid.then(|| {
+            let material = format!("{kind}\n{}", parsed.content);
+            sha256_hex(material.as_bytes())
+        });
+        Ok(json!({
+            "valid": valid,
+            "target_kind": kind,
+            "validation_evidence_sha256": evidence,
+            "errors": errors,
+        }))
+    }
+
+    fn tool_propose_action(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        #[derive(Deserialize)]
+        struct ProposeActionArgs {
+            proposal_kind: ProposalKind,
+            operation: String,
+            target: String,
+            summary: String,
+            canonical_payload: Value,
+            #[serde(default)]
+            base_sha: Option<String>,
+            #[serde(default)]
+            diff_text: Option<String>,
+            #[serde(default)]
+            validation_evidence_sha256: Option<String>,
+            #[serde(default)]
+            registry_revision: Option<String>,
+            #[serde(default)]
+            policy_revision: Option<String>,
+        }
+        let parsed: ProposeActionArgs = serde_json::from_value(args.clone()).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                format!("invalid session_propose_action arguments: {e}"),
+            )
+        })?;
+
+        if !is_proposal_kind_allowed_for_profile(self.ctx.profile, parsed.proposal_kind) {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_PROFILE_DENIED,
+                "proposal_kind_denied_for_profile",
+                format!(
+                    "proposal_kind '{}' is not allowed for profile '{}'",
+                    parsed.proposal_kind.as_db_str(),
+                    self.ctx.profile.as_db_str()
+                ),
+            ));
+        }
+
+        let Some(turn_id) = self
+            .ctx
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "missing_turn_id",
+                "session_propose_action requires an active turn_id bound to the MCP session",
+            ));
+        };
+
+        let operation = parsed.operation.trim().to_string();
+        let target = parsed.target.trim().to_string();
+        if operation.is_empty() || target.is_empty() {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                "operation and target must be non-empty",
+            ));
+        }
+
+        let scrubbed_payload_val = scrub_json_value(&parsed.canonical_payload);
+        let canonical_payload = match &scrubbed_payload_val {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+        };
+
+        let required_authority =
+            required_authority_for_proposal(self.ctx.profile, parsed.proposal_kind, &operation);
+        let now_ms = current_unix_ms();
+
+        // NEVER execute host mutations directly — ONLY persist proposal + 15-minute ApprovalManifest!
+        let (proposal, manifest) = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned",
+                )
+            })?;
+            guard
+                .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                    session_id: self.ctx.session_id.clone(),
+                    turn_id: Some(turn_id.to_string()),
+                    origin: ProposalOrigin::AgentTurn,
+                    proposal_kind: parsed.proposal_kind,
+                    operation,
+                    target,
+                    base_sha: parsed.base_sha,
+                    diff_text: parsed.diff_text,
+                    canonical_payload,
+                    validation_evidence_sha256: parsed.validation_evidence_sha256,
+                    registry_revision: parsed.registry_revision,
+                    policy_revision: parsed
+                        .policy_revision
+                        .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"))),
+                    summary: parsed.summary,
+                    authorized_principal: self.ctx.authorized_principal.clone(),
+                    required_authority,
+                    now_ms,
+                })
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "proposal_persist_failed",
+                        e.to_string(),
+                    )
+                })?
+        };
+
+        Ok(json!({
+            "executed": false,
+            "status": "pending_approval",
+            "proposal": proposal,
+            "approval": manifest,
+        }))
+    }
+
+    fn tool_request_question(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        #[derive(Deserialize)]
+        struct QuestionArgs {
+            title: String,
+            instructions_md: String,
+            #[serde(default)]
+            input_kind: Option<String>,
+            #[serde(default)]
+            options: Vec<String>,
+            #[serde(default)]
+            command_copy_text: Option<String>,
+            #[serde(default)]
+            verify_op_kind: Option<String>,
+        }
+        let parsed: QuestionArgs = serde_json::from_value(args.clone()).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                format!("invalid session_request_question arguments: {e}"),
+            )
+        })?;
+
+        let input_kind = parsed
+            .input_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("text");
+        if !matches!(
+            input_kind,
+            "choice" | "text" | "human_terminal_step" | "human_browser_step" | "file_path"
+        ) {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_input_kind",
+                format!("unsupported input_kind '{input_kind}'"),
+            ));
+        }
+
+        let request_id = random_hex(8)
+            .map(|h| format!("qst_{}", h.as_str()))
+            .unwrap_or_else(|_| format!("qst_{}", current_unix_ms()));
+        let now_ms = current_unix_ms();
+        let payload = scrub_json_value(&json!({
+            "request_id": request_id,
+            "input_kind": input_kind,
+            "title": parsed.title,
+            "instructions_md": parsed.instructions_md,
+            "options": parsed.options,
+            "command_copy_text": parsed.command_copy_text,
+            "verify_op_kind": parsed.verify_op_kind,
+        }));
+
+        let event = {
+            let guard = self.ledger.lock().map_err(|_| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INTERNAL,
+                    "ledger_lock_poisoned",
+                    "runs-ledger mutex poisoned",
+                )
+            })?;
+            let evt = guard
+                .append_session_event(
+                    &self.ctx.session_id,
+                    self.ctx.turn_id.as_deref(),
+                    SessionEventKind::QuestionRequested,
+                    &payload,
+                    now_ms,
+                )
+                .map_err(|e| {
+                    ToolCallFailure::new(
+                        JSONRPC_ERR_INTERNAL,
+                        "question_persist_failed",
+                        e.to_string(),
+                    )
+                })?;
+            let _ = guard.conn.execute(
+                "UPDATE interactive_sessions SET state = 'waiting_input', updated_at_ms = ?2
+                 WHERE session_id = ?1 AND state != 'closed'",
+                params![self.ctx.session_id, now_ms],
+            );
+            evt
+        };
+
+        Ok(json!({
+            "request_id": request_id,
+            "event_seq": event.seq,
+            "event_id": event.event_id,
+            "status": "waiting_input",
+        }))
+    }
+}
+
+/// Derive required authority for a proposal created by an interactive agent turn (Spec §1.2, §3.1).
+pub fn required_authority_for_proposal(
+    profile: SessionProfile,
+    kind: ProposalKind,
+    operation: &str,
+) -> RequiredAuthority {
+    if matches!(
+        profile,
+        SessionProfile::HostOnboarding | SessionProfile::RepoOnboarding
+    ) || kind == ProposalKind::HostOperation
+    {
+        return RequiredAuthority::LocalUds;
+    }
+    let op = operation.trim().to_ascii_lowercase();
+    if op.starts_with("host.")
+        || op.starts_with("onboarding.")
+        || op.starts_with("projects.")
+        || op.starts_with("config_pr.")
+        || op.starts_with("release.setup_")
+        || op.starts_with("release.publish_public")
+    {
+        RequiredAuthority::LocalUds
+    } else {
+        RequiredAuthority::AnyPaired
+    }
+}
+
+/// Resolve a workspace-relative path strictly inside `canonical_workspace_root`.
+///
+/// Rejects:
+/// - empty paths (unless `allow_dot` and path is `"."`),
+/// - NUL bytes,
+/// - absolute paths or Windows/POSIX root prefixes,
+/// - any `..` (`Component::ParentDir`) component,
+/// - any symlink (or intermediate symlink) whose canonical target escapes `canonical_workspace_root`.
+pub fn resolve_confined_workspace_path(
+    canonical_workspace_root: &Path,
+    rel_path: &str,
+    allow_dot: bool,
+) -> Result<PathBuf, ToolCallFailure> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "invalid_path",
+            "path must be non-empty",
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "path_outside_workspace",
+            "path contains NUL byte",
+        ));
+    }
+    if trimmed == "." {
+        if allow_dot {
+            return Ok(canonical_workspace_root.to_path_buf());
+        }
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "invalid_path",
+            "path '.' is a directory, not a file",
+        ));
+    }
+
+    let candidate_rel = Path::new(trimmed);
+    if candidate_rel.is_absolute() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "path_outside_workspace",
+            format!("absolute path '{trimmed}' is forbidden"),
+        ));
+    }
+    for comp in candidate_rel.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PATH_CONFINEMENT,
+                    "path_outside_workspace",
+                    format!("path traversal component rejected in '{trimmed}'"),
+                ));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    let joined = canonical_workspace_root.join(candidate_rel);
+    let canonical_target = fs::canonicalize(&joined).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "path_not_found",
+            format!("failed to resolve workspace path '{trimmed}': {e}"),
+        )
+    })?;
+
+    if !canonical_target.starts_with(canonical_workspace_root) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PATH_CONFINEMENT,
+            "path_outside_workspace",
+            format!("resolved path for '{trimmed}' escapes workspace root"),
+        ));
+    }
+
+    Ok(canonical_target)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SearchMatch {
+    path: String,
+    line: usize,
+    text: String,
+}
+
+fn search_directory_confined(
+    canonical_root: &Path,
+    current: &Path,
+    needle: &str,
+    max_results: usize,
+    out: &mut Vec<SearchMatch>,
+    truncated: &mut bool,
+) {
+    if out.len() >= max_results {
+        *truncated = true;
+        return;
+    }
+
+    let Ok(meta) = fs::symlink_metadata(current) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+
+    if meta.is_file() {
+        search_single_file(canonical_root, current, needle, max_results, out, truncated);
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name();
+            if name == ".git" || name == "target" || name == "node_modules" {
+                return None;
+            }
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            Some(e.path())
+        })
+        .collect();
+    children.sort();
+
+    for child in children {
+        if out.len() >= max_results {
+            *truncated = true;
+            break;
+        }
+        let Ok(canon) = fs::canonicalize(&child) else {
+            continue;
+        };
+        if !canon.starts_with(canonical_root) {
+            continue;
+        }
+        if canon.is_dir() {
+            search_directory_confined(canonical_root, &canon, needle, max_results, out, truncated);
+        } else if canon.is_file() {
+            search_single_file(canonical_root, &canon, needle, max_results, out, truncated);
+        }
+    }
+}
+
+fn search_single_file(
+    canonical_root: &Path,
+    file_path: &Path,
+    needle: &str,
+    max_results: usize,
+    out: &mut Vec<SearchMatch>,
+    truncated: &mut bool,
+) {
+    let Ok(meta) = fs::metadata(file_path) else {
+        return;
+    };
+    if meta.len() > MAX_SEARCH_FILE_BYTES {
+        return;
+    }
+    let Ok(bytes) = fs::read(file_path) else {
+        return;
+    };
+    if bytes.contains(&0) {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let rel = file_path
+        .strip_prefix(canonical_root)
+        .unwrap_or(file_path)
+        .to_string_lossy()
+        .to_string();
+
+    for (idx, line) in text.lines().enumerate() {
+        if line.contains(needle) {
+            if out.len() >= max_results {
+                *truncated = true;
+                return;
+            }
+            let clean = scrub_secrets(line);
+            let (snippet, _) = truncate_utf8(&clean, 400);
+            out.push(SearchMatch {
+                path: rel.clone(),
+                line: idx + 1,
+                text: snippet,
+            });
+        }
+    }
+}
+
+/// Structured internal tool failure converted into a JSON-RPC 2.0 error response.
+#[derive(Debug, Clone)]
+pub struct ToolCallFailure {
+    pub jsonrpc_code: i64,
+    pub error_code: &'static str,
+    pub message: String,
+}
+
+impl ToolCallFailure {
+    pub fn new(jsonrpc_code: i64, error_code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc_code,
+            error_code,
+            message: message.into(),
+        }
+    }
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: String, data: Option<Value>) -> Value {
+    let mut err = json!({
+        "code": code,
+        "message": message,
+    });
+    if let Some(d) = data {
+        err["data"] = d;
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": err,
+    })
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (input[..end].to_string(), true)
+}
+
+fn summarize_scrubbed_json(val: &Value, max_bytes: usize) -> String {
+    let scrubbed = scrub_json_value(val);
+    let rendered = serde_json::to_string(&scrubbed).unwrap_or_else(|_| "{}".to_string());
+    let (summary, _) = truncate_utf8(&rendered, max_bytes);
+    summary
+}
+
+fn tool_descriptor_json(name: &str) -> Value {
+    let (description, input_schema) = match name {
+        TOOL_SESSION_READ_FILE => (
+            "Read a UTF-8 file strictly inside the session's confined workspace root (secret-scrubbed).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "max_bytes": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path"]
+            }),
+        ),
+        TOOL_SESSION_SEARCH_CODE => (
+            "Search UTF-8 source files strictly inside the session's confined workspace root (no symlink escape).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "path": { "type": "string" },
+                    "max_results": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["query"]
+            }),
+        ),
+        TOOL_SESSION_GIT_STATUS => (
+            "Return read-only `git status --porcelain=v1 -b` for the confined workspace.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        TOOL_SESSION_GIT_DIFF => (
+            "Return bounded read-only `git diff` for the confined workspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "staged": { "type": "boolean" },
+                    "max_bytes": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        ),
+        TOOL_SESSION_GET_OPS_STATUS => (
+            "Return redacted factory operational status and capacity counters from runs-ledger.db.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        TOOL_SESSION_GET_DOCTOR => (
+            "Return redacted host doctor readiness checks (zero credentials or tokens).",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        TOOL_SESSION_GET_WATCHES => (
+            "List upstream watch cursors and recent assessments from runs-ledger.db.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        ),
+        TOOL_SESSION_GET_RELEASES => (
+            "List release staging candidates from runs-ledger.db.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "version": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        ),
+        TOOL_SESSION_GET_FEATURES => (
+            "List active and recent Feature Requests from runs-ledger.db.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        ),
+        TOOL_SESSION_RUN_VALIDATION => (
+            "Validate candidate repo_config (.tsf.toml), projects_config (projects.toml), or host_config (host.toml) in-memory without writing disk.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target_kind": { "type": "string", "enum": ["repo_config", "projects_config", "host_config"] },
+                    "content": { "type": "string" }
+                },
+                "required": ["target_kind", "content"]
+            }),
+        ),
+        TOOL_SESSION_PROPOSE_ACTION => (
+            "Create a durable interactive proposal + 15-minute ApprovalManifest in runs-ledger.db (origin='agent_turn'); NEVER executes host mutations directly.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "proposal_kind": { "type": "string", "enum": ["config_change", "host_operation", "feature_checkpoint"] },
+                    "operation": { "type": "string" },
+                    "target": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "canonical_payload": {},
+                    "base_sha": { "type": "string" },
+                    "diff_text": { "type": "string" },
+                    "validation_evidence_sha256": { "type": "string" },
+                    "registry_revision": { "type": "string" },
+                    "policy_revision": { "type": "string" }
+                },
+                "required": ["proposal_kind", "operation", "target", "summary", "canonical_payload"]
+            }),
+        ),
+        TOOL_SESSION_REQUEST_QUESTION => (
+            "Emit a question.requested event pausing for structured operator input or a human-only step.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "instructions_md": { "type": "string" },
+                    "input_kind": { "type": "string", "enum": ["choice", "text", "human_terminal_step", "human_browser_step", "file_path"] },
+                    "options": { "type": "array", "items": { "type": "string" } },
+                    "command_copy_text": { "type": "string" },
+                    "verify_op_kind": { "type": "string" }
+                },
+                "required": ["title", "instructions_md"]
+            }),
+        ),
+        _ => ("", json!({ "type": "object" })),
+    };
+
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema,
+    })
+}

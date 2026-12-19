@@ -117,6 +117,9 @@ pub enum CliError {
     #[error("{0}")]
     Contract(#[from] ContractCliError),
 
+    #[error("tsf-mcp-session error: {0}")]
+    McpSession(String),
+
     #[error("{0}")]
     Unsupported(String),
 }
@@ -154,6 +157,44 @@ pub enum Commands {
 
     /// Pair TSFConsole (native macOS / iOS / iPadOS Operator console) with the headless :7334 Bearer API.
     Console(ConsoleArgs),
+
+    /// Serve the dedicated stdio JSON-RPC 2.0 MCP server (`tsf-mcp-session`) for an Interactive Agent Session.
+    McpSession(McpSessionArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpSessionArgs {
+    /// Interactive session ID (`ses_*`).
+    #[arg(long)]
+    pub session_id: String,
+
+    /// Active interactive turn ID (`trn_*`, required for `session_propose_action`).
+    #[arg(long)]
+    pub turn_id: Option<String>,
+
+    /// Immutable session trust profile (`host_onboarding`|`host_bootstrap`|`repo_onboarding`|`pipeline_authoring`|`project_assist`).
+    #[arg(long)]
+    pub profile: String,
+
+    /// Optional workspace root confining `session_read_file`, `session_search_code`, and `session_git_*`.
+    #[arg(long)]
+    pub workspace_root: Option<PathBuf>,
+
+    /// Host state directory (`~/Library/Application Support/tsf`).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Explicit path to `runs-ledger.db` (defaults to `<state_dir>/runs-ledger.db`).
+    #[arg(long)]
+    pub ledger: Option<PathBuf>,
+
+    /// Authorized principal bound onto created `ApprovalManifest`s.
+    #[arg(long)]
+    pub authorized_principal: Option<String>,
+
+    /// Optional project ID scope for watches, releases, and features queries.
+    #[arg(long)]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -305,7 +346,72 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         },
         Commands::Doctor(args) => run_doctor(args).await.map_err(CliError::from),
         Commands::Console(args) => Ok(run_console_command(args).await?),
+        Commands::McpSession(args) => run_mcp_session(args).await,
     }
+}
+
+async fn run_mcp_session(args: McpSessionArgs) -> Result<(), CliError> {
+    let profile = tsf_adapters::mcp_session::parse_session_profile_str(&args.profile).ok_or_else(
+        || {
+            CliError::McpSession(format!(
+                "invalid session profile '{}'; expected host_onboarding (or host_bootstrap), repo_onboarding, pipeline_authoring, or project_assist",
+                args.profile
+            ))
+        },
+    )?;
+
+    let state_dir = args.state_dir.or_else(|| default_state_dir().ok());
+    let ledger_path = match args.ledger {
+        Some(path) => path,
+        None => {
+            let dir = state_dir
+                .clone()
+                .ok_or_else(|| CliError::McpSession("unable to determine state_dir for runs-ledger.db".into()))?;
+            dir.join("runs-ledger.db")
+        }
+    };
+
+    let ledger = RunsLedger::open(&ledger_path)
+        .map_err(|e| CliError::McpSession(format!("failed to open {}: {e}", ledger_path.display())))?;
+    let principal = args
+        .authorized_principal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ledger
+                .get_interactive_session(&args.session_id)
+                .ok()
+                .flatten()
+                .map(|s| format!("device:{}", s.created_by_device))
+        })
+        .unwrap_or_else(|| format!("session:{}", args.session_id));
+
+    let mut ctx =
+        tsf_adapters::mcp_session::McpSessionContext::new(args.session_id, profile, principal);
+    if let Some(turn_id) = args.turn_id {
+        ctx = ctx.with_turn_id(turn_id);
+    }
+    if let Some(project_id) = args.project_id {
+        ctx = ctx.with_project_id(project_id);
+    }
+    if let Some(workspace_root) = args.workspace_root {
+        ctx = ctx.with_workspace_root(workspace_root);
+    }
+    if let Some(state_dir) = state_dir {
+        ctx = ctx.with_state_dir(state_dir);
+    }
+
+    let server = tsf_adapters::mcp_session::McpSessionServer::new(ctx, Arc::new(Mutex::new(ledger)));
+    tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        server.serve_stdio_blocking(stdin.lock(), stdout.lock())
+    })
+    .await
+    .map_err(|e| CliError::McpSession(format!("stdio server task failed: {e}")))?
+    .map_err(|e| CliError::McpSession(e.to_string()))
 }
 
 async fn run_worker(args: WorkerArgs) -> Result<(), CliError> {

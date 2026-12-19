@@ -47,9 +47,11 @@ pub use auth::{AuthenticatedCaller, DeviceStreamRegistry};
 pub use console_routes::{
     ApprovalExecutionContext, ApprovalExecutionFlockGuard, ApprovalExecutionOutcome,
     ApprovalOperationExecutor, ApprovalReconciliationContext, ApprovalReconciliationOutcome,
-    DefaultApprovalOperationExecutor, HostOnboardingDryRunCheckVerifier,
-    LiveGhOnboardingRepoHeadVerifier, OnboardingDryRunCheckVerifier, OnboardingRepoHeadVerifier,
-    VerifiedRepoHead, render_projects_toml_canonical_diff,
+    DefaultApprovalOperationExecutor, DispatchSessionTurnRequest,
+    HostOnboardingDryRunCheckVerifier, LiveGhOnboardingRepoHeadVerifier,
+    LiveSessionTurnDispatcher, OnboardingDryRunCheckVerifier, OnboardingRepoHeadVerifier,
+    SessionTurnDispatchError, SessionTurnDispatcher, VerifiedRepoHead,
+    render_projects_toml_canonical_diff,
 };
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 
@@ -205,6 +207,8 @@ pub struct UiConsoleState {
     pub ingress_control_socket: Option<PathBuf>,
     /// Optional explicit reachable `(lan_host, port)` override for helper-generated pairing URIs.
     pub lan_host_override: Option<(String, u16)>,
+    /// Optional interactive session turn dispatcher launching turns asynchronously and handling `/interrupt`.
+    pub session_dispatcher: Option<Arc<dyn SessionTurnDispatcher>>,
 }
 
 impl UiConsoleState {
@@ -239,6 +243,7 @@ impl UiConsoleState {
             tls_spki_pin: None,
             ingress_control_socket: None,
             lan_host_override: None,
+            session_dispatcher: None,
         }
     }
 
@@ -588,6 +593,15 @@ impl UiConsoleState {
     /// Explicitly configure reachable `(lan_host, port)` used for helper-generated pairing URIs.
     pub fn with_lan_host_override(mut self, lan_host: impl Into<String>, port: u16) -> Self {
         self.lan_host_override = Some((lan_host.into(), port));
+        self
+    }
+
+    /// Attach an interactive session turn dispatcher (e.g. [`LiveSessionTurnDispatcher`]).
+    pub fn with_session_dispatcher(
+        mut self,
+        session_dispatcher: Arc<dyn SessionTurnDispatcher>,
+    ) -> Self {
+        self.session_dispatcher = Some(session_dispatcher);
         self
     }
 }
