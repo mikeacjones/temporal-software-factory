@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use temporalio_client::tonic::{Code, Request};
@@ -17,10 +17,12 @@ use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::github_inception::{
     list_inception_reservations_in_state_dir, release_inception_reservation_atomic,
 };
+use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::reaper::{
-    ActiveRunDirEntry, FenceError, InceptionReservationEntry, ManagedContainer,
-    ORPHAN_GRACE_WINDOW_MS, OrphanReaper, OrphanReconcileReport, OrphanResourceBackend,
-    RunWorkflowFenceStatus, StagingRefEntry, WorkflowStatusFence, current_boot_session_uuid,
+    ActiveRunDirEntry, CoordinatorLeaseEntry, FenceError, InceptionReservationEntry,
+    LedgerSessionTurnFence, ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OrphanReaper,
+    OrphanReconcileReport, OrphanResourceBackend, RunWorkflowFenceStatus, SessionTurnLeaseFence,
+    StagingRefEntry, WorkflowStatusFence, current_boot_session_uuid,
     delete_bare_mirror_staging_ref, list_active_run_directories, list_bare_mirror_staging_refs,
     list_host_managed_docker_containers, list_host_tart_vms, process_start_time_secs,
     remove_host_docker_container, remove_host_tart_vm, send_sigkill_process_group,
@@ -206,7 +208,7 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
 
     fn list_coordinator_leases<'a>(
         &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RunId>, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>> {
         Box::pin(async move {
             let handle = self
                 .client
@@ -221,7 +223,14 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
                 )
                 .await
             {
-                Ok(status) => Ok(status.active_leases.keys().copied().collect()),
+                Ok(status) => Ok(status
+                    .active_leases
+                    .into_iter()
+                    .map(|(run_id, lease)| CoordinatorLeaseEntry {
+                        run_id,
+                        owner_workflow_id: lease.owner_workflow_id,
+                    })
+                    .collect()),
                 Err(err) => {
                     tracing::debug!(error = %err, "coordinator status query skipped during orphan scan");
                     Ok(Vec::new())
@@ -274,10 +283,42 @@ impl OrphanResourceBackend for HostOrphanResourceBackend {
     }
 }
 
+/// Path-backed [`SessionTurnLeaseFence`] reading `<state_dir>/runs-ledger.db` via
+/// [`LedgerSessionTurnFence`] whenever the ledger exists on disk, failing closed if an existing
+/// ledger cannot be opened or queried.
+struct StateDirLedgerSessionTurnFence {
+    ledger_path: PathBuf,
+}
+
+impl StateDirLedgerSessionTurnFence {
+    fn new(state_dir: &Path) -> Self {
+        Self {
+            ledger_path: state_dir.join("runs-ledger.db"),
+        }
+    }
+}
+
+impl SessionTurnLeaseFence for StateDirLedgerSessionTurnFence {
+    fn is_session_turn_active(&self, owner_workflow_id: &str) -> Result<bool, FenceError> {
+        if !self.ledger_path.exists() {
+            return Ok(false);
+        }
+        let ledger = RunsLedger::open(&self.ledger_path).map_err(|e| {
+            FenceError::TemporalUnavailable(format!(
+                "failed to open {} for session turn lease fence: {e}",
+                self.ledger_path.display()
+            ))
+        })?;
+        let fence = LedgerSessionTurnFence::new(Arc::new(Mutex::new(ledger)));
+        fence.is_session_turn_active(owner_workflow_id)
+    }
+}
+
 /// Live `ReconcileOrphanResources` executor wrapping [`OrphanReaper`].
 pub struct LiveOrphanReconcileExecutor {
     fence: Arc<dyn WorkflowStatusFence>,
     backend: Arc<dyn OrphanResourceBackend>,
+    session_turn_fence: Option<Arc<dyn SessionTurnLeaseFence>>,
 }
 
 impl LiveOrphanReconcileExecutor {
@@ -285,7 +326,23 @@ impl LiveOrphanReconcileExecutor {
         fence: Arc<dyn WorkflowStatusFence>,
         backend: Arc<dyn OrphanResourceBackend>,
     ) -> Self {
-        Self { fence, backend }
+        Self {
+            fence,
+            backend,
+            session_turn_fence: None,
+        }
+    }
+
+    pub fn with_session_turn_fence(
+        mut self,
+        session_turn_fence: Arc<dyn SessionTurnLeaseFence>,
+    ) -> Self {
+        self.session_turn_fence = Some(session_turn_fence);
+        self
+    }
+
+    pub fn with_runs_ledger(self, ledger: Arc<Mutex<RunsLedger>>) -> Self {
+        self.with_session_turn_fence(Arc::new(LedgerSessionTurnFence::new(ledger)))
     }
 
     pub fn for_host(
@@ -301,7 +358,35 @@ impl LiveOrphanReconcileExecutor {
             cache_dir,
             client,
         ));
-        Self { fence, backend }
+        // Always wire ledger-backed session-turn fencing in production so active local/bootstrap
+        // `interactive_turns` leases are never reaped when Temporal reports NotFound.
+        let session_turn_fence: Arc<dyn SessionTurnLeaseFence> =
+            if state_dir.join("runs-ledger.db").exists() {
+                match RunsLedger::open(state_dir.join("runs-ledger.db")) {
+                    Ok(ledger) => Arc::new(LedgerSessionTurnFence::new(Arc::new(Mutex::new(ledger)))),
+                    Err(_) => Arc::new(StateDirLedgerSessionTurnFence::new(state_dir)),
+                }
+            } else {
+                Arc::new(StateDirLedgerSessionTurnFence::new(state_dir))
+            };
+        Self {
+            fence,
+            backend,
+            session_turn_fence: Some(session_turn_fence),
+        }
+    }
+
+    /// Construct the configured [`OrphanReaper`] wired with optional grace window and
+    /// [`SessionTurnLeaseFence`].
+    pub fn build_orphan_reaper(&self, grace_window_ms: Option<u64>) -> OrphanReaper {
+        let mut reaper = OrphanReaper::new(self.fence.clone(), self.backend.clone());
+        if let Some(grace) = grace_window_ms {
+            reaper = reaper.with_grace_window_ms(grace);
+        }
+        if let Some(turn_fence) = &self.session_turn_fence {
+            reaper = reaper.with_session_turn_fence(turn_fence.clone());
+        }
+        reaper
     }
 
     pub async fn run_sweep_now(
@@ -312,10 +397,7 @@ impl LiveOrphanReconcileExecutor {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut reaper = OrphanReaper::new(self.fence.clone(), self.backend.clone());
-        if let Some(grace) = grace_window_ms {
-            reaper = reaper.with_grace_window_ms(grace);
-        }
+        let reaper = self.build_orphan_reaper(grace_window_ms);
         reaper.reconcile_at(now_ms).await.map_err(|e| e.to_string())
     }
 }
@@ -348,5 +430,154 @@ impl OrphanReconcileExecutor for LiveOrphanReconcileExecutor {
                 skipped_running: report.skipped_running,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tsf_adapters::ledger_sessions::{CreateSessionParams, SubmitTurnParams};
+    use tsf_adapters::reaper::RUN_KIND_SESSION_TURN;
+    use tsf_policy::console_contracts::{CallerAuthority, SessionExecutionMode, SessionProfile};
+
+    struct AlwaysNotFoundFence;
+    impl WorkflowStatusFence for AlwaysNotFoundFence {
+        fn describe_run_workflow<'a>(
+            &'a self,
+            _workflow_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<RunWorkflowFenceStatus, FenceError>> + Send + 'a>> {
+            Box::pin(async { Ok(RunWorkflowFenceStatus::NotFound) })
+        }
+    }
+
+    struct SingleLeaseBackend {
+        lease: CoordinatorLeaseEntry,
+    }
+    impl OrphanResourceBackend for SingleLeaseBackend {
+        fn current_boot_session_uuid(&self) -> Result<String, String> {
+            Ok("BOOT-TEST".into())
+        }
+        fn process_start_time_secs(&self, _pid: i32) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        fn kill_process_group(&self, _pgid: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn list_managed_docker_containers<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ManagedContainer>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_docker_container<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_tart_vms<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_tart_vm<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_staging_refs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<StagingRefEntry>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn delete_staging_ref<'a>(
+            &'a self,
+            _: &'a StagingRefEntry,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_active_run_dirs<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ActiveRunDirEntry>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_active_run_dir<'a>(
+            &'a self,
+            _: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_coordinator_leases<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>> {
+            let lease = self.lease.clone();
+            Box::pin(async move { Ok(vec![lease]) })
+        }
+        fn release_coordinator_lease<'a>(
+            &'a self,
+            _: RunId,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_orphan_reconcile_executor_wires_ledger_session_turn_fence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open(dir.path().join("runs-ledger.db")).expect("open ledger"),
+        ));
+        let (sid, tid) = {
+            let guard = ledger.lock().unwrap();
+            let (ses, att) = guard
+                .create_interactive_session(&CreateSessionParams {
+                    profile: SessionProfile::HostOnboarding,
+                    project_id: None,
+                    repo: None,
+                    workitem_id: None,
+                    pinned_sha: None,
+                    harness: Some("codex".into()),
+                    adapter_mode: "app_server".into(),
+                    execution_mode: SessionExecutionMode::BootstrapContainer,
+                    title: "Host bootstrap".into(),
+                    created_by_device: "dev_local".into(),
+                    caller_authority: CallerAuthority::LocalMacUds,
+                    idempotency_key: Some("reaper-wire-ses".into()),
+                    now_ms: 1_765_300_000_000,
+                })
+                .unwrap();
+            let turn = guard
+                .submit_interactive_turn(&SubmitTurnParams {
+                    session_id: ses.session_id.clone(),
+                    caller_device_id: "dev_local".into(),
+                    idempotency_key: "reaper-wire-trn".into(),
+                    prompt: "Bootstrap".into(),
+                    harness: "codex".into(),
+                    model: None,
+                    writer_revision: att.writer_revision,
+                    now_ms: 1_765_300_001_000,
+                })
+                .unwrap();
+            (ses.session_id, turn.turn_id)
+        };
+
+        let now_ms = 1_765_300_500_000_u64;
+        let past_grace = now_ms - ORPHAN_GRACE_WINDOW_MS - 30_000;
+        let run_id = RunId::from_parts(past_grace, 88);
+        let owner_wf = format!("session-turn/{sid}/{tid}");
+        let _ = RUN_KIND_SESSION_TURN;
+
+        let exec = LiveOrphanReconcileExecutor::new(
+            Arc::new(AlwaysNotFoundFence),
+            Arc::new(SingleLeaseBackend {
+                lease: CoordinatorLeaseEntry::new(run_id, Some(owner_wf)),
+            }),
+        )
+        .with_session_turn_fence(Arc::new(StateDirLedgerSessionTurnFence::new(dir.path())));
+
+        let reaper = exec.build_orphan_reaper(Some(ORPHAN_GRACE_WINDOW_MS));
+        let report = reaper.reconcile_at(now_ms).await.expect("reconcile_at");
+        assert_eq!(report.skipped_running, 1);
+        assert!(report.released_leases.is_empty());
     }
 }

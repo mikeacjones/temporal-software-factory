@@ -204,6 +204,53 @@ pub const fn is_proposal_kind_allowed_for_profile(
     }
 }
 
+/// Strict per-profile operation catalog allowlist for `session_propose_action` (Spec §1.2, §5.4).
+///
+/// - `HostOnboarding`: ONLY the 12 typed host bootstrap operations (`bootstrap.*` and their
+///   canonical Spec §5.4 `host.*` / `release.*` identifiers).
+/// - `RepoOnboarding`: ONLY `onboarding.open_config_pr` and `onboarding.enroll`.
+/// - `PipelineAuthoring`: ONLY `pipeline.open_pr` and `projects.settings.patch`.
+/// - `ProjectAssist`: ONLY `workitem.create_issue` and `workitem.open_pr`.
+pub const fn allowed_operations_for_profile(profile: SessionProfile) -> &'static [&'static str] {
+    match profile {
+        SessionProfile::HostOnboarding => &[
+            "bootstrap.probe_prerequisites",
+            "bootstrap.verify_bootstrap_substrate",
+            "bootstrap.verify_softnet_and_temporal_pin",
+            "bootstrap.configure_ingress_network",
+            "bootstrap.init_keychain_and_signing",
+            "bootstrap.verify_github_ssh_signing_key",
+            "bootstrap.import_github_app",
+            "bootstrap.configure_cli_auth",
+            "bootstrap.install_and_start_services",
+            "bootstrap.setup_signing_keychain",
+            "bootstrap.import_asc_key",
+            "bootstrap.configure_project_testflight",
+            "host.probe_prerequisites",
+            "host.verify_bootstrap_substrate",
+            "host.verify_softnet_and_temporal_pin",
+            "host.configure_ingress_network",
+            "host.init_keychain_and_signing",
+            "host.verify_github_ssh_signing_key",
+            "host.import_github_app",
+            "host.configure_cli_auth",
+            "host.install_and_start_services",
+            "release.setup_signing_keychain",
+            "release.import_asc_key",
+            "release.configure_project_testflight",
+        ],
+        SessionProfile::RepoOnboarding => &["onboarding.open_config_pr", "onboarding.enroll"],
+        SessionProfile::PipelineAuthoring => &["pipeline.open_pr", "projects.settings.patch"],
+        SessionProfile::ProjectAssist => &["workitem.create_issue", "workitem.open_pr"],
+    }
+}
+
+/// Returns `true` iff `operation` is explicitly allowlisted for `profile`.
+pub fn is_operation_allowed_for_profile(profile: SessionProfile, operation: &str) -> bool {
+    let op = operation.trim();
+    allowed_operations_for_profile(profile).contains(&op)
+}
+
 /// Immutable context binding one `tsf-mcp-session` instance to a session, turn, and trust profile.
 #[derive(Debug, Clone)]
 pub struct McpSessionContext {
@@ -211,6 +258,7 @@ pub struct McpSessionContext {
     pub turn_id: Option<String>,
     pub profile: SessionProfile,
     pub project_id: Option<String>,
+    pub repo: Option<String>,
     pub workspace_root: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub authorized_principal: String,
@@ -227,6 +275,7 @@ impl McpSessionContext {
             turn_id: None,
             profile,
             project_id: None,
+            repo: None,
             workspace_root: None,
             state_dir: None,
             authorized_principal: authorized_principal.into(),
@@ -240,6 +289,11 @@ impl McpSessionContext {
 
     pub fn with_project_id(mut self, project_id: impl Into<String>) -> Self {
         self.project_id = Some(project_id.into());
+        self
+    }
+
+    pub fn with_repo(mut self, repo: impl Into<String>) -> Self {
+        self.repo = Some(repo.into());
         self
     }
 
@@ -976,13 +1030,90 @@ impl McpSessionServer {
         }))
     }
 
-    fn tool_get_watches(&self, args: &Value) -> Result<Value, ToolCallFailure> {
-        let project = args
+    fn resolve_bound_session_scope(&self) -> (Option<String>, Option<String>) {
+        let mut project_id = self
+            .ctx
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut repo = self
+            .ctx
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if (project_id.is_none() || repo.is_none())
+            && let Ok(guard) = self.ledger.lock()
+            && let Ok(Some(session)) = guard.get_interactive_session(&self.ctx.session_id)
+        {
+            if project_id.is_none() {
+                project_id = session
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            if repo.is_none() {
+                repo = session
+                    .repo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+        (project_id, repo)
+    }
+
+    /// Enforce fail-closed project scoping on read tools (`session_get_watches`,
+    /// `session_get_releases`, `session_get_features`).
+    fn resolve_scoped_project_arg(&self, args: &Value) -> Result<Option<String>, ToolCallFailure> {
+        let arg_project = args
             .get("project")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(self.ctx.project_id.as_deref());
+            .filter(|s| !s.is_empty());
+        let arg_project_id = args
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(p1), Some(p2)) = (arg_project, arg_project_id)
+            && p1 != p2
+        {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_params",
+                "conflicting 'project' and 'project_id' arguments",
+            ));
+        }
+        let requested = arg_project.or(arg_project_id);
+        let (bound_project, _) = self.resolve_bound_session_scope();
+
+        if let Some(bound) = bound_project {
+            if let Some(req) = requested
+                && req != bound
+            {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "cross_project_access_denied",
+                    format!(
+                        "project '{req}' is denied for session bound to project '{bound}'"
+                    ),
+                ));
+            }
+            Ok(Some(bound))
+        } else {
+            Ok(requested.map(str::to_string))
+        }
+    }
+
+    fn tool_get_watches(&self, args: &Value) -> Result<Value, ToolCallFailure> {
+        let project = self.resolve_scoped_project_arg(args)?;
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -999,10 +1130,10 @@ impl McpSessionServer {
                 )
             })?;
             let cursors = guard
-                .list_upstream_watch_cursors(project)
+                .list_upstream_watch_cursors(project.as_deref())
                 .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?;
             let assessments = guard
-                .list_upstream_watch_assessments(project, limit)
+                .list_upstream_watch_assessments(project.as_deref(), limit)
                 .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?;
             (cursors, assessments)
         };
@@ -1014,12 +1145,7 @@ impl McpSessionServer {
     }
 
     fn tool_get_releases(&self, args: &Value) -> Result<Value, ToolCallFailure> {
-        let project = args
-            .get("project")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(self.ctx.project_id.as_deref());
+        let project = self.resolve_scoped_project_arg(args)?;
         let version = args
             .get("version")
             .and_then(Value::as_str)
@@ -1041,7 +1167,7 @@ impl McpSessionServer {
                 )
             })?;
             guard
-                .list_release_staging_records_filtered(project, version, limit)
+                .list_release_staging_records_filtered(project.as_deref(), version, limit)
                 .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?
         };
 
@@ -1049,12 +1175,7 @@ impl McpSessionServer {
     }
 
     fn tool_get_features(&self, args: &Value) -> Result<Value, ToolCallFailure> {
-        let project = args
-            .get("project")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(self.ctx.project_id.as_deref());
+        let project = self.resolve_scoped_project_arg(args)?;
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -1071,7 +1192,7 @@ impl McpSessionServer {
                 )
             })?;
             guard
-                .list_feature_requests(project, limit)
+                .list_feature_requests(project.as_deref(), limit)
                 .map_err(|e| ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "ledger_error", e.to_string()))?
         };
 
@@ -1145,8 +1266,10 @@ impl McpSessionServer {
             base_sha: Option<String>,
             #[serde(default)]
             diff_text: Option<String>,
-            #[serde(default)]
-            validation_evidence_sha256: Option<String>,
+            /// Accepted on the wire for backwards compatibility but NEVER trusted on agent-created
+            /// proposals (always stored as `None` so only server-verified evidence authorizes execution).
+            #[serde(default, rename = "validation_evidence_sha256")]
+            _untrusted_validation_evidence_sha256: Option<String>,
             #[serde(default)]
             registry_revision: Option<String>,
             #[serde(default)]
@@ -1196,6 +1319,42 @@ impl McpSessionServer {
             ));
         }
 
+        // Strict per-profile operation catalog allowlist.
+        if !is_operation_allowed_for_profile(self.ctx.profile, &operation) {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_PROFILE_DENIED,
+                "operation_denied_for_profile",
+                format!(
+                    "operation '{operation}' is not in the allowed catalog for profile '{}'",
+                    self.ctx.profile.as_db_str()
+                ),
+            ));
+        }
+
+        // Strict target & payload scope enforcement.
+        let (bound_project, bound_repo) = self.resolve_bound_session_scope();
+        validate_proposal_target_and_payload_scope(
+            self.ctx.profile,
+            &target,
+            &parsed.canonical_payload,
+            bound_project.as_deref(),
+            bound_repo.as_deref(),
+        )?;
+
+        // Graduation to `autonomous_squash` is strictly CLI-only and forbidden in any proposal payload/diff.
+        if payload_contains_autonomous_squash(&parsed.canonical_payload)
+            || parsed
+                .diff_text
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains("autonomous_squash"))
+        {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_PROFILE_DENIED,
+                "autonomy_graduation_cli_only",
+                "autonomy_mode = 'autonomous_squash' is strictly CLI-only and forbidden in session proposals",
+            ));
+        }
+
         let scrubbed_payload_val = scrub_json_value(&parsed.canonical_payload);
         let canonical_payload = match &scrubbed_payload_val {
             Value::String(s) => s.clone(),
@@ -1207,6 +1366,7 @@ impl McpSessionServer {
         let now_ms = current_unix_ms();
 
         // NEVER execute host mutations directly — ONLY persist proposal + 15-minute ApprovalManifest!
+        // NEVER trust caller/agent-supplied `validation_evidence_sha256` (always None on agent proposals).
         let (proposal, manifest) = {
             let guard = self.ledger.lock().map_err(|_| {
                 ToolCallFailure::new(
@@ -1226,7 +1386,7 @@ impl McpSessionServer {
                     base_sha: parsed.base_sha,
                     diff_text: parsed.diff_text,
                     canonical_payload,
-                    validation_evidence_sha256: parsed.validation_evidence_sha256,
+                    validation_evidence_sha256: None,
                     registry_revision: parsed.registry_revision,
                     policy_revision: parsed
                         .policy_revision
@@ -1361,15 +1521,140 @@ pub fn required_authority_for_proposal(
     }
     let op = operation.trim().to_ascii_lowercase();
     if op.starts_with("host.")
+        || op.starts_with("bootstrap.")
         || op.starts_with("onboarding.")
+        || op.starts_with("pipeline.")
         || op.starts_with("projects.")
         || op.starts_with("config_pr.")
         || op.starts_with("release.setup_")
+        || op.starts_with("release.import_")
+        || op.starts_with("release.configure_")
         || op.starts_with("release.publish_public")
     {
         RequiredAuthority::LocalUds
     } else {
         RequiredAuthority::AnyPaired
+    }
+}
+
+fn validate_proposal_target_and_payload_scope(
+    profile: SessionProfile,
+    target: &str,
+    payload: &Value,
+    bound_project: Option<&str>,
+    bound_repo: Option<&str>,
+) -> Result<(), ToolCallFailure> {
+    if target.contains('\0') || target.contains("..") {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_PROFILE_DENIED,
+            "target_scope_denied",
+            "proposal target contains forbidden path traversal or NUL bytes",
+        ));
+    }
+    match profile {
+        SessionProfile::HostOnboarding => {
+            let ok = target == "host"
+                || target.strip_prefix("host:").is_some_and(|comp| {
+                    !comp.is_empty()
+                        && comp
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                });
+            if !ok {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "target_scope_denied",
+                    format!(
+                        "host_onboarding proposal target '{target}' must be 'host' or 'host:<component>'"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        SessionProfile::RepoOnboarding
+        | SessionProfile::PipelineAuthoring
+        | SessionProfile::ProjectAssist => {
+            if bound_project.is_none() && bound_repo.is_none() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "target_scope_denied",
+                    format!(
+                        "session profile '{}' requires a bound project_id or repo to propose actions",
+                        profile.as_db_str()
+                    ),
+                ));
+            }
+            let matches_bound = |candidate: Option<&str>| -> bool {
+                let Some(b) = candidate else {
+                    return false;
+                };
+                target == b
+                    || target
+                        .strip_prefix(b)
+                        .and_then(|rest| rest.strip_prefix(':'))
+                        .is_some_and(|sub| !sub.is_empty() && !sub.contains("..") && !sub.contains('\0'))
+            };
+            if !matches_bound(bound_project) && !matches_bound(bound_repo) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "target_scope_denied",
+                    format!(
+                        "proposal target '{target}' does not match session-bound project ({bound_project:?}) or repo ({bound_repo:?})"
+                    ),
+                ));
+            }
+            if let Some(obj) = payload.as_object() {
+                for key in ["project_id", "project"] {
+                    if let Some(p) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Some(bound) = bound_project
+                        && p != bound
+                    {
+                        return Err(ToolCallFailure::new(
+                            JSONRPC_ERR_PROFILE_DENIED,
+                            "target_scope_denied",
+                            format!(
+                                "proposal payload '{key}'='{p}' does not match session-bound project '{bound}'"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(r) = obj
+                    .get("repo")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(bound) = bound_repo
+                    && r != bound
+                {
+                    return Err(ToolCallFailure::new(
+                        JSONRPC_ERR_PROFILE_DENIED,
+                        "target_scope_denied",
+                        format!(
+                            "proposal payload 'repo'='{r}' does not match session-bound repo '{bound}'"
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn payload_contains_autonomous_squash(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.to_ascii_lowercase().contains("autonomous_squash"),
+        Value::Array(items) => items.iter().any(payload_contains_autonomous_squash),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            (k.eq_ignore_ascii_case("autonomy_mode")
+                && v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("autonomous_squash")))
+                || payload_contains_autonomous_squash(v)
+        }),
+        _ => false,
     }
 }
 

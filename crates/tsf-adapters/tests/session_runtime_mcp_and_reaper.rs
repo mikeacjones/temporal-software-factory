@@ -32,19 +32,22 @@ use tsf_adapters::mcp_session::{
     TOOL_SESSION_GET_RELEASES, TOOL_SESSION_GET_WATCHES, TOOL_SESSION_GIT_DIFF,
     TOOL_SESSION_GIT_STATUS, TOOL_SESSION_PROPOSE_ACTION, TOOL_SESSION_READ_FILE,
     TOOL_SESSION_REQUEST_QUESTION, TOOL_SESSION_RUN_VALIDATION, TOOL_SESSION_SEARCH_CODE,
-    allowed_tools_for_profile, parse_session_profile_str,
+    allowed_tools_for_profile, is_operation_allowed_for_profile, parse_session_profile_str,
 };
 use tsf_adapters::reaper::{
-    ActiveRunDirEntry, ActiveRunLease, FenceError, LedgerSessionTurnFence, ManagedContainer,
-    ORPHAN_GRACE_WINDOW_MS, OrphanReaper, OrphanResourceBackend, RUN_KIND_SESSION_TURN,
-    RunWorkflowFenceStatus, StagingRefEntry, WorkflowStatusFence,
+    ActiveRunDirEntry, ActiveRunLease, CoordinatorLeaseEntry, FenceError, LedgerSessionTurnFence,
+    ManagedContainer, ORPHAN_GRACE_WINDOW_MS, OrphanReaper, OrphanResourceBackend,
+    RUN_KIND_SESSION_TURN, RunWorkflowFenceStatus, StagingRefEntry, WorkflowStatusFence,
 };
 use tsf_adapters::session_runtime::{
-    ContinuationRestoreOutcome, ContinuationStore, ExecuteTurnAttemptOutput,
-    ExecuteTurnAttemptRequest, InteractiveCliAdapterKind, InteractiveSessionRuntime,
+    ContinuationRestoreOutcome, ContinuationStore, DockerSessionContainerConfig,
+    DockerSessionContainerExecutor, ExecuteTurnAttemptOutput, ExecuteTurnAttemptRequest,
+    InteractiveCliAdapterKind, InteractiveSessionRuntime, MAX_CONTINUATION_BUNDLE_BYTES,
     RunInteractiveTurnRequest, SessionConcurrencyCaps, SessionRuntimeError, SessionTurnExecutor,
-    TurnCancellationToken, TurnStreamCommitter, build_disposable_turn_container_args,
-    is_disallowed_continuation_file, session_turn_workflow_id, validate_session_execution_mode,
+    TurnCancellationToken, TurnStreamCommitter, build_cli_turn_invocation,
+    build_disposable_turn_container_args, capture_continuation_dir, default_harness_for_profile,
+    is_allowed_continuation_file, is_disallowed_continuation_file, session_turn_workflow_id,
+    validate_session_execution_mode, validate_session_harness,
 };
 use tsf_policy::console_contracts::{
     CallerAuthority, ProposalOrigin, RequiredAuthority, SessionEventKind, SessionExecutionMode,
@@ -996,6 +999,8 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
     );
     let ctx = McpSessionContext::new(&sid, SessionProfile::RepoOnboarding, "device:dev_local_1")
         .with_turn_id(&tid)
+        .with_project_id("demo-proj")
+        .with_repo("owner/demo")
         .with_workspace_root(&workspace)
         .with_state_dir(tmp.path());
     let server = McpSessionServer::new(ctx, Arc::clone(&ledger));
@@ -1020,8 +1025,8 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
             json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":TOOL_SESSION_RUN_VALIDATION,"arguments":{"target_kind":"repo_config","content":"not valid toml ===="}}}),
             // Proposal with host_operation denied in repo_onboarding!
             json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"host_operation","operation":"host.restart_worker","target":"host","summary":"bad","canonical_payload":{}}}}),
-            // Proposal with config_change creates durable proposal + approval without mutating host
-            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"config_pr.open","target":"owner/demo:.tsf.toml","summary":"Propose .tsf.toml with Bearer secret_abc_999","canonical_payload":{"file":".tsf.toml"},"diff_text":"+version = 1\n"}}}),
+            // Proposal with allowlisted config_change creates durable proposal + approval without mutating host
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"onboarding.open_config_pr","target":"owner/demo:.tsf.toml","summary":"Propose .tsf.toml with Bearer secret_abc_999","canonical_payload":{"file":".tsf.toml"},"diff_text":"+version = 1\n","validation_evidence_sha256":"spoofed_agent_hash_must_be_ignored"}}}),
             // Question request appends question.requested event
             json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":TOOL_SESSION_REQUEST_QUESTION,"arguments":{"title":"Confirm runner pool","instructions_md":"Should we use linux-standard?","input_kind":"choice","options":["linux-standard","macos-xcode"]}}}),
         ],
@@ -1078,12 +1083,17 @@ async fn mcp_session_stdio_enforces_all_four_profiles_path_confinement_and_propo
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].origin, ProposalOrigin::AgentTurn);
         assert_eq!(proposals[0].turn_id.as_deref(), Some(tid.as_str()));
+        assert_eq!(
+            proposals[0].validation_evidence_sha256, None,
+            "agent-supplied validation_evidence_sha256 MUST NEVER be trusted"
+        );
         assert!(!proposals[0].summary.contains("secret_abc_999"));
         assert!(proposals[0].summary.contains("[REDACTED_TOKEN]"));
 
         let approvals = guard.list_session_approvals(&sid, true).unwrap();
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0].required_authority, RequiredAuthority::LocalUds);
+        assert_eq!(approvals[0].validation_evidence_sha256, None);
 
         // 11: question.requested persisted & session moved to waiting_input
         assert_eq!(
@@ -1173,7 +1183,7 @@ struct ReaperMockState {
     containers: Vec<ManagedContainer>,
     tart_vms: Vec<String>,
     active_dirs: Vec<ActiveRunDirEntry>,
-    leases: Vec<RunId>,
+    leases: Vec<CoordinatorLeaseEntry>,
     removed_containers: Vec<String>,
     removed_tart_vms: Vec<String>,
     removed_dirs: Vec<PathBuf>,
@@ -1258,7 +1268,7 @@ impl OrphanResourceBackend for ReaperMockBackend {
     }
     fn list_coordinator_leases<'a>(
         &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RunId>, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>> {
         let out = self.state.lock().unwrap().leases.clone();
         Box::pin(async move { Ok(out) })
     }
@@ -1365,7 +1375,10 @@ async fn orphan_reaper_fences_live_session_turns_and_reaps_orphaned_session_turn
                 mtime_ms: past_grace,
             },
         ],
-        leases: vec![live_temporal_run, orphan_session_run],
+        leases: vec![
+            CoordinatorLeaseEntry::new(live_temporal_run, Some(live_temporal_wf.clone())),
+            CoordinatorLeaseEntry::new(orphan_session_run, Some(orphan_session_wf.clone())),
+        ],
         ..Default::default()
     }));
 
@@ -1432,4 +1445,975 @@ async fn orphan_reaper_fences_live_session_turns_and_reaps_orphaned_session_turn
     assert!(queried_wfs.contains(&orphan_session_wf));
     assert!(queried_wfs.contains(&legacy_orphan_run.workflow_id()));
     assert!(!queried_wfs.contains(&live_temporal_run.workflow_id()));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Codex P1 Regression Tests (Findings #1, #2, #3, #4, #5, #6, #7, #8, #9)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn docker_session_container_executor_live_streams_wires_mcp_and_continuation_and_fails_closed() {
+    let (tmp, ledger) = open_temp_ledger();
+    let scratch_root = tmp.path().join("scratch");
+    let workspace_checkout = tmp.path().join("checkout");
+    fs::create_dir_all(&workspace_checkout).unwrap();
+
+    // Verify Codex app-server invocation includes JSON-RPC `initialize` + `thread/start|resume` + `turn/start`.
+    let codex_inv = build_cli_turn_invocation(
+        InteractiveCliAdapterKind::CodexAppServer,
+        "Inspect host",
+        None,
+        Some("/run/tsf-mcp/tsf-mcp-session.json"),
+        300,
+    );
+    let stdin_frames = codex_inv.stdin_payload.as_deref().unwrap();
+    assert!(stdin_frames.contains("\"method\":\"initialize\""));
+    assert!(stdin_frames.contains("\"method\":\"thread/start\""));
+    assert!(stdin_frames.contains("\"method\":\"turn/start\""));
+
+    let codex_resume_inv = build_cli_turn_invocation(
+        InteractiveCliAdapterKind::CodexAppServer,
+        "Continue",
+        Some("thr_prev_1"),
+        Some("/run/tsf-mcp/tsf-mcp-session.json"),
+        300,
+    );
+    assert!(
+        codex_resume_inv
+            .stdin_payload
+            .as_deref()
+            .unwrap()
+            .contains("\"method\":\"thread/resume\"")
+    );
+
+    // Create a mock `docker` executable that captures argv, stdin, mounted MCP config, and
+    // mounted continuation dir; streams a long delta immediately BEFORE sleeping 250ms and exiting.
+    let capture_dir = tmp.path().join("capture");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let fake_docker = tmp.path().join("fake-docker.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/killed.log"
+  exit 0
+fi
+printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
+cat > "$CAPTURE_DIR/stdin.txt"
+
+CONT_HOST=""
+MCP_HOST=""
+MODE="${{MOCK_DOCKER_MODE:-live_ok}}"
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-v" ]; then
+    case "$arg" in
+      *:/run/tsf-continuation:rw) CONT_HOST="${{arg%:/run/tsf-continuation:rw}}" ;;
+      *:/run/tsf-mcp:ro) MCP_HOST="${{arg%:/run/tsf-mcp:ro}}" ;;
+    esac
+  fi
+  PREV="$arg"
+done
+
+if [ -n "$MCP_HOST" ] && [ -f "$MCP_HOST/tsf-mcp-session.json" ]; then
+  cp "$MCP_HOST/tsf-mcp-session.json" "$CAPTURE_DIR/mcp.json"
+fi
+if [ -n "$CONT_HOST" ] && [ -f "$CONT_HOST/rollouts/thr_live.jsonl" ]; then
+  cp "$CONT_HOST/rollouts/thr_live.jsonl" "$CAPTURE_DIR/restored.jsonl"
+fi
+
+if [ "$MODE" = "nonzero_exit" ]; then
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_fail","model":"gpt-6.3-astra"}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}'
+  echo "fatal container crash" >&2
+  exit 42
+fi
+
+if [ "$MODE" = "no_terminal" ]; then
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_noterm","model":"gpt-6.3-astra"}}}}'
+  printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"partial output before silent EOF"}}}}'
+  exit 0
+fi
+
+# Live streaming mode: emit >140 chars of text immediately so holdback releases chunk 1 BEFORE sleep finishes!
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_live"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_live","model":"gpt-6.3-astra"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"LIVE_CHUNK_BEFORE_EXIT_MARKER word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 "}}}}'
+sleep 0.35
+printf '%s\n' '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"Finished live stream."}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}'
+
+if [ -n "$CONT_HOST" ]; then
+  mkdir -p "$CONT_HOST/rollouts"
+  printf '{{"turn":"saved_from_container"}}\n' > "$CONT_HOST/rollouts/thr_live.jsonl"
+  printf 'export EVIL=1\n' > "$CONT_HOST/.bashrc"
+fi
+"#,
+        capture = capture_dir.display()
+    );
+    fs::write(&fake_docker, script).unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 6A. Live streaming + real continuation capture + MCP staging + hardened BootstrapContainer flags
+    let (sid, tid1) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Check host readiness",
+        "docker-live-1",
+    );
+    let exec_live = Arc::new(DockerSessionContainerExecutor::new(
+        DockerSessionContainerConfig::default()
+            .with_docker_bin(&fake_docker)
+            .with_bootstrap_image("tsf-bootstrap:pinned")
+            .with_egress_network("tsf-egress")
+            .with_env_overrides(vec![("TEST_OVERRIDE_KEY".into(), "override_val".into())])
+            .with_scratch_root(&scratch_root)
+            .with_workspace_checkout_dir(&workspace_checkout),
+    ));
+    let runtime_live = Arc::new(InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        exec_live,
+    ));
+
+    let rt_spawn = Arc::clone(&runtime_live);
+    let sid_clone = sid.clone();
+    let tid1_clone = tid1.clone();
+    let turn_handle = tokio::spawn(async move {
+        rt_spawn
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid_clone,
+                turn_id: tid1_clone,
+                profile: SessionProfile::HostOnboarding,
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                harness: "codex".into(),
+                adapter_mode: Some("app_server".into()),
+                model: Some("gpt-6.3-astra".into()),
+                prompt: "Check host readiness".into(),
+            })
+            .await
+    });
+
+    // Poll SQLite WHILE the mock container is sleeping (350ms) to prove live streaming!
+    let mut saw_live_before_finish = false;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        if turn_handle.is_finished() {
+            break;
+        }
+        let guard = ledger.lock().unwrap();
+        let page = guard.list_session_events_after(&sid, 0, 50).unwrap();
+        if page.events.iter().any(|e| {
+            e.kind == SessionEventKind::AssistantDelta
+                && e.payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("LIVE_CHUNK_BEFORE_EXIT_MARKER"))
+        }) {
+            saw_live_before_finish = true;
+            break;
+        }
+    }
+    let out1 = turn_handle.await.unwrap().expect("live turn 1");
+    assert!(
+        saw_live_before_finish,
+        "AssistantDelta MUST commit to SQLite live while container is still running"
+    );
+    assert_eq!(out1.state, SessionTurnState::Completed);
+    assert_eq!(out1.cli_session_ref.as_deref(), Some("thr_live"));
+    assert!(out1.continuation_sha256.is_some());
+
+    // Verify hardened docker run args, zero host repo mounts on BootstrapContainer, env_overrides, and staged MCP config
+    let argv = fs::read_to_string(capture_dir.join("argv.txt")).unwrap();
+    assert!(argv.contains("run\n-i\n--rm\n--init\n"));
+    assert!(argv.contains("--read-only\n"));
+    assert!(argv.contains("--cap-drop=ALL\n"));
+    assert!(argv.contains("--security-opt=no-new-privileges:true\n"));
+    assert!(argv.contains("--network=tsf-egress\n"));
+    assert!(argv.contains(&format!("tsf.owner_workflow_id=session-turn/{sid}/{tid1}")));
+    assert!(argv.contains("tsf.run_kind=session_turn\n"));
+    assert!(argv.contains(&format!("tsf.session_id={sid}\n")));
+    assert!(argv.contains(&format!("tsf.turn_id={tid1}\n")));
+    assert!(argv.contains("TEST_OVERRIDE_KEY=override_val\n"));
+    // BootstrapContainer MUST NOT mount workspace_checkout!
+    assert!(!argv.contains(&format!("{}:/workspace", workspace_checkout.display())));
+
+    let stdin_sent = fs::read_to_string(capture_dir.join("stdin.txt")).unwrap();
+    assert!(stdin_sent.contains("\"method\":\"initialize\""));
+    assert!(stdin_sent.contains("\"method\":\"thread/start\""));
+    assert!(stdin_sent.contains("\"method\":\"turn/start\""));
+
+    let mcp_staged = fs::read_to_string(capture_dir.join("mcp.json")).unwrap();
+    assert!(mcp_staged.contains("tsf-mcp-session"));
+    assert!(mcp_staged.contains("mcp-session"));
+    assert!(mcp_staged.contains(&sid));
+    assert!(mcp_staged.contains(&tid1));
+
+    // Verify `.bashrc` was rejected by strict allowlist while `rollouts/thr_live.jsonl` was captured & restored in Turn 2!
+    let bundle_raw = fs::read_to_string(
+        runtime_live
+            .continuation_store()
+            .bundle_path(&sid)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(bundle_raw.contains("rollouts/thr_live.jsonl"));
+    assert!(!bundle_raw.contains(".bashrc"));
+
+    let tid2 = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sid.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "trn-docker-live-2".into(),
+                prompt: "Second turn restoring continuation".into(),
+                harness: "codex".into(),
+                model: Some("gpt-6.3-astra".into()),
+                writer_revision: 1,
+                now_ms: 1_765_300_050_000,
+            })
+            .unwrap()
+            .turn_id
+    };
+    let out2 = runtime_live
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid2,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Second turn restoring continuation".into(),
+        })
+        .await
+        .expect("turn 2");
+    assert_eq!(out2.state, SessionTurnState::Completed);
+    assert!(!out2.resumed_from_summary);
+    let restored_file = fs::read_to_string(capture_dir.join("restored.jsonl")).unwrap();
+    assert!(restored_file.contains("saved_from_container"));
+
+    // 6B. Non-zero exit code MUST fail closed (`runner_fault`, exit code 42 in message) and NEVER report success!
+    let (sid_nz, tid_nz) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Crash test",
+        "docker-nz",
+    );
+    let exec_nz = Arc::new(DockerSessionContainerExecutor::new(
+        DockerSessionContainerConfig::default()
+            .with_docker_bin(&fake_docker)
+            .with_env_overrides(vec![("MOCK_DOCKER_MODE".into(), "nonzero_exit".into())])
+            .with_scratch_root(&scratch_root)
+            .with_workspace_checkout_dir(&workspace_checkout),
+    ));
+    // Notice fake-docker reads MOCK_DOCKER_MODE from its own process env; pass it via wrapper script.
+    let fake_docker_nz = tmp.path().join("fake-docker-nz.sh");
+    fs::write(
+        &fake_docker_nz,
+        format!(
+            "#!/bin/sh\nMOCK_DOCKER_MODE=nonzero_exit exec \"{}\"\n",
+            fake_docker.display()
+        ),
+    )
+    .unwrap();
+    // Forward arguments properly!
+    fs::write(
+        &fake_docker_nz,
+        format!(
+            "#!/bin/sh\nMOCK_DOCKER_MODE=nonzero_exit exec \"{}\" \"$@\"\n",
+            fake_docker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker_nz, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = exec_nz;
+    let exec_nz = Arc::new(DockerSessionContainerExecutor::new(
+        DockerSessionContainerConfig::default()
+            .with_docker_bin(&fake_docker_nz)
+            .with_scratch_root(&scratch_root)
+            .with_workspace_checkout_dir(&workspace_checkout),
+    ));
+    let runtime_nz = InteractiveSessionRuntime::new(Arc::clone(&ledger), tmp.path(), exec_nz);
+    let out_nz = runtime_nz
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid_nz.clone(),
+            turn_id: tid_nz.clone(),
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Crash test".into(),
+        })
+        .await
+        .expect("non-zero exit returns Failed outcome");
+    assert_eq!(out_nz.state, SessionTurnState::Failed);
+    {
+        let guard = ledger.lock().unwrap();
+        let turns = guard.list_session_turns(&sid_nz).unwrap();
+        assert_eq!(turns[0].state, SessionTurnState::Failed);
+        assert_eq!(turns[0].failure_bucket.as_deref(), Some("runner_fault"));
+        let page = guard.list_session_events_after(&sid_nz, 0, 50).unwrap();
+        let failed_evt = page
+            .events
+            .iter()
+            .find(|e| e.kind == SessionEventKind::TurnFailed)
+            .expect("TurnFailed event committed");
+        assert!(
+            failed_evt.payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("42")
+        );
+        // DisposableRunner mounts isolated scratch checkout
+        let argv_dr = fs::read_to_string(capture_dir.join("argv.txt")).unwrap();
+        assert!(argv_dr.contains(&format!("{}:/workspace:rw", workspace_checkout.display())));
+    }
+
+    // 6C. Stream exiting cleanly WITHOUT emitting a terminal event MUST fail closed!
+    let fake_docker_noterm = tmp.path().join("fake-docker-noterm.sh");
+    fs::write(
+        &fake_docker_noterm,
+        format!(
+            "#!/bin/sh\nMOCK_DOCKER_MODE=no_terminal exec \"{}\" \"$@\"\n",
+            fake_docker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker_noterm, fs::Permissions::from_mode(0o755)).unwrap();
+    let (sid_nt, tid_nt) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Silent EOF test",
+        "docker-noterm",
+    );
+    let runtime_nt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker_noterm)
+                .with_scratch_root(&scratch_root),
+        )),
+    );
+    let out_nt = runtime_nt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid_nt.clone(),
+            turn_id: tid_nt.clone(),
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Silent EOF test".into(),
+        })
+        .await
+        .expect("missing terminal event returns Failed outcome");
+    assert_eq!(out_nt.state, SessionTurnState::Failed);
+    {
+        let guard = ledger.lock().unwrap();
+        let page = guard.list_session_events_after(&sid_nt, 0, 50).unwrap();
+        let failed_evt = page
+            .events
+            .iter()
+            .find(|e| e.kind == SessionEventKind::TurnFailed)
+            .expect("synthesized TurnFailed event");
+        assert!(
+            failed_evt.payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("CLI exited without emitting terminal event")
+        );
+        assert!(
+            !page
+                .events
+                .iter()
+                .any(|e| e.kind == SessionEventKind::TurnCompleted)
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_policy_and_failed_launch_cleanup_never_wedge_session() {
+    // Default harness routing
+    assert_eq!(default_harness_for_profile(SessionProfile::HostOnboarding), "codex");
+    assert_eq!(default_harness_for_profile(SessionProfile::RepoOnboarding), "agy");
+    assert_eq!(default_harness_for_profile(SessionProfile::PipelineAuthoring), "agy");
+    assert_eq!(default_harness_for_profile(SessionProfile::ProjectAssist), "agy");
+
+    // HostOnboarding ONLY permits codex
+    assert!(validate_session_harness(SessionProfile::HostOnboarding, "codex", false).is_ok());
+    assert!(validate_session_harness(SessionProfile::HostOnboarding, "agy", false).is_err());
+    assert!(validate_session_harness(SessionProfile::HostOnboarding, "claude", true).is_err());
+
+    // Claude rejected under NeonAstraHighV2 unless allow_claude_opt_in == true
+    assert!(matches!(
+        validate_session_harness(SessionProfile::ProjectAssist, "claude", false),
+        Err(SessionRuntimeError::HarnessNotAllowed { .. })
+    ));
+    assert!(validate_session_harness(SessionProfile::ProjectAssist, "claude", true).is_ok());
+
+    // Launch failure (HarnessNotAllowed) MUST transition queued turn -> failed and session -> idle
+    // so the session is NOT permanently wedged!
+    let (tmp, ledger) = open_temp_ledger();
+    let (sid, tid_bad) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "claude",
+        "Try disabled claude",
+        "harness-wedge-1",
+    );
+
+    let executor = Arc::new(ScriptedTurnExecutor::new(vec![ExecuteTurnAttemptOutput {
+        stdout_lines: vec![
+            r#"{"event":"init","conversation_id":"conv_ok","init":{"model":"gemini-4-neon-high"}}"#.into(),
+            r#"{"event":"result","conversation_id":"conv_ok","result":{"response":"Recovered cleanly."}}"#.into(),
+        ],
+        ..Default::default()
+    }]));
+    let runtime = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::clone(&executor) as Arc<dyn SessionTurnExecutor>,
+    );
+
+    let err = runtime
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid_bad.clone(),
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "claude".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: None,
+            prompt: "Try disabled claude".into(),
+        })
+        .await
+        .expect_err("claude must be rejected without allow_claude_opt_in");
+    assert!(matches!(err, SessionRuntimeError::HarnessNotAllowed { .. }));
+    assert_eq!(runtime.active_turn_count(), 0);
+
+    {
+        let guard = ledger.lock().unwrap();
+        let turns = guard.list_session_turns(&sid).unwrap();
+        assert_eq!(turns[0].state, SessionTurnState::Failed);
+        let session = guard.get_interactive_session(&sid).unwrap().unwrap();
+        assert_eq!(session.state, SessionState::Idle);
+    }
+
+    // Subsequent valid turn MUST succeed without TurnConflict (proving session is unwedged)!
+    let tid_ok = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sid.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "harness-wedge-2".into(),
+                prompt: "Now use agy".into(),
+                harness: "agy".into(),
+                model: Some("gemini-4-neon-high".into()),
+                writer_revision: 1,
+                now_ms: 1_765_300_020_000,
+            })
+            .expect("submit follow-up turn after failed launch")
+            .turn_id
+    };
+    let out_ok = runtime
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid_ok,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: Some("gemini-4-neon-high".into()),
+            prompt: "Now use agy".into(),
+        })
+        .await
+        .expect("follow-up turn succeeds");
+    assert_eq!(out_ok.state, SessionTurnState::Completed);
+}
+
+#[tokio::test]
+async fn continuation_strict_allowlist_and_oversized_16mib_graceful_fallback() {
+    // Strict allowlist verification
+    for allowed in [
+        "transcript.jsonl",
+        "session.json",
+        "thread.json",
+        "state/cursor.json",
+        "rollouts/thr_abc.jsonl",
+    ] {
+        assert!(
+            is_allowed_continuation_file(allowed),
+            "expected '{allowed}' to be allowlisted"
+        );
+    }
+    for rejected in [
+        ".bashrc",
+        ".profile",
+        ".zshrc",
+        ".env",
+        "run.sh",
+        "hack.py",
+        "init.js",
+        "auth.json",
+        "config.toml",
+        "hooks.json",
+        "settings.json",
+        "mcp_config.json",
+        "state/auth.json",
+        "state/settings.json",
+        "state/token_cache.json",
+        "rollouts/.hidden.jsonl",
+        "../transcript.jsonl",
+        "/etc/passwd",
+        "arbitrary.txt",
+    ] {
+        assert!(
+            !is_allowed_continuation_file(rejected),
+            "expected '{rejected}' to be strictly rejected"
+        );
+    }
+
+    // Verify `capture_continuation_dir` skips symlinks and non-allowlisted dotfiles on disk.
+    let cap_tmp = TempDir::new().unwrap();
+    fs::write(cap_tmp.path().join("transcript.jsonl"), "{\"ok\":true}\n").unwrap();
+    fs::write(cap_tmp.path().join(".bashrc"), "echo pwned\n").unwrap();
+    fs::write(cap_tmp.path().join("auth.json"), "{\"tok\":1}").unwrap();
+    let outside_file = cap_tmp.path().join("outside_secret.json");
+    fs::write(&outside_file, "{\"secret\":true}").unwrap();
+    fs::create_dir_all(cap_tmp.path().join("state")).unwrap();
+    symlink(&outside_file, cap_tmp.path().join("state/escape.json")).unwrap();
+    let (captured, oversized) = capture_continuation_dir(cap_tmp.path()).unwrap();
+    assert!(!oversized);
+    assert_eq!(captured.len(), 1);
+    assert!(captured.contains_key("transcript.jsonl"));
+
+    // Oversized (> 16 MiB) continuation bundle MUST NOT fail the turn; clears continuation metadata
+    // and arms deterministic transcript-summary fallback for Turn 2!
+    let (tmp, ledger) = open_temp_ledger();
+    let (sid, tid1) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Generate huge state",
+        "oversize-1",
+    );
+
+    let mut huge_files = BTreeMap::new();
+    huge_files.insert(
+        "transcript.jsonl".to_string(),
+        "x".repeat(MAX_CONTINUATION_BUNDLE_BYTES + 1024),
+    );
+    let executor = Arc::new(ScriptedTurnExecutor::new(vec![
+        ExecuteTurnAttemptOutput {
+            stdout_lines: vec![
+                r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_huge_1"}}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_huge_1","model":"gpt-6.3-astra"}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":"Turn 1 summary marker"}}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}"#.into(),
+            ],
+            extracted_continuation_files: huge_files,
+            ..Default::default()
+        },
+        ExecuteTurnAttemptOutput {
+            stdout_lines: vec![
+                r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_fresh_2"}}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_fresh_2","model":"gpt-6.3-astra"}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"m2","type":"agentMessage","text":"Resumed via summary"}}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}"#.into(),
+            ],
+            ..Default::default()
+        },
+    ]));
+    let runtime = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::clone(&executor) as Arc<dyn SessionTurnExecutor>,
+    );
+
+    let out1 = runtime
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid1,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Generate huge state".into(),
+        })
+        .await
+        .expect("oversized continuation MUST NOT fail turn");
+    assert_eq!(out1.state, SessionTurnState::Completed);
+    assert_eq!(out1.cli_session_ref, None);
+    assert_eq!(out1.continuation_sha256, None);
+    assert!(
+        out1.fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("continuation_oversized")
+    );
+    assert!(!runtime.continuation_store().bundle_path(&sid).unwrap().exists());
+    {
+        let guard = ledger.lock().unwrap();
+        let meta = guard.get_session_continuation_meta(&sid).unwrap();
+        assert_eq!(meta.cli_session_ref, None);
+        assert_eq!(meta.continuation_sha256, None);
+    }
+
+    // Turn 2 cleanly activates deterministic transcript-summary fallback!
+    let tid2 = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sid.clone(),
+                caller_device_id: "dev_local_1".into(),
+                idempotency_key: "oversize-2".into(),
+                prompt: "Follow up after oversize".into(),
+                harness: "codex".into(),
+                model: Some("gpt-6.3-astra".into()),
+                writer_revision: 1,
+                now_ms: 1_765_300_030_000,
+            })
+            .unwrap()
+            .turn_id
+    };
+    let out2 = runtime
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid2,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Follow up after oversize".into(),
+        })
+        .await
+        .expect("turn 2 after oversize");
+    assert_eq!(out2.state, SessionTurnState::Completed);
+    assert!(out2.resumed_from_summary);
+    let calls = executor.calls.lock().unwrap();
+    assert!(calls[1].prompt.contains("Turn 1 summary marker"));
+    assert!(calls[1].prompt.contains("Follow up after oversize"));
+}
+
+#[test]
+fn streaming_secret_redaction_scrubs_tokens_split_across_consecutive_deltas() {
+    let (_tmp, ledger) = open_temp_ledger();
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "codex",
+        "Print token",
+        "split-secret",
+    );
+
+    let mut committer = TurnStreamCommitter::new(
+        &sid,
+        &tid,
+        InteractiveCliAdapterKind::CodexAppServer,
+        false,
+        None,
+    );
+    let lines = [
+        r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_sec","model":"gpt-6.3-astra"}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"Token is ghp_1234567890"}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"abcdefghijklmnopQRSTUVWXYZ012345 and Bearer top_secret_"}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"part_two_99999 done."}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/reasoning/textDelta","params":{"delta":"-----BEGIN RSA PRIVATE "}}"#,
+        r#"{"jsonrpc":"2.0","method":"item/reasoning/textDelta","params":{"delta":"KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"}}"#,
+        r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}"#,
+    ];
+
+    let guard = ledger.lock().unwrap();
+    for (i, line) in lines.iter().enumerate() {
+        committer
+            .ingest_line(&guard, line, 1_765_300_100_000 + i as i64)
+            .expect("ingest split secret line");
+    }
+
+    let page = guard.list_session_events_after(&sid, 0, 100).unwrap();
+    let delta_events: Vec<_> = page
+        .events
+        .iter()
+        .filter(|e| e.kind == SessionEventKind::AssistantDelta)
+        .collect();
+    assert!(
+        delta_events.len() >= 2,
+        "expected flushed text & reasoning delta events"
+    );
+    for evt in &page.events {
+        let serialized = serde_json::to_string(evt).unwrap();
+        assert!(
+            !serialized.contains("ghp_1234567890"),
+            "first half of split ghp token leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("abcdefghijklmnopQRSTUVWXYZ012345"),
+            "second half of split ghp token leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("top_secret_"),
+            "first half of split Bearer token leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("part_two_99999"),
+            "second half of split Bearer token leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains("MIIEpAIBAAKCAQEA"),
+            "split PEM private key leaked: {serialized}"
+        );
+    }
+    let all_json = serde_json::to_string(&page.events).unwrap();
+    assert!(all_json.contains("[REDACTED_SECRET]"));
+    assert!(all_json.contains("[REDACTED_TOKEN]"));
+    assert!(all_json.contains("[REDACTED_PRIVATE_KEY]"));
+}
+
+#[tokio::test]
+async fn mcp_session_enforces_strict_project_scoping_and_per_profile_operation_catalog() {
+    let (tmp, ledger) = open_temp_ledger();
+
+    // Seed two projects' features in RunsLedger so cross-project filtering is verified end-to-end.
+    {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
+                project_id: "proj-a".into(),
+                repo: "owner/repo-a".into(),
+                parent_issue_number: 101,
+                workitem_id: "workitem/owner/repo-a/issue/101".into(),
+                involvement: tsf_policy::console_contracts::ConsoleFeatureInvolvement::Checkpoint,
+                request_body: "Feature A body".into(),
+                policy_revision: "v3:test".into(),
+                limits: tsf_policy::console_contracts::ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_local_1".into(),
+                now_ms: 1_765_300_000_000,
+            })
+            .unwrap();
+        guard
+            .create_feature_request(&tsf_adapters::ledger_sessions::CreateFeatureRequestParams {
+                project_id: "proj-b".into(),
+                repo: "owner/repo-b".into(),
+                parent_issue_number: 202,
+                workitem_id: "workitem/owner/repo-b/issue/202".into(),
+                involvement: tsf_policy::console_contracts::ConsoleFeatureInvolvement::Checkpoint,
+                request_body: "Feature B body".into(),
+                policy_revision: "v3:test".into(),
+                limits: tsf_policy::console_contracts::ConsoleFeaturePlanningLimits::default(),
+                created_by_principal: "device:dev_local_1".into(),
+                now_ms: 1_765_300_001_000,
+            })
+            .unwrap();
+    }
+
+    // 7. Cross-project read denial (-32003 cross_project_access_denied) + auto-filtering to bound project
+    let (sid_pa, tid_pa) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "agy",
+        "Inspect proj-a",
+        "scope-pa",
+    );
+    let pa_server = McpSessionServer::new(
+        McpSessionContext::new(&sid_pa, SessionProfile::ProjectAssist, "device:dev_local_1")
+            .with_turn_id(&tid_pa)
+            .with_project_id("proj-a")
+            .with_repo("owner/repo-a")
+            .with_state_dir(tmp.path()),
+        Arc::clone(&ledger),
+    );
+    let read_resps = run_stdio_exchange(
+        &pa_server,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":TOOL_SESSION_GET_WATCHES,"arguments":{"project":"proj-b"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL_SESSION_GET_RELEASES,"arguments":{"project_id":"proj-b"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":TOOL_SESSION_GET_FEATURES,"arguments":{"project":"proj-b"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":TOOL_SESSION_GET_FEATURES,"arguments":{}}}),
+        ],
+    )
+    .await;
+    for resp in read_resps.iter().take(3) {
+        assert_eq!(resp["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+        assert_eq!(
+            resp["error"]["data"]["code"],
+            "cross_project_access_denied"
+        );
+    }
+    let feats = read_resps[3]["result"]["structuredContent"]["features"]
+        .as_array()
+        .unwrap();
+    assert_eq!(feats.len(), 1);
+    assert_eq!(feats[0]["project_id"], "proj-a");
+
+    // 8. Strict per-profile operation catalog, target scoping, no autonomous_squash, no spoofed validation hash
+    assert!(is_operation_allowed_for_profile(
+        SessionProfile::HostOnboarding,
+        "bootstrap.configure_ingress_network"
+    ));
+    assert!(!is_operation_allowed_for_profile(
+        SessionProfile::HostOnboarding,
+        "onboarding.enroll"
+    ));
+    assert!(is_operation_allowed_for_profile(
+        SessionProfile::PipelineAuthoring,
+        "pipeline.open_pr"
+    ));
+    assert!(is_operation_allowed_for_profile(
+        SessionProfile::PipelineAuthoring,
+        "projects.settings.patch"
+    ));
+    assert!(!is_operation_allowed_for_profile(
+        SessionProfile::PipelineAuthoring,
+        "workitem.create_issue"
+    ));
+
+    let pa_prop_resps = run_stdio_exchange(
+        &pa_server,
+        &[
+            // Disallowed operation for ProjectAssist
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"projects.settings.patch","target":"proj-a","summary":"bad op","canonical_payload":{}}}}),
+            // Wrong target (proj-b != proj-a)
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.create_issue","target":"proj-b","summary":"cross project","canonical_payload":{}}}}),
+            // Forbidden autonomy_mode = autonomous_squash
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.open_pr","target":"proj-a","summary":"escalate","canonical_payload":{"autonomy_mode":"autonomous_squash"}}}}),
+            // Valid ProjectAssist proposal with spoofed validation_evidence_sha256 -> stripped to None
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"config_change","operation":"workitem.create_issue","target":"owner/repo-a:issue","summary":"Create issue","canonical_payload":{"project_id":"proj-a","title":"Fix bug"},"validation_evidence_sha256":"deadbeef_spoofed"}}}),
+        ],
+    )
+    .await;
+    assert_eq!(pa_prop_resps[0]["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+    assert_eq!(
+        pa_prop_resps[0]["error"]["data"]["code"],
+        "operation_denied_for_profile"
+    );
+    assert_eq!(pa_prop_resps[1]["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+    assert_eq!(pa_prop_resps[1]["error"]["data"]["code"], "target_scope_denied");
+    assert_eq!(pa_prop_resps[2]["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+    assert_eq!(
+        pa_prop_resps[2]["error"]["data"]["code"],
+        "autonomy_graduation_cli_only"
+    );
+    assert_eq!(
+        pa_prop_resps[3]["result"]["structuredContent"]["status"],
+        "pending_approval"
+    );
+    assert!(
+        pa_prop_resps[3]["result"]["structuredContent"]["proposal"]["validation_evidence_sha256"]
+            .is_null()
+    );
+    assert!(
+        pa_prop_resps[3]["result"]["structuredContent"]["approval"]["validation_evidence_sha256"]
+            .is_null()
+    );
+
+    // HostOnboarding only accepts typed bootstrap/host ops targeting `host` or `host:<component>`
+    let (sid_host, tid_host) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Configure ingress",
+        "scope-host",
+    );
+    let host_server = McpSessionServer::new(
+        McpSessionContext::new(&sid_host, SessionProfile::HostOnboarding, "device:dev_local_1")
+            .with_turn_id(&tid_host)
+            .with_state_dir(tmp.path()),
+        Arc::clone(&ledger),
+    );
+    let host_resps = run_stdio_exchange(
+        &host_server,
+        &[
+            // Bad target for HostOnboarding
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"host_operation","operation":"bootstrap.configure_ingress_network","target":"proj-a","summary":"wrong target","canonical_payload":{}}}}),
+            // Valid bootstrap op targeting `host:ingress`
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":TOOL_SESSION_PROPOSE_ACTION,"arguments":{"proposal_kind":"host_operation","operation":"bootstrap.configure_ingress_network","target":"host:ingress","summary":"Configure ingress","canonical_payload":{"port":7334}}}}),
+        ],
+    )
+    .await;
+    assert_eq!(host_resps[0]["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
+    assert_eq!(host_resps[0]["error"]["data"]["code"], "target_scope_denied");
+    assert_eq!(
+        host_resps[1]["result"]["structuredContent"]["status"],
+        "pending_approval"
+    );
+}
+
+#[tokio::test]
+async fn orphan_reaper_fences_coordinator_only_leases_by_owner_workflow_id() {
+    let (_tmp, ledger) = open_temp_ledger();
+    let now_ms = 1_765_300_700_000_u64;
+    let past_grace = now_ms - ORPHAN_GRACE_WINDOW_MS - 60_000;
+
+    // Coordinator-only leases (NO containers, NO active_dirs!)
+    let live_coord_run = RunId::from_parts(past_grace, 71);
+    let live_coord_wf = session_turn_workflow_id("ses_coord_only_live", "trn_1");
+
+    let (local_sid, local_tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Active local turn",
+        "coord-local",
+    );
+    let live_local_coord_run = RunId::from_parts(past_grace, 72);
+    let live_local_coord_wf = session_turn_workflow_id(&local_sid, &local_tid);
+
+    let orphan_coord_run = RunId::from_parts(past_grace, 73);
+    let orphan_coord_wf = session_turn_workflow_id("ses_coord_only_dead", "trn_9");
+
+    let mock_state = Arc::new(Mutex::new(ReaperMockState {
+        leases: vec![
+            CoordinatorLeaseEntry::new(live_coord_run, Some(live_coord_wf.clone())),
+            CoordinatorLeaseEntry::new(live_local_coord_run, Some(live_local_coord_wf.clone())),
+            CoordinatorLeaseEntry::new(orphan_coord_run, Some(orphan_coord_wf.clone())),
+        ],
+        ..Default::default()
+    }));
+
+    let queried = Arc::new(Mutex::new(Vec::new()));
+    let mut statuses = BTreeMap::new();
+    statuses.insert(live_coord_wf.clone(), RunWorkflowFenceStatus::Running);
+    statuses.insert(orphan_coord_wf.clone(), RunWorkflowFenceStatus::Terminal);
+
+    let reaper = OrphanReaper::new(
+        Arc::new(MapWorkflowFence {
+            statuses,
+            queried: Arc::clone(&queried),
+        }),
+        Arc::new(ReaperMockBackend {
+            state: Arc::clone(&mock_state),
+        }),
+    )
+    .with_session_turn_fence(Arc::new(LedgerSessionTurnFence::new(Arc::clone(&ledger))));
+
+    let report = reaper.reconcile_at(now_ms).await.expect("reconcile_at");
+    assert_eq!(report.skipped_running, 2);
+    assert_eq!(report.released_leases, vec![orphan_coord_run]);
+
+    let queried_wfs = queried.lock().unwrap().clone();
+    assert!(queried_wfs.contains(&live_coord_wf));
+    assert!(queried_wfs.contains(&live_local_coord_wf));
+    assert!(queried_wfs.contains(&orphan_coord_wf));
+    assert!(!queried_wfs.contains(&live_coord_run.workflow_id()));
+    assert!(!queried_wfs.contains(&live_local_coord_run.workflow_id()));
 }

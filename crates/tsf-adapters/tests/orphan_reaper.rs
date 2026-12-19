@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 use tsf_adapters::reaper::{
-    ActiveRunDirEntry, ActiveRunLease, FenceError, ManagedContainer, ORPHAN_GRACE_WINDOW_MS,
-    OrphanReaper, OrphanResourceBackend, PidKillDecision, RunWorkflowFenceStatus, StagingRefEntry,
-    WorkflowStatusFence, current_boot_session_uuid, delete_bare_mirror_staging_ref,
-    list_bare_mirror_staging_refs, process_start_time_secs, verify_and_kill_process_group,
-    write_active_run_lease,
+    ActiveRunDirEntry, ActiveRunLease, CoordinatorLeaseEntry, FenceError, ManagedContainer,
+    ORPHAN_GRACE_WINDOW_MS, OrphanReaper, OrphanResourceBackend, PidKillDecision,
+    RunWorkflowFenceStatus, StagingRefEntry, WorkflowStatusFence, current_boot_session_uuid,
+    delete_bare_mirror_staging_ref, list_bare_mirror_staging_refs, process_start_time_secs,
+    verify_and_kill_process_group, write_active_run_lease,
 };
 use tsf_policy::id::RunId;
 
@@ -249,8 +249,18 @@ impl OrphanResourceBackend for MockBackend {
 
     fn list_coordinator_leases<'a>(
         &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RunId>, String>> + Send + 'a>> {
-        Box::pin(async move { Ok(self.state.lock().unwrap().coordinator_leases.clone()) })
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .coordinator_leases
+                .iter()
+                .copied()
+                .map(|run_id| CoordinatorLeaseEntry::new(run_id, None))
+                .collect())
+        })
     }
 
     fn release_coordinator_lease<'a>(
@@ -619,7 +629,7 @@ async fn orphan_reaper_fences_and_reaps_abandoned_inception_reservations_and_com
         }
         fn list_coordinator_leases<'a>(
             &'a self,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<RunId>, String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>> {
             Box::pin(async { Ok(vec![]) })
         }
         fn release_coordinator_lease<'a>(

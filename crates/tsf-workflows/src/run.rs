@@ -522,6 +522,7 @@ impl RunWorkflow {
                         priority: LeasePriority::P3,
                         maintenance_barrier: false,
                         trusted_macos_release: false,
+                        owner_workflow_id: None,
                     };
                     let _ = ctx
                         .external_workflow(coord_id.clone(), None)

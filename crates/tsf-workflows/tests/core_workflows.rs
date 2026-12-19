@@ -254,6 +254,7 @@ async fn coordinator_drain_ttl_scheduled_ulid_trigger_and_workitem_signal_with_s
                         priority: tsf_policy::capacity::LeasePriority::P3,
                         maintenance_barrier: false,
                         trusted_macos_release: false,
+                        owner_workflow_id: None,
                     },
                     WorkflowSignalOptions::default(),
                 )

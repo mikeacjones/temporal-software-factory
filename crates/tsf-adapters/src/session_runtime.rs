@@ -26,6 +26,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -33,7 +34,9 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::Command as TokioCommand;
+use tokio::sync::{Notify, mpsc};
 use tsf_policy::console_contracts::{
     SessionEventKind, SessionExecutionMode, SessionProfile, SessionTurnDto, SessionTurnState,
 };
@@ -44,9 +47,27 @@ use crate::ledger::{ImmediateTx, RunsLedger};
 use crate::ledger_sessions::{SessionLedgerError, scrub_json_value, scrub_secrets};
 use crate::reaper::{
     DOCKER_LABEL_OWNER_WORKFLOW_ID, DOCKER_LABEL_RUN_KIND, RUN_KIND_SESSION_TURN,
+    parse_tsf_runner_name,
 };
-use crate::runner::{Runner, TSF_MANAGED_LABEL};
+use crate::runner::{
+    DEFAULT_LINUX_RUNNER_IMAGE, LINUX_RUNNER_IMAGE_ENV, Runner, TSF_MANAGED_LABEL,
+};
 use crate::time::current_unix_ms;
+
+/// Environment variable overriding the pinned Linux bootstrap container image.
+pub const BOOTSTRAP_CONTAINER_IMAGE_ENV: &str = "TSF_BOOTSTRAP_CONTAINER_IMAGE";
+
+/// Container-visible mount path for the ephemeral per-turn continuation scratch directory.
+pub const CONTAINER_CONTINUATION_DIR: &str = "/run/tsf-continuation";
+
+/// Container-visible mount path for staged read-only Session MCP configuration.
+pub const CONTAINER_MCP_CONFIG_DIR: &str = "/run/tsf-mcp";
+
+/// Container-visible JSON MCP config file path registering `tsf-mcp-session`.
+pub const CONTAINER_MCP_CONFIG_PATH: &str = "/run/tsf-mcp/tsf-mcp-session.json";
+
+/// Default container-visible path to the `tsf` binary for `tsf mcp-session`.
+pub const DEFAULT_CONTAINER_TSF_BIN: &str = "/usr/local/bin/tsf";
 
 /// Maximum serialized continuation bundle size per session (`16 MiB`, Spec §2.1).
 pub const MAX_CONTINUATION_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
@@ -64,6 +85,13 @@ pub enum SessionRuntimeError {
     BareHostExecutionForbidden {
         profile: SessionProfile,
         execution_mode: SessionExecutionMode,
+    },
+
+    #[error("harness '{harness}' is not allowed for profile '{profile:?}': {reason}")]
+    HarnessNotAllowed {
+        profile: SessionProfile,
+        harness: String,
+        reason: String,
     },
 
     #[error("concurrency cap reached for harness '{harness}' ({active}/{cap})")]
@@ -95,6 +123,70 @@ pub enum SessionRuntimeError {
 // ---------------------------------------------------------------------------
 // Zero Bare-Host Execution Policy & Container / CLI Invocation Builders
 // ---------------------------------------------------------------------------
+
+/// Default interactive harness for `profile` under `NeonAstraHighV2` routing (Spec §1.2, ADR-0017):
+/// - `HostOnboarding` defaults to `"codex"` (`gpt-6.3-astra` High inside isolated bootstrap container).
+/// - All repo profiles (`RepoOnboarding`, `PipelineAuthoring`, `ProjectAssist`) default to `"agy"`.
+pub const fn default_harness_for_profile(profile: SessionProfile) -> &'static str {
+    match profile {
+        SessionProfile::HostOnboarding => "codex",
+        SessionProfile::RepoOnboarding
+        | SessionProfile::PipelineAuthoring
+        | SessionProfile::ProjectAssist => "agy",
+    }
+}
+
+/// Enforce strict per-profile harness routing policy under `NeonAstraHighV2` (Spec §1.2, ADR-0006, ADR-0017):
+/// - `SessionProfile::HostOnboarding` ONLY permits `"codex"` (rejects `"agy"` and `"claude"` fail-closed).
+/// - Under active `NeonAstraHighV2` routing, `"claude"` is rejected unless `allow_claude_opt_in == true`.
+/// - Unknown harnesses are rejected fail-closed.
+pub fn validate_session_harness(
+    profile: SessionProfile,
+    harness: &str,
+    allow_claude_opt_in: bool,
+) -> Result<(), SessionRuntimeError> {
+    let normalized = harness.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "codex" => Ok(()),
+        "agy" => {
+            if profile == SessionProfile::HostOnboarding {
+                Err(SessionRuntimeError::HarnessNotAllowed {
+                    profile,
+                    harness: normalized,
+                    reason: "host_onboarding only permits 'codex' inside the isolated bootstrap container"
+                        .to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        "claude" => {
+            if profile == SessionProfile::HostOnboarding {
+                Err(SessionRuntimeError::HarnessNotAllowed {
+                    profile,
+                    harness: normalized,
+                    reason: "host_onboarding only permits 'codex' inside the isolated bootstrap container"
+                        .to_string(),
+                })
+            } else if !allow_claude_opt_in {
+                Err(SessionRuntimeError::HarnessNotAllowed {
+                    profile,
+                    harness: normalized,
+                    reason: "claude harness is disabled under NeonAstraHighV2 routing without explicit allow_claude_opt_in"
+                        .to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        other => Err(SessionRuntimeError::HarnessNotAllowed {
+            profile,
+            harness: other.to_string(),
+            reason: "unsupported interactive CLI harness (expected 'codex', 'agy', or opt-in 'claude')"
+                .to_string(),
+        }),
+    }
+}
 
 /// Enforce the zero bare-host model execution invariant (Spec §1.2, §1.5, ADR-0017).
 ///
@@ -257,6 +349,33 @@ pub struct InteractiveCliInvocation {
     pub env_unset: Vec<String>,
 }
 
+/// Render the staged `tsf-mcp-session` JSON MCP configuration pointing to the container-visible
+/// `tsf mcp-session --profile <profile> --session-id <sid> --turn-id <tid>` command.
+pub fn render_mcp_session_config_json(
+    tsf_bin: &str,
+    profile: SessionProfile,
+    session_id: &str,
+    turn_id: &str,
+) -> String {
+    let cfg = json!({
+        "mcpServers": {
+            "tsf-mcp-session": {
+                "command": tsf_bin,
+                "args": [
+                    "mcp-session",
+                    "--profile",
+                    profile.as_db_str(),
+                    "--session-id",
+                    session_id,
+                    "--turn-id",
+                    turn_id
+                ]
+            }
+        }
+    });
+    serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_string())
+}
+
 /// Construct the Spec §2.1 CLI invocation for `codex`, `agy`, or optional `claude`
 /// strictly intended for execution inside a disposable container/VM.
 pub fn build_cli_turn_invocation(
@@ -272,12 +391,31 @@ pub fn build_cli_turn_invocation(
 
     match kind {
         InteractiveCliAdapterKind::CodexAppServer => {
-            let mut init_reqs = Vec::new();
+            let mut init_reqs = vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {
+                            "name": "tsf-session-runtime",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+                .to_string(),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                    "params": {}
+                })
+                .to_string(),
+            ];
             if let Some(tid) = resume_ref {
                 init_reqs.push(
                     json!({
                         "jsonrpc": "2.0",
-                        "id": 1,
+                        "id": 2,
                         "method": "thread/resume",
                         "params": { "threadId": tid, "sandbox": "read-only" }
                     })
@@ -287,7 +425,7 @@ pub fn build_cli_turn_invocation(
                 init_reqs.push(
                     json!({
                         "jsonrpc": "2.0",
-                        "id": 1,
+                        "id": 2,
                         "method": "thread/start",
                         "params": { "sandbox": "read-only" }
                     })
@@ -297,7 +435,7 @@ pub fn build_cli_turn_invocation(
             init_reqs.push(
                 json!({
                     "jsonrpc": "2.0",
-                    "id": 2,
+                    "id": 3,
                     "method": "turn/start",
                     "params": {
                         "input": [{ "type": "text", "text": prompt }],
@@ -306,11 +444,15 @@ pub fn build_cli_turn_invocation(
                 })
                 .to_string(),
             );
+            let mut env_set = Vec::new();
+            if let Some(mcp_path) = mcp_config_path {
+                env_set.push(("TSF_MCP_SESSION_CONFIG".to_string(), mcp_path.to_string()));
+            }
             InteractiveCliInvocation {
                 program: "codex".to_string(),
                 args: vec!["app-server".to_string(), "--stdio".to_string()],
                 stdin_payload: Some(init_reqs.join("\n") + "\n"),
-                env_set: Vec::new(),
+                env_set,
                 env_unset: Vec::new(),
             }
         }
@@ -332,11 +474,15 @@ pub fn build_cli_turn_invocation(
                 args.push("--strict-config".to_string());
                 args.push("-".to_string());
             }
+            let mut env_set = Vec::new();
+            if let Some(mcp_path) = mcp_config_path {
+                env_set.push(("TSF_MCP_SESSION_CONFIG".to_string(), mcp_path.to_string()));
+            }
             InteractiveCliInvocation {
                 program: "codex".to_string(),
                 args,
                 stdin_payload: Some(prompt.to_string()),
-                env_set: Vec::new(),
+                env_set,
                 env_unset: Vec::new(),
             }
         }
@@ -351,14 +497,18 @@ pub fn build_cli_turn_invocation(
             args.push("stream-json".to_string());
             args.push("--print-timeout".to_string());
             args.push(format!("{timeout_secs}s"));
+            let mut env_set = vec![(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                "true".to_string(),
+            )];
+            if let Some(mcp_path) = mcp_config_path {
+                env_set.push(("TSF_MCP_SESSION_CONFIG".to_string(), mcp_path.to_string()));
+            }
             InteractiveCliInvocation {
                 program: "agy".to_string(),
                 args,
                 stdin_payload: None,
-                env_set: vec![(
-                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
-                    "true".to_string(),
-                )],
+                env_set,
                 env_unset: vec!["DBUS_SESSION_BUS_ADDRESS".to_string()],
             }
         }
@@ -379,9 +529,11 @@ pub fn build_cli_turn_invocation(
                 "--setting-sources".to_string(),
                 String::new(),
             ];
+            let mut env_set = Vec::new();
             if let Some(mcp_path) = mcp_config_path {
                 args.push("--mcp-config".to_string());
                 args.push(mcp_path.to_string());
+                env_set.push(("TSF_MCP_SESSION_CONFIG".to_string(), mcp_path.to_string()));
             }
             if let Some(sid) = resume_ref {
                 args.push("--resume".to_string());
@@ -391,11 +543,59 @@ pub fn build_cli_turn_invocation(
                 program: "claude".to_string(),
                 args,
                 stdin_payload: Some(prompt.to_string()),
-                env_set: Vec::new(),
+                env_set,
                 env_unset: Vec::new(),
             }
         }
     }
+}
+
+/// Construct a CLI turn invocation with `tsf-mcp-session` wired for all 3 CLI adapters.
+#[allow(clippy::too_many_arguments)]
+pub fn build_cli_turn_invocation_for_session(
+    kind: InteractiveCliAdapterKind,
+    prompt: &str,
+    cli_session_ref: Option<&str>,
+    mcp_config_path: &str,
+    tsf_bin_container_path: &str,
+    profile: SessionProfile,
+    session_id: &str,
+    turn_id: &str,
+    timeout_secs: u64,
+) -> InteractiveCliInvocation {
+    let mut inv = build_cli_turn_invocation(
+        kind,
+        prompt,
+        cli_session_ref,
+        Some(mcp_config_path),
+        timeout_secs,
+    );
+    if matches!(
+        kind,
+        InteractiveCliAdapterKind::CodexAppServer | InteractiveCliAdapterKind::CodexExecFallback
+    ) {
+        let mcp_args = json!([
+            "mcp-session",
+            "--profile",
+            profile.as_db_str(),
+            "--session-id",
+            session_id,
+            "--turn-id",
+            turn_id
+        ])
+        .to_string();
+        let mcp_cmd_val = serde_json::to_string(tsf_bin_container_path)
+            .unwrap_or_else(|_| format!("\"{tsf_bin_container_path}\""));
+        let mut prefix = vec![
+            "-c".to_string(),
+            format!("mcp_servers.tsf_mcp_session.command={mcp_cmd_val}"),
+            "-c".to_string(),
+            format!("mcp_servers.tsf_mcp_session.args={mcp_args}"),
+        ];
+        prefix.extend(inv.args);
+        inv.args = prefix;
+    }
+    inv
 }
 
 // ---------------------------------------------------------------------------
@@ -1469,64 +1669,246 @@ pub enum ContinuationRestoreOutcome {
     FallbackRequired { reason: String },
 }
 
-/// Rejects credentials, OAuth tokens, executable config, hooks, MCP configs, plugins, and path traversal.
-pub fn is_disallowed_continuation_file(rel_path: &str) -> bool {
-    let trimmed = rel_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return true;
+/// Strict explicit allowlist for continuation bundle relative paths (Spec §2.1).
+///
+/// ONLY allows:
+/// - `transcript.jsonl`
+/// - `session.json`
+/// - `thread.json`
+/// - `state/<name>.json` (non-sensitive safe filename)
+/// - `rollouts/<name>.jsonl` (non-sensitive safe filename)
+///
+/// Strictly rejects `.bashrc`, `.profile`, `.zshrc`, `.env`, any leading `.` dotfile/directory,
+/// `*.sh`, `*.py`, `*.js`, `*.ts`, `auth.json`, `config.toml`, `hooks.json`, `settings.json`,
+/// `mcp_config.json`, `..`, absolute paths, NUL bytes, backslashes, and symlinks (verified on disk).
+pub fn is_allowed_continuation_file(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path != rel_path.trim()
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+    {
+        return false;
     }
-    let p = Path::new(trimmed);
+    let p = Path::new(rel_path);
     if p.is_absolute() {
-        return true;
+        return false;
     }
+
+    let mut parts: Vec<&str> = Vec::new();
     for comp in p.components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return true;
+        match comp {
+            Component::Normal(os) => {
+                let Some(s) = os.to_str() else {
+                    return false;
+                };
+                if s.is_empty()
+                    || s.starts_with('.')
+                    || !s
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    return false;
+                }
+                parts.push(s);
+            }
+            _ => return false,
         }
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let filename = p
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
 
-    if matches!(
-        filename.as_str(),
-        "auth.json"
-            | "config.toml"
-            | "hooks.json"
-            | "settings.json"
-            | "mcp_config.json"
-            | "credentials.json"
-            | ".env"
-            | "id_rsa"
-            | "id_ed25519"
-    ) {
-        return true;
+    let is_sensitive_name = |name: &str| -> bool {
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "auth.json"
+                | "config.toml"
+                | "hooks.json"
+                | "settings.json"
+                | "mcp_config.json"
+                | "credentials.json"
+                | "id_rsa"
+                | "id_ed25519"
+        ) || lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("credential")
+            || lower.contains("auth")
+            || lower.contains("hook")
+            || lower.contains("mcp_config")
+    };
+
+    match parts.as_slice() {
+        ["transcript.jsonl"] | ["session.json"] | ["thread.json"] => true,
+        ["state", file] => {
+            file.ends_with(".json") && file.len() > ".json".len() && !is_sensitive_name(file)
+        }
+        ["rollouts", file] => {
+            file.ends_with(".jsonl") && file.len() > ".jsonl".len() && !is_sensitive_name(file)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `rel_path` is NOT on the strict continuation file allowlist.
+pub fn is_disallowed_continuation_file(rel_path: &str) -> bool {
+    !is_allowed_continuation_file(rel_path)
+}
+
+/// Stage verified allowlisted files from `bundle` into an ephemeral container continuation
+/// directory (`0700` dirs, `0600` files), refusing symlinks and any path outside the allowlist.
+pub fn stage_restored_continuation_dir(
+    dest_dir: &Path,
+    bundle: &ContinuationBundle,
+) -> Result<usize, SessionRuntimeError> {
+    fs::create_dir_all(dest_dir)?;
+    let _ = fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o700));
+    if fs::symlink_metadata(dest_dir)?.file_type().is_symlink() {
+        return Err(SessionRuntimeError::Executor(
+            "continuation staging root must not be a symlink".into(),
+        ));
     }
 
-    if lower.starts_with("plugins/")
-        || lower.contains("/plugins/")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("credential")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || lower.ends_with(".p12")
-        || lower.ends_with(".p8")
-        || lower.ends_with(".sh")
-        || lower.ends_with(".py")
-        || lower.ends_with(".js")
-        || lower.ends_with(".ts")
-    {
-        return true;
+    let mut staged = 0usize;
+    for (rel_path, content) in &bundle.files {
+        if !is_allowed_continuation_file(rel_path) {
+            return Err(SessionRuntimeError::Executor(format!(
+                "refused to stage disallowed continuation file '{rel_path}'"
+            )));
+        }
+        let target = dest_dir.join(rel_path);
+        if let Some(parent) = target.parent()
+            && parent != dest_dir
+        {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            if fs::symlink_metadata(parent)?.file_type().is_symlink() {
+                return Err(SessionRuntimeError::Executor(format!(
+                    "refused to stage through symlinked directory for '{rel_path}'"
+                )));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(SessionRuntimeError::Executor(format!(
+                "refused to overwrite symlinked continuation target '{rel_path}'"
+            )));
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&target)?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        staged += 1;
+    }
+    Ok(staged)
+}
+
+/// Capture strictly allowlisted regular UTF-8 files from a disposable container's staged
+/// continuation directory AFTER turn exit, skipping symlinks and non-allowlisted files.
+///
+/// Returns `(captured_files, oversized)` where `oversized == true` if cumulative captured bytes
+/// exceed [`MAX_CONTINUATION_BUNDLE_BYTES`].
+pub fn capture_continuation_dir(
+    src_dir: &Path,
+) -> Result<(BTreeMap<String, String>, bool), SessionRuntimeError> {
+    let mut files = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    let mut oversized = false;
+    if !src_dir.exists() {
+        return Ok((files, false));
+    }
+    if fs::symlink_metadata(src_dir)?.file_type().is_symlink() {
+        return Ok((files, false));
     }
 
-    false
+    collect_allowlisted_continuation_files(
+        src_dir,
+        src_dir,
+        0,
+        &mut files,
+        &mut total_bytes,
+        &mut oversized,
+    )?;
+    if oversized {
+        files.clear();
+    }
+    Ok((files, oversized))
+}
+
+fn collect_allowlisted_continuation_files(
+    root: &Path,
+    current: &Path,
+    depth: usize,
+    out: &mut BTreeMap<String, String>,
+    total_bytes: &mut usize,
+    oversized: &mut bool,
+) -> Result<(), SessionRuntimeError> {
+    if depth > 2 || *oversized {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(current)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && !name.starts_with('.')
+                && matches!(name, "state" | "rollouts")
+            {
+                collect_allowlisted_continuation_files(
+                    root,
+                    &path,
+                    depth + 1,
+                    out,
+                    total_bytes,
+                    oversized,
+                )?;
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel_str) = rel.to_str() else {
+            continue;
+        };
+        if !is_allowed_continuation_file(rel_str) {
+            continue;
+        }
+        let file_len = meta.len() as usize;
+        if total_bytes.saturating_add(file_len) > MAX_CONTINUATION_BUNDLE_BYTES {
+            *oversized = true;
+            return Ok(());
+        }
+        let raw = fs::read(&path)?;
+        if raw.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(raw) else {
+            continue;
+        };
+        *total_bytes = total_bytes.saturating_add(text.len());
+        if *total_bytes > MAX_CONTINUATION_BUNDLE_BYTES {
+            *oversized = true;
+            return Ok(());
+        }
+        out.insert(rel_str.to_string(), text);
+    }
+    Ok(())
 }
 
 /// Host store managing sanitized continuation bundles under `<state_dir>/session-continuations/<session_id>/`.
@@ -1703,6 +2085,15 @@ impl ContinuationStore {
             sha256: actual_sha,
         }
     }
+
+    /// Remove any persisted continuation bundle on disk for `session_id`.
+    pub fn clear_bundle(&self, session_id: &str) -> Result<(), SessionRuntimeError> {
+        let path = self.bundle_path(session_id)?;
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        Ok(())
+    }
 }
 
 fn validate_safe_session_id(session_id: &str) -> Result<(), SessionRuntimeError> {
@@ -1871,6 +2262,44 @@ impl RunsLedger {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Clear `cli_session_ref` and `continuation_sha256` on `interactive_sessions` (e.g. when a
+    /// captured continuation bundle exceeds the 16 MiB cap so the next turn activates summary fallback).
+    pub fn clear_session_continuation(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let updated = self.conn.execute(
+            "UPDATE interactive_sessions
+             SET cli_session_ref = NULL,
+                 continuation_sha256 = NULL,
+                 updated_at_ms = ?2
+             WHERE session_id = ?1",
+            params![session_id, now_ms],
+        )?;
+        if updated == 0 {
+            return Err(SessionLedgerError::NotFound(session_id.to_string()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return `true` when `session_id` already has at least one prior turn distinct from `exclude_turn_id`.
+    pub fn session_has_prior_turns(
+        &self,
+        session_id: &str,
+        exclude_turn_id: &str,
+    ) -> Result<bool, SessionLedgerError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM interactive_turns
+             WHERE session_id = ?1 AND turn_id != ?2",
+            params![session_id, exclude_turn_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     /// Read `(cli_session_ref, continuation_sha256)` for `session_id`.
@@ -2132,7 +2561,7 @@ impl RunsLedger {
             if changed > 0 {
                 self.conn.execute(
                     "UPDATE interactive_sessions
-                     SET state = CASE WHEN state != 'closed' THEN 'failed' ELSE state END,
+                     SET state = CASE WHEN state != 'closed' THEN 'idle' ELSE state END,
                          updated_at_ms = ?2
                      WHERE session_id = ?1",
                     params![session_id, now_ms],
@@ -2209,8 +2638,124 @@ impl RunsLedger {
 }
 
 // ---------------------------------------------------------------------------
-// Stream Event Committer (Commit-Before-Wakeup)
+// Stream Event Committer (Commit-Before-Wakeup + Cross-Chunk Secret Holdback)
 // ---------------------------------------------------------------------------
+
+/// Trailing character window held back between consecutive `assistant.delta` chunks so secrets
+/// split across chunk boundaries (`ghp_...`, `gho_...`, `sk-...`, `tsf_dev_...`, `Bearer ...`,
+/// PEM private keys, JWTs) are scrubbed before persistence or SSE broadcast.
+const DELTA_HOLDBACK_CHARS: usize = 128;
+
+/// Maximum bytes held back waiting for whitespace inside a single continuous token.
+const MAX_TOKEN_HOLDBACK_BYTES: usize = 2048;
+
+/// Maximum bytes held back waiting for a `-----END ... PRIVATE KEY-----` footer.
+const MAX_PEM_HOLDBACK_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Default)]
+struct DeltaHoldbackRedactor {
+    pending: String,
+}
+
+impl DeltaHoldbackRedactor {
+    fn push(&mut self, chunk: &str) -> Option<String> {
+        if chunk.is_empty() {
+            return None;
+        }
+        self.pending.push_str(chunk);
+
+        // 1. If an unclosed PEM private key header is present, hold from `-----BEGIN ` onward
+        // until the matching `-----END ...-----` arrives (bounded by MAX_PEM_HOLDBACK_BYTES).
+        if let Some(begin_idx) = self.pending.find("-----BEGIN ") {
+            let after_begin = &self.pending[begin_idx..];
+            let has_closed_end = after_begin.find("-----END ").is_some_and(|end_rel| {
+                let tail = &after_begin[end_rel + "-----END ".len()..];
+                tail.contains("-----")
+            });
+            if !has_closed_end && after_begin.len() < MAX_PEM_HOLDBACK_BYTES {
+                if begin_idx == 0 {
+                    return None;
+                }
+                let emit_end = self.align_safe_emit_boundary(begin_idx);
+                return self.drain_and_scrub(emit_end);
+            }
+        }
+
+        // 2. Keep a sliding holdback tail of at least DELTA_HOLDBACK_CHARS chars, aligned to the
+        // preceding whitespace boundary so a token or `Bearer <token>` is never split in half.
+        let char_count = self.pending.chars().count();
+        if char_count <= DELTA_HOLDBACK_CHARS {
+            return None;
+        }
+        let target_chars = char_count - DELTA_HOLDBACK_CHARS;
+        let cutoff = self
+            .pending
+            .char_indices()
+            .nth(target_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        let emit_end = self.align_safe_emit_boundary(cutoff);
+        self.drain_and_scrub(emit_end)
+    }
+
+    fn flush(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let raw = std::mem::take(&mut self.pending);
+        let scrubbed = scrub_secrets(&raw);
+        (!scrubbed.is_empty()).then_some(scrubbed)
+    }
+
+    fn align_safe_emit_boundary(&self, cutoff: usize) -> usize {
+        if cutoff == 0 {
+            return 0;
+        }
+        let prefix = &self.pending[..cutoff];
+        // Find the last whitespace at or before `cutoff` so we do not cut mid-token.
+        if let Some((ws_idx, ws_ch)) = prefix
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+        {
+            let after_ws = ws_idx + ws_ch.len_utf8();
+            // If the word immediately preceding this whitespace is `Bearer` (case-insensitive),
+            // back up before `Bearer` so `Bearer <token>` stays together in the holdback window.
+            let before_ws = &prefix[..ws_idx];
+            if before_ws.len() >= 6
+                && before_ws[before_ws.len() - 6..].eq_ignore_ascii_case("bearer")
+            {
+                let bearer_start = before_ws.len() - 6;
+                if bearer_start == 0
+                    || before_ws[..bearer_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !c.is_ascii_alphanumeric())
+                {
+                    return bearer_start;
+                }
+            }
+            return after_ws;
+        }
+
+        // No whitespace in prefix: hold the entire token until MAX_TOKEN_HOLDBACK_BYTES is exceeded.
+        if self.pending.len() >= MAX_TOKEN_HOLDBACK_BYTES {
+            cutoff
+        } else {
+            0
+        }
+    }
+
+    fn drain_and_scrub(&mut self, emit_end: usize) -> Option<String> {
+        if emit_end == 0 {
+            return None;
+        }
+        let head = self.pending[..emit_end].to_string();
+        self.pending = self.pending[emit_end..].to_string();
+        let scrubbed = scrub_secrets(&head);
+        (!scrubbed.is_empty()).then_some(scrubbed)
+    }
+}
 
 /// Summary of applying a stream of CLI JSONL lines to `RunsLedger`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2231,8 +2776,8 @@ pub struct TurnStreamCommitSummary {
 }
 
 /// Stateful helper that feeds raw CLI stdout JSONL lines through one of the 3 CLI parsers and
-/// commits every canonical F2 `SessionEvent` to `RunsLedger` (with secret redaction and
-/// commit-before-wakeup ordering).
+/// commits every canonical F2 `SessionEvent` to `RunsLedger` (with cross-chunk streaming secret
+/// redaction and commit-before-wakeup ordering).
 pub struct TurnStreamCommitter {
     session_id: String,
     turn_id: String,
@@ -2240,6 +2785,8 @@ pub struct TurnStreamCommitter {
     resumed_from_summary: bool,
     fallback_reason: Option<String>,
     accumulated_text: String,
+    text_redactor: DeltaHoldbackRedactor,
+    reasoning_redactor: DeltaHoldbackRedactor,
     summary: TurnStreamCommitSummary,
 }
 
@@ -2258,12 +2805,99 @@ impl TurnStreamCommitter {
             resumed_from_summary,
             fallback_reason,
             accumulated_text: String::new(),
+            text_redactor: DeltaHoldbackRedactor::default(),
+            reasoning_redactor: DeltaHoldbackRedactor::default(),
             summary: TurnStreamCommitSummary::default(),
         }
     }
 
+    /// Seed optional initial model and CLI session reference used when committing `turn.started`.
+    pub fn with_initial_context(
+        mut self,
+        model: Option<String>,
+        cli_session_ref: Option<String>,
+    ) -> Self {
+        if self.summary.model.is_none() {
+            self.summary.model = model;
+        }
+        if self.summary.cli_session_ref.is_none() {
+            self.summary.cli_session_ref = cli_session_ref;
+        }
+        self
+    }
+
     pub fn summary(&self) -> &TurnStreamCommitSummary {
         &self.summary
+    }
+
+    fn ensure_turn_started(
+        &mut self,
+        ledger: &RunsLedger,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        if !self.summary.saw_turn_started {
+            let kind = self.parser.adapter_kind();
+            self.summary.saw_turn_started = true;
+            ledger.mark_turn_running(
+                &self.session_id,
+                &self.turn_id,
+                kind.harness_str(),
+                self.summary.model.as_deref(),
+                kind.adapter_mode_str(),
+                self.summary.cli_session_ref.as_deref(),
+                self.resumed_from_summary,
+                self.fallback_reason.as_deref(),
+                now_ms,
+            )?;
+            self.summary.committed_events += 1;
+        }
+        Ok(())
+    }
+
+    fn commit_delta_chunk(
+        &mut self,
+        ledger: &RunsLedger,
+        channel: DeltaChannel,
+        scrubbed_text: String,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        if scrubbed_text.is_empty() {
+            return Ok(());
+        }
+        let chunk_index = self.summary.delta_chunks;
+        self.summary.delta_chunks += 1;
+        let payload = scrub_json_value(&json!({
+            "turn_id": self.turn_id,
+            "chunk_index": chunk_index,
+            "channel": channel.as_str(),
+            "text": scrubbed_text,
+        }));
+        ledger.append_session_event(
+            &self.session_id,
+            Some(&self.turn_id),
+            SessionEventKind::AssistantDelta,
+            &payload,
+            now_ms,
+        )?;
+        self.summary.committed_events += 1;
+        Ok(())
+    }
+
+    /// Flush any held-back streaming delta tails (scrubbed) to SQLite + SSE listeners.
+    pub fn flush_pending_deltas(
+        &mut self,
+        ledger: &RunsLedger,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        if let Some(reasoning_tail) = self.reasoning_redactor.flush() {
+            self.ensure_turn_started(ledger, now_ms)?;
+            self.commit_delta_chunk(ledger, DeltaChannel::Reasoning, reasoning_tail, now_ms)?;
+        }
+        if let Some(text_tail) = self.text_redactor.flush() {
+            self.ensure_turn_started(ledger, now_ms)?;
+            self.commit_delta_chunk(ledger, DeltaChannel::Text, text_tail, now_ms)?;
+        }
+        Ok(())
     }
 
     /// Parse one raw stdout JSONL line and commit resulting canonical events to `RunsLedger`.
@@ -2274,7 +2908,6 @@ impl TurnStreamCommitter {
         now_ms: i64,
     ) -> Result<(), SessionLedgerError> {
         let parsed = self.parser.parse_line(raw_line);
-        let kind = self.parser.adapter_kind();
 
         for event in parsed {
             match event {
@@ -2291,44 +2924,24 @@ impl TurnStreamCommitter {
                     if let Some(r) = cli_session_ref {
                         self.summary.cli_session_ref = Some(r);
                     }
-                    if !self.summary.saw_turn_started {
-                        self.summary.saw_turn_started = true;
-                        ledger.mark_turn_running(
-                            &self.session_id,
-                            &self.turn_id,
-                            kind.harness_str(),
-                            self.summary.model.as_deref(),
-                            kind.adapter_mode_str(),
-                            self.summary.cli_session_ref.as_deref(),
-                            self.resumed_from_summary,
-                            self.fallback_reason.as_deref(),
-                            now_ms,
-                        )?;
-                        self.summary.committed_events += 1;
-                    }
+                    self.ensure_turn_started(ledger, now_ms)?;
                 }
                 NormalizedCliEvent::AssistantDelta { channel, text } => {
-                    let chunk_index = self.summary.delta_chunks;
-                    self.summary.delta_chunks += 1;
+                    self.ensure_turn_started(ledger, now_ms)?;
                     if channel == DeltaChannel::Text {
                         self.accumulated_text.push_str(&text);
                     }
-                    let payload = scrub_json_value(&json!({
-                        "turn_id": self.turn_id,
-                        "chunk_index": chunk_index,
-                        "channel": channel.as_str(),
-                        "text": text,
-                    }));
-                    ledger.append_session_event(
-                        &self.session_id,
-                        Some(&self.turn_id),
-                        SessionEventKind::AssistantDelta,
-                        &payload,
-                        now_ms,
-                    )?;
-                    self.summary.committed_events += 1;
+                    let ready = match channel {
+                        DeltaChannel::Text => self.text_redactor.push(&text),
+                        DeltaChannel::Reasoning => self.reasoning_redactor.push(&text),
+                    };
+                    if let Some(scrubbed_ready) = ready {
+                        self.commit_delta_chunk(ledger, channel, scrubbed_ready, now_ms)?;
+                    }
                 }
                 NormalizedCliEvent::AssistantCompleted { text, stop_reason } => {
+                    self.ensure_turn_started(ledger, now_ms)?;
+                    self.flush_pending_deltas(ledger, now_ms)?;
                     self.summary.final_message = scrub_secrets(&text);
                     let payload = scrub_json_value(&json!({
                         "turn_id": self.turn_id,
@@ -2350,6 +2963,8 @@ impl TurnStreamCommitter {
                     source,
                     args_summary,
                 } => {
+                    self.ensure_turn_started(ledger, now_ms)?;
+                    self.flush_pending_deltas(ledger, now_ms)?;
                     let payload = scrub_json_value(&json!({
                         "turn_id": self.turn_id,
                         "call_id": call_id,
@@ -2373,6 +2988,7 @@ impl TurnStreamCommitter {
                     duration_ms,
                     result_summary,
                 } => {
+                    self.ensure_turn_started(ledger, now_ms)?;
                     let payload = scrub_json_value(&json!({
                         "turn_id": self.turn_id,
                         "call_id": call_id,
@@ -2395,6 +3011,7 @@ impl TurnStreamCommitter {
                     output_tokens,
                     cached_tokens,
                 } => {
+                    self.ensure_turn_started(ledger, now_ms)?;
                     self.summary.input_tokens = Some(input_tokens);
                     self.summary.output_tokens = Some(output_tokens);
                     self.summary.cached_tokens = cached_tokens;
@@ -2409,6 +3026,8 @@ impl TurnStreamCommitter {
                     self.summary.committed_events += 1;
                 }
                 NormalizedCliEvent::TurnCompleted { final_text } => {
+                    self.ensure_turn_started(ledger, now_ms)?;
+                    self.flush_pending_deltas(ledger, now_ms)?;
                     if let Some(ft) = final_text
                         && !ft.is_empty()
                     {
@@ -2424,6 +3043,7 @@ impl TurnStreamCommitter {
                     reason,
                     usage_recovered,
                 } => {
+                    self.flush_pending_deltas(ledger, now_ms)?;
                     self.summary.saw_turn_interrupted = true;
                     if ledger.mark_turn_interrupted_runtime(
                         &self.session_id,
@@ -2445,6 +3065,7 @@ impl TurnStreamCommitter {
                     if resume_failed {
                         self.summary.resume_failed_reason = Some(message);
                     } else {
+                        self.flush_pending_deltas(ledger, now_ms)?;
                         self.summary.saw_turn_failed = true;
                         ledger.mark_turn_failed(
                             &self.session_id,
@@ -2586,6 +3207,12 @@ pub struct ExecuteTurnAttemptOutput {
     pub cli_session_ref: Option<String>,
     /// True when the attempt ended due to cooperative cancellation / container kill.
     pub interrupted: bool,
+    /// Container/CLI process exit code when known (`Some(0)` on clean exit; non-zero fails closed).
+    pub exit_code: Option<i32>,
+    /// Bounded scrubbed tail of stderr output captured from the disposable container.
+    pub stderr_tail: Option<String>,
+    /// True when captured continuation files exceeded `MAX_CONTINUATION_BUNDLE_BYTES`.
+    pub continuation_oversized: bool,
 }
 
 type BoxRuntimeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -2599,6 +3226,23 @@ pub trait SessionTurnExecutor: Send + Sync {
         cancel: TurnCancellationToken,
     ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>>;
 
+    /// Execute one attempt while streaming each stdout JSONL line live over `line_tx` as it is
+    /// emitted by the container process so SQLite + SSE listeners receive live deltas before exit.
+    fn execute_attempt_streaming<'a>(
+        &'a self,
+        req: ExecuteTurnAttemptRequest,
+        cancel: TurnCancellationToken,
+        line_tx: mpsc::UnboundedSender<String>,
+    ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
+        Box::pin(async move {
+            let out = self.execute_attempt(req, cancel).await?;
+            for line in &out.stdout_lines {
+                let _ = line_tx.send(line.clone());
+            }
+            Ok(out)
+        })
+    }
+
     /// Tear down / kill an active disposable container cleanly during `/interrupt` or `/close`.
     fn kill_container<'a>(
         &'a self,
@@ -2609,14 +3253,623 @@ pub trait SessionTurnExecutor: Send + Sync {
     }
 }
 
-/// Live disposable-container [`SessionTurnExecutor`] backed by [`Runner`] (OrbStack Linux / Tart).
+/// Configuration for [`DockerSessionContainerExecutor`].
+#[derive(Debug, Clone)]
+pub struct DockerSessionContainerConfig {
+    pub docker_bin: PathBuf,
+    pub bootstrap_image: String,
+    pub runner_image: String,
+    pub egress_network: Option<String>,
+    pub env_overrides: Vec<(String, String)>,
+    pub scratch_root: Option<PathBuf>,
+    pub workspace_checkout_dir: Option<PathBuf>,
+    pub tsf_bin_container_path: String,
+    pub tsf_bin_host_mount: Option<PathBuf>,
+    pub turn_timeout_secs: u64,
+    pub allow_claude_opt_in: bool,
+}
+
+impl Default for DockerSessionContainerConfig {
+    fn default() -> Self {
+        let runner_image = std::env::var(LINUX_RUNNER_IMAGE_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_LINUX_RUNNER_IMAGE.to_string());
+        let bootstrap_image = std::env::var(BOOTSTRAP_CONTAINER_IMAGE_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| runner_image.clone());
+        Self {
+            docker_bin: PathBuf::from("docker"),
+            bootstrap_image,
+            runner_image,
+            egress_network: None,
+            env_overrides: Vec::new(),
+            scratch_root: None,
+            workspace_checkout_dir: None,
+            tsf_bin_container_path: DEFAULT_CONTAINER_TSF_BIN.to_string(),
+            tsf_bin_host_mount: None,
+            turn_timeout_secs: 300,
+            allow_claude_opt_in: false,
+        }
+    }
+}
+
+impl DockerSessionContainerConfig {
+    pub fn with_docker_bin(mut self, docker_bin: impl Into<PathBuf>) -> Self {
+        self.docker_bin = docker_bin.into();
+        self
+    }
+
+    pub fn with_bootstrap_image(mut self, image: impl Into<String>) -> Self {
+        self.bootstrap_image = image.into();
+        self
+    }
+
+    pub fn with_runner_image(mut self, image: impl Into<String>) -> Self {
+        self.runner_image = image.into();
+        self
+    }
+
+    pub fn with_egress_network(mut self, network: impl Into<String>) -> Self {
+        self.egress_network = Some(network.into());
+        self
+    }
+
+    pub fn with_env_overrides(mut self, env_overrides: Vec<(String, String)>) -> Self {
+        self.env_overrides = env_overrides;
+        self
+    }
+
+    pub fn with_scratch_root(mut self, scratch_root: impl Into<PathBuf>) -> Self {
+        self.scratch_root = Some(scratch_root.into());
+        self
+    }
+
+    pub fn with_workspace_checkout_dir(mut self, checkout_dir: impl Into<PathBuf>) -> Self {
+        self.workspace_checkout_dir = Some(checkout_dir.into());
+        self
+    }
+
+    pub fn with_tsf_bin_container_path(mut self, path: impl Into<String>) -> Self {
+        self.tsf_bin_container_path = path.into();
+        self
+    }
+
+    pub fn with_tsf_bin_host_mount(mut self, host_bin: impl Into<PathBuf>) -> Self {
+        self.tsf_bin_host_mount = Some(host_bin.into());
+        self
+    }
+
+    pub fn with_turn_timeout_secs(mut self, secs: u64) -> Self {
+        self.turn_timeout_secs = secs;
+        self
+    }
+
+    pub fn with_allow_claude_opt_in(mut self, allow: bool) -> Self {
+        self.allow_claude_opt_in = allow;
+        self
+    }
+}
+
+/// Build the full `docker run -i --rm --init ...` argv for one ephemeral interactive session
+/// container turn.
+///
+/// - Always applies `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`,
+///   and owning-workflow labels (`tsf.managed=true`, `tsf.run_id`, `tsf.owner_workflow_id`,
+///   `tsf.run_kind=session_turn`, `tsf.session_id`, `tsf.turn_id`).
+/// - For `BootstrapContainer`: mounts ZERO host repository/workspace paths — only the ephemeral
+///   continuation scratch dir and staged read-only MCP config dir.
+/// - For `DisposableRunner`: mounts ONLY the isolated scratch checkout (when configured),
+///   ephemeral continuation dir, staged read-only MCP config dir, and optional read-only `tsf`
+///   binary mount.
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_container_run_args(
+    req: &ExecuteTurnAttemptRequest,
+    cfg: &DockerSessionContainerConfig,
+    invocation: &InteractiveCliInvocation,
+    continuation_host_dir: &Path,
+    mcp_host_dir: &Path,
+) -> Result<Vec<String>, SessionRuntimeError> {
+    validate_session_execution_mode(req.profile, req.execution_mode)?;
+    validate_session_harness(
+        req.profile,
+        req.adapter_kind.harness_str(),
+        cfg.allow_claude_opt_in,
+    )?;
+
+    let run_id = parse_tsf_runner_name(&req.container_name)
+        .unwrap_or_else(|| RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce())));
+    let image = match req.execution_mode {
+        SessionExecutionMode::BootstrapContainer => &cfg.bootstrap_image,
+        SessionExecutionMode::DisposableRunner => &cfg.runner_image,
+        SessionExecutionMode::DeterministicLocal => {
+            return Err(SessionRuntimeError::BareHostExecutionForbidden {
+                profile: req.profile,
+                execution_mode: req.execution_mode,
+            });
+        }
+    };
+
+    let mut args = vec![
+        "run".to_string(),
+        "-i".to_string(),
+        "--rm".to_string(),
+        "--init".to_string(),
+        "--name".to_string(),
+        req.container_name.clone(),
+        "--label".to_string(),
+        TSF_MANAGED_LABEL.to_string(),
+        "--label".to_string(),
+        format!("tsf.run_id={run_id}"),
+        "--label".to_string(),
+        format!("{DOCKER_LABEL_OWNER_WORKFLOW_ID}={}", req.owner_workflow_id),
+        "--label".to_string(),
+        format!("{DOCKER_LABEL_RUN_KIND}={RUN_KIND_SESSION_TURN}"),
+        "--label".to_string(),
+        format!("tsf.workflow_id={}", req.owner_workflow_id),
+        "--label".to_string(),
+        format!("tsf.session_id={}", req.session_id),
+        "--label".to_string(),
+        format!("tsf.turn_id={}", req.turn_id),
+        "--read-only".to_string(),
+        "--cap-drop=ALL".to_string(),
+        "--security-opt=no-new-privileges:true".to_string(),
+    ];
+
+    if let Some(net) = cfg
+        .egress_network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push(format!("--network={net}"));
+    }
+
+    match req.execution_mode {
+        SessionExecutionMode::BootstrapContainer => {
+            // Isolated disposable bootstrap container: zero host repo mounts!
+            args.extend([
+                "--memory=4g".to_string(),
+                "--memory-swap=4g".to_string(),
+                "--cpus=2".to_string(),
+                "--pids-limit=256".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp:rw,noexec,nosuid,size=512m".to_string(),
+            ]);
+        }
+        SessionExecutionMode::DisposableRunner => {
+            args.extend([
+                "--memory=8g".to_string(),
+                "--memory-swap=8g".to_string(),
+                "--cpus=4".to_string(),
+                "--pids-limit=1024".to_string(),
+                "--tmpfs".to_string(),
+                "/tmp:rw,exec,size=2g".to_string(),
+            ]);
+            if let Some(checkout_dir) = &cfg.workspace_checkout_dir {
+                args.push("-v".to_string());
+                args.push(format!("{}:/workspace:rw", checkout_dir.display()));
+                args.push("-w".to_string());
+                args.push("/workspace".to_string());
+            }
+            if let Some(host_tsf_bin) = &cfg.tsf_bin_host_mount {
+                args.push("-v".to_string());
+                args.push(format!(
+                    "{}:{}:ro",
+                    host_tsf_bin.display(),
+                    cfg.tsf_bin_container_path
+                ));
+            }
+        }
+        SessionExecutionMode::DeterministicLocal => unreachable!("validated above"),
+    }
+
+    // Mount ephemeral per-turn continuation scratch directory & staged read-only MCP config dir.
+    args.push("-v".to_string());
+    args.push(format!(
+        "{}:{CONTAINER_CONTINUATION_DIR}:rw",
+        continuation_host_dir.display()
+    ));
+    args.push("-v".to_string());
+    args.push(format!(
+        "{}:{CONTAINER_MCP_CONFIG_DIR}:ro",
+        mcp_host_dir.display()
+    ));
+
+    // Pass non-secret session metadata and configured env overrides (NEVER log secret values).
+    args.push("-e".to_string());
+    args.push(format!("TSF_CONTINUATION_DIR={CONTAINER_CONTINUATION_DIR}"));
+    args.push("-e".to_string());
+    args.push(format!("TSF_SESSION_ID={}", req.session_id));
+    args.push("-e".to_string());
+    args.push(format!("TSF_TURN_ID={}", req.turn_id));
+    args.push("-e".to_string());
+    args.push(format!("TSF_SESSION_PROFILE={}", req.profile.as_db_str()));
+
+    for (k, v) in &invocation.env_set {
+        args.push("-e".to_string());
+        args.push(format!("{k}={v}"));
+    }
+    for (k, v) in &cfg.env_overrides {
+        args.push("-e".to_string());
+        args.push(format!("{k}={v}"));
+    }
+
+    args.push(image.clone());
+
+    if !invocation.env_unset.is_empty() {
+        args.push("env".to_string());
+        for var in &invocation.env_unset {
+            args.push("-u".to_string());
+            args.push(var.clone());
+        }
+    }
+    args.push(invocation.program.clone());
+    args.extend(invocation.args.iter().cloned());
+
+    Ok(args)
+}
+
+/// RAII cleanup guard removing ephemeral per-turn staging directories on exit/error/cancellation.
+struct EphemeralTurnStagingDir {
+    root: PathBuf,
+    continuation_dir: PathBuf,
+    mcp_dir: PathBuf,
+}
+
+impl EphemeralTurnStagingDir {
+    fn create(
+        base_root: Option<&Path>,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Self, SessionRuntimeError> {
+        let base = base_root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::temp_dir().join("tsf-session-turns"));
+        fs::create_dir_all(&base)?;
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+        let unique = format!(
+            "turn-{}-{}-{}-{}",
+            sanitize_path_segment(session_id),
+            sanitize_path_segment(turn_id),
+            std::process::id(),
+            rand_u16_nonce()
+        );
+        let root = base.join(unique);
+        let continuation_dir = root.join("continuation");
+        let mcp_dir = root.join("mcp");
+        fs::create_dir_all(&continuation_dir)?;
+        fs::create_dir_all(&mcp_dir)?;
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&continuation_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&mcp_dir, fs::Permissions::from_mode(0o700));
+        Ok(Self {
+            root,
+            continuation_dir,
+            mcp_dir,
+        })
+    }
+}
+
+impl Drop for EphemeralTurnStagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn sanitize_path_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "session".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Real ephemeral disposable-container [`SessionTurnExecutor`] spawning `docker run -i --rm --init ...`,
+/// streaming stdout line-by-line asynchronously while the container executes, wiring `tsf-mcp-session`
+/// config, staging/capturing allowlisted continuation artifacts, and enforcing exit-code verification.
+pub struct DockerSessionContainerExecutor {
+    config: DockerSessionContainerConfig,
+}
+
+impl DockerSessionContainerExecutor {
+    pub fn new(config: DockerSessionContainerConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &DockerSessionContainerConfig {
+        &self.config
+    }
+
+    async fn kill_docker_container(docker_bin: &Path, container_name: &str) -> Result<(), String> {
+        let out = TokioCommand::new(docker_bin)
+            .args(["rm", "-f", container_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| format!("failed to run docker rm -f {container_name}: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.contains("No such container") {
+                return Err(scrub_secrets(stderr.trim()));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for DockerSessionContainerExecutor {
+    fn default() -> Self {
+        Self::new(DockerSessionContainerConfig::default())
+    }
+}
+
+impl SessionTurnExecutor for DockerSessionContainerExecutor {
+    fn execute_attempt<'a>(
+        &'a self,
+        req: ExecuteTurnAttemptRequest,
+        cancel: TurnCancellationToken,
+    ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        self.execute_attempt_streaming(req, cancel, tx)
+    }
+
+    fn execute_attempt_streaming<'a>(
+        &'a self,
+        req: ExecuteTurnAttemptRequest,
+        cancel: TurnCancellationToken,
+        line_tx: mpsc::UnboundedSender<String>,
+    ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
+        Box::pin(async move {
+            validate_session_execution_mode(req.profile, req.execution_mode)?;
+            validate_session_harness(
+                req.profile,
+                req.adapter_kind.harness_str(),
+                self.config.allow_claude_opt_in,
+            )?;
+            if cancel.is_cancelled() {
+                return Ok(ExecuteTurnAttemptOutput {
+                    interrupted: true,
+                    ..Default::default()
+                });
+            }
+
+            // 1. Create ephemeral per-turn staging dirs, restore verified continuation files, and
+            // stage `tsf-mcp-session` CLI config before launch.
+            let staging = EphemeralTurnStagingDir::create(
+                self.config.scratch_root.as_deref(),
+                &req.session_id,
+                &req.turn_id,
+            )?;
+
+            if let Some(ref bundle) = req.restored_continuation {
+                stage_restored_continuation_dir(&staging.continuation_dir, bundle)?;
+            }
+
+            let mcp_json = render_mcp_session_config_json(
+                &self.config.tsf_bin_container_path,
+                req.profile,
+                &req.session_id,
+                &req.turn_id,
+            );
+            let mcp_config_file = staging.mcp_dir.join("tsf-mcp-session.json");
+            {
+                let mut f = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&mcp_config_file)?;
+                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                f.write_all(mcp_json.as_bytes())?;
+                f.sync_all()?;
+            }
+
+            // 2. Build CLI invocation and hardened `docker run -i --rm --init` argv.
+            let invocation = build_cli_turn_invocation_for_session(
+                req.adapter_kind,
+                &req.prompt,
+                req.cli_session_ref.as_deref(),
+                CONTAINER_MCP_CONFIG_PATH,
+                &self.config.tsf_bin_container_path,
+                req.profile,
+                &req.session_id,
+                &req.turn_id,
+                self.config.turn_timeout_secs,
+            );
+            let run_args = build_session_container_run_args(
+                &req,
+                &self.config,
+                &invocation,
+                &staging.continuation_dir,
+                &staging.mcp_dir,
+            )?;
+
+            // 3. Spawn real ephemeral container with piped stdin/stdout/stderr.
+            let mut child = TokioCommand::new(&self.config.docker_bin)
+                .args(&run_args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    SessionRuntimeError::Executor(format!(
+                        "failed to spawn session container via '{}': {e}",
+                        self.config.docker_bin.display()
+                    ))
+                })?;
+
+            // Write stdin payload (JSON-RPC frames or prompt) cleanly and close stdin.
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Some(payload) = invocation.stdin_payload.as_deref() {
+                    if let Err(e) = stdin.write_all(payload.as_bytes()).await {
+                        let _ = Self::kill_docker_container(
+                            &self.config.docker_bin,
+                            &req.container_name,
+                        )
+                        .await;
+                        let _ = child.kill().await;
+                        return Err(SessionRuntimeError::Executor(format!(
+                            "failed to write CLI stdin to container '{}': {e}",
+                            req.container_name
+                        )));
+                    }
+                    let _ = stdin.flush().await;
+                }
+                drop(stdin);
+            }
+
+            // Drain stderr concurrently (bounded to 16 KiB) to prevent pipe deadlock.
+            let stderr_task = child.stderr.take().map(|mut stderr| {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    const MAX_STDERR_BYTES: usize = 16 * 1024;
+                    while let Ok(n) = stderr.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if buf.len() < MAX_STDERR_BYTES {
+                            let take = (MAX_STDERR_BYTES - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    String::from_utf8_lossy(&buf).to_string()
+                })
+            });
+
+            // 4. Stream stdout line-by-line asynchronously while the container is running!
+            let stdout = child.stdout.take().ok_or_else(|| {
+                SessionRuntimeError::Executor("container stdout pipe unavailable".into())
+            })?;
+            let mut lines_reader = BufReader::new(stdout).lines();
+            let mut stdout_lines = Vec::new();
+            let mut interrupted = false;
+
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        interrupted = true;
+                        let _ = Self::kill_docker_container(
+                            &self.config.docker_bin,
+                            &req.container_name,
+                        ).await;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    next = lines_reader.next_line() => {
+                        match next {
+                            Ok(Some(line)) => {
+                                let _ = line_tx.send(line.clone());
+                                stdout_lines.push(line);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = Self::kill_docker_container(
+                                    &self.config.docker_bin,
+                                    &req.container_name,
+                                ).await;
+                                let _ = child.kill().await;
+                                return Err(SessionRuntimeError::Executor(format!(
+                                    "error reading container stdout stream: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let status = child.wait().await.map_err(|e| {
+                SessionRuntimeError::Executor(format!("failed waiting on session container: {e}"))
+            })?;
+            let stderr_raw = match stderr_task {
+                Some(h) => h.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            let stderr_tail = {
+                let scrubbed = scrub_secrets(stderr_raw.trim());
+                (!scrubbed.is_empty()).then_some(scrubbed)
+            };
+
+            if interrupted || cancel.is_cancelled() {
+                return Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines,
+                    extracted_continuation_files: BTreeMap::new(),
+                    resume_failed_reason: None,
+                    cli_session_ref: None,
+                    interrupted: true,
+                    exit_code: status.code(),
+                    stderr_tail,
+                    continuation_oversized: false,
+                });
+            }
+
+            let exit_code = Some(status.code().unwrap_or(-1));
+
+            // 5. Capture allowlisted continuation files AFTER exit (only when exit_code == 0).
+            let (extracted_continuation_files, continuation_oversized) = if exit_code == Some(0) {
+                capture_continuation_dir(&staging.continuation_dir)?
+            } else {
+                (BTreeMap::new(), false)
+            };
+
+            Ok(ExecuteTurnAttemptOutput {
+                stdout_lines,
+                extracted_continuation_files,
+                resume_failed_reason: None,
+                cli_session_ref: None,
+                interrupted: false,
+                exit_code,
+                stderr_tail,
+                continuation_oversized,
+            })
+        })
+    }
+
+    fn kill_container<'a>(
+        &'a self,
+        container_name: &'a str,
+    ) -> BoxRuntimeFuture<'a, Result<(), String>> {
+        let docker_bin = self.config.docker_bin.clone();
+        let name = container_name.to_string();
+        Box::pin(async move { Self::kill_docker_container(&docker_bin, &name).await })
+    }
+}
+
+/// Live disposable-container [`SessionTurnExecutor`] backed by [`DockerSessionContainerExecutor`]
+/// (and forwarding cleanup to [`Runner`] when provided).
 pub struct RunnerSessionTurnExecutor {
     runner: Arc<dyn Runner>,
+    docker_executor: DockerSessionContainerExecutor,
 }
 
 impl RunnerSessionTurnExecutor {
     pub fn new(runner: Arc<dyn Runner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            docker_executor: DockerSessionContainerExecutor::default(),
+        }
+    }
+
+    pub fn with_docker_config(mut self, config: DockerSessionContainerConfig) -> Self {
+        self.docker_executor = DockerSessionContainerExecutor::new(config);
+        self
     }
 }
 
@@ -2626,55 +3879,17 @@ impl SessionTurnExecutor for RunnerSessionTurnExecutor {
         req: ExecuteTurnAttemptRequest,
         cancel: TurnCancellationToken,
     ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
-        Box::pin(async move {
-            validate_session_execution_mode(req.profile, req.execution_mode)?;
-            if cancel.is_cancelled() {
-                return Ok(ExecuteTurnAttemptOutput {
-                    interrupted: true,
-                    ..Default::default()
-                });
-            }
-            let invocation = build_cli_turn_invocation(
-                req.adapter_kind,
-                &req.prompt,
-                req.cli_session_ref.as_deref(),
-                Some("/tmp/tsf-mcp-session.json"),
-                300,
-            );
-            let escaped_cmd = std::iter::once(invocation.program)
-                .chain(invocation.args)
-                .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
-                .collect::<Vec<_>>()
-                .join(" ");
+        self.docker_executor.execute_attempt(req, cancel)
+    }
 
-            let exec_fut = self
-                .runner
-                .exec_shell(&req.container_name, Some("/workspace"), &escaped_cmd);
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    let _ = self.runner.remove_container(&req.container_name).await;
-                    Ok(ExecuteTurnAttemptOutput {
-                        interrupted: true,
-                        ..Default::default()
-                    })
-                }
-                res = exec_fut => {
-                    let out = res.map_err(|e| SessionRuntimeError::Executor(e.to_string()))?;
-                    let stdout_lines = out
-                        .combined_output
-                        .lines()
-                        .map(str::to_string)
-                        .collect();
-                    Ok(ExecuteTurnAttemptOutput {
-                        stdout_lines,
-                        extracted_continuation_files: BTreeMap::new(),
-                        resume_failed_reason: None,
-                        cli_session_ref: None,
-                        interrupted: false,
-                    })
-                }
-            }
-        })
+    fn execute_attempt_streaming<'a>(
+        &'a self,
+        req: ExecuteTurnAttemptRequest,
+        cancel: TurnCancellationToken,
+        line_tx: mpsc::UnboundedSender<String>,
+    ) -> BoxRuntimeFuture<'a, Result<ExecuteTurnAttemptOutput, SessionRuntimeError>> {
+        self.docker_executor
+            .execute_attempt_streaming(req, cancel, line_tx)
     }
 
     fn kill_container<'a>(
@@ -2682,12 +3897,12 @@ impl SessionTurnExecutor for RunnerSessionTurnExecutor {
         container_name: &'a str,
     ) -> BoxRuntimeFuture<'a, Result<(), String>> {
         let runner = Arc::clone(&self.runner);
+        let docker_bin = self.docker_executor.config.docker_bin.clone();
         let name = container_name.to_string();
         Box::pin(async move {
-            runner
-                .remove_container(&name)
-                .await
-                .map_err(|e| e.to_string())
+            let docker_res = DockerSessionContainerExecutor::kill_docker_container(&docker_bin, &name).await;
+            let runner_res = runner.remove_container(&name).await.map_err(|e| e.to_string());
+            docker_res.or(runner_res)
         })
     }
 }
@@ -2728,14 +3943,31 @@ struct ActiveTurnHandle {
     cancel: TurnCancellationToken,
 }
 
-/// Coordinator for interactive Agent turns: enforces zero bare-host execution, per-harness
-/// concurrency caps, sanitized continuation restore/fallback, canonical F2 event commits,
-/// and cooperative `/interrupt` cancellation + container teardown.
+/// RAII guard guaranteeing the local concurrency permit in `active_turns` is released even on
+/// early error returns, panics, or Tokio task aborts.
+struct ActiveTurnPermitGuard {
+    active_turns: Arc<Mutex<HashMap<(String, String), ActiveTurnHandle>>>,
+    key: (String, String),
+}
+
+impl Drop for ActiveTurnPermitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.active_turns.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// Coordinator for interactive Agent turns: enforces zero bare-host execution, strict per-profile
+/// harness routing policy, per-harness concurrency caps, sanitized continuation restore/fallback,
+/// live streaming canonical F2 event commits with cross-chunk secret scrubbing, and cooperative
+/// `/interrupt` cancellation + container teardown.
 pub struct InteractiveSessionRuntime {
     ledger: Arc<Mutex<RunsLedger>>,
     continuations: ContinuationStore,
     executor: Arc<dyn SessionTurnExecutor>,
     caps: SessionConcurrencyCaps,
+    allow_claude_opt_in: bool,
     active_turns: Arc<Mutex<HashMap<(String, String), ActiveTurnHandle>>>,
 }
 
@@ -2750,12 +3982,20 @@ impl InteractiveSessionRuntime {
             continuations: ContinuationStore::new(state_dir),
             executor,
             caps: SessionConcurrencyCaps::default(),
+            allow_claude_opt_in: false,
             active_turns: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn with_concurrency_caps(mut self, caps: SessionConcurrencyCaps) -> Self {
         self.caps = caps;
+        self
+    }
+
+    /// Explicitly enable or disable optional `claude` harness opt-in under `NeonAstraHighV2`
+    /// routing (default `false`; `HostOnboarding` always permits `codex` only).
+    pub fn with_allow_claude_opt_in(mut self, allow: bool) -> Self {
+        self.allow_claude_opt_in = allow;
         self
     }
 
@@ -2782,13 +4022,36 @@ impl InteractiveSessionRuntime {
             })
     }
 
-    /// Reserve an active turn slot and cancellation handle, enforcing both zero bare-host
-    /// execution and per-harness concurrency caps BEFORE spawning turn execution.
+    fn fail_turn_best_effort(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        failure_bucket: &str,
+        fault_code: Option<&str>,
+        message: &str,
+    ) {
+        if let Ok(guard) = self.ledger.lock() {
+            let _ = guard.mark_turn_failed(
+                session_id,
+                turn_id,
+                failure_bucket,
+                fault_code,
+                message,
+                true,
+                current_unix_ms(),
+            );
+        }
+    }
+
+    /// Reserve an active turn slot and cancellation handle, enforcing zero bare-host execution,
+    /// strict per-profile harness routing policy, and per-harness concurrency caps BEFORE spawning
+    /// turn execution.
     pub fn check_and_register_turn(
         &self,
         req: &RunInteractiveTurnRequest,
     ) -> Result<(TurnCancellationToken, String), SessionRuntimeError> {
         validate_session_execution_mode(req.profile, req.execution_mode)?;
+        validate_session_harness(req.profile, &req.harness, self.allow_claude_opt_in)?;
         let cap = self.caps.cap_for_harness(&req.harness);
         let run_id = RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce()));
         let container_name = format!("tsf-session-{run_id}");
@@ -2825,13 +4088,28 @@ impl InteractiveSessionRuntime {
     }
 
     /// Execute one interactive turn end-to-end (including continuation restore, automatic
-    /// transcript-summary fallback on corrupt/mismatched artifact OR CLI `resume_failed`,
-    /// canonical event commits, continuation save, and clean cancellation handling).
+    /// transcript-summary fallback on corrupt/mismatched/oversized artifact OR CLI `resume_failed`,
+    /// live streaming canonical event commits, continuation save, fail-closed exit verification,
+    /// and clean cancellation/error cleanup).
     pub async fn execute_turn(
         &self,
         req: RunInteractiveTurnRequest,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
-        let (cancel, container_name) = self.check_and_register_turn(&req)?;
+        let (cancel, container_name) = match self.check_and_register_turn(&req) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Ensure launch rejection transitions any queued turn row out of `queued` -> `failed`
+                // and returns the session to `idle` so the session is never permanently wedged.
+                self.fail_turn_best_effort(
+                    &req.session_id,
+                    &req.turn_id,
+                    "launch_rejected",
+                    None,
+                    &err.to_string(),
+                );
+                return Err(err);
+            }
+        };
         self.execute_turn_with_registered_handle(req, cancel, container_name)
             .await
     }
@@ -2843,6 +4121,24 @@ impl InteractiveSessionRuntime {
         cancel: TurnCancellationToken,
         container_name: String,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
+        let _permit_guard = ActiveTurnPermitGuard {
+            active_turns: Arc::clone(&self.active_turns),
+            key: (req.session_id.clone(), req.turn_id.clone()),
+        };
+
+        if let Err(err) = validate_session_execution_mode(req.profile, req.execution_mode)
+            .and_then(|_| validate_session_harness(req.profile, &req.harness, self.allow_claude_opt_in))
+        {
+            self.fail_turn_best_effort(
+                &req.session_id,
+                &req.turn_id,
+                "launch_rejected",
+                None,
+                &err.to_string(),
+            );
+            return Err(err);
+        }
+
         let started_ms = current_unix_ms();
         let owner_workflow_id = session_turn_workflow_id(&req.session_id, &req.turn_id);
         let adapter_kind = InteractiveCliAdapterKind::from_harness_and_mode(
@@ -2861,9 +4157,16 @@ impl InteractiveSessionRuntime {
             )
             .await;
 
-        if let Ok(mut map) = self.active_turns.lock() {
-            map.remove(&(req.session_id.clone(), req.turn_id.clone()));
+        if let Err(ref err) = result {
+            self.fail_turn_best_effort(
+                &req.session_id,
+                &req.turn_id,
+                "runner_fault",
+                Some("runtime_error"),
+                &err.to_string(),
+            );
         }
+
         result
     }
 
@@ -2877,12 +4180,14 @@ impl InteractiveSessionRuntime {
         started_ms: i64,
     ) -> Result<RunInteractiveTurnOutcome, SessionRuntimeError> {
         // 1. Inspect prior continuation metadata & verify continuation_sha256 before restoring.
-        let cont_meta = {
+        let (cont_meta, has_prior_turns) = {
             let guard = self
                 .ledger
                 .lock()
                 .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
-            guard.get_session_continuation_meta(&req.session_id)?
+            let meta = guard.get_session_continuation_meta(&req.session_id)?;
+            let prior = guard.session_has_prior_turns(&req.session_id, &req.turn_id)?;
+            (meta, prior)
         };
 
         let restore_outcome = self.continuations.load_and_verify_bundle(
@@ -2891,31 +4196,53 @@ impl InteractiveSessionRuntime {
             cont_meta.continuation_sha256.as_deref(),
         );
 
-        let (mut cli_session_ref, mut restored_bundle, mut resumed_from_summary, mut fallback_reason, mut effective_prompt) =
-            match restore_outcome {
-                ContinuationRestoreOutcome::FreshSession => {
-                    (None, None, false, None, req.prompt.clone())
-                }
-                ContinuationRestoreOutcome::Restored { bundle, .. } => (
-                    Some(bundle.cli_session_ref.clone()),
-                    Some(bundle),
-                    false,
+        let (
+            mut cli_session_ref,
+            mut restored_bundle,
+            mut resumed_from_summary,
+            mut fallback_reason,
+            mut effective_prompt,
+        ) = match restore_outcome {
+            ContinuationRestoreOutcome::FreshSession if has_prior_turns => {
+                let summary = {
+                    let guard = self.ledger.lock().map_err(|_| {
+                        SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                    })?;
+                    build_redacted_transcript_summary(&guard, &req.session_id)?
+                };
+                let combined = format!("{summary}\n\n## Current Operator Prompt\n{}", req.prompt);
+                (
                     None,
-                    req.prompt.clone(),
-                ),
-                ContinuationRestoreOutcome::FallbackRequired { reason } => {
-                    let summary = {
-                        let guard = self.ledger.lock().map_err(|_| {
-                            SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
-                        })?;
-                        build_redacted_transcript_summary(&guard, &req.session_id)?
-                    };
-                    let combined = format!("{summary}\n\n## Current Operator Prompt\n{}", req.prompt);
-                    (None, None, true, Some(reason), combined)
-                }
-            };
+                    None,
+                    true,
+                    Some("prior continuation cleared or unavailable; resumed from transcript summary".to_string()),
+                    combined,
+                )
+            }
+            ContinuationRestoreOutcome::FreshSession => {
+                (None, None, false, None, req.prompt.clone())
+            }
+            ContinuationRestoreOutcome::Restored { bundle, .. } => (
+                Some(bundle.cli_session_ref.clone()),
+                Some(bundle),
+                false,
+                None,
+                req.prompt.clone(),
+            ),
+            ContinuationRestoreOutcome::FallbackRequired { reason } => {
+                let summary = {
+                    let guard = self.ledger.lock().map_err(|_| {
+                        SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                    })?;
+                    build_redacted_transcript_summary(&guard, &req.session_id)?
+                };
+                let combined = format!("{summary}\n\n## Current Operator Prompt\n{}", req.prompt);
+                (None, None, true, Some(reason), combined)
+            }
+        };
 
-        // 2. Execute attempt (with automatic single-retry fallback to transcript summary if CLI refuses resume).
+        // 2. Execute attempt while streaming stdout lines live into SQLite + SSE listeners
+        // (with automatic single-retry fallback to transcript summary if CLI refuses resume).
         let mut attempt_out: ExecuteTurnAttemptOutput;
         let mut committer: TurnStreamCommitter;
         let mut attempt_num = 0_u8;
@@ -2938,10 +4265,50 @@ impl InteractiveSessionRuntime {
                 fallback_reason: fallback_reason.clone(),
             };
 
-            attempt_out = self
-                .executor
-                .execute_attempt(attempt_req, cancel.clone())
-                .await?;
+            let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+            let ledger_for_stream = Arc::clone(&self.ledger);
+            let mut live_committer = TurnStreamCommitter::new(
+                req.session_id.clone(),
+                req.turn_id.clone(),
+                adapter_kind,
+                resumed_from_summary,
+                fallback_reason.clone(),
+            )
+            .with_initial_context(req.model.clone(), cli_session_ref.clone());
+
+            let exec_fut =
+                self.executor
+                    .execute_attempt_streaming(attempt_req, cancel.clone(), line_tx);
+            let consume_fut = async move {
+                let mut stream_err: Option<SessionRuntimeError> = None;
+                while let Some(line) = line_rx.recv().await {
+                    if stream_err.is_some() {
+                        continue;
+                    }
+                    match ledger_for_stream.lock() {
+                        Ok(guard) => {
+                            if let Err(err) =
+                                live_committer.ingest_line(&guard, &line, current_unix_ms())
+                            {
+                                stream_err = Some(SessionRuntimeError::Ledger(err));
+                            }
+                        }
+                        Err(_) => {
+                            stream_err = Some(SessionRuntimeError::Executor(
+                                "runs-ledger mutex poisoned".into(),
+                            ));
+                        }
+                    }
+                }
+                (live_committer, stream_err)
+            };
+
+            let (exec_res, (finished_committer, stream_err)) = tokio::join!(exec_fut, consume_fut);
+            committer = finished_committer;
+            attempt_out = exec_res?;
+            if let Some(err) = stream_err {
+                return Err(err);
+            }
 
             if attempt_out.interrupted || cancel.is_cancelled() {
                 let reason = cancel.reason();
@@ -2949,13 +4316,15 @@ impl InteractiveSessionRuntime {
                 let guard = self.ledger.lock().map_err(|_| {
                     SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
                 })?;
-                let _ = guard.mark_turn_interrupted_runtime(
+                committer.flush_pending_deltas(&guard, now_ms)?;
+                let transitioned = guard.mark_turn_interrupted_runtime(
                     &req.session_id,
                     &req.turn_id,
                     &reason,
                     false,
                     now_ms,
                 )?;
+                let committed = committer.summary().committed_events + usize::from(transitioned);
                 return Ok(RunInteractiveTurnOutcome {
                     session_id: req.session_id.clone(),
                     turn_id: req.turn_id.clone(),
@@ -2964,16 +4333,18 @@ impl InteractiveSessionRuntime {
                     continuation_sha256: cont_meta.continuation_sha256,
                     resumed_from_summary,
                     fallback_reason,
-                    committed_events: 1,
+                    committed_events: committed.max(1),
                 });
             }
 
-            // Detect explicit resume failure BEFORE committing turn events so we can cleanly
-            // retry once with deterministic transcript summary!
-            if attempt_num == 1 && cli_session_ref.is_some() {
-                let explicit_resume_err = attempt_out.resume_failed_reason.clone().or_else(|| {
-                    detect_resume_failure_in_lines(adapter_kind, &attempt_out.stdout_lines)
-                });
+            // Detect explicit resume failure BEFORE finalizing so we can cleanly retry once
+            // with deterministic redacted transcript summary.
+            if attempt_num == 1 && cli_session_ref.is_some() && !committer.summary().saw_turn_started
+            {
+                let explicit_resume_err = attempt_out
+                    .resume_failed_reason
+                    .clone()
+                    .or_else(|| committer.summary().resume_failed_reason.clone());
                 if let Some(reason) = explicit_resume_err {
                     let summary = {
                         let guard = self.ledger.lock().map_err(|_| {
@@ -2991,82 +4362,30 @@ impl InteractiveSessionRuntime {
                 }
             }
 
-            committer = TurnStreamCommitter::new(
-                req.session_id.clone(),
-                req.turn_id.clone(),
-                adapter_kind,
-                resumed_from_summary,
-                fallback_reason.clone(),
-            );
-
-            // Commit TurnStarted up front if the CLI stream did not emit one as line 1.
-            let has_explicit_turn_started = attempt_out.stdout_lines.iter().any(|l| {
-                l.contains("\"turn/started\"")
-                    || l.contains("\"turn.started\"")
-                    || l.contains("\"event\":\"init\"")
-                    || l.contains("\"event\": \"init\"")
-                    || l.contains("\"subtype\":\"init\"")
-                    || l.contains("\"subtype\": \"init\"")
-            });
-            if !has_explicit_turn_started {
-                let guard = self.ledger.lock().map_err(|_| {
-                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
-                })?;
-                guard.mark_turn_running(
-                    &req.session_id,
-                    &req.turn_id,
-                    adapter_kind.harness_str(),
-                    req.model.as_deref(),
-                    adapter_kind.adapter_mode_str(),
-                    cli_session_ref.as_deref(),
-                    resumed_from_summary,
-                    fallback_reason.as_deref(),
-                    current_unix_ms(),
-                )?;
-                committer.summary.saw_turn_started = true;
-                committer.summary.committed_events += 1;
-            }
-
-            for line in &attempt_out.stdout_lines {
-                let guard = self.ledger.lock().map_err(|_| {
-                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
-                })?;
-                committer.ingest_line(&guard, line, current_unix_ms())?;
-            }
             break;
         }
 
         let finished_ms = current_unix_ms();
         let duration_ms = finished_ms.saturating_sub(started_ms);
-        let final_cli_ref = committer
-            .summary()
-            .cli_session_ref
-            .clone()
-            .or(attempt_out.cli_session_ref)
-            .or(cli_session_ref);
 
-        // 3. Save sanitized continuation bundle if files & cli_session_ref were produced.
-        let mut saved_sha: Option<String> = cont_meta.continuation_sha256.clone();
-        if let Some(ref c_ref) = final_cli_ref
-            && !attempt_out.extracted_continuation_files.is_empty()
-            && !committer.summary().saw_turn_failed
+        // Flush any remaining held-back streaming delta chunks (scrubbed) before finalization.
         {
             let guard = self
                 .ledger
                 .lock()
                 .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
-            let saved = self.continuations.save_sanitized_bundle(
-                &guard,
-                &req.session_id,
-                adapter_kind.harness_str(),
-                c_ref,
-                &attempt_out.extracted_continuation_files,
-                finished_ms,
-            )?;
-            saved_sha = Some(saved.sha256);
+            committer.flush_pending_deltas(&guard, finished_ms)?;
         }
 
-        // 4. Finalize turn state truthfully.
+        let mut final_cli_ref = committer
+            .summary()
+            .cli_session_ref
+            .clone()
+            .or(attempt_out.cli_session_ref)
+            .or(cli_session_ref);
+        let mut saved_sha: Option<String> = cont_meta.continuation_sha256.clone();
+
+        // 3. Verify container exit status & terminal event presence (FAIL CLOSED!).
         if committer.summary().saw_turn_interrupted {
             return Ok(RunInteractiveTurnOutcome {
                 session_id: req.session_id.clone(),
@@ -3079,6 +4398,48 @@ impl InteractiveSessionRuntime {
                 committed_events: committer.summary().committed_events,
             });
         }
+
+        // Non-zero exit code MUST NEVER report success!
+        if let Some(code) = attempt_out.exit_code
+            && code != 0
+        {
+            let mut committed = committer.summary().committed_events;
+            if !committer.summary().saw_turn_failed {
+                let detail = attempt_out
+                    .stderr_tail
+                    .as_deref()
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "disposable session container exited with non-zero exit code {code}{detail}"
+                );
+                let fault_code = format!("exit_code_{code}");
+                let guard = self.ledger.lock().map_err(|_| {
+                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                })?;
+                guard.mark_turn_failed(
+                    &req.session_id,
+                    &req.turn_id,
+                    "runner_fault",
+                    Some(&fault_code),
+                    &msg,
+                    true,
+                    finished_ms,
+                )?;
+                committed += 1;
+            }
+            return Ok(RunInteractiveTurnOutcome {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                state: SessionTurnState::Failed,
+                cli_session_ref: final_cli_ref,
+                continuation_sha256: saved_sha,
+                resumed_from_summary,
+                fallback_reason,
+                committed_events: committed,
+            });
+        }
+
         if committer.summary().saw_turn_failed {
             return Ok(RunInteractiveTurnOutcome {
                 session_id: req.session_id.clone(),
@@ -3092,6 +4453,122 @@ impl InteractiveSessionRuntime {
             });
         }
 
+        if let Some(ref resume_err) = committer.summary().resume_failed_reason {
+            let guard = self
+                .ledger
+                .lock()
+                .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
+            guard.mark_turn_failed(
+                &req.session_id,
+                &req.turn_id,
+                "continuation_resume_failed",
+                Some("resume_failed"),
+                resume_err,
+                true,
+                finished_ms,
+            )?;
+            return Ok(RunInteractiveTurnOutcome {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                state: SessionTurnState::Failed,
+                cli_session_ref: final_cli_ref,
+                continuation_sha256: saved_sha,
+                resumed_from_summary,
+                fallback_reason,
+                committed_events: committer.summary().committed_events + 1,
+            });
+        }
+
+        // Fail closed if the CLI stream ended WITHOUT emitting a terminal event (`turn.completed` /
+        // `turn.interrupted` / `turn.failed`) — NEVER falsely mark the turn completed!
+        if !committer.summary().saw_turn_completed {
+            let guard = self
+                .ledger
+                .lock()
+                .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
+            guard.mark_turn_failed(
+                &req.session_id,
+                &req.turn_id,
+                "runner_fault",
+                Some("missing_terminal_event"),
+                "CLI exited without emitting terminal event",
+                true,
+                finished_ms,
+            )?;
+            return Ok(RunInteractiveTurnOutcome {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                state: SessionTurnState::Failed,
+                cli_session_ref: final_cli_ref,
+                continuation_sha256: saved_sha,
+                resumed_from_summary,
+                fallback_reason,
+                committed_events: committer.summary().committed_events + 1,
+            });
+        }
+
+        // 4. Save sanitized continuation bundle if files & cli_session_ref were produced.
+        // If captured continuation exceeds 16 MiB (`MAX_CONTINUATION_BUNDLE_BYTES`), DO NOT fail
+        // the turn: log a warning, skip persisting the oversized bundle, clear `cli_session_ref`
+        // and `continuation_sha256` so the next turn cleanly activates transcript-summary fallback.
+        if attempt_out.continuation_oversized {
+            tracing::warn!(
+                session_id = %req.session_id,
+                turn_id = %req.turn_id,
+                max_bytes = MAX_CONTINUATION_BUNDLE_BYTES,
+                "captured continuation exceeded 16 MiB cap; clearing continuation metadata for summary fallback"
+            );
+            let _ = self.continuations.clear_bundle(&req.session_id);
+            {
+                let guard = self.ledger.lock().map_err(|_| {
+                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                })?;
+                let _ = guard.clear_session_continuation(&req.session_id, finished_ms);
+            }
+            final_cli_ref = None;
+            saved_sha = None;
+            fallback_reason = Some(format!(
+                "continuation_oversized: exceeded {MAX_CONTINUATION_BUNDLE_BYTES} bytes; transcript summary fallback armed for next turn"
+            ));
+        } else if let Some(ref c_ref) = final_cli_ref
+            && !attempt_out.extracted_continuation_files.is_empty()
+        {
+            let guard = self
+                .ledger
+                .lock()
+                .map_err(|_| SessionRuntimeError::Executor("runs-ledger mutex poisoned".into()))?;
+            match self.continuations.save_sanitized_bundle(
+                &guard,
+                &req.session_id,
+                adapter_kind.harness_str(),
+                c_ref,
+                &attempt_out.extracted_continuation_files,
+                finished_ms,
+            ) {
+                Ok(saved) => {
+                    saved_sha = Some(saved.sha256);
+                }
+                Err(SessionRuntimeError::ContinuationTooLarge(bytes)) => {
+                    tracing::warn!(
+                        session_id = %req.session_id,
+                        turn_id = %req.turn_id,
+                        bytes,
+                        max_bytes = MAX_CONTINUATION_BUNDLE_BYTES,
+                        "serialized continuation bundle exceeded 16 MiB cap; skipping persist and arming transcript-summary fallback"
+                    );
+                    let _ = self.continuations.clear_bundle(&req.session_id);
+                    let _ = guard.clear_session_continuation(&req.session_id, finished_ms);
+                    final_cli_ref = None;
+                    saved_sha = None;
+                    fallback_reason = Some(format!(
+                        "continuation_oversized: {bytes} bytes exceeds {MAX_CONTINUATION_BUNDLE_BYTES}-byte cap; transcript summary fallback armed for next turn"
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // 5. Finalize completed turn truthfully.
         let final_msg = committer.summary().final_message.clone();
         {
             let guard = self
@@ -3152,26 +4629,6 @@ impl InteractiveSessionRuntime {
         }
         true
     }
-}
-
-fn detect_resume_failure_in_lines(
-    kind: InteractiveCliAdapterKind,
-    lines: &[String],
-) -> Option<String> {
-    let mut parser = make_stream_parser(kind);
-    for line in lines {
-        for ev in parser.parse_line(line) {
-            if let NormalizedCliEvent::TurnFailed {
-                resume_failed: true,
-                message,
-                ..
-            } = ev
-            {
-                return Some(message);
-            }
-        }
-    }
-    None
 }
 
 fn rand_u16_nonce() -> u16 {

@@ -31,7 +31,7 @@ pub struct CoordinatorInput {
     pub budget: CapacityBudget,
 }
 
-/// A single active Runner capacity lease held by an in-flight `run/<ulid>`.
+/// A single active Runner capacity lease held by an in-flight `run/<ulid>` or workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveLease {
     pub run_id: RunId,
@@ -49,10 +49,15 @@ pub struct ActiveLease {
     pub maintenance_barrier: bool,
     #[serde(default)]
     pub trusted_macos_release: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_workflow_id: Option<String>,
 }
 
 impl ActiveLease {
-    fn from_granted(granted: &GrantedLease) -> Self {
+    fn from_granted(granted: &GrantedLease, owner_workflow_id: Option<String>) -> Self {
+        let owner_workflow_id = owner_workflow_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             run_id: granted.run_id,
             pool: runner_pool_as_str(granted.pool).to_string(),
@@ -63,6 +68,7 @@ impl ActiveLease {
             priority: granted.priority,
             maintenance_barrier: granted.maintenance_barrier,
             trusted_macos_release: granted.trusted_macos_release,
+            owner_workflow_id,
         }
     }
 
@@ -191,7 +197,8 @@ impl CapacityCoordinatorWorkflow {
             .admission
             .admit_ready_at(self.draining, self.last_workflow_time_ms);
         for lease in granted {
-            let active = ActiveLease::from_granted(&lease);
+            let owner_workflow_id = self.grant_targets.get(&lease.run_id).cloned();
+            let active = ActiveLease::from_granted(&lease, owner_workflow_id);
             self.active_leases.insert(lease.run_id, active);
             self.total_acquired = self.total_acquired.saturating_add(1);
             self.pending_grants.push(lease.run_id);
@@ -446,8 +453,9 @@ impl CapacityCoordinatorWorkflow {
     /// (retained for M2 replay compatibility and `RunTaskKind::RunnerStep`).
     #[signal(name = "acquire_lease")]
     pub fn acquire_lease(&mut self, _ctx: &mut SyncWorkflowContext<Self>, lease: ActiveLease) {
+        let owner_workflow_id = lease.owner_workflow_id.clone();
         let granted = lease.to_granted();
-        let active = ActiveLease::from_granted(&granted);
+        let active = ActiveLease::from_granted(&granted, owner_workflow_id);
         self.admission.insert_active_direct(granted);
         self.active_leases.insert(lease.run_id, active);
         self.total_acquired = self.total_acquired.saturating_add(1);

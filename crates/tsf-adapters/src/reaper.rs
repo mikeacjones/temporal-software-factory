@@ -176,6 +176,23 @@ pub struct InceptionReservationEntry {
     pub reserved_at_ms: u64,
 }
 
+/// One active coordinator lease reported by `CapacityCoordinatorWorkflow::status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorLeaseEntry {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub owner_workflow_id: Option<String>,
+}
+
+impl CoordinatorLeaseEntry {
+    pub fn new(run_id: RunId, owner_workflow_id: Option<String>) -> Self {
+        Self {
+            run_id,
+            owner_workflow_id,
+        }
+    }
+}
+
 /// Outcome of recycled-PID / boot-session verified `killpg` check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PidKillDecision {
@@ -241,7 +258,7 @@ pub trait OrphanResourceBackend: Send + Sync {
 
     fn list_coordinator_leases<'a>(
         &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<RunId>, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<CoordinatorLeaseEntry>, String>> + Send + 'a>>;
     fn release_coordinator_lease<'a>(
         &'a self,
         run_id: RunId,
@@ -363,6 +380,13 @@ impl OrphanReaper {
                     .or_insert_with(|| owner.to_string());
             }
         }
+        for lease in &coord_leases {
+            if let Some(owner) = normalized_non_empty(lease.owner_workflow_id.as_deref()) {
+                known_owners
+                    .entry(lease.run_id)
+                    .or_insert_with(|| owner.to_string());
+            }
+        }
 
         // 2. Collect unique owning workflow IDs whose age >= grace_window_ms and fence EVERY one BEFORE reaping anything!
         let mut candidate_workflows: BTreeMap<String, ()> = BTreeMap::new();
@@ -429,12 +453,16 @@ impl OrphanReaper {
         }
 
         let mut lease_owners: Vec<Option<String>> = Vec::with_capacity(coord_leases.len());
-        for run_id in &coord_leases {
-            if is_within_grace(run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
+        for lease in &coord_leases {
+            if is_within_grace(lease.run_id.timestamp_ms(), now_ms, self.grace_window_ms) {
                 report.skipped_grace_window += 1;
                 lease_owners.push(None);
             } else {
-                let wf_id = resolve_owner_workflow_id(*run_id, None, &known_owners);
+                let wf_id = resolve_owner_workflow_id(
+                    lease.run_id,
+                    lease.owner_workflow_id.as_deref(),
+                    &known_owners,
+                );
                 candidate_workflows.insert(wf_id.clone(), ());
                 lease_owners.push(Some(wf_id));
             }
@@ -558,11 +586,15 @@ impl OrphanReaper {
             }
         }
 
-        for (run_id, owner_opt) in coord_leases.into_iter().zip(lease_owners.iter()) {
+        for (lease, owner_opt) in coord_leases.into_iter().zip(lease_owners.iter()) {
             if is_owner_reapable(owner_opt)
-                && self.backend.release_coordinator_lease(run_id).await.is_ok()
+                && self
+                    .backend
+                    .release_coordinator_lease(lease.run_id)
+                    .await
+                    .is_ok()
             {
-                report.released_leases.push(run_id);
+                report.released_leases.push(lease.run_id);
             }
         }
 

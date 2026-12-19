@@ -1089,6 +1089,7 @@ async fn release_staging_workflow_enforces_real_coordinator_admission_queuing_an
                             priority: LeasePriority::P3,
                             maintenance_barrier: false,
                             trusted_macos_release: true,
+                            owner_workflow_id: None,
                         },
                         WorkflowSignalOptions::default(),
                     )
