@@ -50,9 +50,9 @@ use tsf_policy::ui::{
 use tsf_policy::webhook::{workitem_issue_workflow_id, workitem_pr_workflow_id};
 use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
 use tsf_workflows::workitem::{
-    ApproveFeaturePlanSignal, InceptionWorkflowSpec, NotifyChildMergedSignal,
-    PickInceptionSlugSignal, RequestFeaturePlanChangesSignal, ResolveHumanBlockerSignal,
-    StartFeaturePlanningSignal, WorkItemWorkflow, WorkItemWorkflowInput,
+    ApproveFeaturePlanSignal, ApproveFeatureStageSignal, InceptionWorkflowSpec,
+    NotifyChildMergedSignal, PickInceptionSlugSignal, RequestFeaturePlanChangesSignal,
+    ResolveHumanBlockerSignal, StartFeaturePlanningSignal, WorkItemWorkflow, WorkItemWorkflowInput,
 };
 use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
 
@@ -81,6 +81,15 @@ pub trait UiOrchestratorClient: Send + Sync {
         &'a self,
         _input: WorkItemWorkflowInput,
         _signal: StartFeaturePlanningSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Signal `approve_feature_stage` on a `hands_on` parent Feature Request `WorkItemWorkflow`.
+    fn signal_approve_feature_stage<'a>(
+        &'a self,
+        _workflow_id: String,
+        _signal: ApproveFeatureStageSignal,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
@@ -218,6 +227,26 @@ impl UiOrchestratorClient for TemporalUiOrchestratorClient {
                 )
                 .await
                 .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn signal_approve_feature_stage<'a>(
+        &'a self,
+        workflow_id: String,
+        signal: ApproveFeatureStageSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<WorkItemWorkflow>(&workflow_id);
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_stage,
+                    signal,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
                 .map_err(|e| e.to_string())
         })
     }

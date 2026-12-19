@@ -755,6 +755,10 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
         )
         .route("/features/{id}", get(console_routes::handle_get_feature))
         .route(
+            "/features/{id}/approve-stage",
+            post(console_routes::handle_approve_feature_stage),
+        )
+        .route(
             "/features/{id}/approve-plan",
             post(console_routes::handle_approve_feature_plan),
         )

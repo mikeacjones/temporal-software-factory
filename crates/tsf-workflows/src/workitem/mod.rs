@@ -62,7 +62,8 @@ use decompose::{run_approve_plan_task, run_decompose_task};
 use explore::run_explore_task;
 pub use feature_planning::{
     ApproveFeaturePlanSignal, ApproveFeatureStageSignal, ArbiterRoundsOutcome,
-    FEATURE_AUTONOMOUS_APPROVE_V2_PATCH, FEATURE_INVOLVEMENT_PATCH, FEATURE_LEDGER_SYNC_PATCH,
+    FEATURE_AUTONOMOUS_APPROVE_V2_PATCH, FEATURE_BLOCKER_VERIFY_FAILED_SYNC_PATCH,
+    FEATURE_EMPTY_APPROVAL_GUARD_PATCH, FEATURE_INVOLVEMENT_PATCH, FEATURE_LEDGER_SYNC_PATCH,
     FEATURE_PARENT_ISSUE_PROVISION_PATCH, FeaturePlanningState, FeaturePlanningStatus,
     NotifyChildMergedSignal, ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal,
     RequestFeatureStageChangesSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,

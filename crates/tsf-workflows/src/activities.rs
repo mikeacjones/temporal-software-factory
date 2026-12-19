@@ -2473,6 +2473,8 @@ pub enum SyncFeatureLedgerStateInput {
         plan_sha256: String,
         spec_summary_md: String,
         ticket_dag: Vec<CheckpointTicketNode>,
+        #[serde(default)]
+        plan_authorization_state: Option<String>,
     },
     RecordHumanOnlyBlocker {
         feature_id: String,
@@ -2488,6 +2490,13 @@ pub enum SyncFeatureLedgerStateInput {
         resolved_by_principal: Option<String>,
         #[serde(default)]
         resolution_note: String,
+    },
+    MarkBlockerVerificationFailed {
+        #[serde(default)]
+        feature_id: String,
+        blocker_id: String,
+        #[serde(default)]
+        reason: String,
     },
 }
 

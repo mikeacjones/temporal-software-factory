@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use temporalio_workflow::{ActivityOptions, WorkflowContext, WorkflowResult};
 use tsf_policy::capacity::LeasePriority;
 use tsf_policy::config::AutonomyMode;
-use tsf_policy::decompose::{build_decompose_system_prompt, compute_decompose_plan_sha256};
+use tsf_policy::decompose::build_decompose_system_prompt;
 use tsf_policy::fault::FaultCode;
 use tsf_policy::feature::{
     CheckpointReviewPackage, CheckpointTicketNode, DecisionArbiterOutcome,
@@ -62,6 +62,15 @@ pub const FEATURE_LEDGER_SYNC_PATCH: &str = "feature-ledger-sync-v1";
 /// Temporal patch ID guarding `EnsureFeatureParentIssue` activity provisioning when a feature
 /// workflow starts with `parent_issue_number == 0`.
 pub const FEATURE_PARENT_ISSUE_PROVISION_PATCH: &str = "feature-parent-issue-provision-v1";
+
+/// Temporal patch ID guarding fail-closed rejection of empty `approved_child_issue_numbers` in
+/// `ApproveFeaturePlanSignal` so unpatched `20406fa` histories replay cleanly.
+pub const FEATURE_EMPTY_APPROVAL_GUARD_PATCH: &str = "feature-empty-approval-guard-v1";
+
+/// Temporal patch ID guarding `SyncFeatureLedgerState(MarkBlockerVerificationFailed)` when
+/// authoritative worker-side blocker verification fails so prior histories replay cleanly.
+pub const FEATURE_BLOCKER_VERIFY_FAILED_SYNC_PATCH: &str =
+    "feature-blocker-verify-failed-sync-v1";
 
 /// Signal payload starting Feature Request planning on an extended parent `WorkItemWorkflow`
 /// (Spec §8.1–§8.3, ADR-0019).
@@ -265,6 +274,10 @@ pub struct FeaturePlanningState {
     /// Primary repository default branch resolved when provisioning a parent issue dynamically.
     #[serde(default)]
     pub resolved_base_branch: Option<String>,
+    /// Last ticket count proposed by `Decompose` when `TicketCapExceeded` parked the workflow,
+    /// used to advance `max_delivery_tickets` on verified operator override (Spec §8.5).
+    #[serde(default)]
+    pub(crate) last_observed_ticket_count: u32,
 }
 
 impl FeaturePlanningState {
@@ -329,6 +342,7 @@ impl FeaturePlanningState {
             pending_frontier_reconcile: false,
             pending_ledger_blocker_syncs: Vec::new(),
             resolved_base_branch: None,
+            last_observed_ticket_count: 0,
         }
     }
 
@@ -502,22 +516,29 @@ async fn maybe_sync_feature_ledger_state(
 async fn sync_recorded_blocker_to_ledger(
     ctx: &mut WorkflowContext<WorkItemWorkflow>,
     feature_id: String,
-    workitem_id: String,
+    fallback_workitem_id: String,
     planning_revision: u64,
     blocker: HumanOnlyBlocker,
 ) -> WorkflowResult<()> {
     let original_id = blocker.blocker_id.clone();
+    let effective_workitem_id = if blocker.workitem_id.trim().is_empty() {
+        fallback_workitem_id
+    } else {
+        blocker.workitem_id.clone()
+    };
     if let Some(out) = maybe_sync_feature_ledger_state(
         ctx,
         SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker {
             feature_id,
-            workitem_id,
+            workitem_id: effective_workitem_id,
             planning_revision,
             blocker,
         },
     )
     .await?
-        && let Some(ledger_id) = out.ledger_blocker_id.filter(|id| !id.trim().is_empty() && id != &original_id)
+        && let Some(ledger_id) = out
+            .ledger_blocker_id
+            .filter(|id| !id.trim().is_empty() && id != &original_id)
     {
         ctx.state_mut(|s| {
             if let Some(fp) = &mut s.feature_planning {
@@ -534,6 +555,53 @@ async fn sync_recorded_blocker_to_ledger(
             }
         });
     }
+    Ok(())
+}
+
+/// Sync a newly raised `HumanOnlyBlocker` into `RunsLedger` FIRST, apply any canonical
+/// `ledger_blocker_id`, and THEN atomically transition `FeaturePlanningState` to
+/// `ParkedOnHumanBlocker` so queries never observe a parked blocker before its ledger sync completes.
+async fn sync_and_park_human_blocker(
+    ctx: &mut WorkflowContext<WorkItemWorkflow>,
+    fallback_workitem_id: String,
+    feature_id: String,
+    planning_revision: u64,
+    mut blocker: HumanOnlyBlocker,
+    resume_stage: FeaturePlanningStage,
+) -> WorkflowResult<()> {
+    let effective_workitem_id = if blocker.workitem_id.trim().is_empty() {
+        fallback_workitem_id
+    } else {
+        blocker.workitem_id.clone()
+    };
+    if let Some(out) = maybe_sync_feature_ledger_state(
+        ctx,
+        SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker {
+            feature_id,
+            workitem_id: effective_workitem_id,
+            planning_revision,
+            blocker: blocker.clone(),
+        },
+    )
+    .await?
+        && let Some(ledger_id) = out.ledger_blocker_id.filter(|id| !id.trim().is_empty())
+    {
+        blocker.blocker_id = ledger_id;
+    }
+    ctx.state_mut(|s| {
+        if let Some(fp) = &mut s.feature_planning {
+            if !fp
+                .active_blockers
+                .iter()
+                .any(|b| b.blocker_id == blocker.blocker_id)
+            {
+                fp.active_blockers.push(blocker);
+            }
+            fp.resume_stage_after_blocker = Some(resume_stage);
+            fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
+            s.phase_label = "feature_parked_human_blocker".into();
+        }
+    });
     Ok(())
 }
 
@@ -1071,6 +1139,7 @@ pub(crate) async fn advance_feature_planning_step(
             return Ok(true);
         };
 
+        let resolved_blocker_kind = blocker.kind;
         let resolution_note_for_sync = res_sig.resolution_note.clone();
         let resolved_by_for_sync = res_sig.resolved_by_principal.clone();
         let verify_out = verify_human_blocker_activity(
@@ -1087,7 +1156,7 @@ pub(crate) async fn advance_feature_planning_step(
         )
         .await?;
 
-        let verified_sync_target = ctx.state_mut(|s| {
+        let verify_sync_outcome = ctx.state_mut(|s| {
             let Some(fp) = &mut s.feature_planning else {
                 return None;
             };
@@ -1098,6 +1167,56 @@ pub(crate) async fn advance_feature_planning_step(
                     fp.resolved_blocker_ids.push(verify_out.blocker_id.clone());
                 }
                 fp.last_blocker_verification_error = None;
+                // Advance effective safety cap when a cap-exceeded blocker is verified-resolved
+                // so resuming proceeds past the ceiling instead of immediately re-parking (Spec §8.5).
+                match resolved_blocker_kind {
+                    HumanOnlyBlockerKind::PlanningTurnCapExceeded => {
+                        fp.feature_request.limits.max_planning_turns = fp
+                            .feature_request
+                            .limits
+                            .max_planning_turns
+                            .max(fp.planning_turns_used)
+                            .saturating_add(10);
+                    }
+                    HumanOnlyBlockerKind::TicketCapExceeded => {
+                        let target = fp.last_observed_ticket_count.max(
+                            fp.feature_request
+                                .limits
+                                .max_delivery_tickets
+                                .saturating_add(1),
+                        );
+                        fp.feature_request.limits.max_delivery_tickets =
+                            fp.feature_request.limits.max_delivery_tickets.max(target);
+                        if fp.planning_turns_used >= fp.feature_request.limits.max_planning_turns {
+                            fp.feature_request.limits.max_planning_turns =
+                                fp.planning_turns_used.saturating_add(1);
+                        }
+                    }
+                    HumanOnlyBlockerKind::ReplanCapExceeded => {
+                        fp.feature_request.limits.max_replans = fp
+                            .feature_request
+                            .limits
+                            .max_replans
+                            .max(fp.replan_count)
+                            .saturating_add(1);
+                        let min_turns_for_replan = fp.planning_turns_used.saturating_add(2);
+                        if fp.feature_request.limits.max_planning_turns < min_turns_for_replan {
+                            fp.feature_request.limits.max_planning_turns = min_turns_for_replan;
+                        }
+                    }
+                    HumanOnlyBlockerKind::DecisionRoundCapExceeded => {
+                        fp.feature_request.limits.max_decision_rounds = fp
+                            .feature_request
+                            .limits
+                            .max_decision_rounds
+                            .saturating_add(1);
+                        if !resolution_note_for_sync.trim().is_empty() {
+                            fp.operator_feedback_history
+                                .push(resolution_note_for_sync.clone());
+                        }
+                    }
+                    _ => {}
+                }
                 let was_branch_parked = fp
                     .parked_branches
                     .iter()
@@ -1118,6 +1237,7 @@ pub(crate) async fn advance_feature_planning_step(
                     s.phase_label = format!("feature_{}", next.as_str());
                 }
                 Some((
+                    true,
                     fp.feature_request.feature_id.clone(),
                     verify_out.blocker_id.clone(),
                     if resolution_note_for_sync.trim().is_empty() {
@@ -1128,21 +1248,38 @@ pub(crate) async fn advance_feature_planning_step(
                 ))
             } else {
                 // Keep parked at 0 leases when VerificationRequirement check fails!
-                fp.last_blocker_verification_error = Some(verify_out.detail);
-                None
+                fp.last_blocker_verification_error = Some(verify_out.detail.clone());
+                Some((
+                    false,
+                    fp.feature_request.feature_id.clone(),
+                    verify_out.blocker_id.clone(),
+                    verify_out.detail,
+                ))
             }
         });
-        if let Some((feature_id, blocker_id, resolution_note)) = verified_sync_target {
-            let _ = maybe_sync_feature_ledger_state(
-                ctx,
-                SyncFeatureLedgerStateInput::MarkBlockerResolved {
-                    feature_id,
-                    blocker_id,
-                    resolved_by_principal: resolved_by_for_sync,
-                    resolution_note,
-                },
-            )
-            .await?;
+        if let Some((verified, feature_id, blocker_id, detail)) = verify_sync_outcome {
+            if verified {
+                let _ = maybe_sync_feature_ledger_state(
+                    ctx,
+                    SyncFeatureLedgerStateInput::MarkBlockerResolved {
+                        feature_id,
+                        blocker_id,
+                        resolved_by_principal: resolved_by_for_sync,
+                        resolution_note: detail,
+                    },
+                )
+                .await?;
+            } else if ctx.patched(FEATURE_BLOCKER_VERIFY_FAILED_SYNC_PATCH) {
+                let _ = maybe_sync_feature_ledger_state(
+                    ctx,
+                    SyncFeatureLedgerStateInput::MarkBlockerVerificationFailed {
+                        feature_id,
+                        blocker_id,
+                        reason: detail,
+                    },
+                )
+                .await?;
+            }
         }
         return Ok(true);
     }
@@ -1364,16 +1501,11 @@ pub(crate) async fn advance_feature_planning_step(
                     fp.planning_revision,
                     now_ms,
                 );
-                let sync_tuple = (
+                return Some((
                     fp.feature_request.feature_id.clone(),
                     fp.planning_revision,
-                    blocker.clone(),
-                );
-                fp.active_blockers.push(blocker);
-                fp.resume_stage_after_blocker = Some(FeaturePlanningStage::AwaitingPlanApproval);
-                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
-                s.phase_label = "feature_parked_human_blocker".into();
-                return Some(sync_tuple);
+                    blocker,
+                ));
             }
 
             fp.replan_count = fp.replan_count.saturating_add(1);
@@ -1389,12 +1521,13 @@ pub(crate) async fn advance_feature_planning_step(
             None
         });
         if let Some((feature_id, planning_revision, blocker)) = parked_cap_blocker {
-            sync_recorded_blocker_to_ledger(
+            sync_and_park_human_blocker(
                 ctx,
-                feature_id,
                 input.workitem_id.clone(),
+                feature_id,
                 planning_revision,
                 blocker,
+                FeaturePlanningStage::AwaitingPlanApproval,
             )
             .await?;
         }
@@ -1407,6 +1540,11 @@ pub(crate) async fn advance_feature_planning_step(
             (!fp.pending_plan_approvals.is_empty()).then(|| fp.pending_plan_approvals.remove(0))
         })
     }) {
+        // Replay gate: evaluate `FEATURE_EMPTY_APPROVAL_GUARD_PATCH` strictly when
+        // `approved_child_issue_numbers` is empty so unpatched `20406fa` histories keep their
+        // recorded `ApproveDecomposePlan` command while all new executions fail closed!
+        let reject_empty_approval = approval.approved_child_issue_numbers.is_empty()
+            && ctx.patched(FEATURE_EMPTY_APPROVAL_GUARD_PATCH);
         let verified_auth = ctx.state_mut(|s| {
             let fp = s.feature_planning.as_mut()?;
             if fp.stage != FeaturePlanningStage::AwaitingPlanApproval {
@@ -1431,29 +1569,33 @@ pub(crate) async fn advance_feature_planning_step(
                 ));
                 return None;
             }
-            // Fail closed (Spec §8.3, ADR-0019): NEVER expand an empty approval set into the full DAG!
-            if approval.approved_child_issue_numbers.is_empty() {
-                fp.last_plan_rejection_reason = Some(
-                    "approve_feature_plan rejected: approved_child_issue_numbers must not be empty"
-                        .into(),
-                );
-                return None;
-            }
             let dag_numbers: BTreeSet<u64> = fp.ticket_dag.iter().map(|n| n.issue_number).collect();
-            let mut approved_children =
-                Vec::with_capacity(approval.approved_child_issue_numbers.len());
-            let mut seen = BTreeSet::new();
-            for &n in &approval.approved_child_issue_numbers {
-                if !dag_numbers.contains(&n) {
-                    fp.last_plan_rejection_reason = Some(format!(
-                        "approved_child_issue_numbers contains unknown child #{n}"
-                    ));
+            let approved_children = if approval.approved_child_issue_numbers.is_empty() {
+                // Fail closed (Spec §8.3, ADR-0019): NEVER expand an empty approval set on new runs!
+                if reject_empty_approval {
+                    fp.last_plan_rejection_reason = Some(
+                        "approve_feature_plan rejected: approved_child_issue_numbers must not be empty"
+                            .into(),
+                    );
                     return None;
                 }
-                if seen.insert(n) {
-                    approved_children.push(n);
+                dag_numbers.iter().copied().collect()
+            } else {
+                let mut deduped = Vec::with_capacity(approval.approved_child_issue_numbers.len());
+                let mut seen = BTreeSet::new();
+                for &n in &approval.approved_child_issue_numbers {
+                    if !dag_numbers.contains(&n) {
+                        fp.last_plan_rejection_reason = Some(format!(
+                            "approved_child_issue_numbers contains unknown child #{n}"
+                        ));
+                        return None;
+                    }
+                    if seen.insert(n) {
+                        deduped.push(n);
+                    }
                 }
-            }
+                deduped
+            };
             let auth = PlanAuthorization::OperatorApproved {
                 planning_revision: fp.planning_revision,
                 plan_sha256: expected_sha.to_string(),
@@ -1579,8 +1721,8 @@ async fn check_and_increment_planning_turn(
     });
     if exceeded {
         let run_id = allocate_deterministic_run_id(ctx);
-        let created = ctx.state_mut(|s| {
-            let fp = s.feature_planning.as_mut()?;
+        let created = ctx.state(|s| {
+            let fp = s.feature_planning.as_ref()?;
             let blocker = build_cap_exceeded_blocker(
                 format!("blk-turn-cap-{run_id}"),
                 fp.feature_request.feature_id.clone(),
@@ -1595,24 +1737,20 @@ async fn check_and_increment_planning_turn(
                 fp.planning_revision,
                 now_ms,
             );
-            let tuple = (
+            Some((
                 fp.feature_request.feature_id.clone(),
                 fp.planning_revision,
-                blocker.clone(),
-            );
-            fp.active_blockers.push(blocker);
-            fp.resume_stage_after_blocker = Some(resume_stage);
-            fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
-            s.phase_label = "feature_parked_human_blocker".into();
-            Some(tuple)
+                blocker,
+            ))
         });
         if let Some((feature_id, planning_revision, blocker)) = created {
-            sync_recorded_blocker_to_ledger(
+            sync_and_park_human_blocker(
                 ctx,
-                feature_id,
                 input.workitem_id.clone(),
+                feature_id,
                 planning_revision,
                 blocker,
+                resume_stage,
             )
             .await?;
         }
@@ -1660,52 +1798,43 @@ async fn ensure_feature_context(
                 })
                 .unwrap_or_else(|| (0, String::new(), String::new(), input.base_branch.clone()))
         });
-    if parent_issue_number == 0 {
-        if ctx.patched(FEATURE_PARENT_ISSUE_PROVISION_PATCH) {
-            let provisioned = ensure_feature_parent_issue_activity(
-                ctx,
-                EnsureFeatureParentIssueInput {
-                    feature_id,
-                    workitem_id: input.workitem_id.clone(),
-                    project_id: input.project_id.clone(),
-                    owner: input.owner.clone(),
-                    repo: input.repo.clone(),
-                    request_prompt,
-                },
-            )
-            .await?;
-            if provisioned.parent_issue_number == 0 {
-                halt_feature_planning_invalid_proposal(
-                    ctx,
-                    "ParentIssueProvision",
-                    "ensure_feature_parent_issue returned parent_issue_number == 0; refusing to fetch GitHub issue #0".into(),
-                );
-                return Ok(None);
-            }
-            parent_issue_number = provisioned.parent_issue_number;
-            if let Some(branch) = provisioned
-                .base_branch
-                .as_deref()
-                .map(str::trim)
-                .filter(|b| !b.is_empty())
-            {
-                effective_base_branch = branch.to_string();
-            }
-            ctx.state_mut(|s| {
-                s.last_issue_number = Some(parent_issue_number);
-                if let Some(fp) = &mut s.feature_planning {
-                    fp.feature_request.parent_issue_number = parent_issue_number;
-                    fp.resolved_base_branch = Some(effective_base_branch.clone());
-                }
-            });
-        } else {
+    if parent_issue_number == 0 && ctx.patched(FEATURE_PARENT_ISSUE_PROVISION_PATCH) {
+        let provisioned = ensure_feature_parent_issue_activity(
+            ctx,
+            EnsureFeatureParentIssueInput {
+                feature_id,
+                workitem_id: input.workitem_id.clone(),
+                project_id: input.project_id.clone(),
+                owner: input.owner.clone(),
+                repo: input.repo.clone(),
+                request_prompt,
+            },
+        )
+        .await?;
+        if provisioned.parent_issue_number == 0 {
             halt_feature_planning_invalid_proposal(
                 ctx,
                 "ParentIssueProvision",
-                "parent_issue_number == 0 cannot be fetched from GitHub".into(),
+                "ensure_feature_parent_issue returned parent_issue_number == 0; refusing to fetch GitHub issue #0".into(),
             );
             return Ok(None);
         }
+        parent_issue_number = provisioned.parent_issue_number;
+        if let Some(branch) = provisioned
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        {
+            effective_base_branch = branch.to_string();
+        }
+        ctx.state_mut(|s| {
+            s.last_issue_number = Some(parent_issue_number);
+            if let Some(fp) = &mut s.feature_planning {
+                fp.feature_request.parent_issue_number = parent_issue_number;
+                fp.resolved_base_branch = Some(effective_base_branch.clone());
+            }
+        });
     }
     let fetched = fetch_decompose_context(
         ctx,
@@ -2054,42 +2183,26 @@ async fn execute_feature_arbiter_stage(
                 match outcome {
                     DecisionArbiterOutcome::Converged => {}
                     DecisionArbiterOutcome::HumanBlockerRaised { blocker } => {
-                        let sync_blocker = blocker.clone();
-                        ctx.state_mut(|s| {
-                            if let Some(fp) = &mut s.feature_planning {
-                                fp.active_blockers.push(blocker);
-                                fp.resume_stage_after_blocker = Some(resume_stage);
-                                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
-                                s.phase_label = "feature_parked_human_blocker".into();
-                            }
-                        });
-                        sync_recorded_blocker_to_ledger(
+                        sync_and_park_human_blocker(
                             ctx,
-                            feature_id.clone(),
                             input.workitem_id.clone(),
+                            feature_id.clone(),
                             planning_revision,
-                            sync_blocker,
+                            blocker,
+                            resume_stage,
                         )
                         .await?;
                         return Ok(());
                     }
                     DecisionArbiterOutcome::ImpasseEscalated { blocker } => {
                         if involvement == FeatureInvolvement::Autonomous {
-                            let sync_blocker = blocker.clone();
-                            ctx.state_mut(|s| {
-                                if let Some(fp) = &mut s.feature_planning {
-                                    fp.active_blockers.push(blocker);
-                                    fp.resume_stage_after_blocker = Some(resume_stage);
-                                    fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
-                                    s.phase_label = "feature_parked_human_blocker".into();
-                                }
-                            });
-                            sync_recorded_blocker_to_ledger(
+                            sync_and_park_human_blocker(
                                 ctx,
-                                feature_id.clone(),
                                 input.workitem_id.clone(),
+                                feature_id.clone(),
                                 planning_revision,
-                                sync_blocker,
+                                blocker,
+                                resume_stage,
                             )
                             .await?;
                             return Ok(());
@@ -2399,6 +2512,12 @@ async fn execute_feature_decompose_stage(
 
     // Enforce `FeaturePlanningLimits::max_delivery_tickets` safety ceiling (Spec §8.1, §8.5).
     if plan.children.len() > limits.max_delivery_tickets as usize {
+        let observed_tickets = plan.children.len().min(u32::MAX as usize) as u32;
+        ctx.state_mut(|s| {
+            if let Some(fp) = &mut s.feature_planning {
+                fp.last_observed_ticket_count = observed_tickets;
+            }
+        });
         let now_ms = deterministic_workflow_time_ms(ctx) as i64;
         let run_id = allocate_deterministic_run_id(ctx);
         let blocker = build_cap_exceeded_blocker(
@@ -2416,47 +2535,22 @@ async fn execute_feature_decompose_stage(
             planning_revision,
             now_ms,
         );
-        let sync_blocker = blocker.clone();
-        ctx.state_mut(|s| {
-            if let Some(fp) = &mut s.feature_planning {
-                fp.active_blockers.push(blocker);
-                fp.resume_stage_after_blocker = Some(FeaturePlanningStage::Decompose);
-                fp.stage = FeaturePlanningStage::ParkedOnHumanBlocker;
-                s.phase_label = "feature_parked_human_blocker".into();
-            }
-        });
-        sync_recorded_blocker_to_ledger(
+        sync_and_park_human_blocker(
             ctx,
-            feature_id,
             input.workitem_id.clone(),
+            feature_id,
             planning_revision,
-            sync_blocker,
+            blocker,
+            FeaturePlanningStage::Decompose,
         )
         .await?;
         return Ok(());
     }
 
-    // Replay gate (Finding 1): evaluate `FEATURE_AUTONOMOUS_APPROVE_V2_PATCH` strictly inside the
-    // autonomous branch so legacy non-feature and non-autonomous histories emit ZERO extra patch
-    // markers while existing `feature-involvement-v1` autonomous histories replay cleanly!
-    let autonomous_two_step = involvement == FeatureInvolvement::Autonomous
-        && ctx.patched(FEATURE_AUTONOMOUS_APPROVE_V2_PATCH);
-    let publish_plan_auth = match involvement {
-        FeatureInvolvement::Autonomous if !autonomous_two_step => {
-            PlanAuthorization::PolicyAuthorized {
-                planning_revision,
-                plan_sha256: compute_decompose_plan_sha256(&plan),
-                approved_child_issue_numbers: Vec::new(),
-            }
-        }
-        FeatureInvolvement::Autonomous
-        | FeatureInvolvement::Checkpoint
-        | FeatureInvolvement::HandsOn => PlanAuthorization::AwaitingOperator,
-    };
-
     // Step 1: Materialize all sub-issues & `blocked_by` edges as `tsf:proposed` (`AwaitingOperator`)
-    // FIRST under v2 so every child receives its concrete GitHub issue number before we freeze an
-    // immutable `PlanAuthorization` bound to `(planning_revision, plan_sha256, approved_child_issue_numbers)`.
+    // FIRST so every child receives its concrete GitHub issue number before we freeze an immutable
+    // `PlanAuthorization` bound to `(planning_revision, plan_sha256, approved_child_issue_numbers)`.
+    // Both `20406fa` and patched v2 runs pass `PlanAuthorization::AwaitingOperator` here!
     let pub_out = publish_decompose_effects(
         ctx,
         PublishDecomposeEffectsInput {
@@ -2485,7 +2579,7 @@ async fn execute_feature_decompose_stage(
                 operator_login: operator_login.clone(),
                 prompt_rev,
                 issue_body_sha256,
-                plan_authorization: Some(publish_plan_auth),
+                plan_authorization: Some(PlanAuthorization::AwaitingOperator),
             },
         },
     )
@@ -2537,10 +2631,13 @@ async fn execute_feature_decompose_stage(
                 plan_sha256: plan_sha256.clone(),
                 approved_child_issue_numbers: child_issue_numbers.clone(),
             };
-            if autonomous_two_step {
-                // Persist frozen plan snapshot bound to `(planning_revision, plan_sha256)` BEFORE
-                // initial promotion so both `approve_decompose_plan` and `reconcile_feature_frontier`
-                // can detect any post-approval GitHub DAG mutation fail-closed.
+            // Replay gate: in `20406fa`, autonomous mode scheduled `PublishDecomposeEffects`
+            // followed directly by `ApproveDecomposePlan` (without `RecordApprovedPlanSnapshot`).
+            // Under `FEATURE_AUTONOMOUS_APPROVE_V2_PATCH`, persist the frozen plan snapshot +
+            // SQLite `policy_authorized` state BEFORE `ApproveDecomposePlan`; when unpatched
+            // (`20406fa` history), skip snapshot sync and emit the exact `ApproveDecomposePlan`
+            // command sequence recorded by `20406fa`!
+            if ctx.patched(FEATURE_AUTONOMOUS_APPROVE_V2_PATCH) {
                 let _ = maybe_sync_feature_ledger_state(
                     ctx,
                     SyncFeatureLedgerStateInput::RecordApprovedPlanSnapshot {
@@ -2553,83 +2650,63 @@ async fn execute_feature_decompose_stage(
                         plan_sha256: plan_sha256.clone(),
                         spec_summary_md: spec_summary_md.clone(),
                         ticket_dag: ticket_dag.clone(),
+                        plan_authorization_state: Some("policy_authorized".into()),
                     },
                 )
                 .await?;
-
-                // Step 2 (Autonomous v2): Promote strictly the unblocked frontier via
-                // `approve_decompose_plan` with concrete `approved_child_issue_numbers`, preserving
-                // Project `autonomy_mode`.
-                let approve_run_id = allocate_deterministic_run_id(ctx);
-                let approve_out = approve_decompose_plan(
-                    ctx,
-                    ApproveDecomposePlanInput {
-                        run_id: approve_run_id,
-                        workitem_id: input.workitem_id.clone(),
-                        project_id: input.project_id.clone(),
-                        owner: input.owner.clone(),
-                        repo: input.repo.clone(),
-                        parent_issue_number,
-                        // NON-NEGOTIABLE: preserve Project's real `autonomy_mode`!
-                        autonomy_mode: input.autonomy_mode,
-                        max_project_workitems: input.max_project_workitems,
-                        default_pool: input.default_pool,
-                        base_branch: effective_base_branch,
-                        branch_prefix: input.branch_prefix.clone(),
-                        operator_login,
-                        plan_authorization: Some(policy_auth.clone()),
-                        max_parallel_tickets,
-                        already_dispatched_issue_numbers: already_dispatched,
-                        parked_branch_issue_numbers: parked_branches,
-                        verified_merged_issue_numbers: verified_merged,
-                    },
-                )
-                .await?;
-
-                ctx.state_mut(|s| {
-                    s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
-                    s.decomposed_child_issues = child_issue_numbers;
-                    let Some(fp) = &mut s.feature_planning else {
-                        return;
-                    };
-                    fp.ticket_dag = ticket_dag;
-                    fp.current_plan_sha256 = Some(plan_sha256);
-                    fp.plan_authorization = policy_auth;
-                    for started in &approve_out.started_frontier_issue_numbers {
-                        if !fp.dispatched_child_issues.contains(started) {
-                            fp.dispatched_child_issues.push(*started);
-                        }
-                    }
-                    fp.blocked_child_issues = if approve_out.blocked_issue_numbers.is_empty() {
-                        blocked_children
-                    } else {
-                        approve_out.blocked_issue_numbers
-                    };
-                    fp.stage = FeaturePlanningStage::FrontierActive;
-                    s.phase_label = "feature_frontier_active".into();
-                });
-            } else {
-                // Legacy `feature-involvement-v1` replay branch: frontier was promoted inside
-                // `publish_decompose_effects` without a separate `approve_decompose_plan` call.
-                ctx.state_mut(|s| {
-                    s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
-                    s.decomposed_child_issues = child_issue_numbers;
-                    let Some(fp) = &mut s.feature_planning else {
-                        return;
-                    };
-                    fp.ticket_dag = ticket_dag;
-                    fp.current_plan_sha256 = Some(plan_sha256);
-                    fp.plan_authorization = policy_auth;
-                    for started in &pub_out.frontier_started {
-                        if !fp.dispatched_child_issues.contains(started) {
-                            fp.dispatched_child_issues.push(*started);
-                        }
-                    }
-                    fp.blocked_child_issues = blocked_children;
-                    fp.stage = FeaturePlanningStage::FrontierActive;
-                    s.phase_label = "feature_frontier_active".into();
-                });
             }
+
+            // Step 2 (Autonomous — both `20406fa` replay and v2): Promote strictly the unblocked
+            // frontier via `approve_decompose_plan` with concrete `approved_child_issue_numbers`,
+            // preserving Project `autonomy_mode`.
+            let approve_run_id = allocate_deterministic_run_id(ctx);
+            let approve_out = approve_decompose_plan(
+                ctx,
+                ApproveDecomposePlanInput {
+                    run_id: approve_run_id,
+                    workitem_id: input.workitem_id.clone(),
+                    project_id: input.project_id.clone(),
+                    owner: input.owner.clone(),
+                    repo: input.repo.clone(),
+                    parent_issue_number,
+                    // NON-NEGOTIABLE: preserve Project's real `autonomy_mode`!
+                    autonomy_mode: input.autonomy_mode,
+                    max_project_workitems: input.max_project_workitems,
+                    default_pool: input.default_pool,
+                    base_branch: effective_base_branch,
+                    branch_prefix: input.branch_prefix.clone(),
+                    operator_login,
+                    plan_authorization: Some(policy_auth.clone()),
+                    max_parallel_tickets,
+                    already_dispatched_issue_numbers: already_dispatched,
+                    parked_branch_issue_numbers: parked_branches,
+                    verified_merged_issue_numbers: verified_merged,
+                },
+            )
+            .await?;
+
+            ctx.state_mut(|s| {
+                s.completed_decompose_runs = s.completed_decompose_runs.saturating_add(1);
+                s.decomposed_child_issues = child_issue_numbers;
+                let Some(fp) = &mut s.feature_planning else {
+                    return;
+                };
+                fp.ticket_dag = ticket_dag;
+                fp.current_plan_sha256 = Some(plan_sha256);
+                fp.plan_authorization = policy_auth;
+                for started in &approve_out.started_frontier_issue_numbers {
+                    if !fp.dispatched_child_issues.contains(started) {
+                        fp.dispatched_child_issues.push(*started);
+                    }
+                }
+                fp.blocked_child_issues = if approve_out.blocked_issue_numbers.is_empty() {
+                    blocked_children
+                } else {
+                    approve_out.blocked_issue_numbers
+                };
+                fp.stage = FeaturePlanningStage::FrontierActive;
+                s.phase_label = "feature_frontier_active".into();
+            });
         }
         FeatureInvolvement::Checkpoint | FeatureInvolvement::HandsOn => {
             let compiled_pkg = ctx.state_mut(|s| {

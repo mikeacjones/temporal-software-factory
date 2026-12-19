@@ -24,13 +24,13 @@ use tsf_adapters::host_checks::{
 };
 use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
-use tsf_adapters::ledger_sessions::CreateHumanOnlyBlockerParams;
+use tsf_adapters::ledger_sessions::{CreateHumanOnlyBlockerParams, scrub_json_value};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, HostConfig, ProjectsConfig, RunnerPool};
 use tsf_policy::console_contracts::{
     CheckpointPackageDto, ConsoleFeatureInvolvement, ConsoleFeaturePlanningLimits,
-    ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus,
+    ConsoleHumanOnlyBlockerKind, ConsoleHumanOnlyBlockerStatus, ConsolePlanAuthorizationState,
 };
 use tsf_policy::contract::{compute_contract_sha256, parse_verification_contract};
 use tsf_policy::decompose::{
@@ -479,12 +479,17 @@ pub fn sync_feature_ledger_state_with_ledger(
                     spec_summary_md: package.spec_summary_md.clone(),
                     ticket_dag: package.ticket_dag.clone(),
                 };
-                if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
-                    let _ = atomic_write_json_bytes(
-                        &plan_auth_snapshot_path(dir, &package.plan_sha256),
-                        &bytes,
-                    );
-                }
+                let bytes = serde_json::to_vec_pretty(&snap).map_err(|err| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "failed to serialize pending checkpoint plan snapshot: {err}"
+                    ))))
+                })?;
+                atomic_write_json_bytes(&plan_auth_snapshot_path(dir, &package.plan_sha256), &bytes)
+                    .map_err(|err| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("failed to persist pending checkpoint plan snapshot: {err}"),
+                        )))
+                    })?;
             }
 
             let dto = CheckpointPackageDto {
@@ -512,6 +517,51 @@ pub fn sync_feature_ledger_state_with_ledger(
                 },
             };
 
+            let blocked_by_edges: Vec<serde_json::Value> = package
+                .ticket_dag
+                .iter()
+                .flat_map(|n| {
+                    n.blocked_by_issue_numbers.iter().map(move |&dep| {
+                        serde_json::json!({
+                            "issue_number": n.issue_number,
+                            "node_slug": n.node_slug,
+                            "blocked_by_issue_number": dep,
+                        })
+                    })
+                })
+                .collect();
+            let verification_contracts: Vec<serde_json::Value> = package
+                .ticket_dag
+                .iter()
+                .map(|n| {
+                    serde_json::json!({
+                        "issue_number": n.issue_number,
+                        "node_slug": n.node_slug,
+                        "title": n.title,
+                        "contract_sha256": n.contract_sha256,
+                        "blocked_by_issue_numbers": n.blocked_by_issue_numbers,
+                    })
+                })
+                .collect();
+            let pending_impasses: Vec<serde_json::Value> = package
+                .pending_impasse_blockers
+                .iter()
+                .filter_map(|b| serde_json::to_value(b).ok())
+                .collect();
+            let mut extras = serde_json::Map::new();
+            extras.insert(
+                "blocked_by_edges".to_string(),
+                serde_json::Value::Array(blocked_by_edges),
+            );
+            extras.insert(
+                "verification_contracts".to_string(),
+                serde_json::Value::Array(verification_contracts),
+            );
+            extras.insert(
+                "pending_impasses".to_string(),
+                serde_json::Value::Array(pending_impasses),
+            );
+
             let guard = ledger.lock().expect("poisoned RunsLedger mutex");
             let exists = guard
                 .get_feature_request(&feature_id)
@@ -531,7 +581,7 @@ pub fn sync_feature_ledger_state_with_ledger(
                 });
             }
             guard
-                .record_pending_feature_checkpoint(&dto, now_ms)
+                .record_pending_feature_checkpoint_with_details(&dto, Some(&extras), now_ms)
                 .map_err(|e| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
                         format!("RunsLedger::record_pending_feature_checkpoint failed: {e}"),
@@ -552,6 +602,7 @@ pub fn sync_feature_ledger_state_with_ledger(
             planning_revision,
             spec_summary_md,
             ticket_dag,
+            plan_authorization_state,
             ..
         } => {
             if let Some(dir) = state_dir
@@ -574,6 +625,36 @@ pub fn sync_feature_ledger_state_with_ledger(
                             format!("failed to persist approved plan snapshot: {err}"),
                         )))
                     })?;
+            }
+            if !plan_sha256.trim().is_empty() {
+                let auth_state = plan_authorization_state
+                    .as_deref()
+                    .and_then(ConsolePlanAuthorizationState::parse_db_str)
+                    .unwrap_or(ConsolePlanAuthorizationState::PolicyAuthorized);
+                let guard = ledger.lock().expect("poisoned RunsLedger mutex");
+                let exists = guard
+                    .get_feature_request(&feature_id)
+                    .map_err(|e| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("RunsLedger::get_feature_request failed: {e}"),
+                        )))
+                    })?
+                    .is_some();
+                if exists {
+                    guard
+                        .record_feature_plan_authorization(
+                            &feature_id,
+                            planning_revision,
+                            auth_state,
+                            &plan_sha256,
+                            now_ms,
+                        )
+                        .map_err(|e| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!("RunsLedger::record_feature_plan_authorization failed: {e}"),
+                            )))
+                        })?;
+                }
             }
             Ok(SyncFeatureLedgerStateOutput {
                 synced: true,
@@ -608,6 +689,24 @@ pub fn sync_feature_ledger_state_with_ledger(
                 });
             }
 
+            let effective_workitem_id = if !blocker.workitem_id.trim().is_empty() {
+                blocker.workitem_id.clone()
+            } else {
+                workitem_id
+            };
+            let verification = serde_json::to_value(&blocker.verification).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "serialize VerificationRequirement failed: {e}"
+                ))))
+            })?;
+            let scrubbed_verification = scrub_json_value(&verification);
+            let canonical_verification_json =
+                serde_json::to_string(&scrubbed_verification).map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                        "canonicalize VerificationRequirement failed: {e}"
+                    ))))
+                })?;
+
             let console_kind = policy_to_console_blocker_kind(blocker.kind);
             let existing_blockers = guard.list_feature_blockers(&feature_id).map_err(|e| {
                 ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
@@ -615,15 +714,18 @@ pub fn sync_feature_ledger_state_with_ledger(
                 ))))
             })?;
             if let Some(existing) = existing_blockers.into_iter().find(|b| {
+                let existing_verif_json =
+                    serde_json::to_string(&b.verification).unwrap_or_default();
                 matches!(
                     b.status,
                     ConsoleHumanOnlyBlockerStatus::Open | ConsoleHumanOnlyBlockerStatus::Verifying
                 ) && (b.blocker_id == blocker.blocker_id
-                    || (b.workitem_id == workitem_id
+                    || (b.workitem_id == effective_workitem_id
                         && b.kind == console_kind
                         && b.planning_revision == planning_revision
                         && b.summary == blocker.summary
-                        && b.required_action == blocker.required_action))
+                        && b.required_action == blocker.required_action
+                        && existing_verif_json == canonical_verification_json))
             }) {
                 return Ok(SyncFeatureLedgerStateOutput {
                     synced: true,
@@ -632,15 +734,10 @@ pub fn sync_feature_ledger_state_with_ledger(
                 });
             }
 
-            let verification = serde_json::to_value(&blocker.verification).map_err(|e| {
-                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                    "serialize VerificationRequirement failed: {e}"
-                ))))
-            })?;
             let created = guard
                 .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
                     feature_id: feature_id.clone(),
-                    workitem_id,
+                    workitem_id: effective_workitem_id,
                     kind: console_kind,
                     summary: blocker.summary,
                     required_action: blocker.required_action,
@@ -719,6 +816,58 @@ pub fn sync_feature_ledger_state_with_ledger(
                 synced: true,
                 ledger_blocker_id: Some(blocker_id),
                 detail: format!("marked blocker resolved on feature '{target_feature_id}'"),
+            })
+        }
+        SyncFeatureLedgerStateInput::MarkBlockerVerificationFailed {
+            feature_id,
+            blocker_id,
+            reason,
+        } => {
+            let guard = ledger.lock().expect("poisoned RunsLedger mutex");
+            let existing = guard.get_human_only_blocker(&blocker_id).map_err(|e| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                    "RunsLedger::get_human_only_blocker failed: {e}"
+                ))))
+            })?;
+            let Some(existing) = existing else {
+                return Ok(SyncFeatureLedgerStateOutput {
+                    synced: false,
+                    ledger_blocker_id: None,
+                    detail: format!(
+                        "blocker '{blocker_id}' not present in RunsLedger; skipped verification-failed sync"
+                    ),
+                });
+            };
+            if existing.status == ConsoleHumanOnlyBlockerStatus::Resolved {
+                return Ok(SyncFeatureLedgerStateOutput {
+                    synced: false,
+                    ledger_blocker_id: Some(blocker_id),
+                    detail: "human_only_blocker already resolved in RunsLedger".into(),
+                });
+            }
+            let target_feature_id = if !feature_id.trim().is_empty() {
+                feature_id
+            } else {
+                existing.feature_id
+            };
+            guard
+                .reopen_human_only_blocker_after_failed_verification(
+                    &target_feature_id,
+                    &blocker_id,
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!(
+                            "RunsLedger::reopen_human_only_blocker_after_failed_verification failed: {e}"
+                        ),
+                    )))
+                })?;
+            Ok(SyncFeatureLedgerStateOutput {
+                synced: true,
+                ledger_blocker_id: Some(blocker_id),
+                detail: format!(
+                    "reopened blocker on feature '{target_feature_id}' after failed verification: {reason}"
+                ),
             })
         }
     }
@@ -1189,87 +1338,104 @@ impl LiveDecomposeExecutor {
             });
         }
 
-        // Check 1: If a frozen plan-auth snapshot exists for `expected_plan_sha`, recompute
-        // canonical `compute_feature_plan_sha256` from the LIVE GitHub children & LIVE edges!
+        // Check 1 (fail-closed, Spec §8.3): Frozen plan-auth snapshot MUST exist and parse cleanly
+        // so we recompute canonical `compute_feature_plan_sha256` from LIVE GitHub children & edges!
         let auth_snap_path = plan_auth_snapshot_path(&self.cfg.state_dir, expected_plan_sha);
-        if let Ok(raw) = fs::read_to_string(&auth_snap_path)
-            && let Ok(snap) = serde_json::from_str::<FrozenPlanAuthSnapshot>(&raw)
-        {
-            if snap.planning_revision != planning_revision {
-                return Err(format!(
-                    "post-approval plan revision mismatch: frozen snapshot rev {}, plan_auth rev {planning_revision}",
-                    snap.planning_revision
-                ));
-            }
-            let mut live_nodes_for_plan = Vec::with_capacity(snap.ticket_dag.len());
-            for expected_node in &snap.ticket_dag {
-                if let Some(live_node) = live_checkpoint_by_num.get(&expected_node.issue_number) {
-                    live_nodes_for_plan.push(live_node.clone());
-                } else if let Some(&sub) = subs_by_num.get(&expected_node.issue_number) {
-                    let marker = parse_decompose_marker(&sub.body).ok_or_else(|| {
+        let raw_auth = fs::read_to_string(&auth_snap_path).map_err(|err| {
+            format!(
+                "post-approval DAG integrity failure: frozen plan-auth snapshot missing or unreadable at '{}': {err}",
+                auth_snap_path.display()
+            )
+        })?;
+        let snap: FrozenPlanAuthSnapshot = serde_json::from_str(&raw_auth).map_err(|err| {
+            format!(
+                "post-approval DAG integrity failure: corrupt frozen plan-auth snapshot at '{}': {err}",
+                auth_snap_path.display()
+            )
+        })?;
+        if snap.planning_revision != planning_revision {
+            return Err(format!(
+                "post-approval plan revision mismatch: frozen snapshot rev {}, plan_auth rev {planning_revision}",
+                snap.planning_revision
+            ));
+        }
+        let mut live_nodes_for_plan = Vec::with_capacity(snap.ticket_dag.len());
+        for expected_node in &snap.ticket_dag {
+            if let Some(live_node) = live_checkpoint_by_num.get(&expected_node.issue_number) {
+                live_nodes_for_plan.push(live_node.clone());
+            } else if let Some(&sub) = subs_by_num.get(&expected_node.issue_number) {
+                let marker = parse_decompose_marker(&sub.body).ok_or_else(|| {
+                    format!(
+                        "post-approval DAG mutation: child #{} missing decompose marker",
+                        expected_node.issue_number
+                    )
+                })?;
+                let parsed_contract = parse_verification_contract(&sub.body)
+                    .map_err(|e| {
                         format!(
-                            "post-approval DAG mutation: child #{} missing decompose marker",
+                            "post-approval DAG mutation: child #{} invalid VerificationContract: {e}",
+                            expected_node.issue_number
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        format!(
+                            "post-approval DAG mutation: child #{} missing VerificationContract",
                             expected_node.issue_number
                         )
                     })?;
-                    let parsed_contract = parse_verification_contract(&sub.body)
-                        .map_err(|e| {
-                            format!(
-                                "post-approval DAG mutation: child #{} invalid VerificationContract: {e}",
-                                expected_node.issue_number
-                            )
-                        })?
-                        .ok_or_else(|| {
-                            format!(
-                                "post-approval DAG mutation: child #{} missing VerificationContract",
-                                expected_node.issue_number
-                            )
-                        })?;
-                    let mut deps = live_deps_by_issue
-                        .get(&expected_node.issue_number)
-                        .cloned()
-                        .unwrap_or_default();
-                    deps.sort_unstable();
-                    deps.dedup();
-                    live_nodes_for_plan.push(CheckpointTicketNode {
-                        node_slug: marker.node_slug,
-                        issue_number: expected_node.issue_number,
-                        title: sub.title.clone(),
-                        blocked_by_issue_numbers: deps,
-                        contract_sha256: parsed_contract.contract_sha256,
-                    });
-                } else {
-                    return Err(format!(
-                        "post-approval DAG mutation: child #{} from approved plan is missing on GitHub",
-                        expected_node.issue_number
-                    ));
-                }
-            }
-            let recomputed_plan_sha = compute_feature_plan_sha256(
-                snap.planning_revision,
-                &snap.spec_summary_md,
-                &live_nodes_for_plan,
-            );
-            if recomputed_plan_sha != expected_plan_sha {
+                let mut deps = live_deps_by_issue
+                    .get(&expected_node.issue_number)
+                    .cloned()
+                    .unwrap_or_default();
+                deps.sort_unstable();
+                deps.dedup();
+                live_nodes_for_plan.push(CheckpointTicketNode {
+                    node_slug: marker.node_slug,
+                    issue_number: expected_node.issue_number,
+                    title: sub.title.clone(),
+                    blocked_by_issue_numbers: deps,
+                    contract_sha256: parsed_contract.contract_sha256,
+                });
+            } else {
                 return Err(format!(
-                    "post-approval DAG mutation detected: recomputed plan_sha256 '{recomputed_plan_sha}' does not match authorized '{expected_plan_sha}'"
+                    "post-approval DAG mutation: child #{} from approved plan is missing on GitHub",
+                    expected_node.issue_number
                 ));
             }
         }
+        let recomputed_plan_sha = compute_feature_plan_sha256(
+            snap.planning_revision,
+            &snap.spec_summary_md,
+            &live_nodes_for_plan,
+        );
+        if recomputed_plan_sha != expected_plan_sha {
+            return Err(format!(
+                "post-approval DAG mutation detected: recomputed plan_sha256 '{recomputed_plan_sha}' does not match authorized '{expected_plan_sha}'"
+            ));
+        }
 
-        // Check 2: Verify live child titles, bodies, VerificationContracts, and `blocked_by` edges
-        // against the frozen reconciled parent DAG snapshot captured during `publish_decompose_effects`.
+        // Check 2 (fail-closed, Spec §8.3): Frozen parent DAG snapshot MUST exist and parse cleanly
+        // so live child titles, bodies, VerificationContracts, and `blocked_by` edges are verified!
         let parent_snap_path =
             parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number);
-        if let Ok(raw) = fs::read_to_string(&parent_snap_path)
-            && let Ok(parent_snap) = serde_json::from_str::<FrozenParentDagSnapshot>(&raw)
-        {
-            verify_live_decompose_dag_integrity(
-                approved_children,
-                &parent_snap.children,
-                &live_snapshots,
-            )?;
-        }
+        let raw_parent = fs::read_to_string(&parent_snap_path).map_err(|err| {
+            format!(
+                "post-approval DAG integrity failure: frozen parent DAG snapshot missing or unreadable at '{}': {err}",
+                parent_snap_path.display()
+            )
+        })?;
+        let parent_snap: FrozenParentDagSnapshot =
+            serde_json::from_str(&raw_parent).map_err(|err| {
+                format!(
+                    "post-approval DAG integrity failure: corrupt frozen parent DAG snapshot at '{}': {err}",
+                    parent_snap_path.display()
+                )
+            })?;
+        verify_live_decompose_dag_integrity(
+            approved_children,
+            &parent_snap.children,
+            &live_snapshots,
+        )?;
 
         Ok(())
     }
@@ -2124,17 +2290,25 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         live_dag_sha256: compute_live_decompose_dag_sha256(&snapshot_children),
                         children: snapshot_children,
                     };
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&parent_snapshot) {
-                        let _ = atomic_write_json_bytes(
-                            &parent_dag_snapshot_path(
-                                &self.cfg.state_dir,
-                                &input.owner,
-                                &input.repo,
-                                input.parent_issue_number,
-                            ),
-                            &bytes,
-                        );
-                    }
+                    let bytes = serde_json::to_vec_pretty(&parent_snapshot).map_err(|err| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("failed to serialize frozen parent DAG snapshot: {err}"),
+                        )))
+                    })?;
+                    atomic_write_json_bytes(
+                        &parent_dag_snapshot_path(
+                            &self.cfg.state_dir,
+                            &input.owner,
+                            &input.repo,
+                            input.parent_issue_number,
+                        ),
+                        &bytes,
+                    )
+                    .map_err(|err| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!("failed to persist frozen parent DAG snapshot: {err}"),
+                        )))
+                    })?;
 
                     // Pass 3: When `PlanAuthorization` authorizes promotion (or legacy `autonomous_squash`),
                     // apply `tsf:ready` (strictly AFTER `blocked_by` edges are live!) and kick off
@@ -3133,6 +3307,24 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     ),
                 )));
             }
+            // Persist `parent_issue_number` immediately into `RunsLedger` so activity retries
+            // read the persisted issue number instead of creating a duplicate GitHub issue!
+            {
+                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                guard
+                    .record_feature_parent_issue_number(
+                        &input.feature_id,
+                        created_num,
+                        current_unix_ms(),
+                    )
+                    .map_err(|err| {
+                        ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                            format!(
+                                "failed to persist provisioned parent issue #{created_num} in RunsLedger: {err}"
+                            ),
+                        )))
+                    })?;
+            }
             Ok(EnsureFeatureParentIssueOutput {
                 parent_issue_number: created_num,
                 base_branch: resolved_base_branch,
@@ -3651,12 +3843,40 @@ mod plan_auth_executor_tests {
         );
         assert!(launched.lock().unwrap().is_empty());
 
-        // 1. PolicyAuthorized with concrete child numbers on a Rung-0 HumanMerge Project promotes
-        //    ONLY unblocked #101 to tsf:ready AFTER blocked_by edge is wired, while launched child
-        //    retains HumanMerge!
+        // 1. Persist frozen plan snapshot (matching production `RecordApprovedPlanSnapshot`) so
+        //    fail-closed §8.3 DAG verification passes, then PolicyAuthorized with concrete child
+        //    numbers on a Rung-0 HumanMerge Project promotes ONLY unblocked #101 to tsf:ready
+        //    AFTER blocked_by edge is wired, while launched child retains HumanMerge!
+        let ticket_dag: Vec<CheckpointTicketNode> = pub_empty
+            .reconciled_nodes
+            .iter()
+            .map(|n| CheckpointTicketNode {
+                node_slug: n.node_slug.clone(),
+                issue_number: n.issue_number,
+                title: n.title.clone(),
+                blocked_by_issue_numbers: n.blocked_by_issue_numbers.clone(),
+                contract_sha256: n.contract_sha256.clone(),
+            })
+            .collect();
+        let real_plan_sha = compute_feature_plan_sha256(1, "spec v1", &ticket_dag);
+        exec.sync_feature_ledger_state(SyncFeatureLedgerStateInput::RecordApprovedPlanSnapshot {
+            feature_id: "feat-50".into(),
+            workitem_id: "workitem/o/r/issue/50".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            parent_issue_number: 50,
+            planning_revision: 1,
+            plan_sha256: real_plan_sha.clone(),
+            spec_summary_md: "spec v1".into(),
+            ticket_dag,
+            plan_authorization_state: Some("policy_authorized".into()),
+        })
+        .await
+        .expect("record approved plan snapshot");
+
         let auth = PlanAuthorization::PolicyAuthorized {
             planning_revision: 1,
-            plan_sha256: "plan-sha-1".into(),
+            plan_sha256: real_plan_sha,
             approved_child_issue_numbers: vec![101, 102],
         };
         let approve_out = exec
@@ -4601,6 +4821,592 @@ mod plan_auth_executor_tests {
         assert_eq!(
             verify_host_command_probe("arbitrary_shell_cmd", "bad", Some(tmp.path()), None).status,
             CheckStatus::Fail
+        );
+    }
+
+    #[tokio::test]
+    async fn p3e_polish_dag_snapshot_fail_closed_branch_blocker_isolation_and_ledger_sync() {
+        use tsf_adapters::ledger_sessions::CreateFeatureRequestParams;
+        use tsf_policy::feature::{
+            CheckpointReviewPackage, FeaturePlanningLimits, HumanOnlyBlocker,
+        };
+        use tsf_workflows::activities::{
+            EnsureFeatureParentIssueInput, SyncFeatureLedgerStateInput,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gh_state = Arc::new(Mutex::new(MockGhState::default()));
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().expect("ledger")));
+        let exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+            state_dir: tmp.path().to_path_buf(),
+            ledger: Arc::clone(&ledger),
+            github: Arc::new(MockGh {
+                st: Arc::clone(&gh_state),
+            }),
+            trigger_client: Some(Arc::new(RecordingTrigger {
+                launched: Arc::clone(&launched),
+            })),
+            ops_sink: None,
+        })
+        .with_mutation_pacing(Duration::ZERO, Arc::new(NoopPacer));
+
+        let mk_contract = |cmd: &str| VerificationContract {
+            expected_change_kind: ChangeKind::NewFeature,
+            verifications: vec![ContractCheck {
+                name: "unit".into(),
+                cmd: cmd.into(),
+                tier: CheckTier::Hermetic,
+                expect_fail_on_base: false,
+            }],
+            must_touch_globs: vec!["src/**".into()],
+            must_not_modify_globs: vec![],
+            behavioral_criteria: vec!["Positive: verified".into()],
+        };
+        let plan = DecomposePlanProposal {
+            rationale_md: Some("Two-node DAG".into()),
+            children: vec![
+                ChildSpec {
+                    id: "a".into(),
+                    title: "Node A".into(),
+                    body_md: "Do A".into(),
+                    depends_on: vec![],
+                    contract: Some(mk_contract("echo a")),
+                },
+                ChildSpec {
+                    id: "b".into(),
+                    title: "Node B".into(),
+                    body_md: "Do B".into(),
+                    depends_on: vec!["a".into()],
+                    contract: Some(mk_contract("echo b")),
+                },
+            ],
+        };
+        let pub_out = exec
+            .publish_decompose_effects(PublishDecomposeEffectsInput {
+                run_id: RunId::from_parts(100, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                epoch_id: 1,
+                pool: RunnerPool::LinuxStandard,
+                harness: None,
+                model: None,
+                duration_ms: 10,
+                started_at_ms: 900,
+                finished_at_ms: 910,
+                usage: UsageStats::default(),
+                effect: DecomposeEffectKind::Plan {
+                    plan: plan.clone(),
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    max_project_workitems: 4,
+                    default_pool: RunnerPool::LinuxStandard,
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                    operator_login: "mikeacjones".into(),
+                    prompt_rev: 1,
+                    issue_body_sha256: "sha".into(),
+                    plan_authorization: Some(PlanAuthorization::AwaitingOperator),
+                },
+            })
+            .await
+            .expect("publish");
+
+        let ticket_dag: Vec<CheckpointTicketNode> = pub_out
+            .reconciled_nodes
+            .iter()
+            .map(|n| CheckpointTicketNode {
+                node_slug: n.node_slug.clone(),
+                issue_number: n.issue_number,
+                title: n.title.clone(),
+                blocked_by_issue_numbers: n.blocked_by_issue_numbers.clone(),
+                contract_sha256: n.contract_sha256.clone(),
+            })
+            .collect();
+        let plan_sha = compute_feature_plan_sha256(1, "spec v1", &ticket_dag);
+        let auth = PlanAuthorization::PolicyAuthorized {
+            planning_revision: 1,
+            plan_sha256: plan_sha.clone(),
+            approved_child_issue_numbers: vec![101, 102],
+        };
+
+        // --- #11A: Missing FrozenPlanAuthSnapshot MUST fail closed on approve & reconcile ---
+        let approve_missing_auth = exec
+            .approve_decompose_plan(ApproveDecomposePlanInput {
+                run_id: RunId::from_parts(101, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 4,
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                plan_authorization: Some(auth.clone()),
+                max_parallel_tickets: Some(2),
+                already_dispatched_issue_numbers: vec![],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await;
+        assert!(
+            approve_missing_auth.is_err(),
+            "missing FrozenPlanAuthSnapshot must fail closed on approve_decompose_plan"
+        );
+        let rec_missing_auth = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(102, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: None,
+                merged_pr_number: None,
+                merged_commit_sha: None,
+                plan_authorization: auth.clone(),
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 4,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile response");
+        assert!(!rec_missing_auth.merge_verified);
+        assert!(rec_missing_auth.started_frontier_issue_numbers.is_empty());
+        assert!(
+            rec_missing_auth
+                .verification_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("snapshot missing")
+        );
+
+        // --- #11B: Corrupt FrozenPlanAuthSnapshot MUST fail closed on approve & reconcile ---
+        let auth_snap = plan_auth_snapshot_path(tmp.path(), &plan_sha);
+        fs::write(&auth_snap, "{corrupt json").expect("write corrupt auth snapshot");
+        assert!(
+            exec.approve_decompose_plan(ApproveDecomposePlanInput {
+                run_id: RunId::from_parts(103, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 4,
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                plan_authorization: Some(auth.clone()),
+                max_parallel_tickets: Some(2),
+                already_dispatched_issue_numbers: vec![],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .is_err()
+        );
+        let rec_corrupt_auth = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(104, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: None,
+                merged_pr_number: None,
+                merged_commit_sha: None,
+                plan_authorization: auth.clone(),
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 4,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile corrupt auth");
+        assert!(!rec_corrupt_auth.merge_verified);
+        assert!(
+            rec_corrupt_auth
+                .verification_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("corrupt")
+        );
+
+        // --- #17: RecordPendingCheckpoint persists blocked_by_edges, verification_contracts, pending_impasses;
+        //          RecordApprovedPlanSnapshot persists policy_authorized + authorized_plan_sha256 in SQLite ---
+        let feat = {
+            let guard = ledger.lock().unwrap();
+            guard
+                .create_feature_request(&CreateFeatureRequestParams {
+                    project_id: "proj".into(),
+                    repo: "o/r".into(),
+                    parent_issue_number: 0,
+                    workitem_id: "workitem/o/r/issue/50".into(),
+                    involvement: ConsoleFeatureInvolvement::Checkpoint,
+                    request_body: "Feature spec".into(),
+                    policy_revision: "v3:neon_astra_high_v2".into(),
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                    created_by_principal: "mikeacjones".into(),
+                    now_ms: 1_700_000_000_000,
+                })
+                .expect("create feature")
+        };
+
+        let impasse = HumanOnlyBlocker {
+            blocker_id: "blk-impasse-1".into(),
+            feature_id: feat.feature_id.clone(),
+            workitem_id: "workitem/o/r/issue/50".into(),
+            kind: HumanOnlyBlockerKind::DecisionRoundCapExceeded,
+            summary: "Arbiter impasse on storage engine".into(),
+            required_action: "Choose SQLite vs Postgres".into(),
+            verification: VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "confirm-storage".into(),
+            },
+            planning_revision: 1,
+            created_at_ms: 1_700_000_000_005,
+        };
+        let cp_pkg = CheckpointReviewPackage {
+            feature_id: feat.feature_id.clone(),
+            planning_revision: 1,
+            plan_sha256: plan_sha.clone(),
+            spec_summary_md: "spec v1".into(),
+            wayfinder_decisions: vec![],
+            arbiter_summaries: vec![],
+            ticket_dag: ticket_dag.clone(),
+            setup_prerequisites: vec![],
+            assumptions_and_risks: vec![],
+            limits: FeaturePlanningLimits::default(),
+            plan_authorization: PlanAuthorization::AwaitingOperator,
+            pending_impasse_blockers: vec![impasse],
+        };
+        exec.sync_feature_ledger_state(SyncFeatureLedgerStateInput::RecordPendingCheckpoint {
+            feature_id: feat.feature_id.clone(),
+            planning_revision: 1,
+            package: Box::new(cp_pkg),
+        })
+        .await
+        .expect("sync checkpoint");
+
+        let cp_json = ledger
+            .lock()
+            .unwrap()
+            .get_pending_feature_checkpoint_json(&feat.feature_id)
+            .expect("get cp json")
+            .expect("some cp json");
+        assert_eq!(cp_json["blocked_by_edges"].as_array().unwrap().len(), 1);
+        assert_eq!(cp_json["blocked_by_edges"][0]["issue_number"], 102);
+        assert_eq!(cp_json["blocked_by_edges"][0]["blocked_by_issue_number"], 101);
+        assert_eq!(cp_json["verification_contracts"].as_array().unwrap().len(), 2);
+        assert_eq!(cp_json["pending_impasses"].as_array().unwrap().len(), 1);
+
+        exec.sync_feature_ledger_state(SyncFeatureLedgerStateInput::RecordApprovedPlanSnapshot {
+            feature_id: feat.feature_id.clone(),
+            workitem_id: "workitem/o/r/issue/50".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            parent_issue_number: 50,
+            planning_revision: 1,
+            plan_sha256: plan_sha.clone(),
+            spec_summary_md: "spec v1".into(),
+            ticket_dag: ticket_dag.clone(),
+            plan_authorization_state: Some("policy_authorized".into()),
+        })
+        .await
+        .expect("record approved plan snapshot");
+
+        let updated_feat = ledger
+            .lock()
+            .unwrap()
+            .get_feature_request(&feat.feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated_feat.plan_authorization_state,
+            ConsolePlanAuthorizationState::PolicyAuthorized
+        );
+        assert_eq!(
+            updated_feat.authorized_plan_sha256.as_deref(),
+            Some(plan_sha.as_str())
+        );
+
+        // --- #11C: Missing & corrupt FrozenParentDagSnapshot MUST fail closed on approve & reconcile ---
+        let parent_snap = parent_dag_snapshot_path(tmp.path(), "o", "r", 50);
+        fs::write(&parent_snap, "not-valid-json").expect("corrupt parent snapshot");
+        assert!(
+            exec.approve_decompose_plan(ApproveDecomposePlanInput {
+                run_id: RunId::from_parts(105, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 4,
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                plan_authorization: Some(auth.clone()),
+                max_parallel_tickets: Some(2),
+                already_dispatched_issue_numbers: vec![],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .is_err()
+        );
+        fs::remove_file(&parent_snap).expect("remove parent snapshot");
+        let rec_missing_parent = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(106, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: None,
+                merged_pr_number: None,
+                merged_commit_sha: None,
+                plan_authorization: auth,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 4,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile missing parent");
+        assert!(!rec_missing_parent.merge_verified);
+        assert!(
+            rec_missing_parent
+                .verification_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("parent DAG snapshot missing")
+        );
+
+        // --- #11D: Unwritable state_dir MUST fail closed when writing FrozenParentDagSnapshot ---
+        let blocking_file = tmp.path().join("not-a-dir");
+        fs::write(&blocking_file, "file-not-dir").expect("write blocking file");
+        let bad_dir_exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+            state_dir: blocking_file,
+            ledger: Arc::clone(&ledger),
+            github: Arc::new(MockGh {
+                st: Arc::clone(&gh_state),
+            }),
+            trigger_client: None,
+            ops_sink: None,
+        })
+        .with_mutation_pacing(Duration::ZERO, Arc::new(NoopPacer));
+        let write_fail = bad_dir_exec
+            .publish_decompose_effects(PublishDecomposeEffectsInput {
+                run_id: RunId::from_parts(107, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                epoch_id: 1,
+                pool: RunnerPool::LinuxStandard,
+                harness: None,
+                model: None,
+                duration_ms: 10,
+                started_at_ms: 900,
+                finished_at_ms: 910,
+                usage: UsageStats::default(),
+                effect: DecomposeEffectKind::Plan {
+                    plan,
+                    autonomy_mode: AutonomyMode::HumanMerge,
+                    max_project_workitems: 4,
+                    default_pool: RunnerPool::LinuxStandard,
+                    base_branch: "main".into(),
+                    branch_prefix: "tsf/".into(),
+                    operator_login: "mikeacjones".into(),
+                    prompt_rev: 1,
+                    issue_body_sha256: "sha".into(),
+                    plan_authorization: Some(PlanAuthorization::AwaitingOperator),
+                },
+            })
+            .await;
+        assert!(
+            write_fail.is_err(),
+            "FrozenParentDagSnapshot write failure must fail closed"
+        );
+
+        // --- #12: Distinct branch blockers with identical kind/summary/required_action get DISTINCT ledger IDs ---
+        let branch_blk_a = HumanOnlyBlocker {
+            blocker_id: "blk-branch-101".into(),
+            feature_id: feat.feature_id.clone(),
+            workitem_id: "workitem/o/r/issue/101".into(),
+            kind: HumanOnlyBlockerKind::MissingCredential,
+            summary: "Missing external API key".into(),
+            required_action: "Add secret to Keychain".into(),
+            verification: VerificationRequirement::CredentialPresent {
+                account: "shared-key".into(),
+            },
+            planning_revision: 1,
+            created_at_ms: 1_700_000_000_010,
+        };
+        let branch_blk_b = HumanOnlyBlocker {
+            blocker_id: "blk-branch-102".into(),
+            feature_id: feat.feature_id.clone(),
+            workitem_id: "workitem/o/r/issue/102".into(),
+            kind: HumanOnlyBlockerKind::MissingCredential,
+            summary: "Missing external API key".into(),
+            required_action: "Add secret to Keychain".into(),
+            verification: VerificationRequirement::CredentialPresent {
+                account: "shared-key".into(),
+            },
+            planning_revision: 1,
+            created_at_ms: 1_700_000_000_011,
+        };
+        let branch_blk_a_diff_verif = HumanOnlyBlocker {
+            blocker_id: "blk-branch-101-other-cred".into(),
+            feature_id: feat.feature_id.clone(),
+            workitem_id: "workitem/o/r/issue/101".into(),
+            kind: HumanOnlyBlockerKind::MissingCredential,
+            summary: "Missing external API key".into(),
+            required_action: "Add secret to Keychain".into(),
+            verification: VerificationRequirement::CredentialPresent {
+                account: "other-key".into(),
+            },
+            planning_revision: 1,
+            created_at_ms: 1_700_000_000_012,
+        };
+        let sync_a = exec
+            .sync_feature_ledger_state(SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker {
+                feature_id: feat.feature_id.clone(),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                planning_revision: 1,
+                blocker: branch_blk_a,
+            })
+            .await
+            .expect("sync branch A");
+        let sync_b = exec
+            .sync_feature_ledger_state(SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker {
+                feature_id: feat.feature_id.clone(),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                planning_revision: 1,
+                blocker: branch_blk_b,
+            })
+            .await
+            .expect("sync branch B");
+        let sync_a2 = exec
+            .sync_feature_ledger_state(SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker {
+                feature_id: feat.feature_id.clone(),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                planning_revision: 1,
+                blocker: branch_blk_a_diff_verif,
+            })
+            .await
+            .expect("sync branch A diff verif");
+        let id_a = sync_a.ledger_blocker_id.unwrap();
+        let id_b = sync_b.ledger_blocker_id.unwrap();
+        let id_a2 = sync_a2.ledger_blocker_id.unwrap();
+        assert_ne!(id_a, id_b, "distinct branch blockers must never collapse into one ledger ID");
+        assert_ne!(id_a, id_a2, "distinct verification requirements must never collapse");
+
+        // --- #16: MarkBlockerVerificationFailed reopens verifying -> open ---
+        {
+            let guard = ledger.lock().unwrap();
+            guard
+                .mark_human_only_blocker_verifying(&feat.feature_id, &id_a, "mikeacjones", "probe")
+                .expect("mark verifying");
+            assert_eq!(
+                guard.get_human_only_blocker(&id_a).unwrap().unwrap().status,
+                ConsoleHumanOnlyBlockerStatus::Verifying
+            );
+        }
+        exec.sync_feature_ledger_state(
+            SyncFeatureLedgerStateInput::MarkBlockerVerificationFailed {
+                feature_id: feat.feature_id.clone(),
+                blocker_id: id_a.clone(),
+                reason: "keychain lookup failed on worker".into(),
+            },
+        )
+        .await
+        .expect("mark verification failed");
+        assert_eq!(
+            ledger
+                .lock()
+                .unwrap()
+                .get_human_only_blocker(&id_a)
+                .unwrap()
+                .unwrap()
+                .status,
+            ConsoleHumanOnlyBlockerStatus::Open
+        );
+        // Resolving branch A does NOT resolve branch B!
+        exec.sync_feature_ledger_state(SyncFeatureLedgerStateInput::MarkBlockerResolved {
+            feature_id: feat.feature_id.clone(),
+            blocker_id: id_a.clone(),
+            resolved_by_principal: Some("mikeacjones".into()),
+            resolution_note: "verified".into(),
+        })
+        .await
+        .expect("resolve A");
+        assert_eq!(
+            ledger.lock().unwrap().get_human_only_blocker(&id_a).unwrap().unwrap().status,
+            ConsoleHumanOnlyBlockerStatus::Resolved
+        );
+        assert_eq!(
+            ledger.lock().unwrap().get_human_only_blocker(&id_b).unwrap().unwrap().status,
+            ConsoleHumanOnlyBlockerStatus::Open
+        );
+
+        // --- #15: EnsureFeatureParentIssue persists parent_issue_number so retries reuse it ---
+        let p1 = exec
+            .ensure_feature_parent_issue(EnsureFeatureParentIssueInput {
+                feature_id: feat.feature_id.clone(),
+                workitem_id: "workitem/o/r/issue/0".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                request_prompt: "Provision once".into(),
+            })
+            .await
+            .expect("provision first");
+        assert!(p1.parent_issue_number > 0);
+        let p2 = exec
+            .ensure_feature_parent_issue(EnsureFeatureParentIssueInput {
+                feature_id: feat.feature_id.clone(),
+                workitem_id: "workitem/o/r/issue/0".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                request_prompt: "Provision once".into(),
+            })
+            .await
+            .expect("provision retry");
+        assert_eq!(
+            p1.parent_issue_number, p2.parent_issue_number,
+            "EnsureFeatureParentIssue retry must reuse persisted parent_issue_number"
         );
     }
 }

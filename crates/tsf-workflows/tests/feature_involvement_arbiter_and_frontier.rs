@@ -2549,3 +2549,330 @@ async fn p3e_part2_empty_approval_rejected_ledger_synced_and_parent_issue_provis
     )
     .await;
 }
+
+/// P3E Polish (#12, #13, #16):
+/// - #13: Verified resolution of `PlanningTurnCapExceeded`, `TicketCapExceeded`, and
+///   `ReplanCapExceeded` advances the effective limit so resuming proceeds without re-parking.
+/// - #16: Failed worker blocker verification emits `MarkBlockerVerificationFailed` so SQLite
+///   reopens `verifying -> open`.
+/// - #12: Branch blockers preserve each branch's own `workitem_id` when synced to `RunsLedger`,
+///   never collapsing into the parent `workitem_id`, and resolving one branch never releases another.
+#[tokio::test]
+async fn p3e_polish_cap_override_branch_workitem_isolation_and_failed_verify_sync() {
+    run_with_local_env(
+        ArbiterScriptMode::ConvergeOnRound2,
+        |client, state| async move {
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 516);
+            let tight_limits = FeaturePlanningLimits {
+                default_involvement: FeatureInvolvement::Checkpoint,
+                max_involvement: FeatureInvolvement::Autonomous,
+                max_decision_rounds: 3,
+                max_planning_turns: 1,
+                max_delivery_tickets: 1,
+                max_replans: 0,
+            };
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-cap-override",
+                            516,
+                            FeatureInvolvement::Checkpoint,
+                            tight_limits,
+                        ),
+                        request_prompt: "Test cap overrides & branch blocker isolation".into(),
+                        decision_topics: vec![],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start cap override workflow");
+
+            // 1. Wayfinder uses turn 1 -> SpecAuthoring hits `PlanningTurnCapExceeded` and parks!
+            let turn_parked = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                    && st
+                        .active_blockers
+                        .iter()
+                        .any(|b| b.kind == HumanOnlyBlockerKind::PlanningTurnCapExceeded)
+            })
+            .await;
+            let turn_blk_id = turn_parked.active_blockers[0].blocker_id.clone();
+
+            // 1a. Failed worker verification (#16): stays parked AND syncs `MarkBlockerVerificationFailed`!
+            state.lock().unwrap().blocker_verification_passes = false;
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: turn_blk_id.clone(),
+                        resolution_note: "bad confirmation".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: false,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("send failing verify");
+            let fail_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let synced_fail = state.lock().unwrap().ledger_sync_calls.iter().any(|op| {
+                    matches!(
+                        op,
+                        SyncFeatureLedgerStateInput::MarkBlockerVerificationFailed {
+                            blocker_id,
+                            ..
+                        } if blocker_id == &turn_blk_id
+                    )
+                });
+                if synced_fail {
+                    break;
+                }
+                assert!(
+                    Instant::now() < fail_deadline,
+                    "expected MarkBlockerVerificationFailed ledger sync on failed verification"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // 1b. Verified resolution of `PlanningTurnCapExceeded` advances `max_planning_turns` ->
+            //     SpecAuthoring runs -> Decompose proposes 2 tickets (> max_delivery_tickets=1) ->
+            //     parks on `TicketCapExceeded` (NOT re-parking on `PlanningTurnCapExceeded`!)
+            state.lock().unwrap().blocker_verification_passes = true;
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: turn_blk_id,
+                        resolution_note: "override turn cap".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("resolve turn cap");
+
+            let ticket_parked =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                        && st
+                            .active_blockers
+                            .iter()
+                            .any(|b| b.kind == HumanOnlyBlockerKind::TicketCapExceeded)
+                })
+                .await;
+            let ticket_blk_id = ticket_parked.active_blockers[0].blocker_id.clone();
+
+            // 2. Verified resolution of `TicketCapExceeded` advances `max_delivery_tickets` ->
+            //    Decompose succeeds cleanly and compiles Checkpoint (`AwaitingPlanApproval`)!
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: ticket_blk_id,
+                        resolution_note: "override ticket cap".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("resolve ticket cap");
+
+            let awaiting_r1 =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                        && st.planning_revision == 1
+                        && st.checkpoint_package.is_some()
+                })
+                .await;
+
+            // 3. Request plan changes with `max_replans == 0` -> parks on `ReplanCapExceeded`!
+            handle
+                .signal(
+                    WorkItemWorkflow::request_feature_plan_changes,
+                    RequestFeaturePlanChangesSignal {
+                        planning_revision: awaiting_r1.planning_revision,
+                        feedback: "Refine ticket split".into(),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("request replan hitting cap");
+
+            let replan_parked =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                        && st
+                            .active_blockers
+                            .iter()
+                            .any(|b| b.kind == HumanOnlyBlockerKind::ReplanCapExceeded)
+                })
+                .await;
+            let replan_blk_id = replan_parked.active_blockers[0].blocker_id.clone();
+
+            // Resolve `ReplanCapExceeded` -> advances `max_replans` -> returns to AwaitingPlanApproval!
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: replan_blk_id,
+                        resolution_note: "override replan cap".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("resolve replan cap");
+
+            let resumed_awaiting =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                        && st.active_blockers.is_empty()
+                })
+                .await;
+            assert_eq!(resumed_awaiting.planning_revision, 1);
+
+            // Retry `request_feature_plan_changes` -> MUST now succeed and produce rev 2!
+            handle
+                .signal(
+                    WorkItemWorkflow::request_feature_plan_changes,
+                    RequestFeaturePlanChangesSignal {
+                        planning_revision: 1,
+                        feedback: "Refine ticket split (approved override)".into(),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("request replan after override");
+
+            let awaiting_r2 =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                        && st.planning_revision == 2
+                        && st.checkpoint_package.is_some()
+                })
+                .await;
+            let pkg_r2 = awaiting_r2.checkpoint_package.clone().expect("rev 2 pkg");
+
+            // Approve rev 2 -> FrontierActive!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_plan,
+                    ApproveFeaturePlanSignal {
+                        planning_revision: 2,
+                        plan_sha256: pkg_r2.plan_sha256,
+                        approved_child_issue_numbers: vec![101, 102],
+                        operator_login: Some("mikeacjones".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("approve rev 2");
+            let _ = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::FrontierActive
+            })
+            .await;
+
+            // 4. #12: Park TWO distinct branches (`101` and `102`) with identical kind/summary/action
+            //    and verify each branch's own `workitem_id` is preserved in `SyncFeatureLedgerState`
+            //    and resolving branch `101` does NOT unpark branch `102`!
+            let wi_101 = workitem_issue_workflow_id("mikeacjones", "demo", 101);
+            let wi_102 = workitem_issue_workflow_id("mikeacjones", "demo", 102);
+            for (issue_num, wi, bid) in [
+                (101u64, wi_101.clone(), "blk-branch-101"),
+                (102u64, wi_102.clone(), "blk-branch-102"),
+            ] {
+                handle
+                    .signal(
+                        WorkItemWorkflow::park_feature_branch_blocker,
+                        ParkBranchBlockerSignal {
+                            branch_issue_number: issue_num,
+                            blocker: HumanOnlyBlocker {
+                                blocker_id: bid.into(),
+                                feature_id: "feat-cap-override".into(),
+                                workitem_id: wi,
+                                kind: HumanOnlyBlockerKind::MissingCredential,
+                                summary: "Missing deploy secret".into(),
+                                required_action: "Add deploy secret".into(),
+                                verification: VerificationRequirement::CredentialPresent {
+                                    account: "deploy-secret".into(),
+                                },
+                                planning_revision: 2,
+                                created_at_ms: 2000,
+                            },
+                        },
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await
+                    .expect("park branch blocker");
+            }
+
+            let sync_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let calls = state.lock().unwrap().ledger_sync_calls.clone();
+                let synced_101 = calls.iter().any(|op| {
+                    matches!(
+                        op,
+                        SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker { workitem_id, .. }
+                            if workitem_id == &wi_101
+                    )
+                });
+                let synced_102 = calls.iter().any(|op| {
+                    matches!(
+                        op,
+                        SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker { workitem_id, .. }
+                            if workitem_id == &wi_102
+                    )
+                });
+                if synced_101 && synced_102 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < sync_deadline,
+                    "both branch blockers must sync preserving their distinct branch workitem_ids"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // Resolve ONLY branch 101 -> branch 102 must remain parked!
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: "blk-branch-101".into(),
+                        resolution_note: "resolved 101".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("resolve branch 101");
+
+            let after_101 = poll_feature_status(&client, &wf_id, Duration::from_secs(10), |st| {
+                st.active_blockers.len() == 1
+            })
+            .await;
+            assert_eq!(after_101.active_blockers[0].blocker_id, "blk-branch-102");
+            assert_eq!(after_101.parked_branch_issues, vec![102]);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}

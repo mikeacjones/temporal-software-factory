@@ -4494,13 +4494,14 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     use tsf_bin::ui::UiOrchestratorClient;
     use tsf_policy::workitem::WorkItemKind;
     use tsf_workflows::workitem::{
-        ApproveFeaturePlanSignal, NotifyChildMergedSignal, RequestFeaturePlanChangesSignal,
-        ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
+        ApproveFeaturePlanSignal, ApproveFeatureStageSignal, NotifyChildMergedSignal,
+        RequestFeaturePlanChangesSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
     };
 
     #[derive(Default)]
     struct RecordingFeatureOrchestrator {
         started: Mutex<Vec<(WorkItemWorkflowInput, StartFeaturePlanningSignal)>>,
+        stages_approved: Mutex<Vec<(String, ApproveFeatureStageSignal)>>,
         approved: Mutex<Vec<(String, ApproveFeaturePlanSignal)>>,
         changes_requested: Mutex<Vec<(String, RequestFeaturePlanChangesSignal)>>,
         blockers_resolved: Mutex<Vec<(String, ResolveHumanBlockerSignal)>>,
@@ -4530,6 +4531,18 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
             signal: StartFeaturePlanningSignal,
         ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
             self.started.lock().unwrap().push((input, signal));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_approve_feature_stage<'a>(
+            &'a self,
+            workflow_id: String,
+            signal: ApproveFeatureStageSignal,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.stages_approved
+                .lock()
+                .unwrap()
+                .push((workflow_id, signal));
             Box::pin(async { Ok(()) })
         }
 
@@ -4803,6 +4816,17 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     )
     .await;
     assert_eq!(st_blk_ok, StatusCode::OK, "body: {body_blk_ok}");
+    // #16: With a live orchestrator wired, HTTP transitions SQLite to `verifying` (NOT `resolved`),
+    // letting authoritative worker verification mark `resolved` or reopen `open`!
+    assert_eq!(body_blk_ok["status"], "verifying");
+    {
+        let guard = ledger.lock().unwrap();
+        let row = guard.get_human_only_blocker(&blk.blocker_id).unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            tsf_policy::console_contracts::ConsoleHumanOnlyBlockerStatus::Verifying
+        );
+    }
     {
         let resolved = orch.blockers_resolved.lock().unwrap();
         assert_eq!(resolved.len(), 1);
@@ -4818,7 +4842,7 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     let merge_trigger = Arc::new(RecordingMergeTrigger::default());
     let processor = WebhookProcessor::new(
         Arc::clone(&ledger),
-        projects as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+        Arc::clone(&projects) as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
         Arc::clone(&merge_trigger) as Arc<dyn WebhookTriggerClient>,
     );
 
@@ -5020,6 +5044,341 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     .await;
     assert_eq!(st_probe_bad, StatusCode::CONFLICT, "body: {body_probe_bad}");
     assert_eq!(body_probe_bad["code"], "blocker_verification_failed");
+
+    // 6. #14: Production stage-approval path (`POST /api/v1/features/{id}/approve-stage`) for
+    //    `HandsOn` features signals `WorkItemWorkflow::approve_feature_stage`, while rejecting
+    //    non-`HandsOn` features, invalid stages, and stale `planning_revision`.
+    let (st_ho_create, ho_created) = post_api(
+        &router,
+        &remote_token,
+        "/api/v1/features",
+        json!({
+            "project_id": "temporal-sdk-zig",
+            "parent_issue_number": 506,
+            "request": "Hands-on stage approval test",
+            "involvement": "hands_on"
+        }),
+    )
+    .await;
+    assert_eq!(st_ho_create, StatusCode::CREATED, "body: {ho_created}");
+    let ho_feature_id = ho_created["feature_id"].as_str().unwrap().to_string();
+    let ho_workitem_id = ho_created["workitem_id"].as_str().unwrap().to_string();
+
+    // Non-HandsOn feature (checkpoint `feature_id`) must reject stage approval with 409.
+    let (st_non_ho, _) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{feature_id}/approve-stage"),
+        json!({ "stage": "wayfinder", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(st_non_ho, StatusCode::CONFLICT);
+
+    // Invalid stage name -> 400.
+    let (st_bad_stage, _) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "decompose", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(st_bad_stage, StatusCode::BAD_REQUEST);
+
+    // Stale planning_revision -> 409.
+    let (st_stale_rev, _) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "wayfinder", "planning_revision": 99 }),
+    )
+    .await;
+    assert_eq!(st_stale_rev, StatusCode::CONFLICT);
+
+    // Valid `wayfinder` & `spec` stage approvals reach `signal_approve_feature_stage` cleanly!
+    let (st_wf_ok, body_wf_ok) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "wayfinder", "planning_revision": 1, "note": "wayfinder looks good" }),
+    )
+    .await;
+    assert_eq!(st_wf_ok, StatusCode::OK, "body: {body_wf_ok}");
+    let (st_spec_ok, body_spec_ok) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "spec", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(st_spec_ok, StatusCode::OK, "body: {body_spec_ok}");
+    {
+        let stages = orch.stages_approved.lock().unwrap();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].0, ho_workitem_id);
+        assert_eq!(
+            stages[0].1.stage,
+            tsf_policy::feature::FeaturePlanningStage::Wayfinder
+        );
+        assert_eq!(stages[0].1.planning_revision, 1);
+        assert_eq!(stages[0].1.note.as_deref(), Some("wayfinder looks good"));
+        assert_eq!(stages[1].0, ho_workitem_id);
+        assert_eq!(
+            stages[1].1.stage,
+            tsf_policy::feature::FeaturePlanningStage::SpecAuthoring
+        );
+        assert_eq!(stages[1].1.planning_revision, 1);
+    }
+
+    // 7. #17: `GET /api/v1/features/{id}` returns complete Spec §8.6 checkpoint data
+    //    (`blocked_by_edges`, `verification_contracts`, `pending_impasses`) when synced!
+    {
+        let mut extras = serde_json::Map::new();
+        extras.insert(
+            "blocked_by_edges".into(),
+            json!([{ "issue_number": 102, "node_slug": "t2", "blocked_by_issue_number": 101 }]),
+        );
+        extras.insert(
+            "verification_contracts".into(),
+            json!([{ "issue_number": 101, "node_slug": "t1", "title": "T1", "contract_sha256": "c1" }]),
+        );
+        extras.insert(
+            "pending_impasses".into(),
+            json!([{ "blocker_id": "blk-imp-1", "summary": "Arbiter impasse" }]),
+        );
+        let guard = ledger.lock().unwrap();
+        guard
+            .record_pending_feature_checkpoint_with_details(
+                &CheckpointPackageDto {
+                    feature_id: ho_feature_id.clone(),
+                    planning_revision: 1,
+                    plan_sha256: "sha256-ho-complete".into(),
+                    spec_summary_md: "## Complete Spec".into(),
+                    accepted_decisions: Vec::new(),
+                    child_issue_numbers: vec![101, 102],
+                    prerequisites: Vec::new(),
+                    assumptions_and_risks: Vec::new(),
+                    limits: ConsoleFeaturePlanningLimits::default(),
+                },
+                Some(&extras),
+                1_700_000_000_700,
+            )
+            .unwrap();
+    }
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/features/{ho_feature_id}"))
+        .header("authorization", format!("Bearer {remote_token}"))
+        .header("host", "127.0.0.1:7334")
+        .body(Body::empty())
+        .unwrap();
+    let get_resp = router.clone().oneshot(get_req).await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_bytes = axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let get_body: Value = serde_json::from_slice(&get_bytes).unwrap();
+    assert_eq!(
+        get_body["checkpoint"]["blocked_by_edges"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        get_body["checkpoint"]["verification_contracts"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        get_body["checkpoint"]["pending_impasses"].as_array().unwrap().len(),
+        1
+    );
+
+    // 8. #15: Idempotent `POST /api/v1/features` retry checks `RunsLedger` BEFORE invoking
+    //    `gh_operator` so retries never create duplicate GitHub parent issues!
+    struct CountingFailingGhOperator {
+        verify_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl tsf_adapters::gh_operator::OperatorGitHubClient for CountingFailingGhOperator {
+        fn verify_operator_identity(
+            &self,
+        ) -> Result<String, tsf_adapters::gh_operator::GhOperatorError> {
+            self.verify_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(tsf_adapters::gh_operator::GhOperatorError::CommandFailed {
+                method: "POST".into(),
+                endpoint: "issues".into(),
+                code: 1,
+                stderr: "must NOT invoke gh_operator on idempotent retry".into(),
+            })
+        }
+        fn fetch_issue_state(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _issue_number: u64,
+        ) -> Result<
+            tsf_adapters::gh_operator::OperatorIssueSnapshot,
+            tsf_adapters::gh_operator::GhOperatorError,
+        > {
+            unimplemented!()
+        }
+        fn fetch_pull_request_state(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+        ) -> Result<
+            tsf_adapters::gh_operator::OperatorPullRequestSnapshot,
+            tsf_adapters::gh_operator::GhOperatorError,
+        > {
+            unimplemented!()
+        }
+        fn post_issue_comment(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _issue_number: u64,
+            _body: &str,
+        ) -> Result<
+            tsf_adapters::gh_operator::OperatorCommentReceipt,
+            tsf_adapters::gh_operator::GhOperatorError,
+        > {
+            unimplemented!()
+        }
+        fn promote_intake_to_ready(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _issue_number: u64,
+        ) -> Result<
+            tsf_adapters::gh_operator::OperatorLabelPromotionReceipt,
+            tsf_adapters::gh_operator::GhOperatorError,
+        > {
+            unimplemented!()
+        }
+        fn submit_pull_request_review(
+            &self,
+            _req: &tsf_adapters::gh_operator::OperatorPrReviewRequest,
+        ) -> Result<
+            tsf_adapters::gh_operator::OperatorPrReviewReceipt,
+            tsf_adapters::gh_operator::GhOperatorError,
+        > {
+            unimplemented!()
+        }
+        fn merge_pull_request(
+            &self,
+            _req: &tsf_adapters::gh_operator::OperatorPrMergeRequest,
+        ) -> Result<
+            tsf_adapters::gh_operator::OperatorPrMergeReceipt,
+            tsf_adapters::gh_operator::GhOperatorError,
+        > {
+            unimplemented!()
+        }
+    }
+    let counting_gh = Arc::new(CountingFailingGhOperator {
+        verify_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let state_with_gh = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::clone(&projects) as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_orchestrator(Arc::clone(&orch) as Arc<dyn UiOrchestratorClient>)
+        .with_gh_operator(Arc::clone(&counting_gh) as Arc<dyn tsf_adapters::gh_operator::OperatorGitHubClient>),
+    );
+    let router_with_gh = tsf_bin::ui::build_console_router(state_with_gh);
+
+    // First create with explicit parent issue #507 + Idempotency-Key.
+    let first_idem_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/features")
+        .header("authorization", format!("Bearer {remote_token}"))
+        .header("host", "127.0.0.1:7334")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "idem-no-dup-gh-507")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "project_id": "temporal-sdk-zig",
+                "parent_issue_number": 507,
+                "request": "Idempotent feature parent check",
+                "involvement": "checkpoint"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let first_idem_resp = router_with_gh.clone().oneshot(first_idem_req).await.unwrap();
+    assert_eq!(first_idem_resp.status(), StatusCode::CREATED);
+    let first_idem_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(first_idem_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Retry with SAME Idempotency-Key and OMITTED `parent_issue_number`: MUST return existing
+    // feature WITHOUT calling `gh_operator` to create a duplicate GitHub issue!
+    let retry_idem_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/features")
+        .header("authorization", format!("Bearer {remote_token}"))
+        .header("host", "127.0.0.1:7334")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "idem-no-dup-gh-507")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "project_id": "temporal-sdk-zig",
+                "request": "Idempotent feature parent check",
+                "involvement": "checkpoint"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let retry_idem_resp = router_with_gh.clone().oneshot(retry_idem_req).await.unwrap();
+    assert_eq!(retry_idem_resp.status(), StatusCode::CREATED);
+    let retry_idem_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(retry_idem_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retry_idem_body["feature_id"], first_idem_body["feature_id"]);
+    assert_eq!(retry_idem_body["parent_issue_number"], 507);
+    assert_eq!(
+        counting_gh
+            .verify_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "idempotent retry must NEVER invoke gh_operator to create a duplicate parent issue"
+    );
+
+    // Mismatched payload reusing same Idempotency-Key MUST fail closed 409 WITHOUT invoking gh_operator!
+    let conflict_idem_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/features")
+        .header("authorization", format!("Bearer {remote_token}"))
+        .header("host", "127.0.0.1:7334")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "idem-no-dup-gh-507")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "project_id": "temporal-sdk-zig",
+                "request": "Different feature body reusing key",
+                "involvement": "checkpoint"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let conflict_idem_resp = router_with_gh.clone().oneshot(conflict_idem_req).await.unwrap();
+    assert_eq!(conflict_idem_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        counting_gh
+            .verify_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
 }
 
 #[tokio::test]

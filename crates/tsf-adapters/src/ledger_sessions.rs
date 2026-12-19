@@ -2601,11 +2601,120 @@ impl RunsLedger {
         Ok(out)
     }
 
+    /// Check whether an idempotency key already maps to an existing Feature Request for
+    /// `created_by_principal`, validating payload equivalence (`Conflict` on mismatched reuse)
+    /// BEFORE any external side effects (such as creating a GitHub parent issue).
+    pub fn lookup_idempotent_feature_request(
+        &self,
+        project_id: &str,
+        repo: &str,
+        request_body: &str,
+        involvement: ConsoleFeatureInvolvement,
+        created_by_principal: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<FeatureSummaryDto>, SessionLedgerError> {
+        let key = idempotency_key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let request_body_sha256 = sha256_hex(request_body.as_bytes());
+        let scoped = format!("feature-idemp-v1|{created_by_principal}|{key}");
+        let derived_id = format!("ftr_{}", &sha256_hex(scoped.as_bytes())[..24]);
+        let Some(existing) = self.get_feature_request(&derived_id)? else {
+            return Ok(None);
+        };
+        if existing.created_by_principal != created_by_principal
+            || existing.project_id != project_id
+            || existing.repo != repo
+            || existing.request_body_sha256 != request_body_sha256
+            || existing.involvement != involvement
+        {
+            return Err(SessionLedgerError::Conflict(
+                "idempotency_key already used for a different feature request".into(),
+            ));
+        }
+        Ok(Some(existing))
+    }
+
+    /// Persist a dynamically provisioned `parent_issue_number` onto an existing `feature_requests`
+    /// row (only when current `parent_issue_number == 0`, preserving retry idempotency).
+    pub fn record_feature_parent_issue_number(
+        &self,
+        feature_id: &str,
+        parent_issue_number: u64,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        if parent_issue_number == 0 {
+            return Err(SessionLedgerError::InvalidInput(
+                "parent_issue_number must be > 0".into(),
+            ));
+        }
+        let changed = self.conn.execute(
+            "UPDATE feature_requests
+             SET parent_issue_number = ?2,
+                 updated_at_ms = ?3
+             WHERE feature_id = ?1 AND parent_issue_number = 0",
+            params![feature_id, parent_issue_number as i64, now_ms],
+        )?;
+        if changed > 0 {
+            self.bump_ui_change();
+        }
+        Ok(changed > 0)
+    }
+
+    /// Persist frozen plan authorization state (`policy_authorized` or `operator_approved`) and
+    /// `authorized_plan_sha256` onto `feature_requests` so Console API reflects authorized plans.
+    pub fn record_feature_plan_authorization(
+        &self,
+        feature_id: &str,
+        planning_revision: u64,
+        plan_authorization_state: ConsolePlanAuthorizationState,
+        authorized_plan_sha256: &str,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
+        if authorized_plan_sha256.trim().is_empty() {
+            return Err(SessionLedgerError::InvalidInput(
+                "authorized_plan_sha256 must be non-empty".into(),
+            ));
+        }
+        let changed = self.conn.execute(
+            "UPDATE feature_requests
+             SET planning_revision = ?2,
+                 plan_authorization_state = ?3,
+                 authorized_plan_sha256 = ?4,
+                 updated_at_ms = ?5
+             WHERE feature_id = ?1",
+            params![
+                feature_id,
+                planning_revision as i64,
+                plan_authorization_state.as_db_str(),
+                authorized_plan_sha256,
+                now_ms,
+            ],
+        )?;
+        if changed > 0 {
+            self.bump_ui_change();
+        }
+        Ok(changed > 0)
+    }
+
     /// Persist a server-generated pending checkpoint package for a Feature Request revision
     /// so `approve_feature_plan` can atomically verify `(planning_revision, plan_sha256, child_issue_numbers)`.
     pub fn record_pending_feature_checkpoint(
         &self,
         checkpoint: &CheckpointPackageDto,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        self.record_pending_feature_checkpoint_with_details(checkpoint, None, now_ms)
+    }
+
+    /// Persist a server-generated pending checkpoint package along with optional supplemental
+    /// Spec §8.6 review details (`blocked_by_edges`, `verification_contracts`, `pending_impasses`)
+    /// merged into the stored `checkpoint_json`.
+    pub fn record_pending_feature_checkpoint_with_details(
+        &self,
+        checkpoint: &CheckpointPackageDto,
+        extras: Option<&serde_json::Map<String, Value>>,
         now_ms: i64,
     ) -> Result<(), SessionLedgerError> {
         if checkpoint.plan_sha256.trim().is_empty() {
@@ -2618,10 +2727,14 @@ impl RunsLedger {
         if self.get_feature_request(&checkpoint.feature_id)?.is_none() {
             return Err(SessionLedgerError::NotFound(checkpoint.feature_id.clone()));
         }
-        let scrubbed_checkpoint = scrub_json_value(
-            &serde_json::to_value(checkpoint)
-                .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?,
-        );
+        let mut val = serde_json::to_value(checkpoint)
+            .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
+        if let (Some(obj), Some(extra_map)) = (val.as_object_mut(), extras) {
+            for (k, v) in extra_map {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        let scrubbed_checkpoint = scrub_json_value(&val);
         let checkpoint_json = serde_json::to_string(&scrubbed_checkpoint)
             .map_err(|e| SessionLedgerError::InvalidInput(e.to_string()))?;
 
@@ -2666,6 +2779,39 @@ impl RunsLedger {
         feature_id: &str,
     ) -> Result<Option<CheckpointPackageDto>, SessionLedgerError> {
         load_pending_feature_checkpoint_conn(&self.conn, feature_id)
+    }
+
+    /// Load the full pending checkpoint JSON object for `feature_id` (validating that it still
+    /// satisfies [`CheckpointPackageDto`] while preserving Spec §8.6 supplemental fields such as
+    /// `blocked_by_edges`, `verification_contracts`, and `pending_impasses`).
+    pub fn get_pending_feature_checkpoint_json(
+        &self,
+        feature_id: &str,
+    ) -> Result<Option<Value>, SessionLedgerError> {
+        let table_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feature_checkpoints')",
+            [],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if !table_exists {
+            return Ok(None);
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT checkpoint_json FROM feature_checkpoints WHERE feature_id = ?1",
+                params![feature_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json_str) = raw else {
+            return Ok(None);
+        };
+        let _: CheckpointPackageDto = serde_json::from_str(&json_str)
+            .map_err(|e| SessionLedgerError::InvalidInput(format!("corrupt checkpoint JSON: {e}")))?;
+        let val: Value = serde_json::from_str(&json_str)
+            .map_err(|e| SessionLedgerError::InvalidInput(format!("corrupt checkpoint JSON: {e}")))?;
+        Ok(Some(val))
     }
 
     /// Authorize a Feature Request plan bound strictly to a server-generated pending checkpoint's
@@ -2889,6 +3035,85 @@ impl RunsLedger {
         self.bump_ui_change();
         self.get_human_only_blocker(blocker_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))
+    }
+
+    /// Transition an open human-only blocker into `verifying` when a live Temporal workflow has
+    /// been signaled to perform authoritative worker-side `VerificationRequirement` checking.
+    pub fn mark_human_only_blocker_verifying(
+        &self,
+        feature_id: &str,
+        blocker_id: &str,
+        resolved_by_principal: &str,
+        verification_evidence: &str,
+    ) -> Result<HumanOnlyBlockerDto, SessionLedgerError> {
+        if verification_evidence.trim().is_empty() {
+            return Err(SessionLedgerError::BlockerVerificationFailed(
+                "cannot verify human-only blocker without completion evidence".into(),
+            ));
+        }
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let existing = self
+            .get_human_only_blocker(blocker_id)?
+            .filter(|b| b.feature_id == feature_id)
+            .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))?;
+        if !matches!(
+            existing.status,
+            ConsoleHumanOnlyBlockerStatus::Open | ConsoleHumanOnlyBlockerStatus::Verifying
+        ) {
+            return Err(SessionLedgerError::BlockerVerificationFailed(format!(
+                "blocker '{blocker_id}' is already {:?}",
+                existing.status
+            )));
+        }
+        let requirement: VerificationRequirement =
+            serde_json::from_value(existing.verification.clone()).map_err(|err| {
+                SessionLedgerError::BlockerVerificationFailed(format!(
+                    "stored blocker verification requirement is invalid: {err}"
+                ))
+            })?;
+        requirement
+            .validate()
+            .map_err(SessionLedgerError::BlockerVerificationFailed)?;
+
+        let changed = self.conn.execute(
+            "UPDATE human_only_blockers
+             SET status = 'verifying',
+                 resolved_by_principal = ?3
+             WHERE blocker_id = ?1 AND feature_id = ?2 AND status IN ('open','verifying')",
+            params![blocker_id, feature_id, resolved_by_principal],
+        )?;
+        if changed == 0 {
+            return Err(SessionLedgerError::BlockerVerificationFailed(format!(
+                "blocker '{blocker_id}' changed state concurrently"
+            )));
+        }
+        tx.commit()?;
+        self.bump_ui_change();
+        self.get_human_only_blocker(blocker_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))
+    }
+
+    /// Revert a `verifying` human-only blocker back to `open` when authoritative worker-side
+    /// verification fails, allowing the operator to fix the issue and retry cleanly.
+    pub fn reopen_human_only_blocker_after_failed_verification(
+        &self,
+        feature_id: &str,
+        blocker_id: &str,
+    ) -> Result<Option<HumanOnlyBlockerDto>, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let changed = self.conn.execute(
+            "UPDATE human_only_blockers
+             SET status = 'open',
+                 resolved_by_principal = NULL,
+                 resolved_at_ms = NULL
+             WHERE blocker_id = ?1 AND feature_id = ?2 AND status IN ('open','verifying')",
+            params![blocker_id, feature_id],
+        )?;
+        tx.commit()?;
+        if changed > 0 {
+            self.bump_ui_change();
+        }
+        self.get_human_only_blocker(blocker_id)
     }
 
     // -----------------------------------------------------------------------
