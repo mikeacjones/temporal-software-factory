@@ -4719,12 +4719,27 @@ fn async_stream_sse(
 
     tokio::spawn(async move {
         let mut last_delivered_seq = initial_after;
+        let initial_len = initial_events.len();
         for evt in initial_events {
             last_delivered_seq = evt.seq;
             let frame = session_event_to_sse(&evt);
             if !send_sse_cancellable(&tx, frame, &mut stream_guard.cancel_rx).await {
                 return;
             }
+        }
+        if initial_len >= 200
+            && !drain_new_events(
+                &ledger,
+                &session_id,
+                &mut last_delivered_seq,
+                &tx,
+                &mut stream_guard.cancel_rx,
+            )
+            .await
+        {
+            drop(tx);
+            drop(stream_guard);
+            return;
         }
 
         let mut catchup = tokio::time::interval(Duration::from_millis(SSE_CATCHUP_POLL_INTERVAL_MS));
@@ -4807,7 +4822,10 @@ async fn drain_new_events(
     loop {
         let page = {
             let guard = ledger.lock().expect("runs-ledger mutex");
-            guard.list_session_events_after(session_id, *last_delivered_seq, 200)
+            // The SSE stream already passed the `410 Gone` pre-flight guard on open; use
+            // `allow_resync_pagination = true` during in-stream draining so a fresh `after=0`
+            // subscription over >200 surviving pre-boundary compacted events never truncates.
+            guard.list_session_events_after_with_resync(session_id, *last_delivered_seq, 200, true)
         };
         let Ok(page) = page else {
             return false;
