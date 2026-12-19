@@ -2343,6 +2343,10 @@ pub struct ReconcileFeatureFrontierInput {
     pub already_dispatched_issue_numbers: Vec<u64>,
     #[serde(default)]
     pub parked_branch_issue_numbers: Vec<u64>,
+    /// Child issues already proven merged onto `base_branch` in prior reconciliations so
+    /// downstream dependencies blocked by manually-closed (unmerged) issues stay blocked.
+    #[serde(default)]
+    pub verified_merged_issue_numbers: Vec<u64>,
 }
 
 /// Output from `OrchestratorActivities::reconcile_feature_frontier` (Spec §8.3, ADR-0019).
@@ -2359,9 +2363,13 @@ pub struct ReconcileFeatureFrontierOutput {
     pub started_frontier_issue_numbers: Vec<u64>,
     #[serde(default)]
     pub blocked_issue_numbers: Vec<u64>,
-    /// Child issues observed as closed/merged in the DAG.
+    /// Child issues observed as closed on GitHub (informational only; NEVER treated as merged!).
     #[serde(default)]
     pub closed_issue_numbers: Vec<u64>,
+    /// Child issues strictly verified merged onto `base_branch` via a merged PR with non-empty
+    /// `merge_commit_sha`, exact `base_ref == base_branch`, and child-issue linkage.
+    #[serde(default)]
+    pub verified_merged_child_issues: Vec<u64>,
 }
 
 /// Input to `OrchestratorActivities::verify_human_blocker` (Spec §8.5, ADR-0019).
@@ -2373,6 +2381,8 @@ pub struct VerifyHumanBlockerInput {
     pub requirement: VerificationRequirement,
     #[serde(default)]
     pub resolution_note: String,
+    #[serde(default)]
+    pub resolved_by_principal: Option<String>,
     #[serde(default)]
     pub operator_confirmation_passed: bool,
 }

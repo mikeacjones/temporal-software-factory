@@ -164,6 +164,11 @@ impl fmt::Display for ReasoningEffort {
 pub enum RoutingTier {
     Standard,
     Heavy,
+    /// Dedicated non-reversible primary proposer tier for `DecisionArbiter` (Spec §8.4, ADR-0019):
+    /// strictly pinned to Gemini Neon High (`agy` / `gemini-4-neon-high`, effort `high`,
+    /// `ModelFamily::Gemini`) under `NeonAstraHighV2` with ZERO Codex/Claude fallback so
+    /// proposer/challenger roles can never silently reverse on quota exhaustion.
+    DecisionProposer,
     CrossFamilyBrake {
         coded_by: ModelFamily,
         heavy_origin: bool,
@@ -403,6 +408,13 @@ pub fn tier_candidates_for_policy(
                     QuotaPool::Agy3p,
                 ),
             ],
+            RoutingTier::DecisionProposer => vec![HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-carbon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            )],
             RoutingTier::CrossFamilyBrake {
                 coded_by: ModelFamily::Gemini,
                 heavy_origin: false,
@@ -492,6 +504,13 @@ pub fn tier_candidates_for_policy(
                     QuotaPool::CodexChatgpt,
                 ),
             ],
+            RoutingTier::DecisionProposer => vec![HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-carbon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            )],
             RoutingTier::CrossFamilyBrake {
                 coded_by: ModelFamily::Gemini,
                 heavy_origin: _,
@@ -530,6 +549,13 @@ pub fn tier_candidates_for_policy(
                     QuotaPool::CodexChatgpt,
                 ),
             ],
+            RoutingTier::DecisionProposer => vec![HarnessCandidate::new(
+                HarnessKind::Agy,
+                "gemini-4-neon-high",
+                ReasoningEffort::High,
+                ModelFamily::Gemini,
+                QuotaPool::AgyGemini,
+            )],
             RoutingTier::CrossFamilyBrake {
                 coded_by: ModelFamily::Gemini,
                 heavy_origin: _,
@@ -1178,5 +1204,90 @@ impl HarnessResult {
             HarnessOutcome::Success => None,
             HarnessOutcome::Failure(f) => Some(f),
         }
+    }
+}
+
+#[cfg(test)]
+mod decision_proposer_routing_tests {
+    use super::*;
+
+    #[test]
+    fn decision_proposer_under_neon_astra_v2_pins_gemini_neon_high_without_codex_fallback() {
+        let cands = tier_candidates_for_policy(
+            RoutingTier::DecisionProposer,
+            RoutingPolicyVersion::NeonAstraHighV2,
+        );
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].harness, HarnessKind::Agy);
+        assert_eq!(cands[0].model, "gemini-4-neon-high");
+        assert_eq!(cands[0].effort, ReasoningEffort::High);
+        assert_eq!(cands[0].family, ModelFamily::Gemini);
+        assert_eq!(cands[0].pool, QuotaPool::AgyGemini);
+
+        assert_eq!(
+            preferred_cli_slot_for_policy(
+                RoutingTier::DecisionProposer,
+                RoutingPolicyVersion::NeonAstraHighV2
+            ),
+            CliSlotKind::Agy
+        );
+        assert_eq!(
+            fallback_cli_slot_for_policy(
+                RoutingTier::DecisionProposer,
+                RoutingPolicyVersion::NeonAstraHighV2,
+                CliSlotKind::Agy
+            ),
+            None
+        );
+
+        // When AgyGemini quota is exhausted and Codex has full quota, DecisionProposer MUST
+        // return QuotaExhausted (NEVER silently fall back to Codex!).
+        let mut quotas = BTreeMap::new();
+        quotas.insert(
+            QuotaPool::AgyGemini,
+            QuotaSnapshot {
+                pool: QuotaPool::AgyGemini,
+                remaining_fraction: Some(0.0),
+                windows: vec![],
+                rejected: true,
+                resets_at_ms: Some(9_000),
+                observed_at_ms: 1_000,
+            },
+        );
+        quotas.insert(
+            QuotaPool::CodexChatgpt,
+            QuotaSnapshot {
+                pool: QuotaPool::CodexChatgpt,
+                remaining_fraction: Some(1.0),
+                windows: vec![],
+                rejected: false,
+                resets_at_ms: None,
+                observed_at_ms: 1_000,
+            },
+        );
+        let avail = HarnessAvailability {
+            agy_in_flight: 0,
+            claude_in_flight: 0,
+            codex_in_flight: 0,
+            max_concurrent_agy: 2,
+            max_concurrent_claude: 2,
+            max_concurrent_codex: 2,
+            quotas,
+            reserves: QuotaReserves::default(),
+        };
+        let err = select_harness_for_granted_slot(
+            RoutingTier::DecisionProposer,
+            &avail,
+            RoutingPolicyVersion::NeonAstraHighV2,
+            Some(CliSlotKind::Agy),
+            Some(2_000),
+        )
+        .expect_err("Gemini exhaustion must pause/fail closed rather than falling back to Codex");
+        assert_eq!(
+            err,
+            RoutingError::QuotaExhausted {
+                earliest_reset_ms: Some(9_000)
+            }
+        );
     }
 }

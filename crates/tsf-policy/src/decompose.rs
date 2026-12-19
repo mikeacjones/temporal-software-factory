@@ -435,8 +435,8 @@ pub fn plan_frontier_promotion(
 /// - `None` preserves legacy [`plan_frontier_promotion`].
 /// - `Some(AwaitingOperator)` promotes nothing (returns empty plan).
 /// - `Some(OperatorApproved { approved_child_issue_numbers, .. } | PolicyAuthorized { approved_child_issue_numbers, .. })`
-///   promotes ONLY candidates in `approved_child_issue_numbers` (when non-empty) so unapproved or
-///   post-authorization mutated child issues can never be promoted.
+///   promotes ONLY candidates explicitly listed in `approved_child_issue_numbers` — an empty
+///   authorized set fails closed and promotes ZERO children (never a wildcard promote-all!).
 pub fn plan_frontier_promotion_for_authorization(
     candidates: &[DecomposeSubIssuePromotionCandidate],
     plan_auth: Option<&PlanAuthorization>,
@@ -455,7 +455,7 @@ pub fn plan_frontier_promotion_for_authorization(
             },
         ) => {
             if approved_child_issue_numbers.is_empty() {
-                return plan_frontier_promotion(candidates);
+                return FrontierPromotionPlan::default();
             }
             let allowed: BTreeSet<u64> = approved_child_issue_numbers.iter().copied().collect();
             let filtered: Vec<DecomposeSubIssuePromotionCandidate> = candidates
@@ -940,5 +940,25 @@ mod plan_auth_tests {
             vec![101]
         );
         assert_eq!(promo.blocked_issue_numbers, vec![102]);
+
+        // Empty approved_child_issue_numbers MUST fail closed (promote ZERO children, never wildcard!).
+        for empty_auth in [
+            PlanAuthorization::OperatorApproved {
+                planning_revision: 1,
+                plan_sha256: "plan-sha".into(),
+                approved_child_issue_numbers: vec![],
+            },
+            PlanAuthorization::PolicyAuthorized {
+                planning_revision: 1,
+                plan_sha256: "plan-sha".into(),
+                approved_child_issue_numbers: vec![],
+            },
+        ] {
+            let zero = plan_frontier_promotion_for_authorization(&candidates, Some(&empty_auth));
+            assert!(zero.promoted_issue_numbers.is_empty());
+            assert!(zero.unblocked_frontier.is_empty());
+            assert!(zero.blocked_issue_numbers.is_empty());
+            assert!(zero.add_ready_issue_numbers.is_empty());
+        }
     }
 }

@@ -19,6 +19,7 @@ use tsf_policy::contract::{ContractCheck, VerificationContract};
 use tsf_policy::decompose::{
     ReconciledDecomposeNodeSummary, initial_decompose_child_label_with_plan_auth,
 };
+use tsf_policy::fault::{FailureBucket, FaultCode};
 use tsf_policy::feature::{
     DecisionArbiterOutcome, DecisionObjection, DecisionVerdict, DecisionVerdictProposal,
     FeatureInvolvement, FeaturePlanningLimits, FeaturePlanningStage, FeatureRequest,
@@ -45,7 +46,7 @@ use tsf_workflows::workitem::{
     ApproveFeaturePlanSignal, ApproveFeatureStageSignal, FeaturePlanningStatus,
     NotifyChildMergedSignal, ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal,
     RequestFeatureStageChangesSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
-    WorkItemWorkflow, WorkItemWorkflowInput, workitem_issue_workflow_id,
+    WorkItemSignal, WorkItemWorkflow, WorkItemWorkflowInput, workitem_issue_workflow_id,
 };
 use tsf_workflows::{
     COORDINATOR_WORKFLOW_ID, ORCHESTRATOR_TASK_QUEUE, RUNNER_LINUX_TASK_QUEUE,
@@ -124,8 +125,18 @@ enum ArbiterScriptMode {
     AlwaysReviseImpasse,
     /// Returns a same-family (Gemini) challenger to verify fail-closed anti-self-approval.
     SpoofSameFamilyChallenger,
+    /// Returns Codex (OpenAi) as proposer to verify non-reversible role enforcement under NeonAstraHighV2.
+    SpoofCodexProposer,
     /// Raises a typed HumanOnlyBlocker (MissingCredential) on round 1.
     RaiseMissingCredentialBlocker,
+    /// Topic 1 round 1 raises MissingCredential blocker; after resolution Topic 2 converges.
+    BlockerTopic1ThenAcceptTopic2,
+    /// Round 1 revises, round 2 challenger hits QuotaExhausted once, then round 2 resumes & accepts.
+    QuotaPauseRound2ChallengerThenAccept,
+    /// Wayfinder planning Run fails (`succeeded: false`) to prove fail-closed halt.
+    FailWayfinderRun,
+    /// Spec authoring Run returns empty `markdown_body` to prove fail-closed halt.
+    EmptySpecProposal,
 }
 
 #[derive(Default)]
@@ -136,9 +147,12 @@ struct FeatureTestState {
     reconcile_calls: Vec<ReconcileFeatureFrontierInput>,
     verify_blocker_calls: Vec<VerifyHumanBlockerInput>,
     arbiter_call_count: u32,
+    wayfinder_call_count: u32,
     blocker_verification_passes: bool,
     verified_merged_prs: BTreeSet<u64>,
     closed_child_issues: BTreeSet<u64>,
+    /// Issues closed manually on GitHub WITHOUT a verified merged PR (must NEVER count as merged!).
+    manually_closed_unmerged_issues: BTreeSet<u64>,
 }
 
 struct FeatureTestActivities {
@@ -173,54 +187,150 @@ impl FeatureTestActivities {
         _ctx: ActivityContext,
         input: ExecuteAgentRunInput,
     ) -> Result<ExecuteAgentRunOutput, ActivityError> {
-        let arbiter_round = {
+        let (arbiter_round, wf_call) = {
             let mut st = self.state.lock().unwrap();
             st.agent_inputs.push(input.clone());
             if input.role == AgentTaskRole::DecisionArbiter {
                 st.arbiter_call_count += 1;
-                st.arbiter_call_count
+                (st.arbiter_call_count, st.wayfinder_call_count)
+            } else if input.role == AgentTaskRole::Wayfinder {
+                st.wayfinder_call_count += 1;
+                (st.arbiter_call_count, st.wayfinder_call_count)
             } else {
-                0
+                (0, st.wayfinder_call_count)
             }
         };
 
         match input.role {
-            AgentTaskRole::Wayfinder => Ok(ExecuteAgentRunOutput {
-                run_id: input.run_id,
-                succeeded: true,
-                harness: Some(HarnessKind::Agy),
-                model: Some("gemini-4-neon-high".into()),
-                observed_model_family: Some(ModelFamily::Gemini),
-                rebind_cli_slot: None,
-                proposal: Some(RunProposal::WayfinderTurn(WayfinderTurnProposal {
-                    action: WayfinderAction::ResolveTicket,
-                    markdown_body: "Proposed clean architectural design using trait seams".into(),
-                    new_tickets: vec![],
-                    child_modes: std::collections::BTreeMap::new(),
-                    map_ready_for_decompose: true,
-                })),
-                failure_bucket: None,
-                fault_code: None,
-                error_detail: None,
-                quota_exhausted_reset_ms: None,
-                runner_failure: None,
-                disk_floor_refused: None,
-                bundle_path: None,
-                proposal_path: None,
-                transcript_path: None,
-                hooks_path: None,
-                manifest_path: None,
-                staged_artifact_ids: vec![],
-                discoveries_recorded: 0,
-                num_turns: 1,
-                usage: UsageStats::default(),
-                duration_ms: 10,
-                started_at_ms: 100,
-                finished_at_ms: 110,
-            }),
+            AgentTaskRole::Wayfinder => {
+                if matches!(self.arbiter_mode, ArbiterScriptMode::FailWayfinderRun) && wf_call == 1 {
+                    return Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: false,
+                        harness: Some(HarnessKind::Agy),
+                        model: Some("gemini-4-neon-high".into()),
+                        observed_model_family: Some(ModelFamily::Gemini),
+                        rebind_cli_slot: None,
+                        proposal: None,
+                        failure_bucket: Some(FailureBucket::PolicyStop),
+                        fault_code: Some(FaultCode::SchemaProposalInvalid),
+                        error_detail: Some("synthetic wayfinder planning failure".into()),
+                        quota_exhausted_reset_ms: None,
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 1,
+                        usage: UsageStats::default(),
+                        duration_ms: 10,
+                        started_at_ms: 100,
+                        finished_at_ms: 110,
+                    });
+                }
+
+                let is_spec_call = input.prompt.contains("Author versioned specification");
+                let body = if matches!(self.arbiter_mode, ArbiterScriptMode::EmptySpecProposal)
+                    && is_spec_call
+                {
+                    "   ".to_string()
+                } else {
+                    "Proposed clean architectural design using trait seams".to_string()
+                };
+
+                let (harness, model, family) = if matches!(
+                    self.arbiter_mode,
+                    ArbiterScriptMode::SpoofCodexProposer
+                ) && input.tier == RoutingTier::DecisionProposer
+                {
+                    (HarnessKind::Codex, "gpt-6.3-astra", ModelFamily::OpenAi)
+                } else {
+                    (HarnessKind::Agy, "gemini-4-neon-high", ModelFamily::Gemini)
+                };
+
+                Ok(ExecuteAgentRunOutput {
+                    run_id: input.run_id,
+                    succeeded: true,
+                    harness: Some(harness),
+                    model: Some(model.into()),
+                    observed_model_family: Some(family),
+                    rebind_cli_slot: None,
+                    proposal: Some(RunProposal::WayfinderTurn(WayfinderTurnProposal {
+                        action: WayfinderAction::ResolveTicket,
+                        markdown_body: body,
+                        new_tickets: vec![],
+                        child_modes: std::collections::BTreeMap::new(),
+                        map_ready_for_decompose: true,
+                    })),
+                    failure_bucket: None,
+                    fault_code: None,
+                    error_detail: None,
+                    quota_exhausted_reset_ms: None,
+                    runner_failure: None,
+                    disk_floor_refused: None,
+                    bundle_path: None,
+                    proposal_path: None,
+                    transcript_path: None,
+                    hooks_path: None,
+                    manifest_path: None,
+                    staged_artifact_ids: vec![],
+                    discoveries_recorded: 0,
+                    num_turns: 1,
+                    usage: UsageStats::default(),
+                    duration_ms: 10,
+                    started_at_ms: 100,
+                    finished_at_ms: 110,
+                })
+            }
             AgentTaskRole::DecisionArbiter => {
+                if matches!(
+                    self.arbiter_mode,
+                    ArbiterScriptMode::QuotaPauseRound2ChallengerThenAccept
+                ) && arbiter_round == 2
+                {
+                    // Return QuotaExhausted with a short reset timestamp so Temporal's timer fires quickly!
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    return Ok(ExecuteAgentRunOutput {
+                        run_id: input.run_id,
+                        succeeded: false,
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("gpt-6.3-astra".into()),
+                        observed_model_family: Some(ModelFamily::OpenAi),
+                        rebind_cli_slot: None,
+                        proposal: None,
+                        failure_bucket: Some(FailureBucket::PolicyStop),
+                        fault_code: Some(FaultCode::QuotaExhausted),
+                        error_detail: Some("codex:chatgpt quota exhausted mid-round-2".into()),
+                        quota_exhausted_reset_ms: Some(now_ms + 300),
+                        runner_failure: None,
+                        disk_floor_refused: None,
+                        bundle_path: None,
+                        proposal_path: None,
+                        transcript_path: None,
+                        hooks_path: None,
+                        manifest_path: None,
+                        staged_artifact_ids: vec![],
+                        discoveries_recorded: 0,
+                        num_turns: 0,
+                        usage: UsageStats::default(),
+                        duration_ms: 5,
+                        started_at_ms: 100,
+                        finished_at_ms: 105,
+                    });
+                }
+
                 let (harness, model, family, verdict_prop) = match self.arbiter_mode {
-                    ArbiterScriptMode::ConvergeOnRound2 => {
+                    ArbiterScriptMode::ConvergeOnRound2
+                    | ArbiterScriptMode::FailWayfinderRun
+                    | ArbiterScriptMode::EmptySpecProposal
+                    | ArbiterScriptMode::SpoofCodexProposer => {
                         if arbiter_round == 1 {
                             (
                                 HarnessKind::Codex,
@@ -248,6 +358,83 @@ impl FeatureTestActivities {
                                 ModelFamily::OpenAi,
                                 DecisionVerdictProposal {
                                     summary: "Replay patch guard added; architecture accepted"
+                                        .into(),
+                                    evidence: vec!["ADR-0019".into()],
+                                    verdict: DecisionVerdict::Accept,
+                                },
+                            )
+                        }
+                    }
+                    ArbiterScriptMode::QuotaPauseRound2ChallengerThenAccept => {
+                        if arbiter_round == 1 {
+                            (
+                                HarnessKind::Codex,
+                                "gpt-6.3-astra",
+                                ModelFamily::OpenAi,
+                                DecisionVerdictProposal {
+                                    summary: "Round 1 revise before round 2 quota pause".into(),
+                                    evidence: vec!["ADR-0019".into()],
+                                    verdict: DecisionVerdict::Revise {
+                                        objections: vec![DecisionObjection {
+                                            id: "obj-q1".into(),
+                                            category: "durability".into(),
+                                            summary: "Persist arbitration cursor".into(),
+                                            required_resolution: "Store active_topic_round".into(),
+                                            evidence: vec![],
+                                        }],
+                                    },
+                                },
+                            )
+                        } else {
+                            // arbiter_round == 3 (the resumed round 2 challenger call)
+                            (
+                                HarnessKind::Codex,
+                                "gpt-6.3-astra",
+                                ModelFamily::OpenAi,
+                                DecisionVerdictProposal {
+                                    summary: "Resumed round 2 accepted cleanly".into(),
+                                    evidence: vec!["ADR-0019".into()],
+                                    verdict: DecisionVerdict::Accept,
+                                },
+                            )
+                        }
+                    }
+                    ArbiterScriptMode::BlockerTopic1ThenAcceptTopic2 => {
+                        if arbiter_round == 1 {
+                            (
+                                HarnessKind::Codex,
+                                "gpt-6.3-astra",
+                                ModelFamily::OpenAi,
+                                DecisionVerdictProposal {
+                                    summary: "Topic 1 needs host Keychain credential".into(),
+                                    evidence: vec!["tsf doctor".into()],
+                                    verdict: DecisionVerdict::HumanOnlyBlocker {
+                                        blocker: HumanOnlyBlocker {
+                                            blocker_id: "blk-topic1".into(),
+                                            feature_id: "feat-multi-topic".into(),
+                                            workitem_id: input
+                                                .workitem_id
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            kind: HumanOnlyBlockerKind::MissingCredential,
+                                            summary: "Missing topic 1 secret".into(),
+                                            required_action: "Provision secret locally".into(),
+                                            verification: VerificationRequirement::CredentialPresent {
+                                                account: "topic1-secret".into(),
+                                            },
+                                            planning_revision: 1,
+                                            created_at_ms: 1000,
+                                        },
+                                    },
+                                },
+                            )
+                        } else {
+                            (
+                                HarnessKind::Codex,
+                                "gpt-6.3-astra",
+                                ModelFamily::OpenAi,
+                                DecisionVerdictProposal {
+                                    summary: "Topic 2 accepted after Topic 1 blocker resolved"
                                         .into(),
                                     evidence: vec!["ADR-0019".into()],
                                     verdict: DecisionVerdict::Accept,
@@ -493,15 +680,27 @@ impl FeatureTestActivities {
                 promoted_issue_numbers: vec![],
                 started_frontier_issue_numbers: vec![],
                 blocked_issue_numbers: vec![102],
-                closed_issue_numbers: vec![],
+                closed_issue_numbers: st
+                    .manually_closed_unmerged_issues
+                    .iter()
+                    .copied()
+                    .collect(),
+                verified_merged_child_issues: vec![],
             });
         }
 
+        let mut verified_merged = Vec::new();
         if let Some(child_num) = input.merged_child_issue_number {
             st.closed_child_issues.insert(child_num);
+            verified_merged.push(child_num);
         }
 
-        let closed: Vec<u64> = st.closed_child_issues.iter().copied().collect();
+        let mut closed: Vec<u64> = st.closed_child_issues.iter().copied().collect();
+        for m in &st.manually_closed_unmerged_issues {
+            if !closed.contains(m) {
+                closed.push(*m);
+            }
+        }
         let a_merged = st.closed_child_issues.contains(&101);
         let b_merged = st.closed_child_issues.contains(&102);
         let b_already_dispatched = input.already_dispatched_issue_numbers.contains(&102);
@@ -523,6 +722,7 @@ impl FeatureTestActivities {
             started_frontier_issue_numbers: started,
             blocked_issue_numbers: blocked,
             closed_issue_numbers: closed,
+            verified_merged_child_issues: verified_merged,
         })
     }
 
@@ -988,12 +1188,25 @@ async fn autonomous_mode_on_human_merge_project_promotes_ready_without_escalatin
                     ..
                 } => {
                     assert_eq!(*autonomy_mode, AutonomyMode::HumanMerge);
-                    assert!(matches!(
-                        plan_authorization,
-                        Some(PlanAuthorization::PolicyAuthorized { .. })
-                    ));
+                    // Sub-issues are materialized first under AwaitingOperator so exact created
+                    // child issue numbers are frozen into PolicyAuthorized (never an empty slice!).
+                    assert_eq!(*plan_authorization, Some(PlanAuthorization::AwaitingOperator));
                 }
                 other => panic!("expected DecomposeEffectKind::Plan, got {other:?}"),
+            }
+            assert_eq!(st.approve_plan_calls.len(), 1);
+            assert_eq!(st.approve_plan_calls[0].autonomy_mode, AutonomyMode::HumanMerge);
+            match &st.approve_plan_calls[0].plan_authorization {
+                Some(PlanAuthorization::PolicyAuthorized {
+                    planning_revision,
+                    plan_sha256,
+                    approved_child_issue_numbers,
+                }) => {
+                    assert_eq!(*planning_revision, 1);
+                    assert_eq!(plan_sha256.len(), 64);
+                    assert_eq!(approved_child_issue_numbers, &vec![101, 102]);
+                }
+                other => panic!("expected concrete PolicyAuthorized, got {other:?}"),
             }
         }
 
@@ -1054,6 +1267,7 @@ async fn autonomous_mode_on_human_merge_project_promotes_ready_without_escalatin
                 ResolveHumanBlockerSignal {
                     blocker_id: "blk-branch-102".into(),
                     resolution_note: "Configured callback URL".into(),
+                    resolved_by_principal: Some("mikeacjones".into()),
                     verification_passed: true,
                 },
                 WorkflowSignalOptions::default(),
@@ -1472,6 +1686,7 @@ async fn human_only_blocker_enforces_zero_leases_and_verification_requirement_be
                     ResolveHumanBlockerSignal {
                         blocker_id: "blk-cred-1".into(),
                         resolution_note: "Premature click".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
                         verification_passed: true,
                     },
                     WorkflowSignalOptions::default(),
@@ -1494,6 +1709,7 @@ async fn human_only_blocker_enforces_zero_leases_and_verification_requirement_be
                     ResolveHumanBlockerSignal {
                         blocker_id: "blk-cred-1".into(),
                         resolution_note: "Stored stripe-api-key in Keychain".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
                         verification_passed: true,
                     },
                     WorkflowSignalOptions::default(),
@@ -1516,5 +1732,602 @@ async fn human_only_blocker_enforces_zero_leases_and_verification_requirement_be
             let _ = handle.get_result(Default::default()).await.expect("result");
         },
     )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_approve_plan_slash_command_fails_closed_on_feature_parent_without_exact_sha() {
+    run_with_local_env(ArbiterScriptMode::ConvergeOnRound2, |client, state| async move {
+        let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 508);
+        let handle = client
+            .signal_with_start_workflow(
+                WorkItemWorkflow::run,
+                parent_workflow_input(
+                    &wf_id,
+                    AutonomyMode::HumanMerge,
+                    Some(COORDINATOR_WORKFLOW_ID.into()),
+                ),
+                WorkItemWorkflow::start_feature_planning,
+                StartFeaturePlanningSignal {
+                    feature_request: sample_feature_request(
+                        "feat-lock-auth",
+                        508,
+                        FeatureInvolvement::Checkpoint,
+                        FeaturePlanningLimits::default(),
+                    ),
+                    request_prompt: "Lock immutable plan authorization".into(),
+                    decision_topics: vec!["Plan auth immutability".into()],
+                    max_parallel_tickets: Some(2),
+                },
+                WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+            )
+            .await
+            .expect("start feature");
+
+        let cp = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+            s.stage == FeaturePlanningStage::AwaitingPlanApproval
+        })
+        .await;
+        let expected_sha = cp
+            .checkpoint_package
+            .as_ref()
+            .expect("checkpoint package")
+            .plan_sha256
+            .clone();
+
+        // 1. Legacy bare `/tsf approve-plan` (no plan_sha256) MUST fail closed!
+        handle
+            .signal(
+                WorkItemWorkflow::on_trigger,
+                WorkItemSignal {
+                    delivery_id: "del-legacy-approve-1".into(),
+                    event_type: "issue_comment".into(),
+                    action: Some("created".into()),
+                    sender: Some("mikeacjones".into()),
+                    issue_number: Some(508),
+                    comment_body: Some("/tsf approve-plan".into()),
+                    by_human: Some(true),
+                    ..Default::default()
+                },
+                WorkflowSignalOptions::default(),
+            )
+            .await
+            .expect("send legacy approve-plan");
+
+        let rejected = poll_feature_status(&client, &wf_id, Duration::from_secs(10), |s| {
+            s.last_plan_rejection_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("plan_sha256"))
+        })
+        .await;
+        assert_eq!(rejected.stage, FeaturePlanningStage::AwaitingPlanApproval);
+        assert_eq!(rejected.plan_authorization, PlanAuthorization::AwaitingOperator);
+        assert!(
+            state.lock().unwrap().approve_plan_calls.is_empty(),
+            "legacy /tsf approve-plan must NEVER route through plan_authorization: None"
+        );
+
+        // 2. `/tsf approve-plan <exact_plan_sha256>` routes cleanly through bound PlanAuthorization!
+        handle
+            .signal(
+                WorkItemWorkflow::on_trigger,
+                WorkItemSignal {
+                    delivery_id: "del-bound-approve-2".into(),
+                    event_type: "issue_comment".into(),
+                    action: Some("created".into()),
+                    sender: Some("mikeacjones".into()),
+                    issue_number: Some(508),
+                    comment_body: Some(format!("/tsf approve-plan {expected_sha}")),
+                    by_human: Some(true),
+                    ..Default::default()
+                },
+                WorkflowSignalOptions::default(),
+            )
+            .await
+            .expect("send digest-bound approve-plan");
+
+        let active = poll_feature_status(&client, &wf_id, Duration::from_secs(15), |s| {
+            s.stage == FeaturePlanningStage::FrontierActive
+        })
+        .await;
+        assert_eq!(active.dispatched_child_issues, vec![101]);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.approve_plan_calls.len(), 1);
+            assert!(matches!(
+                st.approve_plan_calls[0].plan_authorization,
+                Some(PlanAuthorization::OperatorApproved { .. })
+            ));
+        }
+
+        handle
+            .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+            .await
+            .expect("close");
+        let _ = handle.get_result(Default::default()).await.expect("result");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_unmerged_pr_and_manual_issue_close_never_unblock_or_complete_feature() {
+    run_with_local_env(ArbiterScriptMode::ConvergeOnRound2, |client, state| async move {
+        let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 509);
+        let handle = client
+            .signal_with_start_workflow(
+                WorkItemWorkflow::run,
+                parent_workflow_input(
+                    &wf_id,
+                    AutonomyMode::HumanMerge,
+                    Some(COORDINATOR_WORKFLOW_ID.into()),
+                ),
+                WorkItemWorkflow::start_feature_planning,
+                StartFeaturePlanningSignal {
+                    feature_request: sample_feature_request(
+                        "feat-strict-merge",
+                        509,
+                        FeatureInvolvement::Autonomous,
+                        FeaturePlanningLimits::default(),
+                    ),
+                    request_prompt: "Strict default-branch merge verification".into(),
+                    decision_topics: vec!["Merge check".into()],
+                    max_parallel_tickets: Some(2),
+                },
+                WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+            )
+            .await
+            .expect("start feature");
+
+        let _ = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+            s.stage == FeaturePlanningStage::FrontierActive
+        })
+        .await;
+
+        // Simulate #102 manually closed on GitHub WITHOUT a merged PR while PR #201 is merged for #101.
+        {
+            let mut st = state.lock().unwrap();
+            st.manually_closed_unmerged_issues.insert(102);
+            st.verified_merged_prs.insert(201);
+        }
+
+        // 1. Closed-but-unmerged PR #299 for #101 must fail closed!
+        handle
+            .signal(
+                WorkItemWorkflow::notify_child_merged,
+                NotifyChildMergedSignal {
+                    child_issue_number: 101,
+                    pr_number: 299,
+                    merged_commit_sha: None,
+                    target_branch: Some("main".into()),
+                },
+                WorkflowSignalOptions::default(),
+            )
+            .await
+            .expect("signal closed unmerged pr");
+
+        let after_unmerged = poll_feature_status(&client, &wf_id, Duration::from_secs(10), |s| {
+            s.last_frontier_note
+                .as_deref()
+                .is_some_and(|n| n.contains("NOT yet merged"))
+        })
+        .await;
+        assert!(after_unmerged.merged_child_issues.is_empty());
+        assert_eq!(after_unmerged.stage, FeaturePlanningStage::FrontierActive);
+
+        // 2. Verified merge of #101 (PR #201) records ONLY #101 in merged_child_issues —
+        //    manually closed #102 in `closed_issue_numbers` MUST NOT be recorded as merged or
+        //    mark the feature Completed!
+        handle
+            .signal(
+                WorkItemWorkflow::notify_child_merged,
+                NotifyChildMergedSignal {
+                    child_issue_number: 101,
+                    pr_number: 201,
+                    merged_commit_sha: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
+                    target_branch: Some("main".into()),
+                },
+                WorkflowSignalOptions::default(),
+            )
+            .await
+            .expect("signal verified merge 201");
+
+        let after_101 = poll_feature_status(&client, &wf_id, Duration::from_secs(15), |s| {
+            s.merged_child_issues.contains(&101)
+        })
+        .await;
+        assert_eq!(
+            after_101.merged_child_issues,
+            vec![101],
+            "manually closed #102 must NEVER be recorded in merged_child_issues"
+        );
+        assert_eq!(
+            after_101.stage,
+            FeaturePlanningStage::FrontierActive,
+            "feature must NOT complete when #102 was closed manually without a verified merged PR"
+        );
+
+        handle
+            .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+            .await
+            .expect("close");
+        let _ = handle.get_result(Default::default()).await.expect("result");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decision_arbiter_rejects_reversed_codex_proposer_and_pins_decision_proposer_tier() {
+    run_with_local_env(
+        ArbiterScriptMode::SpoofCodexProposer,
+        |client, state| async move {
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 510);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-no-reversed-roles",
+                            510,
+                            FeatureInvolvement::Autonomous,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "Enforce exact Gemini Neon High proposer".into(),
+                        decision_topics: vec!["Role directionality".into()],
+                        max_parallel_tickets: None,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start reversed proposer test");
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let snap = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .expect("snapshot");
+                if snap.halted {
+                    assert_eq!(snap.phase_label, "halted");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "expected fail-closed halt");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let status = handle
+                .query(
+                    WorkItemWorkflow::feature_planning_status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("status")
+                .expect("feature status");
+            assert!(
+                status
+                    .last_plan_rejection_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("proposer policy violation")),
+                "expected proposer policy violation, got {:?}",
+                status.last_plan_rejection_reason
+            );
+            {
+                let st = state.lock().unwrap();
+                let proposer_runs: Vec<&ExecuteAgentRunInput> = st
+                    .agent_inputs
+                    .iter()
+                    .filter(|i| i.tier == RoutingTier::DecisionProposer)
+                    .collect();
+                assert_eq!(
+                    proposer_runs.len(),
+                    1,
+                    "proposer must use dedicated RoutingTier::DecisionProposer"
+                );
+                assert_eq!(
+                    proposer_runs[0].granted_cli_slot,
+                    Some(tsf_policy::capacity::CliSlotKind::Agy)
+                );
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decision_arbiter_preserves_round_cursor_across_quota_recovery_and_resumes_multi_topic_blocker()
+{
+    // Part A: Quota pause on round 2 challenger resumes from round 2 without restarting from round 1
+    //         and NEVER queues parent Implement!
+    run_with_local_env(
+        ArbiterScriptMode::QuotaPauseRound2ChallengerThenAccept,
+        |client, state| async move {
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 511);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-quota-resume",
+                            511,
+                            FeatureInvolvement::Checkpoint,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "Resume arbitration cursor after quota pause".into(),
+                        decision_topics: vec!["Durable round cursor".into()],
+                        max_parallel_tickets: None,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start quota resume test");
+
+            let cp = poll_feature_status(&client, &wf_id, Duration::from_secs(25), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+            })
+            .await;
+            assert_eq!(cp.arbiter_summaries.len(), 1);
+            let summary = &cp.arbiter_summaries[0];
+            assert_eq!(summary.outcome, DecisionArbiterOutcome::Converged);
+            assert_eq!(
+                summary.rounds_used, 2,
+                "resumed arbitration must complete in exactly 2 rounds (NEVER restart from round 1!)"
+            );
+            assert_eq!(summary.rounds.len(), 2);
+            assert_eq!(summary.rounds[0].round, 1);
+            assert_eq!(summary.rounds[1].round, 2);
+
+            let snap = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .expect("snapshot");
+            assert_eq!(
+                snap.completed_implement_runs, 0,
+                "quota recovery on feature parent must NEVER queue parent Implement"
+            );
+
+            {
+                let st = state.lock().unwrap();
+                let proposer_count = st
+                    .agent_inputs
+                    .iter()
+                    .filter(|i| i.tier == RoutingTier::DecisionProposer)
+                    .count();
+                assert_eq!(
+                    proposer_count, 2,
+                    "round 2 proposer output must be preserved across challenger quota pause"
+                );
+            }
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+
+    // Part B: Multi-topic HumanOnlyBlocker on Topic 1 resumes Topic 2 before advancing to SpecAuthoring!
+    run_with_local_env(
+        ArbiterScriptMode::BlockerTopic1ThenAcceptTopic2,
+        |client, state| async move {
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 512);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-multi-topic",
+                            512,
+                            FeatureInvolvement::Checkpoint,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "Two topics where topic 1 raises HumanOnlyBlocker".into(),
+                        decision_topics: vec![
+                            "Topic 1 (credential)".into(),
+                            "Topic 2 (architecture)".into(),
+                        ],
+                        max_parallel_tickets: None,
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start multi-topic test");
+
+            let parked = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+            })
+            .await;
+            assert_eq!(parked.arbiter_summaries.len(), 1);
+            assert_eq!(parked.arbiter_summaries[0].topic, "Topic 1 (credential)");
+
+            state.lock().unwrap().blocker_verification_passes = true;
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: "blk-topic1".into(),
+                        resolution_note: "Provisioned topic1-secret".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("resolve topic 1 blocker");
+
+            let cp = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |s| {
+                s.stage == FeaturePlanningStage::AwaitingPlanApproval
+            })
+            .await;
+            assert_eq!(
+                cp.arbiter_summaries.len(),
+                2,
+                "resolving topic 1 blocker MUST run remaining topic 2 before SpecAuthoring!"
+            );
+            assert_eq!(cp.arbiter_summaries[1].topic, "Topic 2 (architecture)");
+            assert_eq!(
+                cp.arbiter_summaries[1].outcome,
+                DecisionArbiterOutcome::Converged
+            );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_or_empty_planning_runs_halt_fail_closed_without_placeholder_advance() {
+    // Part A: Failed Wayfinder Run (`succeeded: false`) MUST halt fail-closed and NEVER advance!
+    run_with_local_env(ArbiterScriptMode::FailWayfinderRun, |client, state| async move {
+        let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 513);
+        let handle = client
+            .signal_with_start_workflow(
+                WorkItemWorkflow::run,
+                parent_workflow_input(
+                    &wf_id,
+                    AutonomyMode::HumanMerge,
+                    Some(COORDINATOR_WORKFLOW_ID.into()),
+                ),
+                WorkItemWorkflow::start_feature_planning,
+                StartFeaturePlanningSignal {
+                    feature_request: sample_feature_request(
+                        "feat-fail-wf",
+                        513,
+                        FeatureInvolvement::Autonomous,
+                        FeaturePlanningLimits::default(),
+                    ),
+                    request_prompt: "Fail closed on Wayfinder failure".into(),
+                    decision_topics: vec!["Topic".into()],
+                    max_parallel_tickets: None,
+                },
+                WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+            )
+            .await
+            .expect("start fail wayfinder");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .expect("snapshot");
+            if snap.halted {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected halt on failed Wayfinder Run");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let st = handle
+            .query(
+                WorkItemWorkflow::feature_planning_status,
+                (),
+                WorkflowQueryOptions::default(),
+            )
+            .await
+            .expect("status")
+            .expect("feature status");
+        assert_eq!(st.stage, FeaturePlanningStage::Wayfinder);
+        assert_eq!(st.plan_authorization, PlanAuthorization::AwaitingOperator);
+        assert!(state.lock().unwrap().publish_decompose_calls.is_empty());
+
+        handle
+            .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+            .await
+            .expect("close");
+        let _ = handle.get_result(Default::default()).await.expect("result");
+    })
+    .await;
+
+    // Part B: Empty SpecAuthoring proposal MUST halt fail-closed and NEVER advance to Decompose!
+    run_with_local_env(ArbiterScriptMode::EmptySpecProposal, |client, state| async move {
+        let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 514);
+        let handle = client
+            .signal_with_start_workflow(
+                WorkItemWorkflow::run,
+                parent_workflow_input(
+                    &wf_id,
+                    AutonomyMode::HumanMerge,
+                    Some(COORDINATOR_WORKFLOW_ID.into()),
+                ),
+                WorkItemWorkflow::start_feature_planning,
+                StartFeaturePlanningSignal {
+                    feature_request: sample_feature_request(
+                        "feat-empty-spec",
+                        514,
+                        FeatureInvolvement::Autonomous,
+                        FeaturePlanningLimits::default(),
+                    ),
+                    request_prompt: "Fail closed on empty spec".into(),
+                    decision_topics: vec!["Topic".into()],
+                    max_parallel_tickets: None,
+                },
+                WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+            )
+            .await
+            .expect("start empty spec");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = handle
+                .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                .await
+                .expect("snapshot");
+            if snap.halted {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected halt on empty Spec proposal");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let st = handle
+            .query(
+                WorkItemWorkflow::feature_planning_status,
+                (),
+                WorkflowQueryOptions::default(),
+            )
+            .await
+            .expect("status")
+            .expect("feature status");
+        assert_eq!(st.stage, FeaturePlanningStage::SpecAuthoring);
+        assert_eq!(st.plan_authorization, PlanAuthorization::AwaitingOperator);
+        assert!(state.lock().unwrap().publish_decompose_calls.is_empty());
+
+        handle
+            .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+            .await
+            .expect("close");
+        let _ = handle.get_result(Default::default()).await.expect("result");
+    })
     .await;
 }

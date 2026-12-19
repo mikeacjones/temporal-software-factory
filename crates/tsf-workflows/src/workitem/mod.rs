@@ -1956,12 +1956,14 @@ impl WorkItemWorkflow {
                             let exp = s.quota_resume_explore.take();
                             let dec = s.quota_resume_decompose.take();
                             let wf = s.quota_resume_wayfinder.take();
+                            let is_feature_planning = s.feature_planning.is_some();
                             let iss = s.resolve_issue_number(None).unwrap_or(0);
                             let non_impl = adv_s2.is_some()
                                 || rev.is_some()
                                 || exp.is_some()
                                 || dec.is_some()
-                                || wf.is_some();
+                                || wf.is_some()
+                                || is_feature_planning;
                             if let Some(a2) = adv_s2 {
                                 s.pending_adversarial_stage2 = Some(a2);
                             } else if let Some(r) = rev {
@@ -1974,6 +1976,13 @@ impl WorkItemWorkflow {
                                 s.pending_wayfinder = Some(wayfinder_task);
                             } else if let Some(decompose_iss) = dec {
                                 s.pending_decompose = Some(decompose_iss);
+                            } else if is_feature_planning {
+                                // Resume Feature Planning state machine from its durable stage
+                                // and arbitration cursor; NEVER queue parent Implement without
+                                // valid PlanAuthorization!
+                                if let Some(fp) = &s.feature_planning {
+                                    s.phase_label = format!("feature_{}", fp.stage.as_str());
+                                }
                             } else if iss > 0 {
                                 s.pending_implement = Some(iss);
                             }
@@ -2047,7 +2056,7 @@ impl WorkItemWorkflow {
                                 s.quota_resume_decompose = None;
                                 s.quota_resume_wayfinder = None;
                             });
-                            if issue_num > 0 {
+                            if issue_num > 0 && ctx.state(|s| s.feature_planning.is_none()) {
                                 let run_id = allocate_deterministic_run_id(ctx);
                                 let epoch_id = ctx.state(|s| s.epoch_id);
                                 publish_implement_effects(

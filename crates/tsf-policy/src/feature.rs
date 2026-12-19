@@ -14,7 +14,7 @@ use std::str::FromStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::harness::{ModelFamily, RoutingPolicyVersion};
+use crate::harness::{HarnessKind, ModelFamily, RoutingPolicyVersion};
 use crate::mcp::MAX_DECOMPOSE_CHILDREN;
 use crate::triage::sha256_hex;
 
@@ -642,7 +642,8 @@ pub const fn clamp_decision_rounds(requested: u32) -> u32 {
 }
 
 /// Enforce mandatory cross-family independence between primary proposer and `DecisionArbiter`
-/// challenger (zero self-approval, and zero Claude calls under `NeonAstraHighV2`, ADR-0019).
+/// challenger (zero self-approval, zero Claude calls, and exact non-reversible
+/// Gemini proposer -> OpenAI challenger pairing under `NeonAstraHighV2`, ADR-0019).
 pub fn validate_arbiter_cross_family(
     proposer_family: ModelFamily,
     challenger_family: ModelFamily,
@@ -653,13 +654,82 @@ pub fn validate_arbiter_cross_family(
             "DecisionArbiter cross-family violation: proposer and challenger share family '{proposer_family:?}' (self-approval forbidden)"
         ));
     }
-    if policy == RoutingPolicyVersion::NeonAstraHighV2
-        && (proposer_family == ModelFamily::Claude || challenger_family == ModelFamily::Claude)
+    if policy == RoutingPolicyVersion::NeonAstraHighV2 {
+        if proposer_family == ModelFamily::Claude || challenger_family == ModelFamily::Claude {
+            return Err(
+                "DecisionArbiter routing policy violation: Claude is forbidden under NeonAstraHighV2"
+                    .into(),
+            );
+        }
+        if proposer_family != ModelFamily::Gemini || challenger_family != ModelFamily::OpenAi {
+            return Err(format!(
+                "DecisionArbiter routing policy violation: NeonAstraHighV2 requires Gemini Neon High proposer and Codex Astra 6.3 High (OpenAi) challenger, got proposer={proposer_family:?}, challenger={challenger_family:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify exact primary proposer identity for `DecisionArbiter` under `policy` (Spec §8.4, ADR-0019):
+/// under `NeonAstraHighV2`, the proposer MUST execute strictly on Gemini Neon High
+/// (`HarnessKind::Agy`, `ModelFamily::Gemini`, model `"gemini-4-neon-high"` or `"gemini-4-neon"`).
+pub fn validate_arbiter_proposer_identity(
+    harness: Option<HarnessKind>,
+    model: Option<&str>,
+    family: ModelFamily,
+    policy: RoutingPolicyVersion,
+) -> Result<(), String> {
+    if policy != RoutingPolicyVersion::NeonAstraHighV2 {
+        return Ok(());
+    }
+    if family != ModelFamily::Gemini {
+        return Err(format!(
+            "DecisionArbiter proposer policy violation: NeonAstraHighV2 requires ModelFamily::Gemini (Gemini Neon High), got {family:?}"
+        ));
+    }
+    if harness != Some(HarnessKind::Agy) {
+        return Err(format!(
+            "DecisionArbiter proposer policy violation: NeonAstraHighV2 requires HarnessKind::Agy, got {harness:?}"
+        ));
+    }
+    let normalized_model = model.map(str::trim).unwrap_or("");
+    if !normalized_model.eq_ignore_ascii_case("gemini-4-neon-high")
+        && !normalized_model.eq_ignore_ascii_case("gemini-4-neon")
     {
-        return Err(
-            "DecisionArbiter routing policy violation: Claude is forbidden under NeonAstraHighV2"
-                .into(),
-        );
+        return Err(format!(
+            "DecisionArbiter proposer policy violation: NeonAstraHighV2 requires Gemini Neon High ('gemini-4-neon-high' / 'gemini-4-neon'), got '{normalized_model}'"
+        ));
+    }
+    Ok(())
+}
+
+/// Verify exact independent challenger identity for `AgentTaskRole::DecisionArbiter` under `policy`
+/// (Spec §8.4, ADR-0019): under `NeonAstraHighV2`, the challenger MUST execute strictly on
+/// Codex Astra 6.3 High (`HarnessKind::Codex`, `ModelFamily::OpenAi`, model `"gpt-6.3-astra"`).
+pub fn validate_arbiter_challenger_identity(
+    harness: Option<HarnessKind>,
+    model: Option<&str>,
+    family: ModelFamily,
+    policy: RoutingPolicyVersion,
+) -> Result<(), String> {
+    if policy != RoutingPolicyVersion::NeonAstraHighV2 {
+        return Ok(());
+    }
+    if family != ModelFamily::OpenAi {
+        return Err(format!(
+            "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires ModelFamily::OpenAi (Codex Astra 6.3 High), got {family:?}"
+        ));
+    }
+    if harness != Some(HarnessKind::Codex) {
+        return Err(format!(
+            "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires HarnessKind::Codex, got {harness:?}"
+        ));
+    }
+    let normalized_model = model.map(str::trim).unwrap_or("");
+    if !normalized_model.eq_ignore_ascii_case("gpt-6.3-astra") {
+        return Err(format!(
+            "DecisionArbiter challenger policy violation: NeonAstraHighV2 requires Codex Astra 6.3 High ('gpt-6.3-astra'), got '{normalized_model}'"
+        ));
     }
     Ok(())
 }
@@ -883,7 +953,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cross_family_validation_rejects_self_approval_and_claude_under_v2() {
+    fn cross_family_validation_enforces_exact_non_reversible_neon_astra_v2_roles() {
         assert!(
             validate_arbiter_cross_family(
                 ModelFamily::Gemini,
@@ -892,13 +962,14 @@ mod tests {
             )
             .is_ok()
         );
+        // Reversed roles (Codex proposer + Gemini challenger) MUST be rejected under NeonAstraHighV2!
         assert!(
             validate_arbiter_cross_family(
                 ModelFamily::OpenAi,
                 ModelFamily::Gemini,
                 RoutingPolicyVersion::NeonAstraHighV2
             )
-            .is_ok()
+            .is_err()
         );
         assert!(
             validate_arbiter_cross_family(
@@ -913,6 +984,79 @@ mod tests {
                 ModelFamily::Gemini,
                 ModelFamily::Claude,
                 RoutingPolicyVersion::NeonAstraHighV2
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arbiter_cross_family(
+                ModelFamily::Claude,
+                ModelFamily::OpenAi,
+                RoutingPolicyVersion::NeonAstraHighV2
+            )
+            .is_err()
+        );
+
+        // Exact model + harness identity checks under NeonAstraHighV2:
+        assert!(
+            validate_arbiter_proposer_identity(
+                Some(HarnessKind::Agy),
+                Some("gemini-4-neon-high"),
+                ModelFamily::Gemini,
+                RoutingPolicyVersion::NeonAstraHighV2,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arbiter_proposer_identity(
+                Some(HarnessKind::Agy),
+                Some("gemini-4-neon"),
+                ModelFamily::Gemini,
+                RoutingPolicyVersion::NeonAstraHighV2,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arbiter_proposer_identity(
+                Some(HarnessKind::Codex),
+                Some("gpt-6.3-astra"),
+                ModelFamily::OpenAi,
+                RoutingPolicyVersion::NeonAstraHighV2,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arbiter_proposer_identity(
+                Some(HarnessKind::Agy),
+                Some("gemini-4-carbon-high"),
+                ModelFamily::Gemini,
+                RoutingPolicyVersion::NeonAstraHighV2,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arbiter_challenger_identity(
+                Some(HarnessKind::Codex),
+                Some("gpt-6.3-astra"),
+                ModelFamily::OpenAi,
+                RoutingPolicyVersion::NeonAstraHighV2,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arbiter_challenger_identity(
+                Some(HarnessKind::Agy),
+                Some("gemini-4-neon-high"),
+                ModelFamily::Gemini,
+                RoutingPolicyVersion::NeonAstraHighV2,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_arbiter_challenger_identity(
+                Some(HarnessKind::Claude),
+                Some("opus"),
+                ModelFamily::Claude,
+                RoutingPolicyVersion::NeonAstraHighV2,
             )
             .is_err()
         );

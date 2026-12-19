@@ -12,11 +12,15 @@ use tsf_policy::review::AUTOMATED_REVIEW_CHECK_NAME;
 use tsf_policy::wayfinder::{
     WayfinderTicketMode, classify_wayfinder_label, parse_wayfinder_turn_marker,
 };
-use tsf_policy::workitem::{BlockerCloseReason, SlashCommand, WorkItemKind, parse_slash_command};
+use tsf_policy::feature::FeaturePlanningStage;
+use tsf_policy::workitem::{
+    BlockerCloseReason, SlashCommand, WorkItemKind, parse_approve_plan_sha256, parse_slash_command,
+};
 
 use crate::activities::ReworkTriggerSpec;
 
 use super::agent_lifecycle::ActiveChildRun;
+use super::feature_planning::ApproveFeaturePlanSignal;
 use super::wayfinder::PendingWayfinder;
 use super::{
     CompanionWorkItemState, MAX_CONFLICT_REWORK_PER_EPOCH, MAX_REWORK_ATTEMPTS_PER_EPOCH,
@@ -528,6 +532,66 @@ impl WorkItemWorkflow {
                         }
                         continue;
                     }
+                }
+            }
+
+            // Feature parent workitems: intercept `/tsf approve-plan` unconditionally so legacy
+            // digest-less approvals fail closed regardless of `implement_enabled` flags (Spec §8.3).
+            if self.feature_planning.is_some()
+                && companion.is_none()
+                && sig.event_type == "issue_comment"
+                && action == "created"
+            {
+                let sender = sig.sender.as_deref().unwrap_or("");
+                let is_operator =
+                    !sender.is_empty() && sender.eq_ignore_ascii_case(&self.operator_login);
+                let is_bot = sig.by_human == Some(false) || sender.ends_with("[bot]");
+                let comment_body = sig.comment_body.as_deref().unwrap_or("");
+                if !is_bot
+                    && is_operator
+                    && !self.paused
+                    && !is_bot_status_comment(comment_body)
+                    && matches!(parse_slash_command(comment_body), Ok(SlashCommand::ApprovePlan))
+                {
+                    if let Some(fp) = &mut self.feature_planning {
+                        let expected_sha = fp.current_plan_sha256.as_deref().unwrap_or("");
+                        let supplied_sha = parse_approve_plan_sha256(comment_body);
+                        if fp.stage == FeaturePlanningStage::AwaitingPlanApproval
+                            && !expected_sha.is_empty()
+                            && !fp.ticket_dag.is_empty()
+                            && supplied_sha
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha))
+                        {
+                            let approved_children =
+                                fp.ticket_dag.iter().map(|n| n.issue_number).collect();
+                            fp.pending_plan_approvals.push(ApproveFeaturePlanSignal {
+                                planning_revision: fp.planning_revision,
+                                plan_sha256: expected_sha.to_string(),
+                                approved_child_issue_numbers: approved_children,
+                                operator_login: Some(sender.to_string()),
+                            });
+                            fp.last_plan_rejection_reason = None;
+                        } else {
+                            let reason = format!(
+                                "Rejected legacy `/tsf approve-plan` on feature parent workitem: exact matching `plan_sha256` required (current rev {}, stage '{}'). Use `approve_feature_plan` / Checkpoint approval with exact `plan_sha256`.",
+                                fp.planning_revision,
+                                fp.stage.as_str()
+                            );
+                            fp.last_plan_rejection_reason = Some(reason.clone());
+                            if implement_enabled || rework_enabled {
+                                let parent_num = fp.feature_request.parent_issue_number;
+                                self.pending_lifecycle_effects.push(
+                                    PendingLifecycleEffect::ClearLabels {
+                                        issue_number: parent_num,
+                                        labels: Vec::new(),
+                                        status_message: Some(reason),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    continue;
                 }
             }
 
@@ -1189,8 +1253,9 @@ impl WorkItemWorkflow {
                                     }
                                 }
                                 Ok(SlashCommand::ApprovePlan) if is_operator && !self.paused => {
-                                    if let Some(issue_num) =
-                                        self.resolve_issue_number(sig.issue_number)
+                                    if self.feature_planning.is_none()
+                                        && let Some(issue_num) =
+                                            self.resolve_issue_number(sig.issue_number)
                                     {
                                         self.pending_approve_plan = Some(issue_num);
                                     }

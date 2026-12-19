@@ -289,6 +289,38 @@ fn is_valid_stage_release_spec(spec: &str) -> bool {
     crate::public_release::SemverReleaseTag::parse(&candidate).is_some()
 }
 
+/// Extract an explicit `plan_sha256` digest from a `/tsf approve-plan <sha256>` or
+/// `/tsf approve-plan plan_sha256=<sha256>` command comment (Spec §8.3, ADR-0019).
+///
+/// Returns `None` for legacy bare `/tsf approve-plan` commands or malformed tokens so
+/// feature parent workitems fail closed unless an exact matching `plan_sha256` is supplied.
+pub fn parse_approve_plan_sha256(comment_body: &str) -> Option<String> {
+    let cmd_line = comment_body
+        .lines()
+        .map(str::trim)
+        .find(|line| *line == "/tsf" || line.starts_with("/tsf "))?;
+    let rest = cmd_line.strip_prefix("/tsf")?.trim();
+    let (verb, tail) = rest.split_once(char::is_whitespace)?;
+    if verb.trim() != "approve-plan" {
+        return None;
+    }
+    let mut tokens = tail.split_whitespace();
+    let first = tokens.next()?;
+    if tokens.next().is_some() {
+        return None;
+    }
+    let digest = first
+        .strip_prefix("plan_sha256=")
+        .or_else(|| first.strip_prefix("sha256="))
+        .unwrap_or(first)
+        .trim();
+    if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(digest.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 /// Lifecycle kind of a tracked Work item (Spec §1.2, §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1608,4 +1640,25 @@ fn one_label(label: WorkItemLabel) -> BTreeSet<WorkItemLabel> {
     let mut set = BTreeSet::new();
     set.insert(label);
     set
+}
+
+#[cfg(test)]
+mod approve_plan_sha_tests {
+    use super::*;
+
+    #[test]
+    fn parses_explicit_plan_sha256_and_rejects_legacy_bare_command() {
+        let sha = "a".repeat(64);
+        assert_eq!(parse_approve_plan_sha256("/tsf approve-plan"), None);
+        assert_eq!(
+            parse_approve_plan_sha256(&format!("/tsf approve-plan {sha}")),
+            Some(sha.clone())
+        );
+        assert_eq!(
+            parse_approve_plan_sha256(&format!("/tsf approve-plan plan_sha256={}", sha.to_uppercase())),
+            Some(sha)
+        );
+        assert_eq!(parse_approve_plan_sha256("/tsf approve-plan not-a-sha"), None);
+        assert_eq!(parse_approve_plan_sha256("/tsf approve-plan aaaa extra"), None);
+    }
 }

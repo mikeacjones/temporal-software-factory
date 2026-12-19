@@ -4,16 +4,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::git_mirror::BareMirrorStore;
-use tsf_adapters::github::{HumanSurface, OpsFaultReport};
+use tsf_adapters::github::{GitHubError, HumanSurface, OpsFaultReport};
 use tsf_adapters::github_subissues::SubIssueSummary;
+use tsf_adapters::host_checks::{
+    CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB, HostCheckResult,
+    check_agy_credentials, check_codex_credentials, check_codex_quota_live, check_free_ssd_floor,
+    check_gh_auth_status, check_keychain_read, check_softnet_suid, check_temporal_sqlite_wal,
+};
+use tsf_adapters::keychain::{FactoryKeychain, SecretStore};
 use tsf_adapters::ledger::{EventInsert, RunFtsEntry, RunRecord, RunsLedger};
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::config::{AutonomyMode, RunnerPool};
@@ -27,18 +34,20 @@ use tsf_policy::decompose::{
     topological_order_children,
 };
 use tsf_policy::fault::FaultCode;
+use tsf_policy::feature::VerificationRequirement;
 use tsf_policy::implement::{
     MAX_DISCOVERIES_COUNT, PromptCommentInput, PromptDiscoveryInput, compute_issue_body_sha256,
     is_bot_status_comment,
 };
-use tsf_policy::webhook::workitem_issue_workflow_id;
+use tsf_policy::webhook::{extract_factory_issue_number, workitem_issue_workflow_id};
 use tsf_policy::workitem::WorkItemKind;
 use tsf_workflows::WorkflowTimingConfig;
 use tsf_workflows::activities::{
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, BrokerContextItemDto,
     BrokerContextSnapshot, DecomposeEffectKind, FetchDecomposeContextInput,
     FetchDecomposeContextOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
-    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput,
+    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput, VerifyHumanBlockerInput,
+    VerifyHumanBlockerOutput,
 };
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
 
@@ -94,6 +103,186 @@ pub trait DecomposeExecutor: Send + Sync {
             dyn Future<Output = Result<ReconcileFeatureFrontierOutput, ActivityError>> + Send + 'a,
         >,
     >;
+
+    fn verify_human_blocker<'a>(
+        &'a self,
+        input: VerifyHumanBlockerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifyHumanBlockerOutput, ActivityError>> + Send + 'a>>;
+}
+
+/// Injectable execution seam for `OrchestratorActivities::verify_human_blocker` (Spec §8.5, ADR-0019).
+pub trait HumanBlockerVerifier: Send + Sync {
+    fn verify_human_blocker<'a>(
+        &'a self,
+        input: VerifyHumanBlockerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifyHumanBlockerOutput, ActivityError>> + Send + 'a>>;
+}
+
+/// Authoritative GitHub pull request merge metadata checked by `reconcile_feature_frontier`
+/// (Spec §8.3, Finding #12: closed-but-unmerged PRs and missing `merge_commit_sha` MUST fail closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestMergeStatus {
+    pub pr_number: u64,
+    pub state: String,
+    pub merged: bool,
+    pub merged_at: Option<String>,
+    pub merge_commit_sha: Option<String>,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub body: String,
+}
+
+/// Injectable seam for querying authoritative PR merge metadata (`merged`, `merged_at`,
+/// `merge_commit_sha`, `base_ref`, `head_ref`, `body`) from GitHub.
+pub trait PullRequestMergeProbe: Send + Sync {
+    fn fetch_pr_merge_status<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<PullRequestMergeStatus, ActivityError>> + Send + 'a>>;
+}
+
+/// Injectable seam for host `tsf doctor` check evaluation inside `verify_human_blocker`.
+pub trait DoctorCheckProbe: Send + Sync {
+    fn run_doctor_check<'a>(
+        &'a self,
+        check_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = HostCheckResult> + Send + 'a>>;
+}
+
+/// Injectable seam for allowlisted host command probes inside `verify_human_blocker`.
+pub trait CommandProbeRunner: Send + Sync {
+    fn run_command_probe<'a>(
+        &'a self,
+        probe_id: &'a str,
+        description: &'a str,
+    ) -> Pin<Box<dyn Future<Output = HostCheckResult> + Send + 'a>>;
+}
+
+/// Production [`PullRequestMergeProbe`] calling `gh api repos/{owner}/{repo}/pulls/{pr_number}`.
+pub struct GhApiPullRequestMergeProbe {
+    gh_bin: PathBuf,
+}
+
+impl Default for GhApiPullRequestMergeProbe {
+    fn default() -> Self {
+        let gh_bin = if Path::new(DEFAULT_GH_BIN).exists() {
+            PathBuf::from(DEFAULT_GH_BIN)
+        } else {
+            PathBuf::from("gh")
+        };
+        Self { gh_bin }
+    }
+}
+
+impl PullRequestMergeProbe for GhApiPullRequestMergeProbe {
+    fn fetch_pr_merge_status<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        pr_number: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<PullRequestMergeStatus, ActivityError>> + Send + 'a>>
+    {
+        let gh_bin = self.gh_bin.clone();
+        let owner = owner.to_string();
+        let repo = repo.to_string();
+        Box::pin(async move {
+            let output = tokio::task::spawn_blocking(move || {
+                Command::new(&gh_bin)
+                    .args([
+                        "api",
+                        "-H",
+                        "Accept: application/vnd.github+json",
+                        "-H",
+                        "X-GitHub-Api-Version: 2022-11-28",
+                        &format!("repos/{owner}/{repo}/pulls/{pr_number}"),
+                    ])
+                    .output()
+            })
+            .await
+            .map_err(|err| {
+                ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!("gh api join error: {err}"))
+                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                        .build(),
+                ))
+            })?
+            .map_err(|err| {
+                ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!(
+                        "failed to execute gh api for PR #{pr_number}: {err}"
+                    ))
+                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                    .build(),
+                ))
+            })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::builder(format!(
+                        "gh api PR #{pr_number} lookup failed (exit {:?}): {stderr}",
+                        output.status.code()
+                    ))
+                    .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                    .build(),
+                )));
+            }
+
+            let val: serde_json::Value =
+                serde_json::from_slice(&output.stdout).map_err(|err| {
+                    ActivityError::Application(Box::new(
+                        ApplicationFailure::builder(format!(
+                            "invalid JSON from gh api PR #{pr_number}: {err}"
+                        ))
+                        .type_name(FaultCode::NetworkBlip.as_str().to_string())
+                        .build(),
+                    ))
+                })?;
+
+            Ok(PullRequestMergeStatus {
+                pr_number: val
+                    .get("number")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(pr_number),
+                state: val
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                merged: val
+                    .get("merged")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                merged_at: val
+                    .get("merged_at")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                merge_commit_sha: val
+                    .get("merge_commit_sha")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                base_ref: val
+                    .get("base")
+                    .and_then(|b| b.get("ref"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                head_ref: val
+                    .get("head")
+                    .and_then(|h| h.get("ref"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                body: val
+                    .get("body")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+    }
 }
 
 /// Configuration for [`LiveDecomposeExecutor`].
@@ -105,13 +294,19 @@ pub struct LiveDecomposeConfig {
     pub ops_sink: Option<Arc<dyn OpsAlertSink>>,
 }
 
-/// Production `Decompose` & `/tsf approve-plan` executor implementing `<!-- tsf-decompose -->`
-/// marker reconciliation, native GitHub Sub-issues (`issue.id`), native `blocked_by` edges
-/// (`issue.id`), secondary rate-limit pacing, and unblocked frontier kickoff.
+/// Production `Decompose`, `/tsf approve-plan`, `ReconcileFeatureFrontier`, and
+/// `VerifyHumanBlocker` executor implementing `<!-- tsf-decompose -->` marker reconciliation,
+/// native GitHub Sub-issues (`issue.id`), native `blocked_by` edges (`issue.id`), secondary
+/// rate-limit pacing, strict default-branch PR merge verification, fail-closed human blocker
+/// verification, and unblocked frontier kickoff.
 pub struct LiveDecomposeExecutor {
     cfg: LiveDecomposeConfig,
     mutation_pacing: Duration,
     pacer: Arc<dyn MutationPacer>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+    doctor_check_probe: Option<Arc<dyn DoctorCheckProbe>>,
+    command_probe_runner: Option<Arc<dyn CommandProbeRunner>>,
+    pr_merge_probe: Option<Arc<dyn PullRequestMergeProbe>>,
 }
 
 impl LiveDecomposeExecutor {
@@ -120,6 +315,10 @@ impl LiveDecomposeExecutor {
             cfg,
             mutation_pacing: DEFAULT_GITHUB_MUTATION_PACING,
             pacer: Arc::new(TokioSleepMutationPacer),
+            secret_store: None,
+            doctor_check_probe: None,
+            command_probe_runner: None,
+            pr_merge_probe: None,
         }
     }
 
@@ -127,6 +326,201 @@ impl LiveDecomposeExecutor {
         self.mutation_pacing = delay;
         self.pacer = pacer;
         self
+    }
+
+    pub fn with_secret_store(mut self, secret_store: Arc<dyn SecretStore>) -> Self {
+        self.secret_store = Some(secret_store);
+        self
+    }
+
+    pub fn with_doctor_check_probe(mut self, probe: Arc<dyn DoctorCheckProbe>) -> Self {
+        self.doctor_check_probe = Some(probe);
+        self
+    }
+
+    pub fn with_command_probe_runner(mut self, runner: Arc<dyn CommandProbeRunner>) -> Self {
+        self.command_probe_runner = Some(runner);
+        self
+    }
+
+    pub fn with_pr_merge_probe(mut self, probe: Arc<dyn PullRequestMergeProbe>) -> Self {
+        self.pr_merge_probe = Some(probe);
+        self
+    }
+
+    async fn fetch_pr_merge_status(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<PullRequestMergeStatus, ActivityError> {
+        if let Some(probe) = &self.pr_merge_probe {
+            return probe.fetch_pr_merge_status(owner, repo, pr_number).await;
+        }
+        GhApiPullRequestMergeProbe::default()
+            .fetch_pr_merge_status(owner, repo, pr_number)
+            .await
+    }
+
+    async fn run_host_doctor_check(&self, check_name: &str) -> HostCheckResult {
+        if let Some(probe) = &self.doctor_check_probe {
+            return probe.run_doctor_check(check_name).await;
+        }
+        let normalized = check_name.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "softnet_suid" => check_softnet_suid(Path::new(DEFAULT_SOFTNET_PATH)),
+            "free_ssd_floor" => check_free_ssd_floor(&self.cfg.state_dir, DEFAULT_SSD_FLOOR_GIB),
+            "gh_auth_status" => check_gh_auth_status(Path::new(DEFAULT_GH_BIN)),
+            "agy_credentials" | "cli_auth:agy" => check_agy_credentials(&self.cfg.state_dir),
+            "codex_credentials" | "cli_auth:codex" => check_codex_credentials(&self.cfg.state_dir),
+            "codex_quota_live" => check_codex_quota_live(&self.cfg.state_dir).await,
+            "temporal_db_wal" => {
+                check_temporal_sqlite_wal(&self.cfg.state_dir.join("temporal.db"))
+            }
+            "keychain_read" => check_keychain_read(
+                &FactoryKeychain::in_dir(&self.cfg.state_dir),
+                "tsf-webhook-secret",
+            ),
+            _ => HostCheckResult {
+                name: check_name.to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("unknown or unsupported doctor check '{check_name}'"),
+            },
+        }
+    }
+
+    async fn run_host_command_probe(&self, probe_id: &str, description: &str) -> HostCheckResult {
+        if let Some(runner) = &self.command_probe_runner {
+            return runner.run_command_probe(probe_id, description).await;
+        }
+        let normalized = probe_id.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "agy_auth" | "cli_auth:agy" => check_agy_credentials(&self.cfg.state_dir),
+            "codex_auth" | "cli_auth:codex" => check_codex_credentials(&self.cfg.state_dir),
+            "gh_auth" | "cli_auth:gh" => check_gh_auth_status(Path::new(DEFAULT_GH_BIN)),
+            "softnet_suid" => check_softnet_suid(Path::new(DEFAULT_SOFTNET_PATH)),
+            "free_ssd_floor" => check_free_ssd_floor(&self.cfg.state_dir, DEFAULT_SSD_FLOOR_GIB),
+            _ => HostCheckResult {
+                name: probe_id.to_string(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "unregistered command probe_id '{probe_id}' ({description}); refusing arbitrary execution"
+                ),
+            },
+        }
+    }
+
+    async fn verify_human_blocker_impl(
+        &self,
+        input: VerifyHumanBlockerInput,
+    ) -> Result<VerifyHumanBlockerOutput, ActivityError> {
+        let blocker_id = input.blocker.blocker_id.clone();
+        if let Err(errs) = input.blocker.validate() {
+            return Ok(VerifyHumanBlockerOutput {
+                blocker_id,
+                verified: false,
+                detail: format!("invalid HumanOnlyBlocker: {}", errs.join("; ")),
+            });
+        }
+        if let Err(err) = input.requirement.validate() {
+            return Ok(VerifyHumanBlockerOutput {
+                blocker_id,
+                verified: false,
+                detail: format!("invalid VerificationRequirement: {err}"),
+            });
+        }
+        if input.blocker.verification != input.requirement {
+            return Ok(VerifyHumanBlockerOutput {
+                blocker_id,
+                verified: false,
+                detail: "VerificationRequirement mismatch between blocker and verification request"
+                    .into(),
+            });
+        }
+
+        match &input.requirement {
+            VerificationRequirement::CredentialPresent { account } => {
+                let acct = account.trim();
+                let res = if let Some(store) = &self.secret_store {
+                    store.read_secret(acct)
+                } else {
+                    FactoryKeychain::in_dir(&self.cfg.state_dir).read_secret(acct)
+                };
+                match res {
+                    Ok(secret_bytes) if !secret_bytes.is_empty() => Ok(VerifyHumanBlockerOutput {
+                        blocker_id,
+                        verified: true,
+                        detail: format!(
+                            "Keychain secret account '{acct}' verified present ({} bytes)",
+                            secret_bytes.len()
+                        ),
+                    }),
+                    Ok(_) => Ok(VerifyHumanBlockerOutput {
+                        blocker_id,
+                        verified: false,
+                        detail: format!("Keychain secret account '{acct}' is empty"),
+                    }),
+                    Err(err) => Ok(VerifyHumanBlockerOutput {
+                        blocker_id,
+                        verified: false,
+                        detail: format!("Keychain secret account '{acct}' unavailable: {err}"),
+                    }),
+                }
+            }
+            VerificationRequirement::DoctorCheckPass { check_name } => {
+                let check = self.run_host_doctor_check(check_name).await;
+                let verified = check.status == CheckStatus::Pass;
+                Ok(VerifyHumanBlockerOutput {
+                    blocker_id,
+                    verified,
+                    detail: format!(
+                        "doctor check '{}' {:?}: {}",
+                        check.name, check.status, check.detail
+                    ),
+                })
+            }
+            VerificationRequirement::CommandProbe {
+                description,
+                probe_id,
+            } => {
+                let check = self.run_host_command_probe(probe_id, description).await;
+                let verified = check.status == CheckStatus::Pass;
+                Ok(VerifyHumanBlockerOutput {
+                    blocker_id,
+                    verified,
+                    detail: format!(
+                        "command probe '{}' ({description}) {:?}: {}",
+                        probe_id, check.status, check.detail
+                    ),
+                })
+            }
+            VerificationRequirement::OperatorConfirmation { confirmation_key } => {
+                let has_note = !input.resolution_note.trim().is_empty();
+                let has_principal = input
+                    .resolved_by_principal
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty());
+                if input.operator_confirmation_passed && has_note && has_principal {
+                    Ok(VerifyHumanBlockerOutput {
+                        blocker_id,
+                        verified: true,
+                        detail: format!(
+                            "operator confirmation '{}' attested by '{}'",
+                            confirmation_key,
+                            input.resolved_by_principal.as_deref().unwrap_or("")
+                        ),
+                    })
+                } else {
+                    Ok(VerifyHumanBlockerOutput {
+                        blocker_id,
+                        verified: false,
+                        detail: format!(
+                            "operator confirmation '{confirmation_key}' rejected: requires operator_confirmation_passed=true, non-empty resolution_note (present={has_note}), and non-empty resolved_by_principal (present={has_principal})"
+                        ),
+                    })
+                }
+            }
+        }
     }
 
     async fn pace_before_next_mutation(&self, did_first_mutation: &mut bool) {
@@ -1320,8 +1714,28 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
         >,
     > {
         Box::pin(async move {
-            // 1. Verify the triggering child PR is actually closed/merged onto `base_branch`
-            //    (Spec §8.3: mere issue closure without verified default-branch merge never unblocks).
+            // 1. Fail-closed PR merge verification (Spec §8.3, Finding #12):
+            //    NEVER treat a closed-but-unmerged PR or an ordinary closed issue without a
+            //    merged default-branch PR as a verified merge!
+            if input.merged_child_issue_number.is_some() && input.merged_pr_number.is_none() {
+                return Ok(ReconcileFeatureFrontierOutput {
+                    parent_issue_number: input.parent_issue_number,
+                    merge_verified: false,
+                    verification_detail: Some(format!(
+                        "child issue #{} closed without a merged default-branch PR (pr_number missing)",
+                        input.merged_child_issue_number.unwrap_or(0)
+                    )),
+                    promoted_issue_numbers: Vec::new(),
+                    started_frontier_issue_numbers: Vec::new(),
+                    blocked_issue_numbers: Vec::new(),
+                    closed_issue_numbers: Vec::new(),
+                    verified_merged_child_issues: Vec::new(),
+                });
+            }
+
+            let mut verified_merged_child_issues: Vec<u64> = Vec::new();
+            let mut verified_detail: Option<String> = None;
+
             if let Some(pr_num) = input.merged_pr_number {
                 let pr = self
                     .cfg
@@ -1331,39 +1745,103 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     .map_err(|err| {
                         github_error_to_activity_error("get_pull_request(reconcile_frontier)", err)
                     })?;
-                if !pr.state.eq_ignore_ascii_case("closed") {
-                    return Ok(ReconcileFeatureFrontierOutput {
+                let merge_status = self
+                    .fetch_pr_merge_status(&input.owner, &input.repo, pr_num)
+                    .await?;
+
+                let reject = |reason: String| {
+                    Ok(ReconcileFeatureFrontierOutput {
                         parent_issue_number: input.parent_issue_number,
                         merge_verified: false,
-                        verification_detail: Some(format!(
-                            "PR #{pr_num} is still '{}' (not merged to '{}')",
-                            pr.state, input.base_branch
-                        )),
+                        verification_detail: Some(reason),
                         promoted_issue_numbers: Vec::new(),
                         started_frontier_issue_numbers: Vec::new(),
                         blocked_issue_numbers: Vec::new(),
                         closed_issue_numbers: Vec::new(),
-                    });
+                        verified_merged_child_issues: Vec::new(),
+                    })
+                };
+
+                // Criterion 1: PR MUST be genuinely merged (`merged == true` AND closed state),
+                // NEVER closed-but-unmerged!
+                if !pr.state.eq_ignore_ascii_case("closed")
+                    || !merge_status.state.eq_ignore_ascii_case("closed")
+                    || !merge_status.merged
+                {
+                    return reject(format!(
+                        "PR #{pr_num} is NOT merged onto '{}' (state='{}', probe_state='{}', merged={})",
+                        input.base_branch, pr.state, merge_status.state, merge_status.merged
+                    ));
                 }
-                if pr.base_ref != input.base_branch {
-                    return Ok(ReconcileFeatureFrontierOutput {
-                        parent_issue_number: input.parent_issue_number,
-                        merge_verified: false,
-                        verification_detail: Some(format!(
-                            "PR #{pr_num} targeted '{}' instead of default branch '{}'",
-                            pr.base_ref, input.base_branch
-                        )),
-                        promoted_issue_numbers: Vec::new(),
-                        started_frontier_issue_numbers: Vec::new(),
-                        blocked_issue_numbers: Vec::new(),
-                        closed_issue_numbers: Vec::new(),
-                    });
+
+                // Criterion 2: Non-empty valid `merge_commit_sha` (and matches supplied SHA if present).
+                let Some(merge_sha) = merge_status
+                    .merge_commit_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| is_valid_commit_sha(s))
+                else {
+                    return reject(format!(
+                        "PR #{pr_num} lacks a valid non-empty merge_commit_sha"
+                    ));
+                };
+                if let Some(expected_sha) = input
+                    .merged_commit_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !merge_sha.eq_ignore_ascii_case(expected_sha)
+                {
+                    return reject(format!(
+                        "PR #{pr_num} merge_commit_sha '{merge_sha}' does not match expected '{expected_sha}'"
+                    ));
                 }
+
+                // Criterion 3: Exact default branch match (`base_ref == base_branch`).
+                if pr.base_ref != input.base_branch || merge_status.base_ref != input.base_branch {
+                    return reject(format!(
+                        "PR #{pr_num} targeted '{}' / '{}' instead of default branch '{}'",
+                        pr.base_ref, merge_status.base_ref, input.base_branch
+                    ));
+                }
+
+                // Criterion 4: PR genuinely corresponds to `merged_child_issue_number`.
+                if let Some(child_num) = input.merged_child_issue_number {
+                    let matches_probe = pr_matches_child_issue(
+                        &merge_status.head_ref,
+                        &merge_status.body,
+                        child_num,
+                    );
+                    let matches_detail =
+                        pr_matches_child_issue(&pr.head_ref, &pr.body, child_num);
+                    if !matches_probe && !matches_detail {
+                        return reject(format!(
+                            "PR #{pr_num} (head='{}') does not correspond to child issue #{child_num}",
+                            merge_status.head_ref
+                        ));
+                    }
+                    verified_merged_child_issues.push(child_num);
+                }
+
+                verified_detail = Some(format!(
+                    "verified PR #{pr_num} merged onto '{}' at {merge_sha}",
+                    input.base_branch
+                ));
+            }
+
+            let mut verified_merged_set: BTreeSet<u64> = input
+                .verified_merged_issue_numbers
+                .iter()
+                .copied()
+                .collect();
+            for n in &verified_merged_child_issues {
+                verified_merged_set.insert(*n);
             }
 
             let (subs, _) = self
                 .collect_parent_sub_issues(&input.owner, &input.repo, input.parent_issue_number)
                 .await?;
+            let parent_sub_numbers: BTreeSet<u64> = subs.iter().map(|s| s.number).collect();
 
             let mut closed_issue_numbers = Vec::new();
             let mut candidates = Vec::with_capacity(subs.len());
@@ -1373,7 +1851,8 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     closed_issue_numbers.push(sub.number);
                 }
                 let open_blockers = if is_open {
-                    self.cfg
+                    let gh_open_blockers = self
+                        .cfg
                         .github
                         .count_open_blockers(&input.owner, &input.repo, sub.number)
                         .await
@@ -1382,7 +1861,33 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                                 "count_open_blockers(reconcile_frontier)",
                                 err,
                             )
-                        })?
+                        })?;
+                    // Enforce Spec §8.3: if an upstream sibling sub-issue was closed manually
+                    // WITHOUT a verified default-branch PR merge, it MUST still block downstream
+                    // children even though GitHub considers the issue closed!
+                    let unverified_closed_sibling_blockers = match self
+                        .cfg
+                        .github
+                        .list_blocked_by_dependencies(&input.owner, &input.repo, sub.number)
+                        .await
+                    {
+                        Ok(deps) => deps
+                            .iter()
+                            .filter(|dep| {
+                                !dep.state.eq_ignore_ascii_case("open")
+                                    && parent_sub_numbers.contains(&dep.number)
+                                    && !verified_merged_set.contains(&dep.number)
+                            })
+                            .count() as u32,
+                        Err(GitHubError::Api { status: 501, .. }) => 0,
+                        Err(err) => {
+                            return Err(github_error_to_activity_error(
+                                "list_blocked_by_dependencies(reconcile_frontier)",
+                                err,
+                            ));
+                        }
+                    };
+                    gh_open_blockers.saturating_add(unverified_closed_sibling_blockers)
                 } else {
                     0
                 };
@@ -1423,7 +1928,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
             if let Some(cap) = input.max_parallel_tickets {
                 let active_in_flight = already_dispatched
                     .iter()
-                    .filter(|n| !closed_issue_numbers.contains(n))
+                    .filter(|n| !verified_merged_set.contains(n))
                     .count();
                 let remaining_slots = (cap as usize).saturating_sub(active_in_flight);
                 newly_unblocked.truncate(remaining_slots);
@@ -1504,16 +2009,89 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
             Ok(ReconcileFeatureFrontierOutput {
                 parent_issue_number: input.parent_issue_number,
                 merge_verified: true,
-                verification_detail: input.merged_pr_number.map(|pr_num| {
-                    format!("verified PR #{pr_num} merged onto '{}'", input.base_branch)
-                }),
+                verification_detail: verified_detail,
                 promoted_issue_numbers,
                 started_frontier_issue_numbers,
                 blocked_issue_numbers: promotion.blocked_issue_numbers,
                 closed_issue_numbers,
+                verified_merged_child_issues,
             })
         })
     }
+
+    fn verify_human_blocker<'a>(
+        &'a self,
+        input: VerifyHumanBlockerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifyHumanBlockerOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move { self.verify_human_blocker_impl(input).await })
+    }
+}
+
+impl HumanBlockerVerifier for LiveDecomposeExecutor {
+    fn verify_human_blocker<'a>(
+        &'a self,
+        input: VerifyHumanBlockerInput,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifyHumanBlockerOutput, ActivityError>> + Send + 'a>>
+    {
+        Box::pin(async move { self.verify_human_blocker_impl(input).await })
+    }
+}
+
+fn is_valid_commit_sha(sha: &str) -> bool {
+    let trimmed = sha.trim();
+    trimmed.len() >= 7
+        && trimmed.len() <= 64
+        && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Return `true` iff a pull request's head branch or body genuinely references `child_issue_number`
+/// (e.g., `tsf/issue-<n>`, `tsf/<n>`, `issue-<n>`, `<!-- tsf-workitem: .../issue/<n> -->`, or
+/// `Fixes #<n>` / `Closes #<n>` / `Resolves #<n>` with strict numeric word boundaries).
+pub fn pr_matches_child_issue(head_ref: &str, body: &str, child_issue_number: u64) -> bool {
+    if child_issue_number == 0 {
+        return false;
+    }
+    if extract_factory_issue_number(Some(head_ref), Some(body)) == Some(child_issue_number) {
+        return true;
+    }
+    let head_lower = head_ref.trim().to_ascii_lowercase();
+    let num_str = child_issue_number.to_string();
+    for prefix in ["issue-", "tsf/"] {
+        let needle = format!("{prefix}{num_str}");
+        let mut cursor = head_lower.as_str();
+        while let Some(pos) = cursor.find(&needle) {
+            let after_idx = pos + needle.len();
+            let before_ok = pos == 0
+                || !cursor.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after_ok = after_idx == cursor.len()
+                || !cursor.as_bytes()[after_idx].is_ascii_digit();
+            if before_ok && after_ok {
+                return true;
+            }
+            cursor = &cursor[after_idx..];
+        }
+    }
+
+    let body_lower = body.to_ascii_lowercase();
+    for kw in ["fixes", "closes", "resolves"] {
+        let mut cursor = body_lower.as_str();
+        while let Some(pos) = cursor.find(kw) {
+            let before_ok = pos == 0 || !cursor.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let rest = &cursor[pos + kw.len()..];
+            if before_ok {
+                let trimmed = rest.trim_start_matches([' ', '\t', ':']);
+                if let Some(after_hash) = trimmed.strip_prefix('#')
+                    && let Some(after_num) = after_hash.strip_prefix(&num_str)
+                    && (after_num.is_empty() || !after_num.as_bytes()[0].is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+            cursor = rest;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1521,12 +2099,92 @@ mod plan_auth_executor_tests {
     use super::*;
     use tsf_adapters::github::{GitHubError, OpsIssueSummary};
     use tsf_adapters::github_review::ReviewPullRequestDetail;
+    use tsf_adapters::keychain::InMemorySecretStore;
     use tsf_policy::config::CheckTier;
     use tsf_policy::contract::{ContractCheck, VerificationContract};
-    use tsf_policy::feature::PlanAuthorization;
+    use tsf_policy::feature::{HumanOnlyBlocker, HumanOnlyBlockerKind, PlanAuthorization};
     use tsf_policy::harness::UsageStats;
     use tsf_policy::id::RunId;
     use tsf_policy::mcp::{ChangeKind, ChildSpec, DecomposePlanProposal};
+
+    struct MockMergeProbe {
+        statuses: Arc<Mutex<BTreeMap<u64, PullRequestMergeStatus>>>,
+    }
+
+    impl PullRequestMergeProbe for MockMergeProbe {
+        fn fetch_pr_merge_status<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            pr_number: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<PullRequestMergeStatus, ActivityError>> + Send + 'a>>
+        {
+            let status = self.statuses.lock().unwrap().get(&pr_number).cloned();
+            Box::pin(async move {
+                status.ok_or_else(|| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        format!("mock merge status missing for PR #{pr_number}"),
+                    )))
+                })
+            })
+        }
+    }
+
+    struct MockDoctorProbe {
+        results: Arc<Mutex<BTreeMap<String, CheckStatus>>>,
+    }
+
+    impl DoctorCheckProbe for MockDoctorProbe {
+        fn run_doctor_check<'a>(
+            &'a self,
+            check_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = HostCheckResult> + Send + 'a>> {
+            let st = self
+                .results
+                .lock()
+                .unwrap()
+                .get(check_name)
+                .copied()
+                .unwrap_or(CheckStatus::Fail);
+            let name = check_name.to_string();
+            Box::pin(async move {
+                HostCheckResult {
+                    name,
+                    status: st,
+                    detail: format!("mock doctor check -> {st:?}"),
+                }
+            })
+        }
+    }
+
+    struct MockCommandProbe {
+        results: Arc<Mutex<BTreeMap<String, CheckStatus>>>,
+    }
+
+    impl CommandProbeRunner for MockCommandProbe {
+        fn run_command_probe<'a>(
+            &'a self,
+            probe_id: &'a str,
+            description: &'a str,
+        ) -> Pin<Box<dyn Future<Output = HostCheckResult> + Send + 'a>> {
+            let st = self
+                .results
+                .lock()
+                .unwrap()
+                .get(probe_id)
+                .copied()
+                .unwrap_or(CheckStatus::Fail);
+            let name = probe_id.to_string();
+            let desc = description.to_string();
+            Box::pin(async move {
+                HostCheckResult {
+                    name,
+                    status: st,
+                    detail: format!("mock command probe ({desc}) -> {st:?}"),
+                }
+            })
+        }
+    }
 
     struct NoopPacer;
     impl MutationPacer for NoopPacer {
@@ -1786,6 +2444,7 @@ mod plan_auth_executor_tests {
             RunsLedger::open_in_memory().expect("in-memory ledger"),
         ));
         let gh_state = Arc::new(Mutex::new(MockGhState::default()));
+        let merge_statuses = Arc::new(Mutex::new(BTreeMap::new()));
         let launched = Arc::new(Mutex::new(Vec::new()));
 
         let exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
@@ -1799,7 +2458,10 @@ mod plan_auth_executor_tests {
             })),
             ops_sink: None,
         })
-        .with_mutation_pacing(Duration::ZERO, Arc::new(NoopPacer));
+        .with_mutation_pacing(Duration::ZERO, Arc::new(NoopPacer))
+        .with_pr_merge_probe(Arc::new(MockMergeProbe {
+            statuses: Arc::clone(&merge_statuses),
+        }));
 
         let contract = |cmd: &str| VerificationContract {
             expected_change_kind: ChangeKind::NewFeature,
@@ -1834,11 +2496,10 @@ mod plan_auth_executor_tests {
             ],
         };
 
-        // 1. PolicyAuthorized on a Rung-0 HumanMerge Project promotes ONLY unblocked #101 to tsf:ready
-        //    STRICTLY AFTER blocked_by edge is wired, while launched child retains HumanMerge!
-        let pub_out = exec
+        // 0. Empty approved_child_issue_numbers MUST fail closed (promote ZERO children!).
+        let pub_empty = exec
             .publish_decompose_effects(PublishDecomposeEffectsInput {
-                run_id: RunId::from_parts(1000, 1),
+                run_id: RunId::from_parts(900, 0),
                 workitem_id: "workitem/o/r/issue/50".into(),
                 project_id: "proj".into(),
                 owner: "o".into(),
@@ -1849,11 +2510,11 @@ mod plan_auth_executor_tests {
                 harness: None,
                 model: None,
                 duration_ms: 10,
-                started_at_ms: 1000,
-                finished_at_ms: 1010,
+                started_at_ms: 900,
+                finished_at_ms: 910,
                 usage: UsageStats::default(),
                 effect: DecomposeEffectKind::Plan {
-                    plan,
+                    plan: plan.clone(),
                     autonomy_mode: AutonomyMode::HumanMerge,
                     max_project_workitems: 2,
                     default_pool: RunnerPool::LinuxStandard,
@@ -1870,9 +2531,43 @@ mod plan_auth_executor_tests {
                 },
             })
             .await
-            .expect("publish_decompose_effects");
+            .expect("publish_decompose_effects empty auth");
+        assert!(
+            pub_empty.frontier_started.is_empty(),
+            "empty approved_child_issue_numbers must promote ZERO children"
+        );
+        assert!(launched.lock().unwrap().is_empty());
 
-        assert_eq!(pub_out.frontier_started, vec![101]);
+        // 1. PolicyAuthorized with concrete child numbers on a Rung-0 HumanMerge Project promotes
+        //    ONLY unblocked #101 to tsf:ready AFTER blocked_by edge is wired, while launched child
+        //    retains HumanMerge!
+        let auth = PlanAuthorization::PolicyAuthorized {
+            planning_revision: 1,
+            plan_sha256: "plan-sha-1".into(),
+            approved_child_issue_numbers: vec![101, 102],
+        };
+        let approve_out = exec
+            .approve_decompose_plan(ApproveDecomposePlanInput {
+                run_id: RunId::from_parts(1000, 1),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                plan_authorization: Some(auth.clone()),
+                max_parallel_tickets: Some(2),
+                already_dispatched_issue_numbers: vec![],
+            })
+            .await
+            .expect("approve_decompose_plan");
+
+        assert_eq!(approve_out.started_frontier_issue_numbers, vec![101]);
         {
             let st = gh_state.lock().unwrap();
             let blocked_pos = st
@@ -1901,12 +2596,6 @@ mod plan_auth_executor_tests {
             assert_eq!(started[0].autonomy_mode, AutonomyMode::HumanMerge);
         }
 
-        let auth = PlanAuthorization::PolicyAuthorized {
-            planning_revision: 1,
-            plan_sha256: "plan-sha-1".into(),
-            approved_child_issue_numbers: vec![101, 102],
-        };
-
         // 2. Reconcile with an OPEN PR -> merge_verified == false, #102 NOT launched!
         gh_state.lock().unwrap().prs.insert(
             201,
@@ -1914,7 +2603,7 @@ mod plan_auth_executor_tests {
                 number: 201,
                 node_id: "pr-201".into(),
                 title: "PR 201".into(),
-                body: String::new(),
+                body: "Closes #101".into(),
                 state: "open".into(),
                 draft: false,
                 mergeable: Some(true),
@@ -1927,6 +2616,19 @@ mod plan_auth_executor_tests {
                 head_sha: "head-101".into(),
                 base_ref: "main".into(),
                 base_sha: "base-0".into(),
+            },
+        );
+        merge_statuses.lock().unwrap().insert(
+            201,
+            PullRequestMergeStatus {
+                pr_number: 201,
+                state: "open".into(),
+                merged: false,
+                merged_at: None,
+                merge_commit_sha: None,
+                base_ref: "main".into(),
+                head_ref: "tsf/issue-101".into(),
+                body: "Closes #101".into(),
             },
         );
         let rec_open = exec
@@ -1950,17 +2652,148 @@ mod plan_auth_executor_tests {
                 operator_login: "mikeacjones".into(),
                 already_dispatched_issue_numbers: vec![101],
                 parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
             })
             .await
             .expect("reconcile open");
         assert!(!rec_open.merge_verified);
+        assert!(rec_open.verified_merged_child_issues.is_empty());
         assert!(rec_open.started_frontier_issue_numbers.is_empty());
 
-        // 3. Close PR #201 on default branch `main` and close #101 -> #102 unblocks & launches with HumanMerge!
+        // 2b. Closed-but-UNMERGED PR (`state=closed, merged=false`) + manually closed issue #101
+        //     MUST NOT verify merge, MUST NOT unblock #102, and MUST NOT list #101 as verified merged!
         {
             let mut st = gh_state.lock().unwrap();
             st.prs.get_mut(&201).unwrap().state = "closed".into();
             st.issues.get_mut(&101).unwrap().state = "closed".into();
+        }
+        {
+            let mut ms = merge_statuses.lock().unwrap();
+            let entry = ms.get_mut(&201).unwrap();
+            entry.state = "closed".into();
+            entry.merged = false;
+            entry.merge_commit_sha = None;
+        }
+        let rec_closed_unmerged = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(2100, 21),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: Some(101),
+                merged_pr_number: Some(201),
+                merged_commit_sha: None,
+                plan_authorization: auth.clone(),
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![101],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile closed unmerged");
+        assert!(!rec_closed_unmerged.merge_verified);
+        assert!(rec_closed_unmerged.verified_merged_child_issues.is_empty());
+        assert!(rec_closed_unmerged.started_frontier_issue_numbers.is_empty());
+
+        // 2c. Reconcile triggered without a PR (e.g. manually closed issue #101) MUST NOT unblock #102!
+        let rec_manual_close = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(2200, 22),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: None,
+                merged_pr_number: None,
+                merged_commit_sha: None,
+                plan_authorization: auth.clone(),
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![101],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile manual close");
+        assert!(
+            rec_manual_close.verified_merged_child_issues.is_empty(),
+            "manually closed issue #101 must NOT be treated as verified merged"
+        );
+        assert!(
+            rec_manual_close.started_frontier_issue_numbers.is_empty(),
+            "manually closed issue #101 without merged PR must NOT unblock downstream #102"
+        );
+        assert_eq!(rec_manual_close.blocked_issue_numbers, vec![102]);
+
+        // 2d. Merged PR for an UNRELATED child issue (#999) MUST fail closed for #101!
+        {
+            let mut st = gh_state.lock().unwrap();
+            st.prs.get_mut(&201).unwrap().head_ref = "tsf/issue-999".into();
+            st.prs.get_mut(&201).unwrap().body = "Fixes #999".into();
+        }
+        {
+            let mut ms = merge_statuses.lock().unwrap();
+            let entry = ms.get_mut(&201).unwrap();
+            entry.merged = true;
+            entry.merged_at = Some("2026-12-19T12:00:00Z".into());
+            entry.merge_commit_sha = Some("abcdef1234567890abcdef1234567890abcdef12".into());
+            entry.head_ref = "tsf/issue-999".into();
+            entry.body = "Fixes #999".into();
+        }
+        let rec_wrong_child = exec
+            .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
+                run_id: RunId::from_parts(2300, 23),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                parent_issue_number: 50,
+                merged_child_issue_number: Some(101),
+                merged_pr_number: Some(201),
+                merged_commit_sha: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
+                plan_authorization: auth.clone(),
+                autonomy_mode: AutonomyMode::HumanMerge,
+                max_project_workitems: 2,
+                max_parallel_tickets: Some(2),
+                default_pool: RunnerPool::LinuxStandard,
+                base_branch: "main".into(),
+                branch_prefix: "tsf/".into(),
+                operator_login: "mikeacjones".into(),
+                already_dispatched_issue_numbers: vec![101],
+                parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
+            })
+            .await
+            .expect("reconcile wrong child");
+        assert!(!rec_wrong_child.merge_verified);
+        assert!(rec_wrong_child.verified_merged_child_issues.is_empty());
+
+        // 3. Verified merged PR #201 on default branch `main` with valid merge_commit_sha &
+        //    matching child issue #101 -> #102 unblocks & launches with HumanMerge!
+        {
+            let mut st = gh_state.lock().unwrap();
+            st.prs.get_mut(&201).unwrap().head_ref = "tsf/issue-101".into();
+            st.prs.get_mut(&201).unwrap().body = "Fixes #101".into();
+        }
+        {
+            let mut ms = merge_statuses.lock().unwrap();
+            let entry = ms.get_mut(&201).unwrap();
+            entry.head_ref = "tsf/issue-101".into();
+            entry.body = "Fixes #101".into();
         }
         let rec_merged = exec
             .reconcile_feature_frontier(ReconcileFeatureFrontierInput {
@@ -1972,7 +2805,7 @@ mod plan_auth_executor_tests {
                 parent_issue_number: 50,
                 merged_child_issue_number: Some(101),
                 merged_pr_number: Some(201),
-                merged_commit_sha: Some("merge-sha-201".into()),
+                merged_commit_sha: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
                 plan_authorization: auth,
                 autonomy_mode: AutonomyMode::HumanMerge,
                 max_project_workitems: 2,
@@ -1983,10 +2816,12 @@ mod plan_auth_executor_tests {
                 operator_login: "mikeacjones".into(),
                 already_dispatched_issue_numbers: vec![101],
                 parked_branch_issue_numbers: vec![],
+                verified_merged_issue_numbers: vec![],
             })
             .await
             .expect("reconcile merged");
         assert!(rec_merged.merge_verified);
+        assert_eq!(rec_merged.verified_merged_child_issues, vec![101]);
         assert_eq!(rec_merged.started_frontier_issue_numbers, vec![102]);
         {
             let started = launched.lock().unwrap();
@@ -1994,5 +2829,255 @@ mod plan_auth_executor_tests {
             assert_eq!(started[1].workitem_id, "workitem/o/r/issue/102");
             assert_eq!(started[1].autonomy_mode, AutonomyMode::HumanMerge);
         }
+    }
+
+    #[tokio::test]
+    async fn live_verify_human_blocker_handles_every_verification_requirement_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Mutex::new(
+            RunsLedger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let gh_state = Arc::new(Mutex::new(MockGhState::default()));
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let doctor_results = Arc::new(Mutex::new(BTreeMap::new()));
+        let command_results = Arc::new(Mutex::new(BTreeMap::new()));
+
+        let exec = LiveDecomposeExecutor::new(LiveDecomposeConfig {
+            state_dir: tmp.path().to_path_buf(),
+            ledger,
+            github: Arc::new(MockGh { st: gh_state }),
+            trigger_client: None,
+            ops_sink: None,
+        })
+        .with_secret_store(Arc::clone(&secrets) as Arc<dyn SecretStore>)
+        .with_doctor_check_probe(Arc::new(MockDoctorProbe {
+            results: Arc::clone(&doctor_results),
+        }))
+        .with_command_probe_runner(Arc::new(MockCommandProbe {
+            results: Arc::clone(&command_results),
+        }));
+
+        let mk_blocker = |id: &str, kind: HumanOnlyBlockerKind, req: VerificationRequirement| {
+            HumanOnlyBlocker {
+                blocker_id: id.into(),
+                feature_id: "feat-1".into(),
+                workitem_id: "workitem/o/r/issue/50".into(),
+                kind,
+                summary: "Needs host action".into(),
+                required_action: "Complete action".into(),
+                verification: req,
+                planning_revision: 1,
+                created_at_ms: 1000,
+            }
+        };
+
+        // 1. CredentialPresent: absent -> fail closed; present -> verified.
+        let cred_req = VerificationRequirement::CredentialPresent {
+            account: "stripe-api-key".into(),
+        };
+        let r1 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-cred",
+                    HumanOnlyBlockerKind::MissingCredential,
+                    cred_req.clone(),
+                ),
+                requirement: cred_req.clone(),
+                resolution_note: String::new(),
+                resolved_by_principal: None,
+                operator_confirmation_passed: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r1.verified);
+
+        secrets
+            .set_secret("stripe-api-key", b"sk_live_secret_value")
+            .unwrap();
+        let r2 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-cred",
+                    HumanOnlyBlockerKind::MissingCredential,
+                    cred_req.clone(),
+                ),
+                requirement: cred_req,
+                resolution_note: String::new(),
+                resolved_by_principal: None,
+                operator_confirmation_passed: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r2.verified);
+        assert!(
+            !r2.detail.contains("sk_live_secret_value"),
+            "must never leak secret bytes in detail"
+        );
+
+        // 2. DoctorCheckPass: Warn/Fail -> fail closed; Pass -> verified.
+        let doc_req = VerificationRequirement::DoctorCheckPass {
+            check_name: "codex_credentials".into(),
+        };
+        doctor_results
+            .lock()
+            .unwrap()
+            .insert("codex_credentials".into(), CheckStatus::Warn);
+        let r3 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-doc",
+                    HumanOnlyBlockerKind::InteractiveAuthentication,
+                    doc_req.clone(),
+                ),
+                requirement: doc_req.clone(),
+                resolution_note: String::new(),
+                resolved_by_principal: None,
+                operator_confirmation_passed: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r3.verified);
+
+        doctor_results
+            .lock()
+            .unwrap()
+            .insert("codex_credentials".into(), CheckStatus::Pass);
+        let r4 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-doc",
+                    HumanOnlyBlockerKind::InteractiveAuthentication,
+                    doc_req.clone(),
+                ),
+                requirement: doc_req,
+                resolution_note: String::new(),
+                resolved_by_principal: None,
+                operator_confirmation_passed: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r4.verified);
+
+        // 3. CommandProbe: Fail -> fail closed; Pass -> verified.
+        let cmd_req = VerificationRequirement::CommandProbe {
+            description: "Check agy CLI auth".into(),
+            probe_id: "cli_auth:agy".into(),
+        };
+        let r5 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-cmd",
+                    HumanOnlyBlockerKind::InteractiveAuthentication,
+                    cmd_req.clone(),
+                ),
+                requirement: cmd_req.clone(),
+                resolution_note: String::new(),
+                resolved_by_principal: None,
+                operator_confirmation_passed: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r5.verified);
+
+        command_results
+            .lock()
+            .unwrap()
+            .insert("cli_auth:agy".into(), CheckStatus::Pass);
+        let r6 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-cmd",
+                    HumanOnlyBlockerKind::InteractiveAuthentication,
+                    cmd_req.clone(),
+                ),
+                requirement: cmd_req,
+                resolution_note: String::new(),
+                resolved_by_principal: None,
+                operator_confirmation_passed: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r6.verified);
+
+        // 4. OperatorConfirmation: missing note or principal -> fail closed; both present -> verified.
+        let op_req = VerificationRequirement::OperatorConfirmation {
+            confirmation_key: "oauth-callback-configured".into(),
+        };
+        let r7 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-op",
+                    HumanOnlyBlockerKind::ExternalDashboardSetup,
+                    op_req.clone(),
+                ),
+                requirement: op_req.clone(),
+                resolution_note: "Configured".into(),
+                resolved_by_principal: None,
+                operator_confirmation_passed: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r7.verified, "missing resolved_by_principal must fail closed");
+
+        let r8 = HumanBlockerVerifier::verify_human_blocker(
+            &exec,
+            VerifyHumanBlockerInput {
+                workitem_id: "workitem/o/r/issue/50".into(),
+                project_id: "proj".into(),
+                blocker: mk_blocker(
+                    "blk-op",
+                    HumanOnlyBlockerKind::ExternalDashboardSetup,
+                    op_req.clone(),
+                ),
+                requirement: op_req,
+                resolution_note: "Configured callback URI".into(),
+                resolved_by_principal: Some("mikeacjones".into()),
+                operator_confirmation_passed: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r8.verified);
+    }
+
+    #[test]
+    fn pr_matches_child_issue_enforces_exact_issue_boundaries() {
+        assert!(pr_matches_child_issue("tsf/issue-101-slice", "", 101));
+        assert!(pr_matches_child_issue("tsf/101-foo", "", 101));
+        assert!(pr_matches_child_issue("feat/bar", "Fixes #101\n", 101));
+        assert!(pr_matches_child_issue("feat/bar", "closes: #101.", 101));
+        assert!(pr_matches_child_issue("feat/bar", "Resolves #101", 101));
+        // Must NOT false-match prefix numbers (#10 vs #101)!
+        assert!(!pr_matches_child_issue("tsf/issue-101", "", 10));
+        assert!(!pr_matches_child_issue("feat/bar", "Fixes #101", 10));
+        assert!(!pr_matches_child_issue("tsf/issue-999", "Fixes #999", 101));
     }
 }

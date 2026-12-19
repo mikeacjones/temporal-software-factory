@@ -76,6 +76,19 @@ pub(crate) async fn run_approve_plan_task(
     input: &WorkItemWorkflowInput,
     parent_issue_number: u64,
 ) -> WorkflowResult<()> {
+    // Defense-in-depth (Spec §8.3, ADR-0019): feature parent workitems MUST NEVER route through
+    // legacy `plan_authorization: None`! Fail closed and direct operator to Checkpoint approval.
+    let is_feature_parent = ctx.state(|s| s.feature_planning.is_some());
+    if is_feature_parent {
+        ctx.state_mut(|s| {
+            if let Some(fp) = &mut s.feature_planning {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "Rejected legacy `/tsf approve-plan` on feature parent #{parent_issue_number}: use `approve_feature_plan` / Checkpoint approval with exact `plan_sha256`."
+                ));
+            }
+        });
+        return Ok(());
+    }
     ctx.state_mut(|s| {
         s.phase_label = "approving_decompose_plan".into();
     });

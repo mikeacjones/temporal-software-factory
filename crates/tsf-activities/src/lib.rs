@@ -71,12 +71,13 @@ use tsf_workflows::activities::{
     PublishRunEffectsInput, PublishRunEffectsOutput, PublishScoutEffectsInput,
     PublishScoutEffectsOutput, PublishUpstreamAssessmentInput, PublishUpstreamAssessmentOutput,
     PublishWayfinderEffectsInput, PublishWayfinderEffectsOutput, ReapOrphanRunInput,
-    ReapOrphanRunOutput, ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput,
-    RecordClimbBaseScoreInput, ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput,
-    ReportOpsFaultInput, RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
+    ReapOrphanRunOutput, ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput,
+    ReconcileOrphanResourcesInput, ReconcileOrphanResourcesOutput, RecordClimbBaseScoreInput,
+    ReplayMissedWebhooksInput, ReplayMissedWebhooksOutput, ReportOpsFaultInput,
+    RunHotBackupsInput, RunHotBackupsOutput, StageAndScanPublicReleaseInput,
     StageAndScanPublicReleaseOutput, StageReleaseMetadataInput, StageReleaseMetadataOutput,
     StageSpokenShelfDraftPrInput, StageSpokenShelfDraftPrOutput, UpsertTestFlightWhatToTestInput,
-    UpsertTestFlightWhatToTestOutput,
+    UpsertTestFlightWhatToTestOutput, VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
 };
 
 use crate::adversarial::{
@@ -86,7 +87,7 @@ use crate::agent::AgentRunExecutor;
 use crate::automerge::AutonomousMergeExecutor;
 use crate::check::{CheckEffectsPublisher, CheckRunExecutor, ReapOrphanRunExecutor};
 use crate::climb::ClimbExecutor;
-use crate::decompose::DecomposeExecutor;
+use crate::decompose::{DecomposeExecutor, HumanBlockerVerifier};
 use crate::explore::{ExploreContextFetcher, ExploreEffectsPublisher};
 use crate::implement::{ImplementEffectsPublisher, WorkItemContextFetcher};
 use crate::inception::ProvisionRepositoryExecutor;
@@ -583,6 +584,7 @@ pub struct OrchestratorActivitiesImpl {
     provision_repository: Option<Arc<dyn ProvisionRepositoryExecutor>>,
     public_release_executor: Option<Arc<dyn PublicReleaseExecutor>>,
     decompose_executor: Option<Arc<dyn DecomposeExecutor>>,
+    human_blocker_verifier: Option<Arc<dyn HumanBlockerVerifier>>,
     wayfinder_executor: Option<Arc<dyn WayfinderExecutor>>,
     scout_retro_executor: Option<Arc<dyn ScoutRetroExecutor>>,
     adversarial_stage2_context_fetcher: Option<Arc<dyn AdversarialStage2ContextFetcher>>,
@@ -684,6 +686,14 @@ impl OrchestratorActivitiesImpl {
 
     pub fn with_decompose_executor(mut self, executor: Arc<dyn DecomposeExecutor>) -> Self {
         self.decompose_executor = Some(executor);
+        self
+    }
+
+    pub fn with_human_blocker_verifier(
+        mut self,
+        verifier: Arc<dyn HumanBlockerVerifier>,
+    ) -> Self {
+        self.human_blocker_verifier = Some(verifier);
         self
     }
 
@@ -1135,6 +1145,40 @@ impl OrchestratorActivitiesImpl {
         }
         Err(ActivityError::Application(Box::new(
             ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    // --- Phase 3 Feature Request frontier reconciliation & HumanOnlyBlocker verification (Spec §8.3, §8.5, ADR-0019) ---
+    #[activity(definition = tsf_workflows::activities::ReconcileFeatureFrontier)]
+    pub async fn reconcile_feature_frontier(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReconcileFeatureFrontierInput,
+    ) -> Result<ReconcileFeatureFrontierOutput, ActivityError> {
+        if let Some(exec) = &self.decompose_executor {
+            return exec.reconcile_feature_frontier(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable("DecomposeExecutor not configured on this worker"),
+        )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::VerifyHumanBlocker)]
+    pub async fn verify_human_blocker(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: VerifyHumanBlockerInput,
+    ) -> Result<VerifyHumanBlockerOutput, ActivityError> {
+        if let Some(verifier) = &self.human_blocker_verifier {
+            return verifier.verify_human_blocker(input).await;
+        }
+        if let Some(exec) = &self.decompose_executor {
+            return exec.verify_human_blocker(input).await;
+        }
+        Err(ActivityError::Application(Box::new(
+            ApplicationFailure::non_retryable(
+                "HumanBlockerVerifier / DecomposeExecutor not configured on this worker",
+            ),
         )))
     }
 

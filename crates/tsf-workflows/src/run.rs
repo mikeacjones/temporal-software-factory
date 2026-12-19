@@ -19,7 +19,7 @@ use tsf_policy::capacity::{
 use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::fault::{FailureBucket, FaultCode};
-use tsf_policy::feature::validate_arbiter_cross_family;
+use tsf_policy::feature::{validate_arbiter_challenger_identity, validate_arbiter_cross_family};
 use tsf_policy::harness::{
     HarnessKind, RoutingPolicyVersion, RoutingTier, UsageStats, fallback_cli_slot_for_policy,
     preferred_cli_slot_for_policy,
@@ -1116,11 +1116,20 @@ impl RunWorkflow {
                                 let challenger_family = out.observed_model_family.unwrap_or_else(|| {
                                     infer_coding_model_family(out.harness, out.model.as_deref())
                                 });
-                                if let Err(reason) = validate_arbiter_cross_family(
+                                let check = validate_arbiter_cross_family(
                                     coded_by,
                                     challenger_family,
                                     routing_policy,
-                                ) {
+                                )
+                                .and_then(|()| {
+                                    validate_arbiter_challenger_identity(
+                                        out.harness,
+                                        out.model.as_deref(),
+                                        challenger_family,
+                                        routing_policy,
+                                    )
+                                });
+                                if let Err(reason) = check {
                                     out.succeeded = false;
                                     out.proposal = None;
                                     out.failure_bucket = Some(FailureBucket::PolicyStop);
