@@ -841,11 +841,13 @@ async fn create_github_feature_parent_issue(
             "gh"
         };
         let id_marker = format!("<!-- tsf-feature-request: id={feature_id} ");
-        // Check existing `tsf:feature` issues for our canonical `feature_id` marker before
-        // creating so retries/reclaims never produce duplicate GitHub parent issues (#2).
-        if let Ok(list_out) = Command::new(gh_bin)
+        // Paginated scan of all `tsf:feature` issues (open + closed) before creating so retries
+        // never produce duplicate parent issues; fail closed if lookup fails (#2).
+        let list_out = Command::new(gh_bin)
             .args([
                 "api",
+                "--paginate",
+                "--slurp",
                 "-H",
                 "Accept: application/vnd.github+json",
                 "-H",
@@ -853,20 +855,35 @@ async fn create_github_feature_parent_issue(
                 &format!("repos/{owner}/{repo}/issues?labels=tsf:feature&state=all&per_page=100"),
             ])
             .output()
-            && list_out.status.success()
-            && let Ok(serde_json::Value::Array(items)) =
-                serde_json::from_slice::<serde_json::Value>(&list_out.stdout)
-            && let Some(existing_num) = items.into_iter().find_map(|item| {
-                let body = item.get("body").and_then(serde_json::Value::as_str)?;
-                if body.contains(&id_marker) {
-                    item.get("number")
-                        .and_then(serde_json::Value::as_u64)
-                        .filter(|&n| n > 0)
-                } else {
-                    None
+            .map_err(|e| format!("failed to query existing feature issues via gh CLI: {e}"))?;
+        if !list_out.status.success() {
+            let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_string();
+            return Err(format!(
+                "gh api list existing feature issues failed (exit {:?}): {stderr}",
+                list_out.status.code()
+            ));
+        }
+        let pages: serde_json::Value = serde_json::from_slice(&list_out.stdout)
+            .map_err(|e| format!("invalid JSON from gh api list feature issues: {e}"))?;
+        let mut all_items: Vec<serde_json::Value> = Vec::new();
+        if let serde_json::Value::Array(outer) = pages {
+            for entry in outer {
+                match entry {
+                    serde_json::Value::Array(page) => all_items.extend(page),
+                    other => all_items.push(other),
                 }
-            })
-        {
+            }
+        }
+        if let Some(existing_num) = all_items.into_iter().find_map(|item| {
+            let body = item.get("body").and_then(serde_json::Value::as_str)?;
+            if body.contains(&id_marker) {
+                item.get("number")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|&n| n > 0)
+            } else {
+                None
+            }
+        }) {
             return Ok(existing_num);
         }
         let first_line = request_body
@@ -1051,7 +1068,13 @@ pub async fn handle_create_feature(
         Err(err) => return map_session_ledger_err(err),
     };
 
-    if !already_existed
+    // Single-owner parent-issue provisioning (#2):
+    // When Temporal (`state.orchestrator`) is configured, the single deterministic workflow
+    // (`EnsureFeatureParentIssue` on `summary.workitem_id`) is the SOLE creator of omitted
+    // GitHub parent issues — eliminating any race between an eager HTTP POST and a reclaimed
+    // workflow! Only perform eager HTTP parent creation when running without Temporal.
+    if state.orchestrator.is_none()
+        && !already_existed
         && summary.parent_issue_number == 0
         && !primary_owner.is_empty()
         && let Some(gh) = &state.gh_operator

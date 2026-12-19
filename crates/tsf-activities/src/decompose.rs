@@ -4145,14 +4145,42 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 .map(|iss| iss.number)
                 .filter(|&n| n > 0);
             if let Some(adopted_num) = existing_on_github {
-                let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                let _ = guard.record_feature_parent_issue_number(
-                    &input.feature_id,
-                    adopted_num,
-                    current_unix_ms(),
-                );
+                let canonical_parent_issue_number = {
+                    let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
+                    let persisted = guard
+                        .record_feature_parent_issue_number(
+                            &input.feature_id,
+                            adopted_num,
+                            current_unix_ms(),
+                        )
+                        .map_err(|err| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!(
+                                    "failed to persist adopted parent issue #{adopted_num} for '{}': {err}",
+                                    input.feature_id
+                                ),
+                            )))
+                        })?;
+                    if persisted {
+                        adopted_num
+                    } else {
+                        guard
+                            .get_feature_request(&input.feature_id)
+                            .map_err(|err| {
+                                ActivityError::Application(Box::new(
+                                    ApplicationFailure::non_retryable(format!(
+                                        "failed to reload canonical parent issue for '{}': {err}",
+                                        input.feature_id
+                                    )),
+                                ))
+                            })?
+                            .map(|f| f.parent_issue_number)
+                            .filter(|&n| n > 0)
+                            .unwrap_or(adopted_num)
+                    }
+                };
                 return Ok(EnsureFeatureParentIssueOutput {
-                    parent_issue_number: adopted_num,
+                    parent_issue_number: canonical_parent_issue_number,
                     base_branch: resolved_base_branch,
                 });
             }

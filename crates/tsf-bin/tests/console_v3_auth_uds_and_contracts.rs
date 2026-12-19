@@ -5588,8 +5588,8 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
         counting_gh
             .verify_calls
             .load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "exactly ONE winning creator must invoke gh_operator across concurrent idempotent creates"
+        0,
+        "orchestrated POST /api/v1/features delegates parent creation solely to Temporal EnsureFeatureParentIssue (zero HTTP-vs-worker race)"
     );
     assert_eq!(
         orch.started.lock().unwrap().len(),
