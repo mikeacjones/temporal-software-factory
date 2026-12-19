@@ -382,6 +382,7 @@ pub fn build_golden_console_fixtures() -> BTreeMap<String, Value> {
             feature,
             checkpoint: Some(checkpoint),
             blockers: vec![blocker],
+            planning_stage: None,
         })
         .expect("serialize feature_detail"),
     );

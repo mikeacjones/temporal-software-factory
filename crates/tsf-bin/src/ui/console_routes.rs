@@ -1262,22 +1262,29 @@ pub async fn handle_get_feature(
         let f = guard.get_feature_request(&feature_id);
         let cp = guard.get_pending_feature_checkpoint_json(&feature_id);
         let b = guard.list_feature_blockers(&feature_id);
-        (f, cp, b)
+        let ps = guard.get_feature_planning_stage(&feature_id);
+        (f, cp, b, ps)
     };
     match res {
-        (Ok(Some(feature)), Ok(checkpoint), Ok(blockers)) => json_no_store(
-            StatusCode::OK,
-            &json!({
+        (Ok(Some(feature)), Ok(checkpoint), Ok(blockers), planning_stage_res) => {
+            let planning_stage = planning_stage_res.ok().flatten().map(|(_, stage)| stage);
+            let mut body = json!({
                 "feature": feature,
                 "checkpoint": checkpoint,
                 "blockers": blockers,
-            }),
-        ),
-        (Ok(None), _, _) => json_no_store(
+            });
+            if let Some(stage) = planning_stage {
+                body["planning_stage"] = json!(stage);
+            }
+            json_no_store(StatusCode::OK, &body)
+        }
+        (Ok(None), _, _, _) => json_no_store(
             StatusCode::NOT_FOUND,
             &json!({ "error": format!("feature '{feature_id}' not found") }),
         ),
-        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => map_session_ledger_err(err),
+        (Err(err), _, _, _) | (_, Err(err), _, _) | (_, _, Err(err), _) => {
+            map_session_ledger_err(err)
+        }
     }
 }
 
@@ -4456,10 +4463,13 @@ impl DefaultApprovalOperationExecutor {
             };
         }
 
-        // 3. P1 #12: If durable evidence is missing for a config PR operation (e.g. crash right
-        //    after `gh pr create` before evidence persisted), probe whether the deterministic
-        //    server-generated branch (`tsf/onboard-<short_op_id>` / `tsf/config-<short_op_id>`)
-        //    already produced an open or merged PR containing the exact `Operation-Id` marker.
+        // 3. P1 #12 + P1 #3 + P2 #7: If durable evidence is missing for a config PR operation
+        //    (e.g. crash right after `gh pr create` before evidence persisted), probe whether the
+        //    deterministic server-generated branch (`tsf/onboard-<short_op_id>` /
+        //    `tsf/config-<short_op_id>`) already produced an open or merged same-repo PR whose
+        //    single commit, parent (`base_sha`), changed file set, raw contents, and canonical
+        //    `diff_sha256` ALL match the approved manifest. NEVER bless a fork or tampered PR,
+        //    and NEVER transition to `Executed` if durable evidence writes fail!
         if is_config_pr_op
             && let Ok(payload) = serde_json::from_str::<
                 crate::ui::onboarding_routes::OpenConfigPrPayload,
@@ -4469,61 +4479,97 @@ impl DefaultApprovalOperationExecutor {
                 RepoRole::Primary,
             )
             && crate::ui::onboarding_routes::is_safe_git_branch_name(&payload.default_branch)
+            && let Some(expected_base_sha) = manifest
+                .base_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_40_hex_sha(s))
+            && payload
+                .base_sha
+                .trim()
+                .eq_ignore_ascii_case(expected_base_sha)
         {
             let expected_branch = crate::ui::onboarding_routes::generate_config_pr_branch_name(
                 &manifest.operation,
                 operation_id,
             );
-            if let Some(found_pr) =
-                crate::ui::onboarding_routes::probe_config_pr_for_reconciliation(
-                    &parsed_repo.owner,
-                    &parsed_repo.name,
-                    &expected_branch,
-                    &payload.default_branch,
-                    operation_id,
-                    gh_bin_override,
-                )
-            {
-                let now_ms = current_unix_ms();
-                let pr_ev = ConfigPrApprovalEvidence {
-                    operation_id: operation_id.to_string(),
-                    approval_id: manifest.approval_id.clone(),
-                    operation: manifest.operation.clone(),
-                    target: manifest.target.clone(),
-                    payload_sha256: manifest.payload_sha256.clone(),
-                    diff_sha256: manifest.diff_sha256.clone(),
-                    config_pr: found_pr.clone(),
-                    recorded_at_ms: now_ms,
-                };
-                let _ = write_config_pr_evidence_atomic(state_dir, &pr_ev);
-                let base_ev = ApprovalExecutionEvidence {
-                    operation_id: operation_id.to_string(),
-                    approval_id: manifest.approval_id.clone(),
-                    operation: manifest.operation.clone(),
-                    target: manifest.target.clone(),
-                    payload_sha256: manifest.payload_sha256.clone(),
-                    diff_sha256: manifest.diff_sha256.clone(),
-                    project_id: parsed_repo.name.clone(),
-                    previous_registry_revision: String::new(),
-                    resulting_registry_revision: format!(
-                        "pr#{}@{}",
-                        found_pr.pr_number, found_pr.head_sha
-                    ),
-                    reconciled_repos: vec![found_pr.repo.clone()],
-                    recorded_at_ms: now_ms,
-                };
-                let _ = write_approval_evidence_atomic(state_dir, &base_ev);
-                return ApprovalReconciliationOutcome::Executed {
-                    summary: format!(
-                        "reconciled on startup from live PR probe: op={} matched PR #{} ({}) on branch '{}' for '{}' (head {})",
-                        operation_id,
-                        found_pr.pr_number,
-                        found_pr.pr_url,
-                        found_pr.branch_name,
-                        found_pr.repo,
-                        found_pr.head_sha
-                    ),
-                };
+            let probe = crate::ui::onboarding_routes::ConfigPrReconciliationProbe {
+                owner: &parsed_repo.owner,
+                repo: &parsed_repo.name,
+                expected_branch: &expected_branch,
+                expected_default_branch: &payload.default_branch,
+                expected_base_sha,
+                expected_head_sha: None,
+                expected_diff_sha256: Some(manifest.diff_sha256.as_str())
+                    .filter(|s| !s.trim().is_empty()),
+                expected_tsf_toml: payload.tsf_toml.as_deref(),
+                expected_extra_files: &payload.extra_files,
+                operation_id,
+                gh_bin: gh_bin_override,
+            };
+            match crate::ui::onboarding_routes::probe_config_pr_for_reconciliation(&probe) {
+                Ok(Some(found_pr)) => {
+                    let now_ms = current_unix_ms();
+                    let pr_ev = ConfigPrApprovalEvidence {
+                        operation_id: operation_id.to_string(),
+                        approval_id: manifest.approval_id.clone(),
+                        operation: manifest.operation.clone(),
+                        target: manifest.target.clone(),
+                        payload_sha256: manifest.payload_sha256.clone(),
+                        diff_sha256: manifest.diff_sha256.clone(),
+                        config_pr: found_pr.clone(),
+                        recorded_at_ms: now_ms,
+                    };
+                    if let Err(err) = write_config_pr_evidence_atomic(state_dir, &pr_ev) {
+                        return ApprovalReconciliationOutcome::StillUncertain {
+                            diagnostic: format!(
+                                "live PR probe matched PR #{} for op={operation_id} but failed to persist durable config PR evidence: {err}",
+                                found_pr.pr_number
+                            ),
+                        };
+                    }
+                    let base_ev = ApprovalExecutionEvidence {
+                        operation_id: operation_id.to_string(),
+                        approval_id: manifest.approval_id.clone(),
+                        operation: manifest.operation.clone(),
+                        target: manifest.target.clone(),
+                        payload_sha256: manifest.payload_sha256.clone(),
+                        diff_sha256: manifest.diff_sha256.clone(),
+                        project_id: parsed_repo.name.clone(),
+                        previous_registry_revision: String::new(),
+                        resulting_registry_revision: format!(
+                            "pr#{}@{}",
+                            found_pr.pr_number, found_pr.head_sha
+                        ),
+                        reconciled_repos: vec![found_pr.repo.clone()],
+                        recorded_at_ms: now_ms,
+                    };
+                    if let Err(err) = write_approval_evidence_atomic(state_dir, &base_ev) {
+                        return ApprovalReconciliationOutcome::StillUncertain {
+                            diagnostic: format!(
+                                "live PR probe matched PR #{} for op={operation_id} but failed to persist durable approval evidence: {err}",
+                                found_pr.pr_number
+                            ),
+                        };
+                    }
+                    return ApprovalReconciliationOutcome::Executed {
+                        summary: format!(
+                            "reconciled on startup from live PR probe: op={} matched PR #{} ({}) on branch '{}' for '{}' (head {})",
+                            operation_id,
+                            found_pr.pr_number,
+                            found_pr.pr_url,
+                            found_pr.branch_name,
+                            found_pr.repo,
+                            found_pr.head_sha
+                        ),
+                    };
+                }
+                Err(security_diagnostic) => {
+                    return ApprovalReconciliationOutcome::StillUncertain {
+                        diagnostic: security_diagnostic,
+                    };
+                }
+                Ok(None) => {}
             }
         }
 
@@ -5469,12 +5515,72 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                         }
                     };
                     if recomputed_evidence != expected_validation_sha {
-                        return ApprovalExecutionOutcome::Failed {
-                            reason: format!(
-                                "op={}: validation_evidence_sha256 mismatch: manifest expects '{expected_validation_sha}', recomputed '{recomputed_evidence}'",
-                                ctx.operation_id
-                            ),
+                        // P1 #2: Agent-turn MCP proposals (`tsf-mcp-session`) do not have live
+                        // `RulesetProtectionReconciler` access when computing the proposal digest
+                        // for `project_entry: Some(...)`. Because `recomputed_evidence` above
+                        // ALREADY verified live rulesets & registry dry-run succeeded, allow an
+                        // `AgentTurn` proposal whose `expected_validation_sha` matches the exact
+                        // reconciler-free canonical evidence digest.
+                        let agent_turn_reconciler_free_match = if ctx.state.ruleset_reconciler.is_some()
+                            && payload.project_entry.is_some()
+                        {
+                            let is_agent_turn = ctx
+                                .state
+                                .ledger
+                                .lock()
+                                .ok()
+                                .and_then(|guard| {
+                                    guard
+                                        .list_session_proposals(&ctx.manifest.session_id)
+                                        .ok()
+                                })
+                                .and_then(|props| {
+                                    props
+                                        .into_iter()
+                                        .find(|p| p.proposal_id == ctx.manifest.proposal_id)
+                                })
+                                .is_some_and(|p| {
+                                    p.origin
+                                        == tsf_policy::console_contracts::ProposalOrigin::AgentTurn
+                                });
+                            if is_agent_turn {
+                                let state_dir_alt = state_dir.clone();
+                                let app_ids_alt = live_app_ids.clone();
+                                let base_sha_alt = expected_base_sha.clone();
+                                let tsf_raw_alt = payload.tsf_toml.clone();
+                                let entry_alt = payload.project_entry.clone();
+                                let extra_alt = payload.extra_files.clone();
+                                let checks_alt = dry_run_checks_sha256.clone();
+                                matches!(
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::ui::onboarding_routes::compute_config_pr_validation_evidence(
+                                            &state_dir_alt,
+                                            None,
+                                            &app_ids_alt,
+                                            &base_sha_alt,
+                                            tsf_raw_alt.as_deref(),
+                                            entry_alt.as_ref(),
+                                            &extra_alt,
+                                            checks_alt.as_deref(),
+                                        )
+                                    })
+                                    .await,
+                                    Ok(Ok(alt)) if alt == expected_validation_sha
+                                )
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
                         };
+                        if !agent_turn_reconciler_free_match {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!(
+                                    "op={}: validation_evidence_sha256 mismatch: manifest expects '{expected_validation_sha}', recomputed '{recomputed_evidence}'",
+                                    ctx.operation_id
+                                ),
+                            };
+                        }
                     }
 
                     // P1 #5 Check 4: Read actual pinned files at `manifest.base_sha` and verify
@@ -6676,9 +6782,16 @@ impl LiveSessionTurnDispatcher {
         &self.runtime
     }
 
+    /// Returns `true` ONLY once Stage B5 (`host.install_and_start_services`) has completed or
+    /// `tsf ingress` has started (`ingress-control.sock` present).
+    ///
+    /// Security & bootstrap invariant (P1 #13): B4 (`host.configure_ingress_network`) writes
+    /// `host.toml` BEFORE B5 starts Temporal! Treating `host.toml` alone as post-B5 would
+    /// prematurely break Spec §5.1's `host_onboarding` updated-`HostFacts` loop between B4 and B5.
     fn is_post_bootstrap_host(
         state_dir: Option<&std::path::Path>,
         control_socket: Option<&std::path::Path>,
+        runtime: &InteractiveSessionRuntime,
     ) -> bool {
         if let Some(sock) = control_socket
             && sock.exists()
@@ -6686,12 +6799,33 @@ impl LiveSessionTurnDispatcher {
             return true;
         }
         if let Some(sd) = state_dir {
-            if sd.join("host.toml").is_file() {
-                return true;
-            }
             if crate::ui::ingress_control::default_ingress_control_socket_path(sd).exists() {
                 return true;
             }
+            if let Ok(Some(cp)) = tsf_adapters::session_runtime::read_bootstrap_checkpoint_file(sd)
+                && cp.operations.values().any(|rec| {
+                    rec.status == "verified"
+                        && matches!(
+                            rec.operation.as_str(),
+                            "host.install_and_start_services"
+                                | "bootstrap.install_and_start_services"
+                        )
+                })
+            {
+                return true;
+            }
+        }
+        if let Ok(guard) = runtime.ledger().lock()
+            && let Ok(steps) = guard.list_bootstrap_steps()
+            && steps.iter().any(|step| {
+                step.status == "verified"
+                    && matches!(
+                        step.op_kind.as_str(),
+                        "host.install_and_start_services" | "bootstrap.install_and_start_services"
+                    )
+            })
+        {
+            return true;
         }
         false
     }
@@ -6787,13 +6921,19 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                 return Ok(());
             }
 
-            // Temporal is NOT reachable: if post-bootstrap host markers (`host.toml` or
-            // `ingress-control.sock`) exist on disk, the host is B5+ and ALL turns — INCLUDING
-            // `host_onboarding` — MUST fail closed (`503 temporal_required`) rather than
-            // bypassing Temporal P3 capacity admission locally (#8)!
-            if Self::is_post_bootstrap_host(state_dir.as_deref(), control_socket.as_deref()) {
+            // Temporal is NOT reachable: if post-bootstrap B5+ markers (`ingress-control.sock` or
+            // verified B5 `host.install_and_start_services`) exist, the host is post-B5 and ALL
+            // turns — INCLUDING `host_onboarding` — MUST fail closed (`503 temporal_required`)
+            // rather than bypassing Temporal P3 capacity admission locally (#8, P1 #13)!
+            // NOTE: `host.toml` alone (written at B4 before B5 starts Temporal) MUST NOT block
+            // `host_onboarding` turns so Spec §5.1's updated-`HostFacts` loop completes B4 -> B5.
+            if Self::is_post_bootstrap_host(
+                state_dir.as_deref(),
+                control_socket.as_deref(),
+                runtime.as_ref(),
+            ) {
                 return Err(SessionTurnDispatchError::TemporalRequired(
-                    "host is post-bootstrap (host.toml or ingress-control.sock detected); Temporal is required for all interactive turns including host_onboarding".into(),
+                    "host is post-bootstrap B5+ (ingress-control.sock or verified B5 services install detected); Temporal is required for all interactive turns including host_onboarding".into(),
                 ));
             }
 

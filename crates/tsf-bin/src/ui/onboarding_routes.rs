@@ -49,7 +49,7 @@ use tsf_policy::console_contracts::{
     ApprovalDecisionRequest, ApprovalManifest, ApprovalStatus, AttachmentMode,
     ConflictErrorResponse, ConsoleOperation, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
     ERROR_CODE_LOCAL_UDS_REQUIRED, ForbiddenErrorResponse, ProposalKind, ProposalOrigin,
-    RequiredAuthority, SessionExecutionMode, SessionProfile, SessionProposalDto,
+    RequiredAuthority, SessionExecutionMode, SessionProfile, SessionProposalDto, SessionState,
     check_operation_authority,
 };
 
@@ -703,18 +703,75 @@ pub fn resolve_operator_push_git_auth(
     ))
 }
 
-/// Parse `ref: refs/heads/<branch>\tHEAD` from `git ls-remote --symref origin HEAD` stdout.
-fn parse_ls_remote_default_branch(stdout: &str) -> Option<String> {
+/// Parse both `ref: refs/heads/<branch>\tHEAD` and `<40-hex>\tHEAD` from
+/// `git ls-remote --symref origin HEAD` stdout.
+fn parse_ls_remote_default_branch_and_head(stdout: &str) -> (Option<String>, Option<String>) {
+    let mut branch: Option<String> = None;
+    let mut head_sha: Option<String> = None;
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/")
-            && let Some(branch) = rest.split_whitespace().next()
-            && is_safe_git_branch_name(branch)
+        if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/") {
+            if let Some(b) = rest.split_whitespace().next()
+                && is_safe_git_branch_name(b)
+            {
+                branch = Some(b.to_string());
+            }
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(sha), Some(ref_name)) = (parts.next(), parts.next())
+            && ref_name == "HEAD"
+            && is_valid_40_hex_sha(sha)
         {
-            return Some(branch.to_string());
+            head_sha = Some(sha.to_ascii_lowercase());
+        }
+    }
+    (branch, head_sha)
+}
+
+/// Parse `<40-hex>\t<expected_ref>` from `git ls-remote origin <expected_ref>` stdout.
+fn parse_ls_remote_ref_sha(stdout: &str, expected_ref: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(ref_name)) = (parts.next(), parts.next())
+            && ref_name == expected_ref
+            && is_valid_40_hex_sha(sha)
+        {
+            return Some(sha.to_ascii_lowercase());
         }
     }
     None
+}
+
+/// Resolve BOTH the live remote default branch name AND its exact current `HEAD` commit SHA
+/// (P1 #1) so callers can NEVER supply a side-branch commit SHA whose PR would smuggle unrelated
+/// commits absent from the approved config diff.
+fn resolve_remote_default_branch_and_head<F>(
+    owner: &str,
+    repo: &str,
+    mut run_git: F,
+) -> Result<(String, String), String>
+where
+    F: FnMut(&[&str]) -> Result<String, String>,
+{
+    let symref_out = run_git(&["ls-remote", "--symref", "origin", "HEAD"])?;
+    let (branch_opt, head_sha_opt) = parse_ls_remote_default_branch_and_head(&symref_out);
+    let default_branch = branch_opt.ok_or_else(|| {
+        format!("unable to verify remote default branch for '{owner}/{repo}'")
+    })?;
+    let default_head_sha = match head_sha_opt {
+        Some(sha) => sha,
+        None => {
+            let full_ref = format!("refs/heads/{default_branch}");
+            let ref_out = run_git(&["ls-remote", "origin", &full_ref])?;
+            parse_ls_remote_ref_sha(&ref_out, &full_ref).ok_or_else(|| {
+                format!(
+                    "unable to verify remote default branch '{default_branch}' HEAD SHA for '{owner}/{repo}'"
+                )
+            })?
+        }
+    };
+    Ok((default_branch, default_head_sha))
 }
 
 fn truncate_and_scrub(raw: &str, max_bytes: usize) -> String {
@@ -983,6 +1040,43 @@ fn resolve_or_ensure_onboarding_session(
         };
         match existing {
             Ok(Some(sess)) => {
+                // P2 #8: Onboarding proposals MUST NEVER enter closed, non-`repo_onboarding`, or
+                // differently-scoped repository sessions!
+                if sess.state == SessionState::Closed || sess.closed_at_ms.is_some() {
+                    return Err(conflict_response(
+                        format!("requested onboarding session '{sid}' is closed"),
+                        "session_closed",
+                    ));
+                }
+                if sess.profile != SessionProfile::RepoOnboarding {
+                    return Err(forbidden_response(
+                        format!(
+                            "session '{sid}' has profile '{}' and cannot accept repo_onboarding proposals",
+                            sess.profile.as_db_str()
+                        ),
+                        "session_profile_mismatch",
+                    ));
+                }
+                match sess.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(bound_repo) if bound_repo.eq_ignore_ascii_case(repo_slug.trim()) => {}
+                    Some(bound_repo) => {
+                        return Err(conflict_response(
+                            format!(
+                                "session '{sid}' is bound to repository '{bound_repo}', not '{repo_slug}'"
+                            ),
+                            "session_repo_mismatch",
+                        ));
+                    }
+                    None => {
+                        return Err(conflict_response(
+                            format!(
+                                "session '{sid}' is not bound to repository '{repo_slug}'"
+                            ),
+                            "session_repo_mismatch",
+                        ));
+                    }
+                }
+
                 // Renew or acquire writer lease for the caller device when the session is a
                 // deterministic wizard session, when the caller already holds the lease, or when
                 // the previous lease expired (preserving fencing against another active writer).
@@ -1521,12 +1615,15 @@ impl OnboardingInspector for LiveOnboardingInspector {
 
                 run_git(&["init"], false)?;
                 run_git(&["remote", "add", "origin", &remote_url], false)?;
-                let symref_out = run_git(&["ls-remote", "--symref", "origin", "HEAD"], true)?;
-                let default_branch = parse_ls_remote_default_branch(&symref_out).ok_or_else(|| {
-                    format!(
-                        "unable to verify remote default branch for '{owner_owned}/{repo_owned}'"
-                    )
-                })?;
+                let (default_branch, default_head_sha) =
+                    resolve_remote_default_branch_and_head(&owner_owned, &repo_owned, |args| {
+                        run_git(args, true)
+                    })?;
+                if !default_head_sha.eq_ignore_ascii_case(&base_sha_owned) {
+                    return Err(format!(
+                        "base_sha '{base_sha_owned}' does not match live remote default branch '{default_branch}' HEAD '{default_head_sha}'"
+                    ));
+                }
 
                 run_git(&["fetch", "--depth", "1", "origin", &base_sha_owned], true)?;
                 run_git(&["checkout", "--detach", "FETCH_HEAD"], false)?;
@@ -2792,47 +2889,378 @@ fn ensure_operation_id_in_pr_body(body: &str, operation_id: &str) -> String {
     }
 }
 
-/// Probe GitHub via `gh pr list` for an open or merged PR on the exact deterministic server-generated
-/// branch `expected_branch` targeting `expected_default_branch` whose body contains
-/// `Operation-Id: <operation_id>` (used by startup reconciliation when durable evidence is missing,
-/// P1 #12). Returns `Some(ApprovedConfigPrEvidence)` ONLY on a conclusive match.
-pub fn probe_config_pr_for_reconciliation(
-    owner: &str,
-    repo: &str,
-    expected_branch: &str,
-    expected_default_branch: &str,
-    operation_id: &str,
-    gh_bin: Option<&Path>,
-) -> Option<ApprovedConfigPrEvidence> {
-    if !is_server_generated_config_pr_branch(expected_branch)
-        || !is_safe_git_branch_name(expected_default_branch)
-        || operation_id.trim().is_empty()
-    {
-        return None;
+/// Parameters for strict cryptographic/structural PR reconciliation probing (P1 #3).
+#[derive(Debug, Clone)]
+pub struct ConfigPrReconciliationProbe<'a> {
+    pub owner: &'a str,
+    pub repo: &'a str,
+    pub expected_branch: &'a str,
+    pub expected_default_branch: &'a str,
+    pub expected_base_sha: &'a str,
+    pub expected_head_sha: Option<&'a str>,
+    pub expected_diff_sha256: Option<&'a str>,
+    pub expected_tsf_toml: Option<&'a str>,
+    pub expected_extra_files: &'a BTreeMap<String, String>,
+    pub operation_id: &'a str,
+    pub gh_bin: Option<&'a Path>,
+}
+
+fn percent_encode_github_path(rel_path: &str) -> String {
+    let mut encoded = String::with_capacity(rel_path.len());
+    for byte in rel_path.bytes() {
+        let keep = byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
     }
-    let bin = gh_bin.map(Path::to_path_buf).unwrap_or_else(default_gh_bin);
-    let full_repo = format!("{owner}/{repo}");
-    let out = Command::new(&bin)
+    encoded
+}
+
+fn verify_pr_head_repository(item: &serde_json::Value, owner: &str, repo: &str) -> Result<(), String> {
+    let is_cross_repo = item
+        .get("isCrossRepository")
+        .and_then(serde_json::Value::as_bool);
+    match is_cross_repo {
+        Some(false) => {}
+        Some(true) => {
+            return Err(format!(
+                "refusing cross-repository (fork) PR for '{owner}/{repo}'"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "PR metadata missing 'isCrossRepository' flag; refusing unverified source repository for '{owner}/{repo}'"
+            ));
+        }
+    }
+
+    let expected_full = format!("{owner}/{repo}");
+    if let Some(nwo) = item
+        .get("headRepository")
+        .and_then(|hr| hr.get("nameWithOwner"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if nwo.eq_ignore_ascii_case(&expected_full) {
+            return Ok(());
+        }
+        return Err(format!(
+            "PR headRepository.nameWithOwner '{nwo}' does not match target '{expected_full}'"
+        ));
+    }
+
+    let head_owner = item
+        .get("headRepositoryOwner")
+        .and_then(|o| o.get("login"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let head_repo_name = item
+        .get("headRepository")
+        .and_then(|hr| hr.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (head_owner, head_repo_name) {
+        (Some(ho), Some(hr))
+            if ho.eq_ignore_ascii_case(owner) && hr.eq_ignore_ascii_case(repo) =>
+        {
+            Ok(())
+        }
+        (ho, hr) => Err(format!(
+            "PR head repository ({:?}/{:?}) does not match target '{expected_full}'",
+            ho, hr
+        )),
+    }
+}
+
+fn run_gh_api_raw(bin: &Path, endpoint: &str) -> Result<String, String> {
+    let out = Command::new(bin)
+        .args([
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            endpoint,
+        ])
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .map_err(|e| format!("failed to spawn gh api '{endpoint}': {e}"))?;
+    if !out.status.success() {
+        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
+        return Err(format!("gh api '{endpoint}' failed: {stderr}"));
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|e| format!("non-UTF-8 response from gh api '{endpoint}': {e}"))
+}
+
+fn run_gh_api_json(bin: &Path, endpoint: &str) -> Result<serde_json::Value, String> {
+    let out = Command::new(bin)
+        .args(["api", endpoint])
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .map_err(|e| format!("failed to spawn gh api '{endpoint}': {e}"))?;
+    if !out.status.success() {
+        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
+        return Err(format!("gh api '{endpoint}' failed: {stderr}"));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid JSON from gh api '{endpoint}': {e}"))
+}
+
+fn verify_candidate_pr_commit_and_diff(
+    bin: &Path,
+    probe: &ConfigPrReconciliationProbe<'_>,
+    pr_number: u64,
+    head_sha: &str,
+) -> Result<(), String> {
+    if let Some(exp_head) = probe.expected_head_sha
+        && !head_sha.eq_ignore_ascii_case(exp_head)
+    {
+        return Err(format!(
+            "PR #{pr_number} head SHA '{head_sha}' does not match expected commit '{exp_head}'"
+        ));
+    }
+
+    let marker = format!("Operation-Id: {}", probe.operation_id);
+    let commits_endpoint = format!(
+        "repos/{}/{}/pulls/{pr_number}/commits?per_page=100",
+        probe.owner, probe.repo
+    );
+    let commits_val = run_gh_api_json(bin, &commits_endpoint)?;
+    let commits = commits_val.as_array().ok_or_else(|| {
+        format!("PR #{pr_number} commits API response is not a JSON array")
+    })?;
+    if commits.len() != 1 {
+        return Err(format!(
+            "PR #{pr_number} contains {} commits (expected exactly 1 approved commit off '{}')",
+            commits.len(),
+            probe.expected_base_sha
+        ));
+    }
+    let commit = &commits[0];
+    let commit_sha = commit
+        .get("sha")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !commit_sha.eq_ignore_ascii_case(head_sha) {
+        return Err(format!(
+            "PR #{pr_number} commit SHA '{commit_sha}' does not match headRefOid '{head_sha}'"
+        ));
+    }
+    let parents = commit
+        .get("parents")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("PR #{pr_number} commit missing parents list"))?;
+    if parents.len() != 1 {
+        return Err(format!(
+            "PR #{pr_number} commit has {} parents (expected single parent '{}')",
+            parents.len(),
+            probe.expected_base_sha
+        ));
+    }
+    let parent_sha = parents[0]
+        .get("sha")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !parent_sha.eq_ignore_ascii_case(probe.expected_base_sha) {
+        return Err(format!(
+            "PR #{pr_number} commit parent '{parent_sha}' does not match approved base_sha '{}'",
+            probe.expected_base_sha
+        ));
+    }
+    let commit_msg = commit
+        .get("commit")
+        .and_then(|c| c.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !commit_msg.contains(&marker) {
+        return Err(format!(
+            "PR #{pr_number} commit message does not contain required '{marker}'"
+        ));
+    }
+
+    // Inspect exact PR changed files: reject any unapproved path or unexpected file status.
+    let mut expected_targets: BTreeMap<String, &str> = BTreeMap::new();
+    if let Some(tsf) = probe.expected_tsf_toml {
+        expected_targets.insert(".tsf.toml".to_string(), tsf);
+    }
+    for (rel_path, content) in probe.expected_extra_files {
+        expected_targets.insert(rel_path.clone(), content.as_str());
+    }
+    if expected_targets.is_empty() {
+        return Err(format!(
+            "PR #{pr_number} reconciliation has no approved target files to verify"
+        ));
+    }
+
+    let files_endpoint = format!(
+        "repos/{}/{}/pulls/{pr_number}/files?per_page=100",
+        probe.owner, probe.repo
+    );
+    let files_val = run_gh_api_json(bin, &files_endpoint)?;
+    let files = files_val
+        .as_array()
+        .ok_or_else(|| format!("PR #{pr_number} files API response is not a JSON array"))?;
+    if files.is_empty() {
+        return Err(format!("PR #{pr_number} has zero changed files"));
+    }
+
+    let mut pr_file_statuses: BTreeMap<String, String> = BTreeMap::new();
+    for entry in files {
+        let filename = entry
+            .get("filename")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let status = entry
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if filename.is_empty() || !expected_targets.contains_key(filename) {
+            return Err(format!(
+                "PR #{pr_number} modifies unapproved file '{filename}' outside approved manifest files"
+            ));
+        }
+        if !matches!(status.as_str(), "added" | "modified") {
+            return Err(format!(
+                "PR #{pr_number} has disallowed file status '{status}' for '{filename}'"
+            ));
+        }
+        if pr_file_statuses
+            .insert(filename.to_string(), status)
+            .is_some()
+        {
+            return Err(format!(
+                "PR #{pr_number} reported duplicate file entry '{filename}'"
+            ));
+        }
+    }
+
+    // Fetch exact file contents at `head_sha` and `expected_base_sha` and verify byte-for-byte
+    // match against approved contents PLUS exact canonical `diff_sha256` match!
+    let mut existing_files: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (rel_path, approved_content) in &expected_targets {
+        let encoded_path = percent_encode_github_path(rel_path);
+        let head_endpoint = format!(
+            "repos/{}/{}/contents/{encoded_path}?ref={head_sha}",
+            probe.owner, probe.repo
+        );
+        let actual_head_content = run_gh_api_raw(bin, &head_endpoint)?;
+        if actual_head_content != *approved_content {
+            return Err(format!(
+                "PR #{pr_number} head content for '{rel_path}' at '{head_sha}' does not match approved manifest content"
+            ));
+        }
+        let status = pr_file_statuses.get(rel_path).map(String::as_str);
+        if status == Some("added") {
+            existing_files.insert(rel_path.clone(), None);
+        } else {
+            let base_endpoint = format!(
+                "repos/{}/{}/contents/{encoded_path}?ref={}",
+                probe.owner, probe.repo, probe.expected_base_sha
+            );
+            let actual_base_content = run_gh_api_raw(bin, &base_endpoint)?;
+            existing_files.insert(rel_path.clone(), Some(actual_base_content));
+        }
+    }
+
+    let recomputed_diff = render_config_pr_canonical_diff(
+        &existing_files,
+        probe.expected_tsf_toml,
+        probe.expected_extra_files,
+    );
+    if recomputed_diff.is_empty() {
+        return Err(format!(
+            "PR #{pr_number} recomputed canonical diff against '{}' is empty",
+            probe.expected_base_sha
+        ));
+    }
+    if let Some(exp_diff_sha) = probe
+        .expected_diff_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual_diff_sha = sha256_hex(recomputed_diff.as_bytes());
+        if !actual_diff_sha.eq_ignore_ascii_case(exp_diff_sha) {
+            return Err(format!(
+                "PR #{pr_number} recomputed diff_sha256 '{actual_diff_sha}' does not match approved manifest diff_sha256 '{exp_diff_sha}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Probe GitHub via `gh pr list` + `gh api` for an open or merged same-repo PR on the exact
+/// deterministic server-generated branch `expected_branch` targeting `expected_default_branch`
+/// whose body, single commit parent (`expected_base_sha`), changed file set, raw head file
+/// contents, and canonical `diff_sha256` ALL match the approved manifest (P1 #12 + P1 #3).
+///
+/// Returns:
+/// - `Ok(Some(evidence))` ONLY on a cryptographically verified match;
+/// - `Ok(None)` when no PR exists on `expected_branch`;
+/// - `Err(diagnostic)` when a matching-branch PR exists but fails fork, commit, file, or diff
+///   integrity verification (MUST stay `StillUncertain`, NEVER `Executed`!).
+pub fn probe_config_pr_for_reconciliation(
+    probe: &ConfigPrReconciliationProbe<'_>,
+) -> Result<Option<ApprovedConfigPrEvidence>, String> {
+    if !is_server_generated_config_pr_branch(probe.expected_branch)
+        || !is_safe_git_branch_name(probe.expected_default_branch)
+        || !is_valid_40_hex_sha(probe.expected_base_sha)
+        || probe.operation_id.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    let bin = probe
+        .gh_bin
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_gh_bin);
+    let full_repo = format!("{}/{}", probe.owner, probe.repo);
+    let out = match Command::new(&bin)
         .args([
             "pr",
             "list",
             "--repo",
             &full_repo,
             "--head",
-            expected_branch,
+            probe.expected_branch,
             "--state",
             "all",
             "--json",
-            "number,url,state,body,headRefName,baseRefName,headRefOid",
+            "number,url,state,body,headRefName,baseRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner",
         ])
         .env("GH_PROMPT_DISABLED", "1")
         .output()
-        .ok()?;
+    {
+        Ok(o) => o,
+        Err(err) => {
+            return Err(format!(
+                "failed to invoke gh pr list while reconciling op={}: {err}",
+                probe.operation_id
+            ));
+        }
+    };
     if !out.status.success() {
-        return None;
+        let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
+        return Err(format!(
+            "gh pr list failed while reconciling op={}: {stderr}",
+            probe.operation_id
+        ));
     }
-    let items: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
-    let marker = format!("Operation-Id: {operation_id}");
+    let items: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).map_err(|e| {
+        format!(
+            "invalid JSON from gh pr list while reconciling op={}: {e}",
+            probe.operation_id
+        )
+    })?;
+    let marker = format!("Operation-Id: {}", probe.operation_id);
+    let mut rejection_reasons: Vec<String> = Vec::new();
     for item in items {
         let state = item
             .get("state")
@@ -2857,10 +3285,13 @@ pub fn probe_config_pr_for_reconciliation(
             .get("body")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        let pr_number = item
+        let Some(pr_number) = item
             .get("number")
             .and_then(serde_json::Value::as_u64)
-            .filter(|&n| n > 0)?;
+            .filter(|&n| n > 0)
+        else {
+            continue;
+        };
         let pr_url = item
             .get("url")
             .and_then(serde_json::Value::as_str)
@@ -2874,22 +3305,51 @@ pub fn probe_config_pr_for_reconciliation(
             .map(str::to_ascii_lowercase)
             .filter(|s| is_valid_40_hex_sha(s))
             .unwrap_or_default();
-        if head_ref == expected_branch
-            && base_ref == expected_default_branch
-            && body.contains(&marker)
-            && !pr_url.is_empty()
-        {
-            return Some(ApprovedConfigPrEvidence {
-                repo: full_repo,
-                pr_number,
-                pr_url,
-                branch_name: expected_branch.to_string(),
-                head_sha,
-                default_branch: expected_default_branch.to_string(),
-            });
+
+        if head_ref != probe.expected_branch {
+            continue;
         }
+        if base_ref != probe.expected_default_branch {
+            rejection_reasons.push(format!(
+                "PR #{pr_number} targets baseRefName '{base_ref}' instead of expected default branch '{}'",
+                probe.expected_default_branch
+            ));
+            continue;
+        }
+        if !body.contains(&marker) || pr_url.is_empty() || head_sha.is_empty() {
+            rejection_reasons.push(format!(
+                "PR #{pr_number} on branch '{}' failed marker/URL/headRefOid check",
+                probe.expected_branch
+            ));
+            continue;
+        }
+        if let Err(err) = verify_pr_head_repository(&item, probe.owner, probe.repo) {
+            rejection_reasons.push(format!("PR #{pr_number} rejected: {err}"));
+            continue;
+        }
+        if let Err(err) = verify_candidate_pr_commit_and_diff(&bin, probe, pr_number, &head_sha) {
+            rejection_reasons.push(format!("PR #{pr_number} integrity check failed: {err}"));
+            continue;
+        }
+
+        return Ok(Some(ApprovedConfigPrEvidence {
+            repo: full_repo,
+            pr_number,
+            pr_url,
+            branch_name: probe.expected_branch.to_string(),
+            head_sha,
+            default_branch: probe.expected_default_branch.to_string(),
+        }));
     }
-    None
+    if !rejection_reasons.is_empty() {
+        return Err(format!(
+            "refusing to reconcile op={} against unverified/tampered PR on branch '{}': {}",
+            probe.operation_id,
+            probe.expected_branch,
+            rejection_reasons.join("; ")
+        ));
+    }
+    Ok(None)
 }
 
 impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
@@ -2986,21 +3446,23 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                 run_git(&["remote", "add", "origin", &remote_url], &GitAuth::None)
                     .map_err(OpenConfigPrError::PreMutation)?;
 
-                // P1 #2: Verify actual live remote default branch before checkout or push.
-                let symref_out = run_git(&["ls-remote", "--symref", "origin", "HEAD"], &fetch_auth)
-                    .or_else(|_| run_git(&["ls-remote", "--symref", "origin", "HEAD"], &push_auth))
+                // P1 #1 & #2: Verify actual live remote default branch AND its live HEAD SHA
+                // before checkout or push so zero unrelated/side-branch commits can be smuggled!
+                let (verified_default_branch, verified_default_head_sha) =
+                    resolve_remote_default_branch_and_head(&req.owner, &req.repo, |args| {
+                        run_git(args, &fetch_auth).or_else(|_| run_git(args, &push_auth))
+                    })
                     .map_err(OpenConfigPrError::PreMutation)?;
-                let verified_default_branch = parse_ls_remote_default_branch(&symref_out)
-                    .ok_or_else(|| {
-                        OpenConfigPrError::PreMutation(format!(
-                            "unable to verify remote default branch for '{}/{}'",
-                            req.owner, req.repo
-                        ))
-                    })?;
                 if verified_default_branch != req.default_branch {
                     return Err(OpenConfigPrError::PreMutation(format!(
                         "default_branch '{}' does not match verified remote default branch '{verified_default_branch}'",
                         req.default_branch
+                    )));
+                }
+                if !verified_default_head_sha.eq_ignore_ascii_case(&req.base_sha) {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "base_sha '{}' does not match live remote default branch '{verified_default_branch}' HEAD '{verified_default_head_sha}'",
+                        req.base_sha
                     )));
                 }
                 if req.branch_name.eq_ignore_ascii_case(&verified_default_branch) {
@@ -3183,26 +3645,42 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         .trim()
                         .to_string()
                 } else {
-                    // Idempotently check if an open PR already exists for this exact branch + operation_id.
-                    if let Some(found) = probe_config_pr_for_reconciliation(
-                        &req.owner,
-                        &req.repo,
-                        &req.branch_name,
-                        &verified_default_branch,
-                        &req.operation_id,
-                        Some(&gh_bin),
-                    ) {
-                        return Ok(OpenedConfigPrResult {
-                            pr_number: found.pr_number,
-                            pr_url: found.pr_url,
-                            branch_name: found.branch_name,
-                            head_sha: if is_valid_40_hex_sha(&found.head_sha) {
-                                found.head_sha
-                            } else {
-                                head_sha
-                            },
-                            default_branch: verified_default_branch,
-                        });
+                    // Idempotently check if an open same-repo PR already exists for this exact
+                    // branch, operation_id, commit SHA, parent base_sha, and approved diff (P1 #3).
+                    let probe = ConfigPrReconciliationProbe {
+                        owner: &req.owner,
+                        repo: &req.repo,
+                        expected_branch: &req.branch_name,
+                        expected_default_branch: &verified_default_branch,
+                        expected_base_sha: &req.base_sha,
+                        expected_head_sha: Some(&head_sha),
+                        expected_diff_sha256: req.expected_diff_sha256.as_deref(),
+                        expected_tsf_toml: req.tsf_toml.as_deref(),
+                        expected_extra_files: &req.extra_files,
+                        operation_id: &req.operation_id,
+                        gh_bin: Some(&gh_bin),
+                    };
+                    match probe_config_pr_for_reconciliation(&probe) {
+                        Ok(Some(found)) => {
+                            return Ok(OpenedConfigPrResult {
+                                pr_number: found.pr_number,
+                                pr_url: found.pr_url,
+                                branch_name: found.branch_name,
+                                head_sha: found.head_sha,
+                                default_branch: verified_default_branch,
+                            });
+                        }
+                        Err(probe_err) => {
+                            let stderr = truncate_and_scrub(
+                                &String::from_utf8_lossy(&pr_create.stderr),
+                                2048,
+                            );
+                            return Err(OpenConfigPrError::PostMutationUncertain(format!(
+                                "pushed branch '{}' ({head_sha}) but gh pr create failed ({stderr}) and PR verification rejected existing PR: {probe_err}",
+                                req.branch_name
+                            )));
+                        }
+                        Ok(None) => {}
                     }
                     let stderr = truncate_and_scrub(
                         &String::from_utf8_lossy(&pr_create.stderr),

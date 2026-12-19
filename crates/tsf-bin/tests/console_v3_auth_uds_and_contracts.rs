@@ -5192,7 +5192,9 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     assert_eq!(st_wf_dup, StatusCode::CONFLICT);
     assert_eq!(body_wf_dup["code"], "stage_not_ready");
 
-    // Once workflow enters `awaiting_spec_approval`, `spec` succeeds 200 cleanly!
+    // Once workflow enters `awaiting_spec_approval`, `GET /api/v1/features/{id}` exposes
+    // `planning_stage: "awaiting_spec_approval"` on `FeatureDetailResponse` (Swift #18 parity),
+    // and `spec` approval succeeds 200 cleanly!
     ledger
         .lock()
         .unwrap()
@@ -5203,6 +5205,24 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
             1_700_000_000_660,
         )
         .unwrap();
+    let get_feat_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/features/{ho_feature_id}"))
+        .header("authorization", format!("Bearer {remote_token}"))
+        .header("host", "127.0.0.1:7334")
+        .body(Body::empty())
+        .unwrap();
+    let get_feat_resp = router.clone().oneshot(get_feat_req).await.unwrap();
+    assert_eq!(get_feat_resp.status(), StatusCode::OK);
+    let get_feat_bytes = axum::body::to_bytes(get_feat_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let feat_detail: FeatureDetailResponse = serde_json::from_slice(&get_feat_bytes).unwrap();
+    assert_eq!(
+        feat_detail.planning_stage.as_deref(),
+        Some("awaiting_spec_approval"),
+        "GET /api/v1/features/{{id}} must expose planning_stage for hands_on stage progression"
+    );
     let (st_spec_ok, body_spec_ok) = post_api(
         &router,
         &remote_token,
@@ -6973,10 +6993,85 @@ async fn dynamic_post_bootstrap_temporal_detection_and_offline_interrupt_fail_cl
     }
     assert!(local_runs.lock().unwrap().contains(&boot_tid1));
 
-    // 2. Host transitions to post-bootstrap B5+ (`host.toml` written on disk), while Temporal
-    //    is STILL unreachable: even `host_onboarding` (`BootstrapContainer`) MUST fail closed
-    //    with `TemporalRequired` (503) rather than executing locally (#8)!
+    // 2a. P1 #13: B4 writes `host.toml` BEFORE B5 starts Temporal! While Temporal is not yet
+    //     started and B5 (`host.install_and_start_services`) has NOT completed, `host_onboarding`
+    //     (`BootstrapContainer`) MUST STILL dispatch via the local bootstrap container so
+    //     Spec §5.1's updated-`HostFacts` loop completes B4 -> B5!
     std::fs::write(state_dir.join("host.toml"), "version = 1\n").unwrap();
+    let boot_tid_b4 = {
+        let guard = ledger.lock().unwrap();
+        let t_b4 = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: boot_sid.clone(),
+                caller_device_id: "dev_local".into(),
+                idempotency_key: "dyn-boot-t-b4".into(),
+                prompt: "B4 updated HostFacts turn after host.toml written".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: boot_rev,
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        t_b4.turn_id
+    };
+    dispatcher
+        .dispatch_turn(DispatchSessionTurnRequest {
+            session_id: boot_sid.clone(),
+            turn_id: boot_tid_b4.clone(),
+            project_id: None,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "B4 updated HostFacts turn after host.toml written".into(),
+        })
+        .await
+        .expect("B4 host.toml alone MUST NOT disable pre-B5 host_onboarding local dispatch (P1 #13)");
+    for _ in 0..40 {
+        if local_runs.lock().unwrap().contains(&boot_tid_b4) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        local_runs.lock().unwrap().contains(&boot_tid_b4),
+        "B4 host_onboarding turn must execute locally in BootstrapContainer even with host.toml present"
+    );
+
+    // 2b. Once Stage B5 (`host.install_and_start_services`) completes, while Temporal is
+    //     unreachable, the host IS post-B5 and even `host_onboarding` (`BootstrapContainer`)
+    //     MUST fail closed with `TemporalRequired` (503) rather than executing locally (#8)!
+    let mut b5_ops = std::collections::BTreeMap::new();
+    b5_ops.insert(
+        "op_b5_install_verified".to_string(),
+        tsf_adapters::session_runtime::BootstrapCheckpointOpRecord {
+            operation_id: "op_b5_install_verified".into(),
+            approval_id: "apr_b5_install".into(),
+            stage: "B5".into(),
+            step_id: "B5".into(),
+            operation: "host.install_and_start_services".into(),
+            target: "host:services".into(),
+            payload_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            diff_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            status: "verified".into(),
+            summary: "B5 services installed and started".into(),
+            recorded_at_ms: now_ms + 30,
+        },
+    );
+    tsf_adapters::session_runtime::write_bootstrap_checkpoint_file_atomic_0600(
+        state_dir,
+        &tsf_adapters::session_runtime::BootstrapCheckpointFile {
+            version: 1,
+            verified_bootstrap_image: None,
+            verified_bootstrap_image_digest: None,
+            operations: b5_ops,
+            updated_at_ms: now_ms + 30,
+        },
+    )
+    .unwrap();
     let err_post_boot = dispatcher
         .dispatch_turn(DispatchSessionTurnRequest {
             session_id: boot_sid.clone(),
@@ -6990,7 +7085,7 @@ async fn dynamic_post_bootstrap_temporal_detection_and_offline_interrupt_fail_cl
             prompt: "must NOT bypass Temporal post-bootstrap".into(),
         })
         .await
-        .expect_err("post-bootstrap host MUST reject local execution when Temporal is unreachable");
+        .expect_err("post-B5 host MUST reject local execution when Temporal is unreachable");
     assert!(
         matches!(err_post_boot, SessionTurnDispatchError::TemporalRequired(_)),
         "expected TemporalRequired, got: {err_post_boot:?}"

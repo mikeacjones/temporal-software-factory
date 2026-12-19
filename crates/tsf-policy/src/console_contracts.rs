@@ -1295,6 +1295,8 @@ pub struct FeatureDetailResponse {
     pub feature: FeatureSummaryDto,
     pub checkpoint: Option<CheckpointPackageDto>,
     pub blockers: Vec<HumanOnlyBlockerDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning_stage: Option<String>,
 }
 
 /// `POST /api/v1/features/{id}/approve-plan` and `/checkpoint/approve` request (Spec §8.3, §8.6).

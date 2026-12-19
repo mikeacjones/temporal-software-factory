@@ -14,6 +14,7 @@
 //! - Scrubs secrets from every tool response and persisted proposal/event via `scrub_secrets`
 //!   and `scrub_json_value`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -29,7 +30,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
-use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig};
+use tsf_policy::config::{
+    AutonomyMode, HostConfig, ProjectEntry, ProjectRepoEntry, ProjectsConfig, RepoConfig, RepoRole,
+};
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ProposalKind, ProposalOrigin, RequiredAuthority,
     SessionEventKind, SessionProfile,
@@ -1468,7 +1471,40 @@ impl McpSessionServer {
             ));
         }
 
-        let scrubbed_payload_val = scrub_json_value(&parsed.canonical_payload);
+        let mut scrubbed_payload_val = scrub_json_value(&parsed.canonical_payload);
+
+        let mut effective_base_sha = parsed.base_sha;
+        let mut effective_diff_text = parsed.diff_text;
+        let mut effective_validation_evidence_sha256: Option<String> = None;
+        let mut effective_policy_revision = parsed
+            .policy_revision
+            .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}")));
+
+        // P1 #2: For structured config PR proposals (`onboarding.open_config_pr`, `config.open_pr`,
+        // `pipeline.open_pr`), validate `.tsf.toml`, reject `.tsf.toml` or unsafe paths in
+        // `extra_files`, verify the durable disposable Runner dry-run receipt in `state_dir` when
+        // modifying `.tsf.toml`, and compute canonical server-verified `validation_evidence_sha256`,
+        // `diff_text` (against workspace), `base_sha`, and `policy_revision` so operator approval
+        // executes cleanly end-to-end! NEVER trust caller-supplied `validation_evidence_sha256`.
+        if matches!(
+            operation.as_str(),
+            "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr"
+        ) && is_structured_config_pr_payload(&scrubbed_payload_val)
+        {
+            let synthesized = synthesize_config_pr_proposal_metadata(
+                &operation,
+                &target,
+                &mut scrubbed_payload_val,
+                effective_base_sha.as_deref(),
+                self.ctx.state_dir.as_deref(),
+                self.ctx.workspace_root.as_deref(),
+            )?;
+            effective_base_sha = Some(synthesized.base_sha);
+            effective_diff_text = Some(synthesized.diff_text);
+            effective_validation_evidence_sha256 = Some(synthesized.validation_evidence_sha256);
+            effective_policy_revision = Some(synthesized.policy_revision);
+        }
+
         let canonical_payload =
             serde_json::to_string(&scrubbed_payload_val).unwrap_or_else(|_| "{}".to_string());
 
@@ -1477,7 +1513,7 @@ impl McpSessionServer {
         let now_ms = current_unix_ms();
 
         // NEVER execute host mutations directly — ONLY persist proposal + 15-minute ApprovalManifest!
-        // NEVER trust caller/agent-supplied `validation_evidence_sha256` (always None on agent proposals).
+        // NEVER trust caller/agent-supplied `validation_evidence_sha256` (only server-verified evidence).
         let (proposal, manifest) = {
             let guard = self.ledger.lock().map_err(|_| {
                 ToolCallFailure::new(
@@ -1494,14 +1530,12 @@ impl McpSessionServer {
                     proposal_kind: parsed.proposal_kind,
                     operation,
                     target,
-                    base_sha: parsed.base_sha,
-                    diff_text: parsed.diff_text,
+                    base_sha: effective_base_sha,
+                    diff_text: effective_diff_text,
                     canonical_payload,
-                    validation_evidence_sha256: None,
+                    validation_evidence_sha256: effective_validation_evidence_sha256,
                     registry_revision: parsed.registry_revision,
-                    policy_revision: parsed
-                        .policy_revision
-                        .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"))),
+                    policy_revision: effective_policy_revision,
                     summary: parsed.summary,
                     authorized_principal: self.ctx.authorized_principal.clone(),
                     required_authority,
@@ -1715,9 +1749,46 @@ fn validate_proposal_target_and_payload_scope(
             }
             Ok(())
         }
-        SessionProfile::RepoOnboarding
-        | SessionProfile::PipelineAuthoring
-        | SessionProfile::ProjectAssist => {
+        SessionProfile::RepoOnboarding => {
+            if bound_project.is_none() && bound_repo.is_none() {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "project_binding_required",
+                    "session profile 'repo_onboarding' requires a bound repo or project_id to propose actions",
+                ));
+            }
+            let matches_bound = |candidate: Option<&str>| -> bool {
+                let Some(b) = candidate else {
+                    return false;
+                };
+                target == b
+                    || target
+                        .strip_prefix(b)
+                        .and_then(|rest| rest.strip_prefix(':'))
+                        .is_some_and(|sub| !sub.is_empty() && !sub.contains("..") && !sub.contains('\0'))
+                    || target
+                        .strip_prefix(b)
+                        .and_then(|rest| rest.strip_prefix('@'))
+                        .is_some_and(|branch| {
+                            !branch.is_empty()
+                                && !branch.contains("..")
+                                && !branch.contains('\0')
+                                && !branch.chars().any(char::is_whitespace)
+                        })
+            };
+            if !matches_bound(bound_project) && !matches_bound(bound_repo) {
+                return Err(ToolCallFailure::new(
+                    JSONRPC_ERR_PROFILE_DENIED,
+                    "target_scope_denied",
+                    format!(
+                        "proposal target '{target}' does not match session-bound project ({bound_project:?}) or repo ({bound_repo:?})"
+                    ),
+                ));
+            }
+            validate_payload_value_scope_recursive(payload, bound_project, bound_repo)?;
+            Ok(())
+        }
+        SessionProfile::PipelineAuthoring | SessionProfile::ProjectAssist => {
             let Some(bound_proj) = bound_project else {
                 return Err(ToolCallFailure::new(
                     JSONRPC_ERR_PROFILE_DENIED,
@@ -1737,6 +1808,15 @@ fn validate_proposal_target_and_payload_scope(
                         .strip_prefix(b)
                         .and_then(|rest| rest.strip_prefix(':'))
                         .is_some_and(|sub| !sub.is_empty() && !sub.contains("..") && !sub.contains('\0'))
+                    || target
+                        .strip_prefix(b)
+                        .and_then(|rest| rest.strip_prefix('@'))
+                        .is_some_and(|branch| {
+                            !branch.is_empty()
+                                && !branch.contains("..")
+                                && !branch.contains('\0')
+                                && !branch.chars().any(char::is_whitespace)
+                        })
             };
             if !matches_bound(Some(bound_proj)) && !matches_bound(bound_repo) {
                 return Err(ToolCallFailure::new(
@@ -1747,7 +1827,7 @@ fn validate_proposal_target_and_payload_scope(
                     ),
                 ));
             }
-            validate_payload_value_scope_recursive(payload, bound_proj, bound_repo)?;
+            validate_payload_value_scope_recursive(payload, Some(bound_proj), bound_repo)?;
             Ok(())
         }
     }
@@ -1755,26 +1835,28 @@ fn validate_proposal_target_and_payload_scope(
 
 fn validate_payload_value_scope_recursive(
     val: &Value,
-    bound_project: &str,
+    bound_project: Option<&str>,
     bound_repo: Option<&str>,
 ) -> Result<(), ToolCallFailure> {
     match val {
         Value::Object(obj) => {
-            for key in ["project_id", "project"] {
-                if let Some(p) = obj
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && p != bound_project
-                {
-                    return Err(ToolCallFailure::new(
-                        JSONRPC_ERR_PROFILE_DENIED,
-                        "target_scope_denied",
-                        format!(
-                            "proposal payload '{key}'='{p}' does not match session-bound project '{bound_project}'"
-                        ),
-                    ));
+            if let Some(bp) = bound_project {
+                for key in ["project_id", "project"] {
+                    if let Some(p) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && p != bp
+                    {
+                        return Err(ToolCallFailure::new(
+                            JSONRPC_ERR_PROFILE_DENIED,
+                            "target_scope_denied",
+                            format!(
+                                "proposal payload '{key}'='{p}' does not match session-bound project '{bp}'"
+                            ),
+                        ));
+                    }
                 }
             }
             if let Some(r) = obj
@@ -1783,7 +1865,7 @@ fn validate_payload_value_scope_recursive(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 && let Some(bound) = bound_repo
-                && r != bound
+                && !r.eq_ignore_ascii_case(bound)
             {
                 return Err(ToolCallFailure::new(
                     JSONRPC_ERR_PROFILE_DENIED,
@@ -1806,6 +1888,661 @@ fn validate_payload_value_scope_recursive(
         }
         _ => Ok(()),
     }
+}
+
+struct SynthesizedConfigPrMetadata {
+    base_sha: String,
+    diff_text: String,
+    validation_evidence_sha256: String,
+    policy_revision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpConfigPrPayload {
+    repo: String,
+    default_branch: String,
+    base_sha: String,
+    #[serde(default)]
+    tsf_toml: Option<String>,
+    #[serde(default)]
+    tsf_toml_sha256: Option<String>,
+    #[serde(default)]
+    project_entry: Option<ProjectEntry>,
+    #[serde(default)]
+    extra_files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct McpDryRunReceipt {
+    repo: String,
+    base_sha: String,
+    repo_toml_sha256: String,
+    pool: String,
+    runner_isolation: String,
+    preflight_passed: bool,
+    checks_passed: bool,
+    passed_checks: Vec<String>,
+    completed_at_ms: i64,
+}
+
+fn is_structured_config_pr_payload(val: &Value) -> bool {
+    val.as_object().is_some_and(|obj| {
+        obj.contains_key("repo")
+            || obj.contains_key("default_branch")
+            || obj.contains_key("base_sha")
+            || obj.contains_key("tsf_toml")
+            || obj.contains_key("extra_files")
+            || obj.contains_key("project_entry")
+    })
+}
+
+fn is_valid_40_hex_sha_mcp(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_git_branch_name_mcp(branch: &str) -> bool {
+    let b = branch.trim();
+    !b.is_empty()
+        && b == branch
+        && !b.starts_with('-')
+        && !b.starts_with('/')
+        && !b.ends_with('/')
+        && !b.ends_with(".lock")
+        && !b.contains("..")
+        && !b.contains("//")
+        && !b.contains('\0')
+        && !b.contains('\\')
+        && !b.chars().any(char::is_whitespace)
+}
+
+fn validate_mcp_config_pr_extra_path(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed != path || trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err(format!("unsafe config PR file path '{path}'"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with("./") {
+        return Err(format!(
+            "config PR file path '{path}' must be a normalized relative path without leading '/' or './'"
+        ));
+    }
+    let rel = Path::new(trimmed);
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("non-UTF-8 path component in '{path}'"))?;
+                if s.is_empty() || s == "." || s == ".." || s.eq_ignore_ascii_case(".git") {
+                    return Err(format!("forbidden path segment '{s}' in '{path}'"));
+                }
+                parts.push(s.to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "config PR file path '{path}' must be relative without '..' or '.'"
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty config PR file path".into());
+    }
+    if parts.len() == 1 && parts[0].eq_ignore_ascii_case(".tsf.toml") {
+        return Err(
+            "'.tsf.toml' is reserved for the validated tsf_toml field and is forbidden in extra_files"
+                .into(),
+        );
+    }
+    let allowed = (parts.len() == 1 && parts[0] == "AGENTS.md")
+        || (parts.len() >= 2 && parts[0] == ".tsf");
+    if !allowed {
+        return Err(format!(
+            "config PR extra_files path '{path}' is outside allowlisted paths (.tsf/*, AGENTS.md)"
+        ));
+    }
+    Ok(rel.to_path_buf())
+}
+
+fn read_confined_workspace_file(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<Option<String>, String> {
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize workspace_root: {e}"))?;
+    let mut cur = canonical_root.clone();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing symlink component '{}' while computing config PR diff",
+                                rel_path
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(format!("failed to stat '{rel_path}': {e}")),
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "unsafe path '{rel_path}' while reading workspace file"
+                ));
+            }
+        }
+    }
+    let canonical_file = cur
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize '{rel_path}': {e}"))?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err(format!("path '{rel_path}' escapes workspace_root"));
+    }
+    let raw = fs::read_to_string(&canonical_file)
+        .map_err(|e| format!("failed to read '{rel_path}' in workspace: {e}"))?;
+    Ok(Some(raw))
+}
+
+fn render_mcp_file_canonical_diff(rel_path: &str, before: &str, after: &str) -> String {
+    if before == after {
+        return String::new();
+    }
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+    let mut out = String::new();
+    if before.is_empty() {
+        out.push_str("--- /dev/null\n");
+    } else {
+        out.push_str(&format!("--- a/{rel_path}\n"));
+    }
+    out.push_str(&format!("+++ b/{rel_path}\n"));
+    out.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        if before_lines.is_empty() { 0 } else { 1 },
+        before_lines.len(),
+        if after_lines.is_empty() { 0 } else { 1 },
+        after_lines.len()
+    ));
+    for line in before_lines {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in after_lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn render_mcp_config_pr_canonical_diff(
+    existing_files: &BTreeMap<String, Option<String>>,
+    tsf_toml: Option<&str>,
+    extra_files: &BTreeMap<String, String>,
+) -> String {
+    let mut targets: BTreeMap<&str, &str> = BTreeMap::new();
+    if let Some(after) = tsf_toml {
+        targets.insert(".tsf.toml", after);
+    }
+    for (rel_path, after) in extra_files {
+        targets.insert(rel_path.as_str(), after.as_str());
+    }
+    let mut out = String::new();
+    for (rel_path, after) in targets {
+        let before = existing_files
+            .get(rel_path)
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or("");
+        let part = render_mcp_file_canonical_diff(rel_path, before, after);
+        if !part.is_empty() {
+            out.push_str(&part);
+        }
+    }
+    out
+}
+
+fn compute_mcp_extra_files_sha256(extra_files: &BTreeMap<String, String>) -> String {
+    let mut material = String::from("tsf-extra-files-v1\n");
+    for (path, content) in extra_files {
+        material.push_str(&format!("{path}={}\n", sha256_hex(content.as_bytes())));
+    }
+    sha256_hex(material.as_bytes())
+}
+
+fn verify_mcp_dry_run_receipt(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    expected_base_sha: &str,
+    expected_tsf_toml_sha256: &str,
+    repo_cfg: &RepoConfig,
+) -> Result<String, String> {
+    let o = owner.trim();
+    let r = repo.trim();
+    let sha = expected_base_sha.trim().to_ascii_lowercase();
+    if o.is_empty()
+        || r.is_empty()
+        || !is_valid_40_hex_sha_mcp(&sha)
+        || o.contains('/')
+        || o.contains('\\')
+        || o.contains("..")
+        || r.contains('/')
+        || r.contains('\\')
+        || r.contains("..")
+    {
+        return Err(format!(
+            "unsafe onboarding dry-run receipt key '{owner}/{repo}@{expected_base_sha}'"
+        ));
+    }
+    let path = state_dir
+        .join("onboarding-dry-run")
+        .join(format!("{o}__{r}__{sha}.json"));
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{sha}'; run disposable dry-run validation first ({e})",
+            path.display()
+        )
+    })?;
+    let mut receipt: McpDryRunReceipt = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "corrupt disposable Runner dry-run receipt at {}: {e}",
+            path.display()
+        )
+    })?;
+    let expected_repo = format!("{owner}/{repo}");
+    if !receipt.repo.eq_ignore_ascii_case(&expected_repo) {
+        return Err(format!(
+            "disposable Runner receipt repo '{}' does not match '{expected_repo}'",
+            receipt.repo
+        ));
+    }
+    if !receipt.base_sha.eq_ignore_ascii_case(&sha) {
+        return Err(format!(
+            "disposable Runner receipt base_sha '{}' does not match '{sha}'",
+            receipt.base_sha
+        ));
+    }
+    if !receipt
+        .repo_toml_sha256
+        .eq_ignore_ascii_case(expected_tsf_toml_sha256)
+    {
+        return Err(format!(
+            "disposable Runner receipt .tsf.toml sha256 '{}' does not match candidate '{expected_tsf_toml_sha256}'; run disposable dry-run validation on the updated .tsf.toml first",
+            receipt.repo_toml_sha256
+        ));
+    }
+    if receipt.runner_isolation != "disposable_runner" {
+        return Err(format!(
+            "disposable Runner receipt isolation '{}' must be 'disposable_runner'",
+            receipt.runner_isolation
+        ));
+    }
+    if receipt.pool != repo_cfg.runner.pool.as_str() {
+        return Err(format!(
+            "disposable Runner receipt pool '{}' does not match .tsf.toml runner.pool '{}'",
+            receipt.pool,
+            repo_cfg.runner.pool.as_str()
+        ));
+    }
+    if !receipt.preflight_passed {
+        return Err(format!(
+            "disposable Runner dry-run [preflight] did not pass for '{expected_repo}@{sha}'"
+        ));
+    }
+    if !receipt.checks_passed {
+        return Err(format!(
+            "disposable Runner dry-run [[checks]] did not pass for '{expected_repo}@{sha}'"
+        ));
+    }
+    for check in &repo_cfg.checks {
+        if !receipt.passed_checks.iter().any(|name| name == &check.name) {
+            return Err(format!(
+                "disposable Runner dry-run receipt is missing passing check '{}' required by .tsf.toml",
+                check.name
+            ));
+        }
+    }
+    receipt.repo = receipt.repo.trim().to_ascii_lowercase();
+    receipt.base_sha = receipt.base_sha.trim().to_ascii_lowercase();
+    receipt.repo_toml_sha256 = receipt.repo_toml_sha256.trim().to_ascii_lowercase();
+    receipt.passed_checks.sort();
+    receipt.passed_checks.dedup();
+    let bytes = serde_json::to_vec(&receipt)
+        .map_err(|e| format!("failed to serialize dry-run check receipt: {e}"))?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn compute_mcp_config_pr_policy_revision(
+    state_dir: Option<&Path>,
+    repo_slug: &str,
+    default_branch: &str,
+    project_entry: Option<&ProjectEntry>,
+) -> Result<String, String> {
+    let mut app_ids = BTreeMap::new();
+    if let Some(dir) = state_dir {
+        let host_path = dir.join("host.toml");
+        match fs::symlink_metadata(&host_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to stat {}: {e}", host_path.display())),
+            Ok(_) => {
+                let raw = fs::read_to_string(&host_path)
+                    .map_err(|e| format!("failed to read {}: {e}", host_path.display()))?;
+                let host_cfg = HostConfig::from_toml_str(&raw)
+                    .map_err(|e| format!("failed to parse {}: {e}", host_path.display()))?;
+                app_ids = host_cfg.github.app_ids_by_owner();
+            }
+        }
+    }
+    if let Some(entry) = project_entry {
+        let mut repo_bindings: Vec<Value> = entry
+            .repos
+            .iter()
+            .map(|r| {
+                let app_id = app_ids.get(&r.owner.to_ascii_lowercase()).copied();
+                json!({
+                    "repo": r.full_name().to_ascii_lowercase(),
+                    "role": r.role,
+                    "app_integration_id": app_id,
+                })
+            })
+            .collect();
+        repo_bindings.sort_by(|a, b| a["repo"].as_str().cmp(&b["repo"].as_str()));
+        let material = json!({
+            "version": "tsf-enrollment-policy-v1",
+            "autonomy_mode": entry.autonomy_mode,
+            "repos": repo_bindings,
+        });
+        let bytes = serde_json::to_vec(&material)
+            .map_err(|e| format!("failed to serialize policy revision: {e}"))?;
+        Ok(format!("sha256:{}", sha256_hex(&bytes)))
+    } else {
+        let owner = repo_slug
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let app_id = app_ids.get(&owner).copied();
+        let material = format!(
+            "tsf-config-pr-policy-v1\nrepo={}\ndefault_branch={}\napp_id={:?}\n",
+            repo_slug.trim().to_ascii_lowercase(),
+            default_branch.trim(),
+            app_id,
+        );
+        Ok(format!("sha256:{}", sha256_hex(material.as_bytes())))
+    }
+}
+
+fn synthesize_config_pr_proposal_metadata(
+    operation: &str,
+    target: &str,
+    payload_val: &mut Value,
+    arg_base_sha: Option<&str>,
+    state_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Result<SynthesizedConfigPrMetadata, ToolCallFailure> {
+    let parsed: McpConfigPrPayload = serde_json::from_value(payload_val.clone()).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_config_pr_payload",
+            format!("invalid {operation} canonical_payload: {e}"),
+        )
+    })?;
+
+    let parsed_repo = ProjectRepoEntry::parse_slug(&parsed.repo, RepoRole::Primary).map_err(|e| {
+        ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_repo_slug",
+            format!("invalid repo '{}' in {operation} payload: {e}", parsed.repo),
+        )
+    })?;
+    let full_slug = parsed_repo.full_name();
+
+    if !is_safe_git_branch_name_mcp(&parsed.default_branch) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_default_branch",
+            format!(
+                "unsafe default_branch '{}' in {operation} payload",
+                parsed.default_branch
+            ),
+        ));
+    }
+
+    let base_sha = parsed.base_sha.trim().to_ascii_lowercase();
+    if !is_valid_40_hex_sha_mcp(&base_sha) {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "invalid_base_sha",
+            format!(
+                "{operation} requires a valid 40-hex base_sha (got '{}')",
+                parsed.base_sha
+            ),
+        ));
+    }
+    if let Some(arg_sha) = arg_base_sha.map(str::trim).filter(|s| !s.is_empty())
+        && !arg_sha.eq_ignore_ascii_case(&base_sha)
+    {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "base_sha_mismatch",
+            format!(
+                "argument base_sha '{arg_sha}' does not match payload base_sha '{base_sha}'"
+            ),
+        ));
+    }
+
+    // Verify manifest target matches repo / default_branch per executor rules.
+    let target_ok = target.eq_ignore_ascii_case(&full_slug)
+        || target.eq_ignore_ascii_case(&format!("{full_slug}@{}", parsed.default_branch))
+        || target.eq_ignore_ascii_case(&format!("{full_slug}:.tsf.toml"))
+        || target.eq_ignore_ascii_case(&format!("repo:{full_slug}@{}", parsed.default_branch));
+    if !target_ok {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "target_mismatch",
+            format!(
+                "proposal target '{target}' must match '{full_slug}', '{full_slug}@{}', or '{full_slug}:.tsf.toml'",
+                parsed.default_branch
+            ),
+        ));
+    }
+
+    // Reject `.tsf.toml` or unsafe/unallowlisted paths inside `extra_files`.
+    for rel_path in parsed.extra_files.keys() {
+        validate_mcp_config_pr_extra_path(rel_path).map_err(|err| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_extra_files_path",
+                err,
+            )
+        })?;
+    }
+
+    if operation == "onboarding.open_config_pr" && parsed.tsf_toml.is_none() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "missing_tsf_toml",
+            "onboarding.open_config_pr requires 'tsf_toml' in canonical_payload",
+        ));
+    }
+    if parsed.tsf_toml.is_none() && parsed.extra_files.is_empty() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "empty_config_pr_payload",
+            format!("{operation} payload must include 'tsf_toml' and/or 'extra_files'"),
+        ));
+    }
+
+    if let Some(ref entry) = parsed.project_entry {
+        if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_PROFILE_DENIED,
+                "autonomy_graduation_cli_only",
+                "autonomy_mode = 'autonomous_squash' is strictly CLI-only and forbidden in session proposals",
+            ));
+        }
+        let primary = entry
+            .repos
+            .iter()
+            .find(|r| r.role == RepoRole::Primary)
+            .ok_or_else(|| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    "project_entry must include a primary repository",
+                )
+            })?;
+        if !primary.full_name().eq_ignore_ascii_case(&full_slug) {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_project_entry",
+                format!(
+                    "project_entry primary repo '{}' does not match '{full_slug}'",
+                    primary.full_name()
+                ),
+            ));
+        }
+    }
+
+    let extra_sha = compute_mcp_extra_files_sha256(&parsed.extra_files);
+    let validation_evidence_sha256 = if let Some(ref tsf_raw) = parsed.tsf_toml {
+        let repo_cfg = RepoConfig::from_toml_str(tsf_raw).map_err(|e| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "invalid_tsf_toml",
+                format!(".tsf.toml validation error: {e}"),
+            )
+        })?;
+        let tsf_toml_sha256 = sha256_hex(tsf_raw.as_bytes());
+        if let Some(ref declared) = parsed.tsf_toml_sha256
+            && !declared.trim().eq_ignore_ascii_case(&tsf_toml_sha256)
+        {
+            return Err(ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "tsf_toml_sha256_mismatch",
+                format!(
+                    "payload tsf_toml_sha256 '{}' does not match computed '{tsf_toml_sha256}'",
+                    declared
+                ),
+            ));
+        }
+        if let Some(obj) = payload_val.as_object_mut() {
+            obj.insert("tsf_toml_sha256".to_string(), json!(tsf_toml_sha256));
+        }
+        let sd = state_dir.ok_or_else(|| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "dry_run_receipt_required",
+                format!(
+                    "cannot verify disposable Runner dry-run receipt for '{full_slug}@{base_sha}' (state_dir not configured); run disposable dry-run validation first"
+                ),
+            )
+        })?;
+        let checks_sha = verify_mcp_dry_run_receipt(
+            sd,
+            &parsed_repo.owner,
+            &parsed_repo.name,
+            &base_sha,
+            &tsf_toml_sha256,
+            &repo_cfg,
+        )
+        .map_err(|reason| {
+            ToolCallFailure::new(
+                JSONRPC_ERR_INVALID_PARAMS,
+                "dry_run_receipt_required",
+                reason,
+            )
+        })?;
+
+        if let Some(ref entry) = parsed.project_entry {
+            repo_cfg.validate_against_project(entry).map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    format!("cross-config validation error: {e}"),
+                )
+            })?;
+            let canonical_project_toml = (ProjectsConfig {
+                version: 1,
+                projects: vec![entry.clone()],
+            })
+            .to_toml_string()
+            .map_err(|e| {
+                ToolCallFailure::new(
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "invalid_project_entry",
+                    format!("project_entry validation error: {e}"),
+                )
+            })?;
+            let material = format!(
+                "tsf-open-config-pr-evidence-v2\nrepo_toml_sha256={tsf_toml_sha256}\nproject_entry_sha256={}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
+                sha256_hex(canonical_project_toml.as_bytes()),
+            );
+            sha256_hex(material.as_bytes())
+        } else {
+            let material = format!(
+                "tsf-config-pr-evidence-v2\nbase_sha={base_sha}\nrepo_toml_sha256={tsf_toml_sha256}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
+            );
+            sha256_hex(material.as_bytes())
+        }
+    } else {
+        let material = format!(
+            "tsf-config-pr-extra-only-v2\nbase_sha={base_sha}\nextra_files_sha256={extra_sha}\n",
+        );
+        sha256_hex(material.as_bytes())
+    };
+
+    let policy_revision = compute_mcp_config_pr_policy_revision(
+        state_dir,
+        &full_slug,
+        &parsed.default_branch,
+        parsed.project_entry.as_ref(),
+    )
+    .map_err(|err| {
+        ToolCallFailure::new(JSONRPC_ERR_INTERNAL, "policy_revision_error", err)
+    })?;
+
+    let mut existing_files: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if let Some(ws) = workspace_root {
+        if parsed.tsf_toml.is_some() {
+            let existing = read_confined_workspace_file(ws, ".tsf.toml").map_err(|err| {
+                ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
+            })?;
+            existing_files.insert(".tsf.toml".to_string(), existing);
+        }
+        for rel_path in parsed.extra_files.keys() {
+            let existing = read_confined_workspace_file(ws, rel_path).map_err(|err| {
+                ToolCallFailure::new(JSONRPC_ERR_PATH_CONFINEMENT, "path_outside_workspace", err)
+            })?;
+            existing_files.insert(rel_path.clone(), existing);
+        }
+    }
+    let canonical_diff = render_mcp_config_pr_canonical_diff(
+        &existing_files,
+        parsed.tsf_toml.as_deref(),
+        &parsed.extra_files,
+    );
+    if canonical_diff.is_empty() {
+        return Err(ToolCallFailure::new(
+            JSONRPC_ERR_INVALID_PARAMS,
+            "empty_config_diff",
+            "candidate config PR files match existing workspace files (empty diff)",
+        ));
+    }
+
+    Ok(SynthesizedConfigPrMetadata {
+        base_sha,
+        diff_text: canonical_diff,
+        validation_evidence_sha256,
+        policy_revision,
+    })
 }
 
 fn payload_contains_autonomous_squash(val: &Value) -> bool {
