@@ -34,6 +34,7 @@ use temporalio_sdk::error::ApplicationFailure;
 use tsf_adapters::backup::{BackupDate, HotBackupConfig, run_hot_backups};
 use tsf_adapters::github::{GitHubError, HumanSurface, Notifier, OpsFaultReport, OpsFaultReporter};
 use tsf_adapters::ledger::{EventInsert, RunsLedger};
+use tsf_adapters::session_runtime::{InteractiveSessionRuntime, RunInteractiveTurnRequest};
 use tsf_adapters::telemetry::OtlpExporter;
 use tsf_adapters::time::{current_unix_ms, current_utc_rfc3339};
 use tsf_policy::fault::{FailureBucket, FaultCode};
@@ -47,7 +48,8 @@ use tsf_workflows::activities::{
     EnsureFeatureParentIssueOutput, ExecuteAdversarialStage1Input,
     ExecuteAdversarialStage1Output, ExecuteAgentRunInput, ExecuteAgentRunOutput,
     ExecuteAutonomousMergeInput, ExecuteAutonomousMergeOutput, ExecuteCheckRunInput,
-    ExecuteCheckRunOutput, FetchAdversarialStage2ContextInput,
+    ExecuteCheckRunOutput, ExecuteInteractiveTurnInput, ExecuteInteractiveTurnOutput,
+    FetchAdversarialStage2ContextInput,
     FetchAdversarialStage2ContextOutput, FetchClimbContextInput, FetchClimbContextOutput,
     FetchDecomposeContextInput, FetchDecomposeContextOutput, FetchExploreContextInput,
     FetchExploreContextOutput, FetchOpenReviewThreadsInput, FetchOpenReviewThreadsOutput,
@@ -59,6 +61,7 @@ use tsf_workflows::activities::{
     FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput, FinalizeClimbCheckOutcomeOutput,
     FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
     IngestPublicIssueOutput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
+    MarkSessionTurnInterruptedInput, MarkSessionTurnInterruptedOutput,
     PersistUpstreamAssessmentInput, PersistUpstreamAssessmentOutput, PollTestFlightProcessingInput,
     PollTestFlightProcessingOutput, PollUpstreamWatchInput, PollUpstreamWatchOutput,
     PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput, ProvisionRepositoryInput,
@@ -594,6 +597,7 @@ pub struct OrchestratorActivitiesImpl {
     climb_executor: Option<Arc<dyn ClimbExecutor>>,
     upstream_watch_executor: Option<Arc<dyn UpstreamWatchExecutor>>,
     release_staging_executor: Option<Arc<dyn ReleaseStagingExecutor>>,
+    interactive_session_runtime: Option<Arc<InteractiveSessionRuntime>>,
     ops_sink: Option<Arc<dyn OpsAlertSink>>,
     ledger: Option<Arc<std::sync::Mutex<RunsLedger>>>,
 }
@@ -743,6 +747,14 @@ impl OrchestratorActivitiesImpl {
         executor: Arc<dyn ReleaseStagingExecutor>,
     ) -> Self {
         self.release_staging_executor = Some(executor);
+        self
+    }
+
+    pub fn with_interactive_session_runtime(
+        mut self,
+        runtime: Arc<InteractiveSessionRuntime>,
+    ) -> Self {
+        self.interactive_session_runtime = Some(runtime);
         self
     }
 }
@@ -1563,6 +1575,176 @@ impl OrchestratorActivitiesImpl {
                 "ReleaseStagingExecutor not configured on this worker",
             ),
         )))
+    }
+
+    #[activity(definition = tsf_workflows::activities::ExecuteInteractiveTurn)]
+    pub async fn execute_interactive_turn(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: ExecuteInteractiveTurnInput,
+    ) -> Result<ExecuteInteractiveTurnOutput, ActivityError> {
+        let Some(runtime) = &self.interactive_session_runtime else {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(
+                    "InteractiveSessionRuntime not configured on this worker",
+                ),
+            )));
+        };
+
+        if ctx.is_cancelled() {
+            if let Ok(guard) = runtime.ledger().lock() {
+                let _ = guard.mark_turn_interrupted_runtime(
+                    &input.session_id,
+                    &input.turn_id,
+                    "interrupted_by_operator",
+                    false,
+                    current_unix_ms(),
+                );
+            }
+            return Ok(ExecuteInteractiveTurnOutput {
+                session_id: input.session_id,
+                turn_id: input.turn_id,
+                run_id: input.run_id,
+                state: tsf_policy::console_contracts::SessionTurnState::Interrupted,
+                cli_session_ref: None,
+                continuation_sha256: None,
+                resumed_from_summary: false,
+                fallback_reason: None,
+                committed_events: 0,
+            });
+        }
+
+        let run_req = RunInteractiveTurnRequest {
+            session_id: input.session_id.clone(),
+            turn_id: input.turn_id.clone(),
+            run_id: Some(input.run_id),
+            profile: input.profile,
+            execution_mode: input.execution_mode,
+            harness: input.harness.clone(),
+            adapter_mode: input.adapter_mode.clone(),
+            model: input.model.clone(),
+            prompt: input.prompt.clone(),
+        };
+
+        // Register active turn handle synchronously before spawning cancellation watcher so
+        // `ctx.cancelled()` is guaranteed to interrupt the registered handle + container even
+        // if cancellation races with container spawn.
+        let (cancel, container_name) = match runtime.check_and_register_turn(&run_req) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(guard) = runtime.ledger().lock() {
+                    let _ = guard.mark_turn_failed(
+                        &input.session_id,
+                        &input.turn_id,
+                        "launch_rejected",
+                        None,
+                        &err.to_string(),
+                        true,
+                        current_unix_ms(),
+                    );
+                }
+                return Err(ActivityError::Application(Box::new(
+                    ApplicationFailure::non_retryable(err.to_string()),
+                )));
+            }
+        };
+
+        // Spawn 5-second heartbeat task so Temporal delivers cancellation promptly.
+        let hb_ctx = ctx.clone();
+        let hb_label = format!("session-turn/{}/{}", input.session_id, input.turn_id);
+        let hb_stop = Arc::new(AtomicBool::new(false));
+        let hb_stop_task = Arc::clone(&hb_stop);
+        let hb_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if hb_stop_task.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = hb_ctx.record_heartbeat(hb_label.clone()).await;
+            }
+        });
+
+        // Listen concurrently for Temporal activity cancellation (`interrupt_turn` signal) and
+        // kill the disposable CLI container via `docker rm -f` within seconds.
+        let cancel_ctx = ctx.clone();
+        let cancel_runtime = Arc::clone(runtime);
+        let cancel_token = cancel.clone();
+        let cancel_sid = input.session_id.clone();
+        let cancel_tid = input.turn_id.clone();
+        let cancel_watcher = tokio::spawn(async move {
+            cancel_ctx.cancelled().await;
+            cancel_token.cancel("interrupted_by_operator");
+            let _ = cancel_runtime
+                .interrupt_active_turn(&cancel_sid, Some(&cancel_tid), "interrupted_by_operator")
+                .await;
+        });
+
+        let exec_res = runtime
+            .execute_turn_with_registered_handle(run_req, cancel, container_name)
+            .await;
+
+        hb_stop.store(true, Ordering::Release);
+        hb_task.abort();
+        cancel_watcher.abort();
+
+        match exec_res {
+            Ok(out) => Ok(ExecuteInteractiveTurnOutput {
+                session_id: out.session_id,
+                turn_id: out.turn_id,
+                run_id: input.run_id,
+                state: out.state,
+                cli_session_ref: out.cli_session_ref,
+                continuation_sha256: out.continuation_sha256,
+                resumed_from_summary: out.resumed_from_summary,
+                fallback_reason: out.fallback_reason,
+                committed_events: out.committed_events,
+            }),
+            Err(err) => Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(err.to_string()),
+            ))),
+        }
+    }
+
+    #[activity(definition = tsf_workflows::activities::MarkSessionTurnInterrupted)]
+    pub async fn mark_session_turn_interrupted(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: MarkSessionTurnInterruptedInput,
+    ) -> Result<MarkSessionTurnInterruptedOutput, ActivityError> {
+        let ledger = self
+            .ledger
+            .as_ref()
+            .or_else(|| self.interactive_session_runtime.as_ref().map(|r| r.ledger()));
+        let Some(ledger) = ledger else {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(
+                    "RunsLedger not configured on this worker for MarkSessionTurnInterrupted",
+                ),
+            )));
+        };
+        let transitioned = {
+            let guard = ledger.lock().map_err(|_| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                    "runs-ledger mutex poisoned",
+                )))
+            })?;
+            guard
+                .mark_turn_interrupted_runtime(
+                    &input.session_id,
+                    &input.turn_id,
+                    &input.reason,
+                    false,
+                    current_unix_ms(),
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        e.to_string(),
+                    )))
+                })?
+        };
+        Ok(MarkSessionTurnInterruptedOutput { transitioned })
     }
 }
 

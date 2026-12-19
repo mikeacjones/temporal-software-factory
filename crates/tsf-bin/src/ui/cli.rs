@@ -45,7 +45,8 @@ use crate::ui::ingress_control::{
 };
 use crate::ui::qr::{QrError, encode_qr_matrix, render_qr_unicode};
 use crate::ui::{
-    LiveSessionTurnDispatcher, TemporalUiOrchestratorClient, TemporalUiReleaseClient,
+    LiveSessionTurnDispatcher, TemporalInteractiveTurnClient, TemporalUiOrchestratorClient,
+    TemporalUiReleaseClient,
     TemporalUiScheduleClient, TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
 };
 use crate::worker::spawn_unix_shutdown_listener;
@@ -339,7 +340,6 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         default_long_poll_timeout_ms: 25_000,
     })
     .with_state_dir(state_dir.clone())
-    .with_session_dispatcher(Arc::new(LiveSessionTurnDispatcher::new(session_runtime)))
     .with_ingress_control_socket(control_socket)
     .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
     .with_ruleset_reconciler(Arc::new(
@@ -350,14 +350,23 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
     }
 
     // Best-effort connect live Temporal client so `/local/v1/schedules/reconcile`,
-    // `/local/v1/releases/*`, `/local/v1/projects/*/publish-public`, and inception actions
-    // work when Temporal is reachable while still starting cleanly during pre-Temporal bootstrap B0-B4.
+    // `/local/v1/releases/*`, `/local/v1/projects/*/publish-public`, inception actions, and
+    // post-bootstrap `DisposableRunner` interactive turns work over Temporal when reachable while
+    // still starting cleanly during pre-Temporal bootstrap B0-B4.
     let temporal_client = connect_helper_temporal_best_effort(
         args.address.as_deref(),
         Some(args.namespace.as_str()),
         &args.profile,
     )
     .await;
+    let mut session_dispatcher = LiveSessionTurnDispatcher::new(session_runtime);
+    if let Some(ref client) = temporal_client {
+        session_dispatcher = session_dispatcher.with_temporal_client(Arc::new(
+            TemporalInteractiveTurnClient::new(client.clone())
+                .with_coordinator(COORDINATOR_WORKFLOW_ID),
+        ));
+    }
+    state_builder = state_builder.with_session_dispatcher(Arc::new(session_dispatcher));
     if let Some(client) = temporal_client {
         state_builder = state_builder
             .with_orchestrator(Arc::new(

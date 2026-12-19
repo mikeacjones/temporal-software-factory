@@ -642,6 +642,56 @@ async fn run_worker_daemon(args: WorkerArgs) -> Result<(), CliError> {
     let mut cache_pruner = None;
     if let Some(ledger) = shared_ledger {
         orch_impl = orch_impl.with_ledger(Arc::clone(&ledger));
+        let mut session_docker_cfg =
+            tsf_adapters::session_runtime::DockerSessionContainerConfig::default()
+                .with_state_dir(&state_dir)
+                .with_ledger(Arc::clone(&ledger))
+                .with_egress_network(
+                    tsf_adapters::session_runtime::DEFAULT_BOOTSTRAP_EGRESS_NETWORK,
+                )
+                .with_turn_timeout(tsf_adapters::session_runtime::DEFAULT_SESSION_TURN_TIMEOUT);
+        if let Ok(container_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN") {
+            let trimmed = container_tsf_bin.trim();
+            if !trimmed.is_empty() {
+                session_docker_cfg = session_docker_cfg.with_tsf_bin_container_path(trimmed);
+            }
+        }
+        if let Ok(host_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN_HOST_MOUNT") {
+            let trimmed = host_tsf_bin.trim();
+            if !trimmed.is_empty() {
+                session_docker_cfg =
+                    session_docker_cfg.with_tsf_bin_host_mount(PathBuf::from(trimmed));
+            }
+        } else {
+            let staged_linux_bin = state_dir.join("bin").join("tsf-linux");
+            if staged_linux_bin.is_file() {
+                session_docker_cfg = session_docker_cfg.with_tsf_bin_host_mount(staged_linux_bin);
+            }
+        }
+        let session_caps = host_cfg
+            .as_ref()
+            .map(|hc| tsf_adapters::session_runtime::SessionConcurrencyCaps {
+                max_concurrent_agy: hc.capacity.max_concurrent_agy as usize,
+                max_concurrent_codex: hc.capacity.max_concurrent_codex as usize,
+                max_concurrent_claude: hc.capacity.max_concurrent_claude as usize,
+            })
+            .unwrap_or_default();
+        let session_runtime = Arc::new(
+            tsf_adapters::session_runtime::InteractiveSessionRuntime::new(
+                Arc::clone(&ledger),
+                &state_dir,
+                Arc::new(
+                    tsf_adapters::session_runtime::RunnerSessionTurnExecutor::new(Arc::new(
+                        tsf_adapters::runner::DockerRunner::new(
+                            tsf_adapters::runner::DockerRunnerConfig::default(),
+                        ),
+                    ))
+                    .with_docker_config(session_docker_cfg),
+                ),
+            )
+            .with_concurrency_caps(session_caps),
+        );
+        orch_impl = orch_impl.with_interactive_session_runtime(session_runtime);
         let human_surface_opt: Option<Arc<dyn HumanSurface>> = gh_client
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn HumanSurface>);

@@ -56,6 +56,7 @@ use tsf_workflows::run::RunWorkflow;
 use tsf_workflows::scheduled::{
     ScheduledTaskKind, ScheduledTriggerInput, ScheduledTriggerWorkflow,
 };
+use tsf_workflows::session_turn::InteractiveTurnWorkflow;
 use tsf_workflows::upgrade::UpgradeWorkflow;
 use tsf_workflows::workitem::WorkItemWorkflow;
 use tsf_workflows::{
@@ -693,6 +694,8 @@ pub async fn run_worker_supervisor_with_telemetry(
         .register_workflow::<WorkItemWorkflow>()
         .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
         .register_workflow::<ReleaseStagingWorkflow>()
+        .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
+        .register_workflow::<InteractiveTurnWorkflow>()
         .map_err(|e| WorkerSupervisorError::WorkerInit(e.to_string()))?
         .register_activities(orch_activities)
         .register_activities(maintenance_activities);

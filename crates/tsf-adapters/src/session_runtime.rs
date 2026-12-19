@@ -4735,6 +4735,9 @@ impl SessionTurnExecutor for RunnerSessionTurnExecutor {
 pub struct RunInteractiveTurnRequest {
     pub session_id: String,
     pub turn_id: String,
+    /// Optional coordinator-leased `RunId` propagated from `InteractiveTurnWorkflow` so the
+    /// disposable container carries the exact `tsf.run_id=<run_id>` matching `ActiveLease.run_id`.
+    pub run_id: Option<RunId>,
     pub profile: SessionProfile,
     pub execution_mode: SessionExecutionMode,
     pub harness: String,
@@ -4841,6 +4844,21 @@ impl InteractiveSessionRuntime {
         &self.continuations
     }
 
+    pub fn ledger(&self) -> &Arc<Mutex<RunsLedger>> {
+        &self.ledger
+    }
+
+    /// Synchronously validate execution mode (no bare-host execution) and active harness policy
+    /// without reserving an in-process concurrency slot (used before Temporal workflow dispatch).
+    pub fn validate_turn_request(
+        &self,
+        req: &RunInteractiveTurnRequest,
+    ) -> Result<(), SessionRuntimeError> {
+        validate_session_execution_mode(req.profile, req.execution_mode)?;
+        validate_session_harness(req.profile, &req.harness, self.allow_claude_opt_in)?;
+        Ok(())
+    }
+
     /// Return the number of currently active interactive turns across all sessions.
     pub fn active_turn_count(&self) -> usize {
         self.active_turns
@@ -4888,10 +4906,11 @@ impl InteractiveSessionRuntime {
         &self,
         req: &RunInteractiveTurnRequest,
     ) -> Result<(TurnCancellationToken, String), SessionRuntimeError> {
-        validate_session_execution_mode(req.profile, req.execution_mode)?;
-        validate_session_harness(req.profile, &req.harness, self.allow_claude_opt_in)?;
+        self.validate_turn_request(req)?;
         let cap = self.caps.cap_for_harness(&req.harness);
-        let run_id = RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce()));
+        let run_id = req.run_id.unwrap_or_else(|| {
+            RunId::from_parts(current_unix_ms().max(0) as u64, u128::from(rand_u16_nonce()))
+        });
         let container_name = format!("tsf-session-{run_id}");
         let owner_workflow_id = session_turn_workflow_id(&req.session_id, &req.turn_id);
         let cancel = TurnCancellationToken::new();

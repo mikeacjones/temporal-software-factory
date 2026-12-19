@@ -4982,3 +4982,354 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     assert_eq!(st_probe_bad, StatusCode::CONFLICT, "body: {body_probe_bad}");
     assert_eq!(body_probe_bad["code"], "blocker_verification_failed");
 }
+
+#[tokio::test]
+async fn live_session_turn_dispatcher_routes_disposable_turns_to_temporal_and_keeps_bootstrap_local()
+{
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tsf_adapters::session_runtime::{
+        ExecuteTurnAttemptOutput, ExecuteTurnAttemptRequest, InteractiveSessionRuntime,
+        SessionRuntimeError, SessionTurnExecutor, TurnCancellationToken,
+    };
+    use tsf_bin::ui::{
+        InteractiveTurnWorkflowClient, LiveSessionTurnDispatcher, SessionTurnDispatcher,
+    };
+    use tsf_policy::capacity::CliSlotKind;
+    use tsf_policy::config::RunnerPool;
+    use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile};
+    use tsf_workflows::session_turn::{InteractiveTurnWorkflowInput, session_turn_workflow_id};
+
+    #[derive(Default)]
+    struct StubTemporalTurnClient {
+        started: Mutex<Vec<InteractiveTurnWorkflowInput>>,
+        interrupted: Mutex<Vec<(String, String)>>,
+        signal_found: AtomicBool,
+    }
+
+    impl InteractiveTurnWorkflowClient for StubTemporalTurnClient {
+        fn start_turn_workflow<'a>(
+            &'a self,
+            input: InteractiveTurnWorkflowInput,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.started.lock().unwrap().push(input);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_interrupt_turn<'a>(
+            &'a self,
+            workflow_id: &'a str,
+            reason: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            self.interrupted
+                .lock()
+                .unwrap()
+                .push((workflow_id.to_string(), reason.to_string()));
+            let found = self.signal_found.load(Ordering::Acquire);
+            Box::pin(async move { Ok(found) })
+        }
+    }
+
+    struct StubLocalExecutor {
+        executed: Arc<Mutex<Vec<ExecuteTurnAttemptRequest>>>,
+        killed: Arc<Mutex<Vec<String>>>,
+        hold_open: Arc<AtomicBool>,
+    }
+
+    impl SessionTurnExecutor for StubLocalExecutor {
+        fn execute_attempt<'a>(
+            &'a self,
+            req: ExecuteTurnAttemptRequest,
+            cancel: TurnCancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ExecuteTurnAttemptOutput, SessionRuntimeError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.executed.lock().unwrap().push(req);
+            let hold = self.hold_open.load(Ordering::Acquire);
+            Box::pin(async move {
+                if hold {
+                    while !cancel.is_cancelled() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    return Ok(ExecuteTurnAttemptOutput {
+                        interrupted: true,
+                        ..Default::default()
+                    });
+                }
+                Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines: vec![
+                        r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_boot_1","model":"gpt-6.3-astra"}}"#.into(),
+                        r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":"ok"}}}"#.into(),
+                        r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}"#.into(),
+                    ],
+                    exit_code: Some(0),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn kill_container<'a>(
+            &'a self,
+            container_name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.killed.lock().unwrap().push(container_name.to_string());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let local_executed = Arc::new(Mutex::new(Vec::new()));
+    let local_killed = Arc::new(Mutex::new(Vec::new()));
+    let hold_open = Arc::new(AtomicBool::new(false));
+    let runtime = Arc::new(InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(StubLocalExecutor {
+            executed: Arc::clone(&local_executed),
+            killed: Arc::clone(&local_killed),
+            hold_open: Arc::clone(&hold_open),
+        }),
+    ));
+    let temporal = Arc::new(StubTemporalTurnClient {
+        started: Mutex::new(Vec::new()),
+        interrupted: Mutex::new(Vec::new()),
+        signal_found: AtomicBool::new(true),
+    });
+    let dispatcher = Arc::new(
+        LiveSessionTurnDispatcher::new(Arc::clone(&runtime))
+            .with_temporal_client(Arc::clone(&temporal) as Arc<dyn InteractiveTurnWorkflowClient>),
+    );
+
+    let remote_token = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Mac Session Dispatch",
+                ConsoleDevicePlatform::MacosLan,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_700_000_000_000,
+            )
+            .unwrap()
+            .raw_token
+            .to_string()
+    };
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects()))
+                as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_session_dispatcher(Arc::clone(&dispatcher) as Arc<dyn SessionTurnDispatcher>),
+    );
+    let router = tsf_bin::ui::build_console_router(Arc::clone(&state));
+
+    async fn post_api(
+        router: &axum::Router,
+        token: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("host", "127.0.0.1:7334")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (st, serde_json::from_slice(&bytes).unwrap_or(json!({})))
+    }
+
+    // 1. Create a DisposableRunner `project_assist` session & submit a turn over HTTP.
+    let (st_create, body_create) = post_api(
+        &router,
+        &remote_token,
+        "/api/v1/sessions",
+        json!({
+            "profile": "project_assist",
+            "project_id": "demo-project",
+            "title": "Temporal Turn Dispatch"
+        }),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "body: {body_create}");
+    let sid = body_create["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rev = body_create["session"]["writer_revision"].as_i64().unwrap();
+
+    // 1a. Invalid harness (`claude` without opt-in) is synchronously rejected BEFORE Temporal dispatch.
+    let (st_bad, body_bad) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/sessions/{sid}/turns"),
+        json!({
+            "prompt": "reject me",
+            "harness": "claude",
+            "writer_revision": rev
+        }),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST, "body: {body_bad}");
+    assert!(temporal.started.lock().unwrap().is_empty());
+
+    // 1b. Valid `project_assist` DisposableRunner turn dispatches to Temporal `InteractiveTurnWorkflow`
+    //     at `session-turn/<sid>/<tid>` with `CliSlotKind::Agy`, `RunnerPool::LinuxStandard`,
+    //     and ZERO local in-process runtime slots consumed.
+    let (st_turn, body_turn) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/sessions/{sid}/turns"),
+        json!({
+            "prompt": "summarize factory health",
+            "harness": "agy",
+            "writer_revision": rev
+        }),
+    )
+    .await;
+    assert_eq!(st_turn, StatusCode::ACCEPTED, "body: {body_turn}");
+    let tid = body_turn["turn"]["turn_id"].as_str().unwrap().to_string();
+    {
+        let started = temporal.started.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].session_id, sid);
+        assert_eq!(started[0].turn_id, tid);
+        assert_eq!(started[0].project_id.as_deref(), Some("demo-project"));
+        assert_eq!(started[0].profile, SessionProfile::ProjectAssist);
+        assert_eq!(
+            started[0].execution_mode,
+            SessionExecutionMode::DisposableRunner
+        );
+        assert_eq!(started[0].pool, RunnerPool::LinuxStandard);
+        assert_eq!(started[0].cli_slot, CliSlotKind::Agy);
+        assert_eq!(started[0].max_duration_secs, None);
+    }
+    assert_eq!(
+        runtime.active_turn_count(),
+        0,
+        "Temporal-dispatched turns must not leak local runtime slots"
+    );
+    assert!(local_executed.lock().unwrap().is_empty());
+
+    // 1c. `POST /api/v1/sessions/{sid}/interrupt` signals `InteractiveTurnWorkflow::interrupt_turn`.
+    let (st_int, body_int) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/sessions/{sid}/interrupt"),
+        json!({
+            "writer_revision": rev,
+            "reason": "operator_clicked_stop"
+        }),
+    )
+    .await;
+    assert_eq!(st_int, StatusCode::OK, "body: {body_int}");
+    {
+        let signals = temporal.interrupted.lock().unwrap();
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].0, session_turn_workflow_id(&sid, &tid));
+        assert_eq!(signals[0].1, "operator_clicked_stop");
+    }
+
+    // 2. `BootstrapContainer` (`host_onboarding`) MUST stay on the local `InteractiveSessionRuntime`
+    //    path even when a Temporal client is wired, AND interrupt falls back to local runtime when
+    //    Temporal returns NotFound (`Ok(false)`).
+    hold_open.store(true, Ordering::Release);
+    temporal.signal_found.store(false, Ordering::Release);
+    let (boot_sid, boot_tid) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, _att) = guard
+            .create_interactive_session(
+                &tsf_adapters::ledger_sessions::CreateSessionParams {
+                    profile: SessionProfile::HostOnboarding,
+                    project_id: None,
+                    repo: None,
+                    pinned_sha: None,
+                    workitem_id: None,
+                    title: "Bootstrap Local".into(),
+                    harness: Some("codex".into()),
+                    adapter_mode: "app_server".into(),
+                    execution_mode: SessionExecutionMode::BootstrapContainer,
+                    created_by_device: "dev_local".into(),
+                    caller_authority: CallerAuthority::LocalMacUds,
+                    idempotency_key: Some("boot-sess-1".into()),
+                    now_ms: 1_700_000_001_000,
+                },
+            )
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&tsf_adapters::ledger_sessions::SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local".into(),
+                idempotency_key: "boot-turn-1".into(),
+                prompt: "bootstrap host".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: sess.writer_revision,
+                now_ms: 1_700_000_001_100,
+            })
+            .unwrap();
+        (sess.session_id, turn.turn_id)
+    };
+
+    dispatcher
+        .dispatch_turn(tsf_bin::ui::DispatchSessionTurnRequest {
+            session_id: boot_sid.clone(),
+            turn_id: boot_tid.clone(),
+            project_id: None,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "bootstrap host".into(),
+        })
+        .await
+        .expect("bootstrap turn dispatched locally");
+
+    assert_eq!(
+        temporal.started.lock().unwrap().len(),
+        1,
+        "BootstrapContainer must NEVER dispatch to Temporal"
+    );
+    assert!(
+        runtime
+            .active_turn_workflow_id(&boot_sid, &boot_tid)
+            .is_some(),
+        "BootstrapContainer turn must execute on local runtime"
+    );
+
+    let interrupted_local = dispatcher
+        .interrupt_turn(&boot_sid, Some(&boot_tid), "bootstrap_stop")
+        .await
+        .expect("interrupt_turn fallback succeeded");
+    assert!(
+        interrupted_local,
+        "interrupt must fall back to local runtime when workflow is NotFound on Temporal"
+    );
+    assert!(
+        !local_killed.lock().unwrap().is_empty(),
+        "local container kill must be invoked on fallback interrupt"
+    );
+}

@@ -469,6 +469,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
         .execute_turn(RunInteractiveTurnRequest {
             session_id: session_id.clone(),
             turn_id: turn1_id.clone(),
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -515,6 +516,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
         .execute_turn(RunInteractiveTurnRequest {
             session_id: session_id.clone(),
             turn_id: turn2_id,
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -567,6 +569,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
         .execute_turn(RunInteractiveTurnRequest {
             session_id: session_id.clone(),
             turn_id: turn3_id.clone(),
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -613,6 +616,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
         .execute_turn(RunInteractiveTurnRequest {
             session_id: session_id.clone(),
             turn_id: turn4_id.clone(),
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -792,6 +796,7 @@ async fn zero_bare_host_invariant_concurrency_caps_and_clean_interrupt() {
     let req_a = RunInteractiveTurnRequest {
         session_id: ses_a.clone(),
         turn_id: trn_a.clone(),
+        run_id: None,
         profile: SessionProfile::ProjectAssist,
         execution_mode: SessionExecutionMode::DisposableRunner,
         harness: "agy".into(),
@@ -805,6 +810,7 @@ async fn zero_bare_host_invariant_concurrency_caps_and_clean_interrupt() {
     let req_b = RunInteractiveTurnRequest {
         session_id: ses_b.clone(),
         turn_id: trn_b.clone(),
+        run_id: None,
         profile: SessionProfile::ProjectAssist,
         execution_mode: SessionExecutionMode::DisposableRunner,
         harness: "agy".into(),
@@ -1627,6 +1633,7 @@ fi
             .execute_turn(RunInteractiveTurnRequest {
                 session_id: sid_clone,
                 turn_id: tid1_clone,
+                run_id: None,
                 profile: SessionProfile::ProjectAssist,
                 execution_mode: SessionExecutionMode::DisposableRunner,
                 harness: "codex".into(),
@@ -1741,6 +1748,7 @@ fi
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid.clone(),
             turn_id: tid2,
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -1812,6 +1820,7 @@ fi
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid_nz.clone(),
             turn_id: tid_nz.clone(),
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -1877,6 +1886,7 @@ fi
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid_nt.clone(),
             turn_id: tid_nt.clone(),
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -1959,6 +1969,7 @@ async fn harness_policy_and_failed_launch_cleanup_never_wedge_session() {
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid.clone(),
             turn_id: tid_bad.clone(),
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "claude".into(),
@@ -2000,6 +2011,7 @@ async fn harness_policy_and_failed_launch_cleanup_never_wedge_session() {
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid.clone(),
             turn_id: tid_ok,
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "agy".into(),
@@ -2116,6 +2128,7 @@ async fn continuation_strict_allowlist_and_oversized_16mib_graceful_fallback() {
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid.clone(),
             turn_id: tid1,
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -2163,6 +2176,7 @@ async fn continuation_strict_allowlist_and_oversized_16mib_graceful_fallback() {
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid.clone(),
             turn_id: tid2,
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -2650,6 +2664,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid_u,
             turn_id: tid_u,
+            run_id: None,
             profile: SessionProfile::HostOnboarding,
             execution_mode: SessionExecutionMode::BootstrapContainer,
             harness: "codex".into(),
@@ -2684,6 +2699,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid_e,
             turn_id: tid_e,
+            run_id: None,
             profile: SessionProfile::HostOnboarding,
             execution_mode: SessionExecutionMode::BootstrapContainer,
             harness: "codex".into(),
@@ -2722,6 +2738,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid_ok,
             turn_id: tid_ok,
+            run_id: None,
             profile: SessionProfile::HostOnboarding,
             execution_mode: SessionExecutionMode::BootstrapContainer,
             harness: "codex".into(),
@@ -2810,6 +2827,7 @@ sleep 10
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid.clone(),
             turn_id: tid.clone(),
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),
@@ -3047,6 +3065,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
         .execute_turn(RunInteractiveTurnRequest {
             session_id: sid,
             turn_id: tid,
+            run_id: None,
             profile: SessionProfile::ProjectAssist,
             execution_mode: SessionExecutionMode::DisposableRunner,
             harness: "codex".into(),

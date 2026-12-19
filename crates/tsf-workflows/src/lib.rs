@@ -9,6 +9,7 @@ pub mod release_staging;
 pub mod run;
 pub mod scheduled;
 pub(crate) mod select;
+pub mod session_turn;
 pub mod timing;
 pub mod upgrade;
 pub mod workitem;
@@ -52,6 +53,10 @@ pub use release_staging::{
 };
 pub use run::RunWorkflow;
 pub use scheduled::ScheduledTriggerWorkflow;
+pub use session_turn::{
+    InteractiveTurnStatus, InteractiveTurnWorkflow, InteractiveTurnWorkflowInput,
+    InteractiveTurnWorkflowOutput, clamp_interactive_turn_timeout_secs, session_turn_workflow_id,
+};
 pub use timing::WorkflowTimingConfig;
 pub use upgrade::UpgradeWorkflow;
 pub use workitem::WorkItemWorkflow;

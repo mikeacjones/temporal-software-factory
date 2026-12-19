@@ -16,6 +16,7 @@ use tsf_policy::config::{
     AutonomyMode, ClimbDirection, PerfDirection, PerfGuardMode, RunnerPool, ScheduledTicketPolicy,
     UpstreamWatchConfig,
 };
+use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, SessionTurnState};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::decompose::ReconciledDecomposeNodeSummary;
 use tsf_policy::explore::ExploreTriggerMode;
@@ -1566,6 +1567,25 @@ impl OrchestratorActivities {
     pub fn ensure_feature_parent_issue(
         input: EnsureFeatureParentIssueInput,
     ) -> EnsureFeatureParentIssueOutput {
+        unimplemented!()
+    }
+
+    // --- Phase 3 Spec §2.5: Interactive Session Turn Execution (`InteractiveTurnWorkflow`) ---
+    /// Execute one disposable-container interactive console turn under a `CapacityCoordinatorWorkflow`
+    /// `P3` lease (`maximum_attempts = 1`, 20m default / 35m max, heartbeat-driven cancellation).
+    #[activity(name = "execute_interactive_turn")]
+    pub fn execute_interactive_turn(
+        input: ExecuteInteractiveTurnInput,
+    ) -> ExecuteInteractiveTurnOutput {
+        unimplemented!()
+    }
+
+    /// Idempotently record `turn.interrupted` in `RunsLedger` when an interactive turn is interrupted
+    /// before lease admission or after activity cancellation.
+    #[activity(name = "mark_session_turn_interrupted")]
+    pub fn mark_session_turn_interrupted(
+        input: MarkSessionTurnInterruptedInput,
+    ) -> MarkSessionTurnInterruptedOutput {
         unimplemented!()
     }
 }
@@ -3467,4 +3487,59 @@ pub struct StageSpokenShelfDraftPrOutput {
     pub public_tree_sha: String,
     pub branch_name: String,
     pub summary: String,
+}
+
+// --- Phase 3 Spec §2.5: Interactive Session Turn Execution DTOs ---
+
+/// Input to `OrchestratorActivities::execute_interactive_turn` (`maximum_attempts = 1`,
+/// 20m default / 35m max, heartbeat-driven cancellation, Spec §2.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteInteractiveTurnInput {
+    pub session_id: String,
+    pub turn_id: String,
+    pub run_id: RunId,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub profile: SessionProfile,
+    pub execution_mode: SessionExecutionMode,
+    pub harness: String,
+    #[serde(default)]
+    pub adapter_mode: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: String,
+}
+
+/// Output from `OrchestratorActivities::execute_interactive_turn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteInteractiveTurnOutput {
+    pub session_id: String,
+    pub turn_id: String,
+    pub run_id: RunId,
+    pub state: SessionTurnState,
+    #[serde(default)]
+    pub cli_session_ref: Option<String>,
+    #[serde(default)]
+    pub continuation_sha256: Option<String>,
+    #[serde(default)]
+    pub resumed_from_summary: bool,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub committed_events: usize,
+}
+
+/// Input to `OrchestratorActivities::mark_session_turn_interrupted` for queued-before-lease
+/// interrupts or post-cancellation cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkSessionTurnInterruptedInput {
+    pub session_id: String,
+    pub turn_id: String,
+    pub reason: String,
+}
+
+/// Output from `OrchestratorActivities::mark_session_turn_interrupted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkSessionTurnInterruptedOutput {
+    pub transitioned: bool,
 }

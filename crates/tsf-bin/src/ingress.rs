@@ -61,7 +61,8 @@ use crate::ui::ingress_control::{
     IngressControlError, default_ingress_control_socket_path, spawn_ingress_control_server,
 };
 use crate::ui::{
-    LiveSessionTurnDispatcher, TemporalUiOrchestratorClient, TemporalUiReleaseClient,
+    LiveSessionTurnDispatcher, TemporalInteractiveTurnClient, TemporalUiOrchestratorClient,
+    TemporalUiReleaseClient,
     TemporalUiScheduleClient, TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
     build_console_router,
 };
@@ -719,7 +720,12 @@ pub async fn run_ingress_daemon(
         default_long_poll_timeout_ms: 25_000,
     })
     .with_state_dir(state_dir.clone())
-    .with_session_dispatcher(Arc::new(LiveSessionTurnDispatcher::new(session_runtime)))
+    .with_session_dispatcher(Arc::new(
+        LiveSessionTurnDispatcher::new(session_runtime).with_temporal_client(Arc::new(
+            TemporalInteractiveTurnClient::new(temporal_client.clone())
+                .with_coordinator(COORDINATOR_WORKFLOW_ID),
+        )),
+    ))
     .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
     .with_webhook_processor(Arc::clone(&processor))
     .with_orchestrator(ui_orchestrator)

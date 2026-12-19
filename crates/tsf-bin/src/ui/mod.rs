@@ -48,10 +48,10 @@ pub use console_routes::{
     ApprovalExecutionContext, ApprovalExecutionFlockGuard, ApprovalExecutionOutcome,
     ApprovalOperationExecutor, ApprovalReconciliationContext, ApprovalReconciliationOutcome,
     DefaultApprovalOperationExecutor, DispatchSessionTurnRequest,
-    HostOnboardingDryRunCheckVerifier, LiveGhOnboardingRepoHeadVerifier,
-    LiveSessionTurnDispatcher, OnboardingDryRunCheckVerifier, OnboardingRepoHeadVerifier,
-    SessionTurnDispatchError, SessionTurnDispatcher, VerifiedRepoHead,
-    render_projects_toml_canonical_diff,
+    HostOnboardingDryRunCheckVerifier, InteractiveTurnWorkflowClient,
+    LiveGhOnboardingRepoHeadVerifier, LiveSessionTurnDispatcher, OnboardingDryRunCheckVerifier,
+    OnboardingRepoHeadVerifier, SessionTurnDispatchError, SessionTurnDispatcher,
+    TemporalInteractiveTurnClient, VerifiedRepoHead, render_projects_toml_canonical_diff,
 };
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 

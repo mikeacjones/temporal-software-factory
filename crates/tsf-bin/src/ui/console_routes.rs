@@ -4,7 +4,7 @@
 //! Authorization, and Canonical Interactive Sessions + Wakeup-Driven SQLite-Drained SSE
 //! (Spec §1.6, §2.2–§2.4, §3.1–§3.4, §5.3, §8.1–§8.6).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fs;
 use std::future::Future;
@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use temporalio_client::{Client, WorkflowSignalOptions, WorkflowStartOptions};
 use tokio::sync::oneshot;
 use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::sha256_hex;
@@ -41,6 +42,7 @@ use tsf_adapters::session_runtime::{
     default_harness_for_profile, validate_session_harness,
 };
 use tsf_adapters::skills_pack::{embedded_skills_pack, load_override_skills_from_dir};
+use tsf_policy::capacity::CliSlotKind;
 use tsf_policy::config::{
     AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole, RunnerPool,
     ScheduledTicketPolicy,
@@ -71,6 +73,7 @@ use tsf_policy::feature::{
     DEFAULT_MAX_DECISION_ROUNDS, FeatureInvolvement, FeaturePlanningLimits, FeatureRequest,
     VerificationRequirement,
 };
+use tsf_policy::id::RunId;
 use tsf_policy::inception::{resolve_inception_slug_choice, workitem_inception_workflow_id};
 use tsf_policy::mcp::SlugOption;
 use tsf_policy::skills::{
@@ -78,7 +81,10 @@ use tsf_policy::skills::{
 };
 use tsf_policy::ui::INCEPTION_OPTIONS_BLOCK_SCHEMA;
 use tsf_policy::workitem::{DEFAULT_OPERATOR_LOGIN, WorkItemKind};
-use tsf_workflows::WorkflowTimingConfig;
+use tsf_workflows::{ORCHESTRATOR_TASK_QUEUE, WorkflowTimingConfig};
+use tsf_workflows::session_turn::{
+    InteractiveTurnWorkflow, InteractiveTurnWorkflowInput, session_turn_workflow_id,
+};
 use tsf_workflows::workitem::{
     ApproveFeaturePlanSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
     WorkItemWorkflowInput,
@@ -5146,6 +5152,7 @@ pub async fn handle_detach_session(
 pub struct DispatchSessionTurnRequest {
     pub session_id: String,
     pub turn_id: String,
+    pub project_id: Option<String>,
     pub profile: SessionProfile,
     pub execution_mode: SessionExecutionMode,
     pub harness: String,
@@ -5202,18 +5209,198 @@ pub trait SessionTurnDispatcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<bool, SessionTurnDispatchError>> + Send + 'a>>;
 }
 
-/// Live [`SessionTurnDispatcher`] backed by [`InteractiveSessionRuntime`].
+/// Injectable Temporal workflow starter & signaler for [`InteractiveTurnWorkflow`] (Spec §2.5).
+pub trait InteractiveTurnWorkflowClient: Send + Sync {
+    fn start_turn_workflow<'a>(
+        &'a self,
+        input: InteractiveTurnWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Signal `InteractiveTurnWorkflow::interrupt_turn` for `workflow_id`.
+    /// Returns `Ok(true)` if delivered, `Ok(false)` if the workflow does not exist or already ended.
+    fn signal_interrupt_turn<'a>(
+        &'a self,
+        workflow_id: &'a str,
+        reason: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+}
+
+/// Live Temporal gRPC implementation of [`InteractiveTurnWorkflowClient`].
+#[derive(Clone)]
+pub struct TemporalInteractiveTurnClient {
+    client: Client,
+    timing: WorkflowTimingConfig,
+    coordinator_workflow_id: Option<String>,
+}
+
+impl TemporalInteractiveTurnClient {
+    pub fn new(client: Client) -> Self {
+        Self {
+            client,
+            timing: WorkflowTimingConfig::production(),
+            coordinator_workflow_id: None,
+        }
+    }
+
+    pub fn with_timing(mut self, timing: WorkflowTimingConfig) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    pub fn with_coordinator(mut self, coordinator_workflow_id: impl Into<String>) -> Self {
+        self.coordinator_workflow_id = Some(coordinator_workflow_id.into());
+        self
+    }
+}
+
+fn is_already_started_temporal_err(msg: &str) -> bool {
+    msg.contains("AlreadyExists")
+        || msg.contains("WorkflowExecutionAlreadyStarted")
+        || msg.contains("already started")
+}
+
+fn is_not_running_temporal_err(msg: &str) -> bool {
+    msg.contains("NotFound")
+        || msg.contains("not found")
+        || msg.contains("already completed")
+        || msg.contains("WorkflowExecutionAlreadyCompleted")
+}
+
+impl InteractiveTurnWorkflowClient for TemporalInteractiveTurnClient {
+    fn start_turn_workflow<'a>(
+        &'a self,
+        mut input: InteractiveTurnWorkflowInput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            input.timing = self.timing;
+            if let Some(coord) = &self.coordinator_workflow_id {
+                input.coordinator_workflow_id = Some(coord.clone());
+            }
+            let wf_id = session_turn_workflow_id(&input.session_id, &input.turn_id);
+            match self
+                .client
+                .start_workflow(
+                    InteractiveTurnWorkflow::run,
+                    input,
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id).build(),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if is_already_started_temporal_err(&msg) {
+                        Ok(())
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
+        })
+    }
+
+    fn signal_interrupt_turn<'a>(
+        &'a self,
+        workflow_id: &'a str,
+        reason: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        let wf_id = workflow_id.to_string();
+        let reason = reason.to_string();
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<InteractiveTurnWorkflow>(&wf_id);
+            match handle
+                .signal(
+                    InteractiveTurnWorkflow::interrupt_turn,
+                    reason,
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+            {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if is_not_running_temporal_err(&msg) {
+                        Ok(false)
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn cli_slot_for_interactive_harness(harness: &str) -> CliSlotKind {
+    match harness.trim().to_ascii_lowercase().as_str() {
+        "codex" => CliSlotKind::Codex,
+        "claude" => CliSlotKind::Claude,
+        _ => CliSlotKind::Agy,
+    }
+}
+
+fn next_interactive_turn_run_id() -> RunId {
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let now_ms = current_unix_ms().max(0) as u64;
+    let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let rand_80 = ((u128::from(pid) << 48) | u128::from(seq)) & ((1u128 << 80) - 1);
+    RunId::from_parts(now_ms, rand_80)
+}
+
+fn map_session_runtime_dispatch_err(err: SessionRuntimeError) -> SessionTurnDispatchError {
+    match err {
+        SessionRuntimeError::BareHostExecutionForbidden { .. } => {
+            SessionTurnDispatchError::BareHostForbidden(err.to_string())
+        }
+        SessionRuntimeError::HarnessNotAllowed { .. } => {
+            SessionTurnDispatchError::InvalidHarness(err.to_string())
+        }
+        SessionRuntimeError::ConcurrencyCapExceeded {
+            harness,
+            active,
+            cap,
+        } => SessionTurnDispatchError::ConcurrencyCapExceeded {
+            harness,
+            active,
+            cap,
+        },
+        other => SessionTurnDispatchError::DispatchFailed(other.to_string()),
+    }
+}
+
+/// Live [`SessionTurnDispatcher`] backed by [`InteractiveSessionRuntime`] and optional Temporal
+/// [`InteractiveTurnWorkflowClient`] (Spec §2.5).
 ///
-/// Validates execution mode and per-harness concurrency synchronously before spawning turn
-/// execution onto Tokio, and routes `/interrupt` and `/close` to cooperative cancellation +
-/// disposable container teardown.
+/// Validates execution mode and active harness policy synchronously before dispatch.
+/// - For `SessionExecutionMode::DisposableRunner` when Temporal is configured: starts
+///   `InteractiveTurnWorkflow` (`session-turn/<session_id>/<turn_id>`) on `ORCHESTRATOR_TASK_QUEUE`
+///   with `CapacityCoordinatorWorkflow` P3 admission and routes `/interrupt` + `/close` to
+///   `InteractiveTurnWorkflow::interrupt_turn` (with local runtime fallback).
+/// - For `SessionExecutionMode::BootstrapContainer` (pre-Temporal B0–B4) or unit tests without
+///   Temporal: runs directly via the local [`InteractiveSessionRuntime`] path.
 pub struct LiveSessionTurnDispatcher {
     runtime: Arc<InteractiveSessionRuntime>,
+    temporal: Option<Arc<dyn InteractiveTurnWorkflowClient>>,
+    temporal_turns: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl LiveSessionTurnDispatcher {
     pub fn new(runtime: Arc<InteractiveSessionRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            temporal: None,
+            temporal_turns: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_temporal_client(
+        mut self,
+        temporal: Arc<dyn InteractiveTurnWorkflowClient>,
+    ) -> Self {
+        self.temporal = Some(temporal);
+        self
     }
 
     pub fn runtime(&self) -> &Arc<InteractiveSessionRuntime> {
@@ -5227,45 +5414,69 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
         req: DispatchSessionTurnRequest,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionTurnDispatchError>> + Send + 'a>> {
         let runtime = Arc::clone(&self.runtime);
+        let temporal = self.temporal.clone();
+        let temporal_turns = Arc::clone(&self.temporal_turns);
         Box::pin(async move {
-            // Idempotent retry: turn already running under this runtime handle.
+            let run_req = RunInteractiveTurnRequest {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                run_id: None,
+                profile: req.profile,
+                execution_mode: req.execution_mode,
+                harness: req.harness.clone(),
+                adapter_mode: req.adapter_mode.clone(),
+                model: req.model.clone(),
+                prompt: req.prompt.clone(),
+            };
+
+            // Always run synchronous validation (no bare-host execution, active harness policy)
+            // BEFORE Temporal dispatch so invalid requests return immediate 400/403.
+            runtime
+                .validate_turn_request(&run_req)
+                .map_err(map_session_runtime_dispatch_err)?;
+
+            if req.execution_mode == SessionExecutionMode::DisposableRunner
+                && let Some(temporal_client) = temporal
+            {
+                let cli_slot = cli_slot_for_interactive_harness(&req.harness);
+                let wf_input = InteractiveTurnWorkflowInput {
+                    session_id: req.session_id.clone(),
+                    turn_id: req.turn_id.clone(),
+                    run_id: next_interactive_turn_run_id(),
+                    project_id: req.project_id,
+                    profile: req.profile,
+                    execution_mode: req.execution_mode,
+                    harness: req.harness,
+                    adapter_mode: req.adapter_mode,
+                    model: req.model,
+                    prompt: req.prompt,
+                    pool: RunnerPool::LinuxStandard,
+                    cli_slot,
+                    max_duration_secs: None,
+                    coordinator_workflow_id: None,
+                    timing: WorkflowTimingConfig::production(),
+                };
+                temporal_client
+                    .start_turn_workflow(wf_input)
+                    .await
+                    .map_err(SessionTurnDispatchError::DispatchFailed)?;
+                if let Ok(mut map) = temporal_turns.lock() {
+                    map.insert(req.session_id, req.turn_id);
+                }
+                return Ok(());
+            }
+
+            // Local execution path for `BootstrapContainer` (pre-Temporal B0-B4) or unit tests
+            // without a Temporal client configured.
             if runtime
                 .active_turn_workflow_id(&req.session_id, &req.turn_id)
                 .is_some()
             {
                 return Ok(());
             }
-            let run_req = RunInteractiveTurnRequest {
-                session_id: req.session_id,
-                turn_id: req.turn_id,
-                profile: req.profile,
-                execution_mode: req.execution_mode,
-                harness: req.harness,
-                adapter_mode: req.adapter_mode,
-                model: req.model,
-                prompt: req.prompt,
-            };
-            let (cancel, container_name) =
-                runtime
-                    .check_and_register_turn(&run_req)
-                    .map_err(|err| match err {
-                        SessionRuntimeError::BareHostExecutionForbidden { .. } => {
-                            SessionTurnDispatchError::BareHostForbidden(err.to_string())
-                        }
-                        SessionRuntimeError::HarnessNotAllowed { .. } => {
-                            SessionTurnDispatchError::InvalidHarness(err.to_string())
-                        }
-                        SessionRuntimeError::ConcurrencyCapExceeded {
-                            harness,
-                            active,
-                            cap,
-                        } => SessionTurnDispatchError::ConcurrencyCapExceeded {
-                            harness,
-                            active,
-                            cap,
-                        },
-                        other => SessionTurnDispatchError::DispatchFailed(other.to_string()),
-                    })?;
+            let (cancel, container_name) = runtime
+                .check_and_register_turn(&run_req)
+                .map_err(map_session_runtime_dispatch_err)?;
 
             tokio::spawn(async move {
                 if let Err(err) = runtime
@@ -5286,10 +5497,51 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
         reason: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, SessionTurnDispatchError>> + Send + 'a>> {
         let runtime = Arc::clone(&self.runtime);
+        let temporal = self.temporal.clone();
+        let temporal_turns = Arc::clone(&self.temporal_turns);
         let session_id = session_id.to_string();
         let turn_id = turn_id.map(str::to_string);
         let reason = reason.to_string();
         Box::pin(async move {
+            if let Some(temporal_client) = temporal {
+                let resolved_turn_id = turn_id.clone().or_else(|| {
+                    temporal_turns
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&session_id).cloned())
+                });
+                if let Some(tid) = resolved_turn_id {
+                    let wf_id = session_turn_workflow_id(&session_id, &tid);
+                    match temporal_client.signal_interrupt_turn(&wf_id, &reason).await {
+                        Ok(true) => {
+                            if let Ok(mut map) = temporal_turns.lock()
+                                && map.get(&session_id).map(String::as_str) == Some(tid.as_str())
+                            {
+                                map.remove(&session_id);
+                            }
+                            // Also best-effort interrupt any local in-process handle if present.
+                            let _ = runtime
+                                .interrupt_active_turn(&session_id, Some(&tid), &reason)
+                                .await;
+                            return Ok(true);
+                        }
+                        Ok(false) => {
+                            if let Ok(mut map) = temporal_turns.lock()
+                                && map.get(&session_id).map(String::as_str) == Some(tid.as_str())
+                            {
+                                map.remove(&session_id);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                workflow_id = %wf_id,
+                                error = %err,
+                                "failed to signal InteractiveTurnWorkflow::interrupt_turn; falling back to local runtime interrupt"
+                            );
+                        }
+                    }
+                }
+            }
             Ok(runtime
                 .interrupt_active_turn(&session_id, turn_id.as_deref(), &reason)
                 .await)
@@ -5361,6 +5613,7 @@ pub async fn handle_submit_turn(
             .dispatch_turn(DispatchSessionTurnRequest {
                 session_id: session_id.clone(),
                 turn_id: turn.turn_id.clone(),
+                project_id: session.project_id.clone(),
                 profile: session.profile,
                 execution_mode: session.execution_mode,
                 harness: effective_harness,
