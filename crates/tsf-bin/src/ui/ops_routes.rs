@@ -710,6 +710,101 @@ pub async fn handle_list_projects(State(state): State<Arc<UiConsoleState>>) -> R
     }
 }
 
+/// `GET /api/v1/projects/{project_id}` — returns the live [`UiProjectStatusEntry`] for a single
+/// enrolled Project (`404 Not Found` if unknown, Spec §3.4).
+pub async fn handle_get_project(
+    State(state): State<Arc<UiConsoleState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Response {
+    let target_id = project_id.trim();
+    if target_id.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "project_id must be non-empty" }),
+        );
+    }
+    let projects_cfg = match state.projects.load_projects() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": format!("failed to load projects registry: {err}") }),
+            );
+        }
+    };
+    let Some(project) = projects_cfg
+        .projects
+        .into_iter()
+        .find(|p| p.project_id == target_id)
+    else {
+        return json_no_store(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": format!("project '{target_id}' not found") }),
+        );
+    };
+
+    let state_dir = state.state_dir.clone();
+    let flagged = match tokio::task::spawn_blocking(move || {
+        let mirror_store = state_dir.as_deref().map(BareMirrorStore::in_state_dir);
+        let flags = match inspect_project_repo_readiness_flags(mirror_store.as_ref(), &project) {
+            Ok(flags) => flags,
+            Err(err) => {
+                tracing::warn!(
+                    project_id = %project.project_id,
+                    error = %err,
+                    "failed to inspect .tsf.toml readiness flags for project; treating as unconfigured"
+                );
+                (false, false, false)
+            }
+        };
+        (project, flags)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": format!("project readiness mirror inspection failed: {err}") }),
+            );
+        }
+    };
+
+    let (project, (has_checks, adv_s1, adv_s2)) = flagged;
+    let entry_res: Result<UiProjectStatusEntry, Response> = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        let readiness = match evaluate_project_readiness_with_flags(
+            &guard,
+            &project.project_id,
+            has_checks,
+            adv_s1,
+            adv_s2,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": err.to_string() }),
+                );
+            }
+        };
+        let rollup = match guard.get_project_rollup(&project.project_id) {
+            Ok(r) => r,
+            Err(err) => return ledger_err_response(err),
+        };
+        Ok(UiProjectStatusEntry {
+            project,
+            readiness,
+            rollup,
+        })
+    };
+
+    match entry_res {
+        Ok(entry) => json_no_store(StatusCode::OK, &entry),
+        Err(resp) => resp,
+    }
+}
+
 /// `POST /api/v1/projects/{project_id}/pause` — atomically sets `enabled = false` in `projects.toml`.
 pub async fn handle_pause_project(
     State(state): State<Arc<UiConsoleState>>,

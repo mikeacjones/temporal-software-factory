@@ -681,6 +681,10 @@ pub fn build_console_router(state: Arc<UiConsoleState>) -> Router {
         )
         .route("/projects", get(ops_routes::handle_list_projects))
         .route(
+            "/projects/{project_id}",
+            get(ops_routes::handle_get_project),
+        )
+        .route(
             "/projects/{project_id}/pause",
             post(ops_routes::handle_pause_project),
         )
