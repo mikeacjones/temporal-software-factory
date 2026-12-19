@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tsf_policy::config::{HostConfig, ProjectsConfig, RepoConfig};
 use tsf_policy::console_contracts::{
@@ -315,15 +315,91 @@ impl McpSessionContext {
     }
 }
 
+/// Reason an interactive turn cooperatively yielded capacity while awaiting operator input
+/// (`approval.requested` or `question.requested`, Spec §2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnYieldReason {
+    ApprovalRequested,
+    QuestionRequested,
+}
+
+impl TurnYieldReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApprovalRequested => "approval_requested",
+            Self::QuestionRequested => "question_requested",
+        }
+    }
+}
+
+/// Cooperative turn-yield notification handle fired by [`McpSessionHostBroker`] immediately after
+/// persisting `approval.requested` (`session_propose_action`) or `question.requested`
+/// (`session_request_question`) so the disposable container stops and releases Runner RAM + CLI
+/// slots immediately without waiting for operator response.
+#[derive(Clone, Default)]
+pub struct TurnYieldSignal {
+    reason: Arc<Mutex<Option<TurnYieldReason>>>,
+    notify: Arc<Notify>,
+}
+
+impl TurnYieldSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&self, reason: TurnYieldReason) {
+        if let Ok(mut guard) = self.reason.lock()
+            && guard.is_none()
+        {
+            *guard = Some(reason);
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn reason(&self) -> Option<TurnYieldReason> {
+        self.reason.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn is_yielded(&self) -> bool {
+        self.reason().is_some()
+    }
+
+    pub async fn yielded(&self) -> TurnYieldReason {
+        loop {
+            if let Some(r) = self.reason() {
+                return r;
+            }
+            let notified = self.notify.notified();
+            if let Some(r) = self.reason() {
+                return r;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Dedicated `tsf-mcp-session` stdio JSON-RPC 2.0 MCP server.
 pub struct McpSessionServer {
     ctx: McpSessionContext,
     ledger: Arc<Mutex<RunsLedger>>,
+    yield_signal: Option<TurnYieldSignal>,
 }
 
 impl McpSessionServer {
     pub fn new(ctx: McpSessionContext, ledger: Arc<Mutex<RunsLedger>>) -> Self {
-        Self { ctx, ledger }
+        Self {
+            ctx,
+            ledger,
+            yield_signal: None,
+        }
+    }
+
+    /// Attach a cooperative [`TurnYieldSignal`] fired immediately after persisting
+    /// `approval.requested` or `question.requested`.
+    pub fn with_yield_signal(mut self, signal: TurnYieldSignal) -> Self {
+        self.yield_signal = Some(signal);
+        self
     }
 
     pub fn context(&self) -> &McpSessionContext {
@@ -1440,6 +1516,10 @@ impl McpSessionServer {
                 })?
         };
 
+        if let Some(ref sig) = self.yield_signal {
+            sig.trigger(TurnYieldReason::ApprovalRequested);
+        }
+
         Ok(json!({
             "executed": false,
             "status": "pending_approval",
@@ -1531,6 +1611,10 @@ impl McpSessionServer {
             );
             evt
         };
+
+        if let Some(ref sig) = self.yield_signal {
+            sig.trigger(TurnYieldReason::QuestionRequested);
+        }
 
         Ok(json!({
             "request_id": request_id,
@@ -2166,6 +2250,19 @@ impl McpSessionHostBroker {
         ctx: McpSessionContext,
         ledger: Arc<Mutex<RunsLedger>>,
     ) -> Result<Self, McpSessionError> {
+        Self::bind_for_turn_with_yield(state_dir, turn_id, ctx, ledger, None)
+    }
+
+    /// Bind a per-turn Unix domain socket with an optional cooperative [`TurnYieldSignal`] fired
+    /// immediately on `approval.requested` (`session_propose_action`) or `question.requested`
+    /// (`session_request_question`) so the disposable container yields capacity right away.
+    pub fn bind_for_turn_with_yield(
+        state_dir: &Path,
+        turn_id: &str,
+        ctx: McpSessionContext,
+        ledger: Arc<Mutex<RunsLedger>>,
+        yield_signal: Option<TurnYieldSignal>,
+    ) -> Result<Self, McpSessionError> {
         const MAX_UNIX_SOCK_PATH_BYTES: usize = 100;
         let run_dir = state_dir.join("run");
         fs::create_dir_all(&run_dir)?;
@@ -2188,7 +2285,11 @@ impl McpSessionHostBroker {
                 PathBuf::from(format!("/tmp/tsf-mcp-{}.sock", &hash[..16]))
             }
         };
-        Self::bind(socket_path, Arc::new(McpSessionServer::new(ctx, ledger)))
+        let mut server = McpSessionServer::new(ctx, ledger);
+        if let Some(sig) = yield_signal {
+            server = server.with_yield_signal(sig);
+        }
+        Self::bind(socket_path, Arc::new(server))
     }
 
     /// Bind a host broker at an explicit `socket_path` (`0600`) serving `server`.

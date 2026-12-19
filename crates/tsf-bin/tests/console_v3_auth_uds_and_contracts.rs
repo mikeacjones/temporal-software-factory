@@ -911,11 +911,13 @@ async fn console_helper_uds_enforces_0600_flock_capability_local_authority_and_s
     .unwrap();
     assert_eq!(st_inc, 503);
 
+    let mut sess_hdrs = hdrs.clone();
+    sess_hdrs.insert("idempotency-key".to_string(), "uds-clean-host-1".to_string());
     let (st_sess, _) = send_http1_over_uds(
         &sock_path,
         "POST",
         "/local/v1/sessions",
-        &hdrs,
+        &sess_hdrs,
         Some(br#"{"profile":"host_onboarding","title":"Clean Host B0-B5"}"#),
     )
     .await
@@ -1405,11 +1407,13 @@ role = "primary"
     local_hdrs.insert(LOCAL_CAPABILITY_HEADER.to_string(), cap.to_string());
 
     // 1. Finding 2: Remote callers CANNOT see or touch host_onboarding / repo_onboarding sessions!
+    let mut host_hdrs = local_hdrs.clone();
+    host_hdrs.insert("idempotency-key".to_string(), "f2-host-1".to_string());
     let (st_host, body_host) = send_http1_over_uds(
         &helper_sock,
         "POST",
         "/local/v1/sessions",
-        &local_hdrs,
+        &host_hdrs,
         Some(br#"{"profile":"host_onboarding","title":"Local Host Setup"}"#),
     )
     .await
@@ -1420,11 +1424,13 @@ role = "primary"
         .unwrap()
         .to_string();
 
+    let mut repo_hdrs = local_hdrs.clone();
+    repo_hdrs.insert("idempotency-key".to_string(), "f2-repo-1".to_string());
     let (st_repo, body_repo) = send_http1_over_uds(
         &helper_sock,
         "POST",
         "/local/v1/sessions",
-        &local_hdrs,
+        &repo_hdrs,
         Some(br#"{"profile":"repo_onboarding","title":"Local Repo Onboard"}"#),
     )
     .await
@@ -1446,6 +1452,7 @@ role = "primary"
                 ("host", "192.168.1.201:7334"),
                 ("authorization", &remote_auth),
                 ("content-type", "application/json"),
+                ("idempotency-key", "f2-pa-1"),
             ],
             br#"{"profile":"project_assist","title":"Remote Project Assist"}"#.to_vec(),
         ))
@@ -1546,11 +1553,13 @@ role = "primary"
         "writer_revision": 1
     }))
     .unwrap();
+    let mut unwired_hdrs = local_hdrs.clone();
+    unwired_hdrs.insert("idempotency-key".to_string(), "f5-unwired-1".to_string());
     let (st_unwired, raw_unwired) = send_http1_over_uds(
         &helper_sock,
         "POST",
         &format!("/local/v1/sessions/{host_sid}/approvals/{}", unwired_manifest.approval_id),
-        &local_hdrs,
+        &unwired_hdrs,
         Some(&unwired_body),
     )
     .await
@@ -1604,11 +1613,13 @@ role = "primary"
         "writer_revision": 1
     }))
     .unwrap();
+    let mut settings_apr_hdrs = local_hdrs.clone();
+    settings_apr_hdrs.insert("idempotency-key".to_string(), "f5-settings-1".to_string());
     let (st_exec, raw_exec) = send_http1_over_uds(
         &helper_sock,
         "POST",
         &format!("/local/v1/sessions/{host_sid}/approvals/{}", settings_manifest.approval_id),
-        &local_hdrs,
+        &settings_apr_hdrs,
         Some(&settings_apr_body),
     )
     .await
@@ -2220,6 +2231,7 @@ role = "primary"
                 ("host", "192.168.1.201:7334"),
                 ("authorization", &remote_auth),
                 ("content-type", "application/json"),
+                ("idempotency-key", "f1-remote-sess-1"),
             ],
             br#"{"profile":"project_assist","project_id":"temporal-sdk-zig","title":"Remote"}"#
                 .to_vec(),
@@ -3021,6 +3033,7 @@ cmd = \"cargo test\"
     let mut local_hdrs = BTreeMap::new();
     local_hdrs.insert(LOCAL_CAPABILITY_HEADER.to_string(), cap.to_string());
     local_hdrs.insert("content-type".to_string(), "application/json".to_string());
+    local_hdrs.insert("idempotency-key".to_string(), "enroll-sess-1".to_string());
 
     let (st_sess, body_sess) = send_http1_over_uds(
         &helper_sock,
@@ -3735,11 +3748,13 @@ cmd = \"cargo test\"
         "writer_revision": 1
     }))
     .unwrap();
+    let mut lock_hdrs = local_hdrs.clone();
+    lock_hdrs.insert("idempotency-key".to_string(), "apr-lock-conflict-1".to_string());
     let (st_locked_http, body_locked_http) = send_http1_over_uds(
         &helper_sock,
         "POST",
         &format!("/local/v1/sessions/{sid}/approvals/{}", apr_locked.approval_id),
-        &local_hdrs,
+        &lock_hdrs,
         Some(&lock_conflict_body),
     )
     .await
@@ -3938,11 +3953,13 @@ cmd = \"cargo test\"
         "writer_revision": 1
     }))
     .unwrap();
+    let mut post_err_hdrs = local_hdrs.clone();
+    post_err_hdrs.insert("idempotency-key".to_string(), "apr-post-err-1".to_string());
     let (st_post_err, raw_post_err) = send_http1_over_uds(
         &helper_sock,
         "POST",
         &format!("/local/v1/sessions/{sid}/approvals/{}", apr_post_err.approval_id),
-        &local_hdrs,
+        &post_err_hdrs,
         Some(&post_err_body),
     )
     .await
@@ -4059,6 +4076,7 @@ cmd = \"cargo test\"
         .uri(format!("/local/v1/sessions/{sid}/approvals/{}", apr_cancel.approval_id))
         .header(LOCAL_CAPABILITY_HEADER, cap.as_str())
         .header("content-type", "application/json")
+        .header("idempotency-key", "cancel-safe-apr-1")
         .body(Body::from(cancel_req_body))
         .unwrap();
 
@@ -4255,11 +4273,18 @@ async fn p3e_finding4_http_session_create_and_turn_submission_enforce_active_har
         uri: &str,
         body: Value,
     ) -> (StatusCode, Value) {
+        static LOCAL_IDEMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let key = format!(
+            "local-hp-{}",
+            LOCAL_IDEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let req = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header(LOCAL_CAPABILITY_HEADER, cap)
             .header("content-type", "application/json")
+            .header("idempotency-key", key)
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
@@ -4276,12 +4301,19 @@ async fn p3e_finding4_http_session_create_and_turn_submission_enforce_active_har
         uri: &str,
         body: Value,
     ) -> (StatusCode, Value) {
+        static REMOTE_IDEMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let key = format!(
+            "remote-hp-{}",
+            REMOTE_IDEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let req = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header("authorization", format!("Bearer {token}"))
             .header("host", "127.0.0.1:7334")
             .header("content-type", "application/json")
+            .header("idempotency-key", key)
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
@@ -4629,12 +4661,19 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
         uri: &str,
         body: Value,
     ) -> (StatusCode, Value) {
+        static API_IDEMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let key = format!(
+            "api-td-{}",
+            API_IDEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let req = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header("authorization", format!("Bearer {token}"))
             .header("host", "127.0.0.1:7334")
             .header("content-type", "application/json")
+            .header("idempotency-key", key)
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
@@ -5145,12 +5184,19 @@ async fn live_session_turn_dispatcher_routes_disposable_turns_to_temporal_and_ke
         uri: &str,
         body: Value,
     ) -> (StatusCode, Value) {
+        static API_IDEMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let key = format!(
+            "api-td-{}",
+            API_IDEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let req = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header("authorization", format!("Bearer {token}"))
             .header("host", "127.0.0.1:7334")
             .header("content-type", "application/json")
+            .header("idempotency-key", key)
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
@@ -5252,11 +5298,8 @@ async fn live_session_turn_dispatcher_routes_disposable_turns_to_temporal_and_ke
         assert_eq!(signals[0].1, "operator_clicked_stop");
     }
 
-    // 2. `BootstrapContainer` (`host_onboarding`) MUST stay on the local `InteractiveSessionRuntime`
-    //    path even when a Temporal client is wired, AND interrupt falls back to local runtime when
-    //    Temporal returns NotFound (`Ok(false)`).
-    hold_open.store(true, Ordering::Release);
-    temporal.signal_found.store(false, Ordering::Release);
+    // 2. Post-bootstrap `BootstrapContainer` (`host_onboarding`) MUST ALSO route through
+    //    `InteractiveTurnWorkflow` when Temporal IS wired so P3 capacity admission is NEVER bypassed (#8)!
     let (boot_sid, boot_tid) = {
         let guard = ledger.lock().unwrap();
         let (sess, _att) = guard
@@ -5267,7 +5310,7 @@ async fn live_session_turn_dispatcher_routes_disposable_turns_to_temporal_and_ke
                     repo: None,
                     pinned_sha: None,
                     workitem_id: None,
-                    title: "Bootstrap Local".into(),
+                    title: "Post-Bootstrap Host".into(),
                     harness: Some("codex".into()),
                     adapter_mode: "app_server".into(),
                     execution_mode: SessionExecutionMode::BootstrapContainer,
@@ -5306,30 +5349,536 @@ async fn live_session_turn_dispatcher_routes_disposable_turns_to_temporal_and_ke
             prompt: "bootstrap host".into(),
         })
         .await
-        .expect("bootstrap turn dispatched locally");
+        .expect("post-bootstrap host_onboarding turn dispatched to Temporal");
 
-    assert_eq!(
-        temporal.started.lock().unwrap().len(),
-        1,
-        "BootstrapContainer must NEVER dispatch to Temporal"
+    {
+        let started = temporal.started.lock().unwrap();
+        assert_eq!(
+            started.len(),
+            2,
+            "post-bootstrap host_onboarding MUST route through InteractiveTurnWorkflow when Temporal is live (#8)"
+        );
+        assert_eq!(started[1].session_id, boot_sid);
+        assert_eq!(started[1].turn_id, boot_tid);
+        assert_eq!(started[1].profile, SessionProfile::HostOnboarding);
+        assert_eq!(started[1].execution_mode, SessionExecutionMode::BootstrapContainer);
+        assert_eq!(started[1].cli_slot, CliSlotKind::Codex);
+    }
+
+    // 3. When Temporal is genuinely unavailable (pre-Temporal B0–B4) AND fail-closed helper mode
+    //    (`with_require_temporal_for_disposable_runner(true)`) is enabled:
+    //    - `BootstrapContainer` runs locally on `InteractiveSessionRuntime`
+    //    - `DisposableRunner` fails closed with `TemporalRequired` (503 `temporal_required`)!
+    hold_open.store(true, Ordering::Release);
+    let pre_temporal_dispatcher = Arc::new(
+        LiveSessionTurnDispatcher::new(Arc::clone(&runtime))
+            .with_require_temporal_for_disposable_runner(true),
     );
+    let pre_temporal_state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects()))
+                as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_session_dispatcher(
+            Arc::clone(&pre_temporal_dispatcher) as Arc<dyn SessionTurnDispatcher>,
+        ),
+    );
+    let pre_temporal_router = tsf_bin::ui::build_console_router(Arc::clone(&pre_temporal_state));
+
+    // 3a. DisposableRunner without Temporal MUST fail closed with 503 `temporal_required`!
+    let (st_no_temp, body_no_temp) = post_api(
+        &pre_temporal_router,
+        &remote_token,
+        &format!("/api/v1/sessions/{sid}/turns"),
+        json!({
+            "prompt": "must fail closed without Temporal",
+            "harness": "agy",
+            "writer_revision": rev
+        }),
+    )
+    .await;
+    assert_eq!(st_no_temp, StatusCode::SERVICE_UNAVAILABLE, "body: {body_no_temp}");
+    assert_eq!(body_no_temp["code"], "temporal_required");
+
+    // 3b. Pre-Temporal `BootstrapContainer` executes locally and cleans up on `/interrupt`.
+    let (pre_sid, pre_tid) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, _att) = guard
+            .create_interactive_session(
+                &tsf_adapters::ledger_sessions::CreateSessionParams {
+                    profile: SessionProfile::HostOnboarding,
+                    project_id: None,
+                    repo: None,
+                    pinned_sha: None,
+                    workitem_id: None,
+                    title: "Pre-Temporal Bootstrap".into(),
+                    harness: Some("codex".into()),
+                    adapter_mode: "app_server".into(),
+                    execution_mode: SessionExecutionMode::BootstrapContainer,
+                    created_by_device: "dev_local".into(),
+                    caller_authority: CallerAuthority::LocalMacUds,
+                    idempotency_key: Some("pre-boot-sess-1".into()),
+                    now_ms: 1_700_000_002_000,
+                },
+            )
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&tsf_adapters::ledger_sessions::SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local".into(),
+                idempotency_key: "pre-boot-turn-1".into(),
+                prompt: "bootstrap before temporal".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: sess.writer_revision,
+                now_ms: 1_700_000_002_100,
+            })
+            .unwrap();
+        (sess.session_id, turn.turn_id)
+    };
+    pre_temporal_dispatcher
+        .dispatch_turn(tsf_bin::ui::DispatchSessionTurnRequest {
+            session_id: pre_sid.clone(),
+            turn_id: pre_tid.clone(),
+            project_id: None,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "bootstrap before temporal".into(),
+        })
+        .await
+        .expect("pre-temporal BootstrapContainer turn dispatched locally");
     assert!(
         runtime
-            .active_turn_workflow_id(&boot_sid, &boot_tid)
+            .active_turn_workflow_id(&pre_sid, &pre_tid)
             .is_some(),
-        "BootstrapContainer turn must execute on local runtime"
+        "pre-Temporal BootstrapContainer turn must execute on local runtime"
     );
-
-    let interrupted_local = dispatcher
-        .interrupt_turn(&boot_sid, Some(&boot_tid), "bootstrap_stop")
+    let interrupted_local = pre_temporal_dispatcher
+        .interrupt_turn(&pre_sid, Some(&pre_tid), "bootstrap_stop")
         .await
-        .expect("interrupt_turn fallback succeeded");
-    assert!(
-        interrupted_local,
-        "interrupt must fall back to local runtime when workflow is NotFound on Temporal"
-    );
+        .expect("local interrupt succeeded");
+    assert!(interrupted_local);
     assert!(
         !local_killed.lock().unwrap().is_empty(),
-        "local container kill must be invoked on fallback interrupt"
+        "local container kill must be invoked on pre-Temporal interrupt"
     );
+}
+
+#[tokio::test]
+async fn session_close_and_interrupt_survive_ingress_restart_and_surface_temporal_signal_errors() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use tsf_adapters::ledger_sessions::CreateSessionParams;
+    use tsf_adapters::session_runtime::{
+        ExecuteTurnAttemptOutput, ExecuteTurnAttemptRequest, InteractiveSessionRuntime,
+        SessionRuntimeError, SessionTurnExecutor, TurnCancellationToken,
+    };
+    use tsf_bin::ui::{
+        InteractiveTurnWorkflowClient, LiveSessionTurnDispatcher, SessionTurnDispatcher,
+    };
+    use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, SessionState};
+    use tsf_workflows::session_turn::{InteractiveTurnWorkflowInput, session_turn_workflow_id};
+
+    struct ToggleErrorTemporalClient {
+        mode: Mutex<Result<bool, String>>,
+        signaled: Mutex<Vec<(String, String)>>,
+    }
+
+    impl InteractiveTurnWorkflowClient for ToggleErrorTemporalClient {
+        fn start_turn_workflow<'a>(
+            &'a self,
+            _input: InteractiveTurnWorkflowInput,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal_interrupt_turn<'a>(
+            &'a self,
+            workflow_id: &'a str,
+            reason: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            self.signaled
+                .lock()
+                .unwrap()
+                .push((workflow_id.to_string(), reason.to_string()));
+            let res = self.mode.lock().unwrap().clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    struct NoopExecutor;
+    impl SessionTurnExecutor for NoopExecutor {
+        fn execute_attempt<'a>(
+            &'a self,
+            _req: ExecuteTurnAttemptRequest,
+            _cancel: TurnCancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ExecuteTurnAttemptOutput, SessionRuntimeError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(ExecuteTurnAttemptOutput::default()) })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let remote_dev = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Restart Test Mac",
+                ConsoleDevicePlatform::MacosLan,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                now_ms,
+            )
+            .unwrap()
+    };
+    let token = remote_dev.raw_token.to_string();
+
+    // Seed an active session + queued turn directly in SQLite (simulating an ingress restart
+    // where LiveSessionTurnDispatcher's in-memory `temporal_turns` map is completely EMPTY!).
+    let (sid, tid, writer_rev) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::ProjectAssist,
+                project_id: Some("demo-project".into()),
+                repo: None,
+                workitem_id: None,
+                pinned_sha: None,
+                harness: Some("agy".into()),
+                adapter_mode: "stream_json".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "Ingress Restart Test".into(),
+                created_by_device: remote_dev.device.device_id.clone(),
+                caller_authority: CallerAuthority::RemotePairedDevice,
+                idempotency_key: Some("restart-sess-1".into()),
+                now_ms,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&tsf_adapters::ledger_sessions::SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: remote_dev.device.device_id.clone(),
+                idempotency_key: "restart-turn-1".into(),
+                prompt: "still running across restart".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (sess.session_id, turn.turn_id, att.writer_revision)
+    };
+
+    let temporal = Arc::new(ToggleErrorTemporalClient {
+        mode: Mutex::new(Err("temporal gRPC transport unavailable".into())),
+        signaled: Mutex::new(Vec::new()),
+    });
+    let runtime = Arc::new(InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(NoopExecutor),
+    ));
+    let dispatcher = Arc::new(
+        LiveSessionTurnDispatcher::new(runtime)
+            .with_temporal_client(Arc::clone(&temporal) as Arc<dyn InteractiveTurnWorkflowClient>),
+    );
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects()))
+                as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_session_dispatcher(dispatcher as Arc<dyn SessionTurnDispatcher>),
+    );
+    let router = tsf_bin::ui::build_console_router(state);
+
+    let send_post = |uri: String, body: Value| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("host", "127.0.0.1:7334")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(json!({})))
+        }
+    };
+
+    // 1. `/interrupt` when Temporal returns a transport error MUST return 503 AND leave the
+    //    turn active in SQLite so retries work (#9)!
+    let (st_int_err, body_int_err) = send_post(
+        format!("/api/v1/sessions/{sid}/interrupt"),
+        json!({ "writer_revision": writer_rev, "reason": "stop_now" }),
+    )
+    .await;
+    assert_eq!(st_int_err, StatusCode::SERVICE_UNAVAILABLE, "body: {body_int_err}");
+    assert_eq!(body_int_err["code"], "interrupt_signal_failed");
+    assert!(
+        ledger.lock().unwrap().get_active_turn(&sid).unwrap().is_some(),
+        "failed Temporal interrupt MUST NOT falsely clear active turn in SQLite"
+    );
+
+    // 2. `/close` when Temporal returns a transport error MUST discover the active turn from
+    //    SQLite (even with empty in-memory map!), attempt to signal `session-turn/{sid}/{tid}`,
+    //    return 503, and MUST NOT falsely transition the session to `closed` (#9)!
+    let (st_close_err, body_close_err) = send_post(
+        format!("/api/v1/sessions/{sid}/close"),
+        json!({ "writer_revision": writer_rev, "reason": "done" }),
+    )
+    .await;
+    assert_eq!(st_close_err, StatusCode::SERVICE_UNAVAILABLE, "body: {body_close_err}");
+    assert_eq!(body_close_err["code"], "close_interrupt_failed");
+    {
+        let guard = ledger.lock().unwrap();
+        let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+        assert_ne!(
+            sess.state,
+            SessionState::Closed,
+            "session MUST NOT be marked closed while Temporal interrupt signal failed"
+        );
+        let signals = temporal.signaled.lock().unwrap();
+        let expected_wf = session_turn_workflow_id(&sid, &tid);
+        assert_eq!(signals.len(), 2);
+        assert_eq!(signals[0], (expected_wf.clone(), "stop_now".into()));
+        assert_eq!(signals[1], (expected_wf, "session_closed".into()));
+    }
+
+    // 3. When Temporal succeeds (`Ok(true)`), `/close` signals Temporal AND transitions to Closed (200 OK).
+    *temporal.mode.lock().unwrap() = Ok(true);
+    let (st_close_ok, body_close_ok) = send_post(
+        format!("/api/v1/sessions/{sid}/close"),
+        json!({ "writer_revision": writer_rev, "reason": "done" }),
+    )
+    .await;
+    assert_eq!(st_close_ok, StatusCode::OK, "body: {body_close_ok}");
+    assert_eq!(body_close_ok["state"], "closed");
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_interactive_session(&sid)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Closed
+    );
+
+    // 4. Temporal `NotFound` (`Ok(false)`) on `/interrupt` succeeds cleanly (200 OK) without 503.
+    let (sid2, _tid2, rev2) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::ProjectAssist,
+                project_id: Some("demo-project".into()),
+                repo: None,
+                workitem_id: None,
+                pinned_sha: None,
+                harness: Some("agy".into()),
+                adapter_mode: "stream_json".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "NotFound OK Test".into(),
+                created_by_device: remote_dev.device.device_id.clone(),
+                caller_authority: CallerAuthority::RemotePairedDevice,
+                idempotency_key: Some("restart-sess-2".into()),
+                now_ms: now_ms + 20,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&tsf_adapters::ledger_sessions::SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: remote_dev.device.device_id.clone(),
+                idempotency_key: "restart-turn-2".into(),
+                prompt: "already completed wf".into(),
+                harness: "agy".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms: now_ms + 30,
+            })
+            .unwrap();
+        (sess.session_id, turn.turn_id, att.writer_revision)
+    };
+    *temporal.mode.lock().unwrap() = Ok(false);
+    let (st_nf, _) = send_post(
+        format!("/api/v1/sessions/{sid2}/interrupt"),
+        json!({ "writer_revision": rev2, "reason": "already_done" }),
+    )
+    .await;
+    assert_eq!(st_nf, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn session_mutations_require_client_supplied_idempotency_key() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let remote_dev = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "Idemp Test Mac",
+                ConsoleDevicePlatform::MacosLan,
+                CallerAuthority::RemotePairedDevice,
+                None,
+                1_700_000_000_000,
+            )
+            .unwrap()
+    };
+    let token = remote_dev.raw_token.to_string();
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects()))
+                as Arc<dyn tsf_activities::webhook::ProjectsProvider>,
+            secret_store: Arc::new(InMemorySecretStore::default()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 50,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf()),
+    );
+    let router = tsf_bin::ui::build_console_router(state);
+
+    let call = |uri: String, idemp: Option<&str>, body: Value| {
+        let router = router.clone();
+        let token = token.clone();
+        let idemp = idemp.map(str::to_string);
+        async move {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri(&uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("host", "127.0.0.1:7334")
+                .header("content-type", "application/json");
+            if let Some(k) = idemp {
+                b = b.header("idempotency-key", k);
+            }
+            let req = b
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(json!({})))
+        }
+    };
+
+    // 1. POST /api/v1/sessions rejects missing or blank Idempotency-Key with 400 `idempotency_key_required`.
+    for bad_key in [None, Some("   ")] {
+        let (st, body) = call(
+            "/api/v1/sessions".into(),
+            bad_key,
+            json!({ "profile": "project_assist", "title": "No Key" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], "idempotency_key_required");
+    }
+
+    // Create a valid session with explicit Idempotency-Key.
+    let (st_ok, created) = call(
+        "/api/v1/sessions".into(),
+        Some("idem-sess-req-1"),
+        json!({ "profile": "project_assist", "title": "Has Key" }),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED);
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+    let rev = created["writer_lease"]["writer_revision"].as_i64().unwrap();
+
+    // 2. POST /api/v1/sessions/{id}/turns rejects missing or blank Idempotency-Key with 400.
+    for bad_key in [None, Some("  ")] {
+        let (st, body) = call(
+            format!("/api/v1/sessions/{sid}/turns"),
+            bad_key,
+            json!({ "prompt": "Hello", "writer_revision": rev }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], "idempotency_key_required");
+    }
+
+    // 3. POST /api/v1/sessions/{id}/approvals/{aid} rejects missing or blank Idempotency-Key with 400.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let (_, manifest) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "workitem.create_issue".into(),
+                target: "project:demo".into(),
+                base_sha: None,
+                diff_text: None,
+                canonical_payload: r#"{"title":"x"}"#.into(),
+                validation_evidence_sha256: None,
+                registry_revision: None,
+                policy_revision: None,
+                summary: "Test approval".into(),
+                authorized_principal: format!("device:{}", remote_dev.device.device_id),
+                required_authority: RequiredAuthority::AnyPaired,
+                now_ms,
+            })
+            .unwrap()
+    };
+    for bad_key in [None, Some("")] {
+        let (st, body) = call(
+            format!("/api/v1/sessions/{sid}/approvals/{}", manifest.approval_id),
+            bad_key,
+            json!({
+                "decision": "deny",
+                "expected_nonce": manifest.nonce,
+                "expected_diff_sha256": manifest.diff_sha256,
+                "writer_revision": rev
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], "idempotency_key_required");
+    }
 }

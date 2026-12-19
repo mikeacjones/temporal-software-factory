@@ -1588,6 +1588,16 @@ impl OrchestratorActivities {
     ) -> MarkSessionTurnInterruptedOutput {
         unimplemented!()
     }
+
+    /// Idempotently record `turn.failed` in `RunsLedger` and return the session to `idle` when
+    /// Temporal capacity admission fails or `ExecuteInteractiveTurn` errors/times out so the
+    /// session is never permanently wedged.
+    #[activity(name = "mark_session_turn_failed")]
+    pub fn mark_session_turn_failed(
+        input: MarkSessionTurnFailedInput,
+    ) -> MarkSessionTurnFailedOutput {
+        unimplemented!()
+    }
 }
 
 /// Factory maintenance activities executed on `orchestrator` (`hot-backups`, `webhook-replay`, `reconcile-orphans`).
@@ -3508,6 +3518,9 @@ pub struct ExecuteInteractiveTurnInput {
     #[serde(default)]
     pub model: Option<String>,
     pub prompt: String,
+    /// Optional per-turn execution deadline in seconds (clamped to `60s..=2100s`, 20m default / 35m max).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Output from `OrchestratorActivities::execute_interactive_turn`.
@@ -3527,6 +3540,12 @@ pub struct ExecuteInteractiveTurnOutput {
     pub fallback_reason: Option<String>,
     #[serde(default)]
     pub committed_events: usize,
+    /// True when the turn cooperatively yielded immediately upon persisting `approval.requested`
+    /// or `question.requested` so the workflow releases Runner RAM + CLI slot without blocking.
+    #[serde(default)]
+    pub yielded_awaiting_operator: bool,
+    #[serde(default)]
+    pub yield_reason: Option<String>,
 }
 
 /// Input to `OrchestratorActivities::mark_session_turn_interrupted` for queued-before-lease
@@ -3541,5 +3560,29 @@ pub struct MarkSessionTurnInterruptedInput {
 /// Output from `OrchestratorActivities::mark_session_turn_interrupted`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkSessionTurnInterruptedOutput {
+    pub transitioned: bool,
+}
+
+const fn default_resumable_true() -> bool {
+    true
+}
+
+/// Input to `OrchestratorActivities::mark_session_turn_failed` for capacity admission failures
+/// or `ExecuteInteractiveTurn` activity errors/timeouts so sessions never wedge in `queued`/`running`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkSessionTurnFailedInput {
+    pub session_id: String,
+    pub turn_id: String,
+    pub failure_bucket: String,
+    #[serde(default)]
+    pub fault_code: Option<String>,
+    pub error_message: String,
+    #[serde(default = "default_resumable_true")]
+    pub resumable: bool,
+}
+
+/// Output from `OrchestratorActivities::mark_session_turn_failed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkSessionTurnFailedOutput {
     pub transitioned: bool,
 }

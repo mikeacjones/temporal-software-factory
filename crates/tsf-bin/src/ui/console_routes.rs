@@ -4605,6 +4605,18 @@ pub async fn handle_list_sessions(
     }
 }
 
+fn require_session_idempotency_key(headers: &HeaderMap) -> Result<String, Response> {
+    extract_idempotency_key(headers).ok_or_else(|| {
+        json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": "missing or blank Idempotency-Key header",
+                "code": "idempotency_key_required",
+            }),
+        )
+    })
+}
+
 pub async fn handle_create_session(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -4619,6 +4631,11 @@ pub async fn handle_create_session(
     ) {
         return resp;
     }
+
+    let idemp = match require_session_idempotency_key(&headers) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
 
     let resolved_harness = req
         .preferred_harness
@@ -4666,7 +4683,7 @@ pub async fn handle_create_session(
             title,
             created_by_device: caller.device_id.clone(),
             caller_authority: caller.authority,
-            idempotency_key: extract_idempotency_key(&headers),
+            idempotency_key: Some(idemp),
             now_ms,
         })
     };
@@ -5171,6 +5188,9 @@ pub enum SessionTurnDispatchError {
         active: usize,
         cap: usize,
     },
+    /// Temporal is unavailable for a `DisposableRunner` turn — fail closed (503) rather than
+    /// bypassing `CapacityCoordinatorWorkflow` P3 Runner RAM + CLI slot admission.
+    TemporalRequired(String),
     DispatchFailed(String),
 }
 
@@ -5187,6 +5207,7 @@ impl std::fmt::Display for SessionTurnDispatchError {
                 f,
                 "interactive concurrency cap exceeded for harness '{harness}' ({active}/{cap})"
             ),
+            Self::TemporalRequired(msg) => write!(f, "{msg}"),
             Self::DispatchFailed(msg) => write!(f, "{msg}"),
         }
     }
@@ -5374,16 +5395,20 @@ fn map_session_runtime_dispatch_err(err: SessionRuntimeError) -> SessionTurnDisp
 /// [`InteractiveTurnWorkflowClient`] (Spec §2.5).
 ///
 /// Validates execution mode and active harness policy synchronously before dispatch.
-/// - For `SessionExecutionMode::DisposableRunner` when Temporal is configured: starts
-///   `InteractiveTurnWorkflow` (`session-turn/<session_id>/<turn_id>`) on `ORCHESTRATOR_TASK_QUEUE`
-///   with `CapacityCoordinatorWorkflow` P3 admission and routes `/interrupt` + `/close` to
-///   `InteractiveTurnWorkflow::interrupt_turn` (with local runtime fallback).
-/// - For `SessionExecutionMode::BootstrapContainer` (pre-Temporal B0–B4) or unit tests without
-///   Temporal: runs directly via the local [`InteractiveSessionRuntime`] path.
+/// - Whenever a live Temporal client is configured (Stage B5+): routes ALL turns — including
+///   post-bootstrap `host_onboarding` (`BootstrapContainer`) — through `InteractiveTurnWorkflow`
+///   (`session-turn/<session_id>/<turn_id>`) on `ORCHESTRATOR_TASK_QUEUE` with
+///   `CapacityCoordinatorWorkflow` P3 Runner RAM + CLI slot admission, and routes `/interrupt` +
+///   `/close` to `InteractiveTurnWorkflow::interrupt_turn` (discovering active turns from SQLite
+///   across ingress restarts and surfacing transport failures as `503`).
+/// - When Temporal is genuinely unavailable (pre-Temporal bootstrap B0–B4): allows local
+///   `BootstrapContainer` execution ONLY, and fails closed with `TemporalRequired` (`503`) for
+///   `DisposableRunner` turns when `require_temporal_for_disposable_runner` is enabled.
 pub struct LiveSessionTurnDispatcher {
     runtime: Arc<InteractiveSessionRuntime>,
     temporal: Option<Arc<dyn InteractiveTurnWorkflowClient>>,
     temporal_turns: Arc<Mutex<HashMap<String, String>>>,
+    require_temporal_for_disposable_runner: bool,
 }
 
 impl LiveSessionTurnDispatcher {
@@ -5392,6 +5417,7 @@ impl LiveSessionTurnDispatcher {
             runtime,
             temporal: None,
             temporal_turns: Arc::new(Mutex::new(HashMap::new())),
+            require_temporal_for_disposable_runner: false,
         }
     }
 
@@ -5400,6 +5426,14 @@ impl LiveSessionTurnDispatcher {
         temporal: Arc<dyn InteractiveTurnWorkflowClient>,
     ) -> Self {
         self.temporal = Some(temporal);
+        self
+    }
+
+    /// Enforce fail-closed `TemporalRequired` (`503`) for `DisposableRunner` turns whenever a
+    /// live Temporal client is not connected (preventing `tsf console helper` from silently
+    /// bypassing P3 capacity admission when Temporal is down).
+    pub fn with_require_temporal_for_disposable_runner(mut self, require: bool) -> Self {
+        self.require_temporal_for_disposable_runner = require;
         self
     }
 
@@ -5416,6 +5450,7 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
         let runtime = Arc::clone(&self.runtime);
         let temporal = self.temporal.clone();
         let temporal_turns = Arc::clone(&self.temporal_turns);
+        let require_temporal_for_disposable = self.require_temporal_for_disposable_runner;
         Box::pin(async move {
             let run_req = RunInteractiveTurnRequest {
                 session_id: req.session_id.clone(),
@@ -5427,6 +5462,7 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                 adapter_mode: req.adapter_mode.clone(),
                 model: req.model.clone(),
                 prompt: req.prompt.clone(),
+                timeout_secs: None,
             };
 
             // Always run synchronous validation (no bare-host execution, active harness policy)
@@ -5435,9 +5471,9 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                 .validate_turn_request(&run_req)
                 .map_err(map_session_runtime_dispatch_err)?;
 
-            if req.execution_mode == SessionExecutionMode::DisposableRunner
-                && let Some(temporal_client) = temporal
-            {
+            // Whenever Temporal is live (Stage B5+), route ALL turns — including post-bootstrap
+            // `host_onboarding` — through `InteractiveTurnWorkflow` for P3 capacity admission!
+            if let Some(temporal_client) = temporal {
                 let cli_slot = cli_slot_for_interactive_harness(&req.harness);
                 let wf_input = InteractiveTurnWorkflowInput {
                     session_id: req.session_id.clone(),
@@ -5466,8 +5502,18 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                 return Ok(());
             }
 
-            // Local execution path for `BootstrapContainer` (pre-Temporal B0-B4) or unit tests
-            // without a Temporal client configured.
+            // Temporal is NOT connected: NEVER silently fall back to un-admitted local execution
+            // for `DisposableRunner` repo/project turns when fail-closed enforcement is active.
+            if req.execution_mode == SessionExecutionMode::DisposableRunner
+                && require_temporal_for_disposable
+            {
+                return Err(SessionTurnDispatchError::TemporalRequired(
+                    "Temporal is required for DisposableRunner interactive turns; refusing to bypass P3 capacity admission".into(),
+                ));
+            }
+
+            // Local execution path strictly for pre-Temporal `BootstrapContainer` (B0–B4) or
+            // unit tests without Temporal configured.
             if runtime
                 .active_turn_workflow_id(&req.session_id, &req.turn_id)
                 .is_some()
@@ -5503,29 +5549,45 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
         let turn_id = turn_id.map(str::to_string);
         let reason = reason.to_string();
         Box::pin(async move {
+            let mut signaled_temporal = false;
             if let Some(temporal_client) = temporal {
-                let resolved_turn_id = turn_id.clone().or_else(|| {
-                    temporal_turns
-                        .lock()
-                        .ok()
-                        .and_then(|map| map.get(&session_id).cloned())
-                });
-                if let Some(tid) = resolved_turn_id {
+                let mut turn_ids: Vec<String> = Vec::new();
+                if let Some(ref tid) = turn_id {
+                    turn_ids.push(tid.clone());
+                } else {
+                    if let Ok(guard) = runtime.ledger().lock()
+                        && let Ok(active_ids) = guard.list_active_turn_ids(&session_id)
+                    {
+                        for tid in active_ids {
+                            if !turn_ids.contains(&tid) {
+                                turn_ids.push(tid);
+                            }
+                        }
+                    }
+                    if let Ok(map) = temporal_turns.lock()
+                        && let Some(cached) = map.get(&session_id)
+                        && !turn_ids.contains(cached)
+                    {
+                        turn_ids.push(cached.clone());
+                    }
+                }
+
+                for tid in turn_ids {
                     let wf_id = session_turn_workflow_id(&session_id, &tid);
                     match temporal_client.signal_interrupt_turn(&wf_id, &reason).await {
                         Ok(true) => {
+                            signaled_temporal = true;
                             if let Ok(mut map) = temporal_turns.lock()
                                 && map.get(&session_id).map(String::as_str) == Some(tid.as_str())
                             {
                                 map.remove(&session_id);
                             }
-                            // Also best-effort interrupt any local in-process handle if present.
                             let _ = runtime
                                 .interrupt_active_turn(&session_id, Some(&tid), &reason)
                                 .await;
-                            return Ok(true);
                         }
                         Ok(false) => {
+                            // Workflow already finished or NotFound on Temporal.
                             if let Ok(mut map) = temporal_turns.lock()
                                 && map.get(&session_id).map(String::as_str) == Some(tid.as_str())
                             {
@@ -5533,18 +5595,19 @@ impl SessionTurnDispatcher for LiveSessionTurnDispatcher {
                             }
                         }
                         Err(err) => {
-                            tracing::warn!(
-                                workflow_id = %wf_id,
-                                error = %err,
-                                "failed to signal InteractiveTurnWorkflow::interrupt_turn; falling back to local runtime interrupt"
-                            );
+                            // Propagate Temporal transport/server failures fail-closed so callers
+                            // surface 503 instead of claiming interrupted/closed while workers run!
+                            return Err(SessionTurnDispatchError::DispatchFailed(format!(
+                                "failed to signal InteractiveTurnWorkflow '{wf_id}': {err}"
+                            )));
                         }
                     }
                 }
             }
-            Ok(runtime
+            let local_interrupted = runtime
                 .interrupt_active_turn(&session_id, turn_id.as_deref(), &reason)
-                .await)
+                .await;
+            Ok(signaled_temporal || local_interrupted)
         })
     }
 }
@@ -5560,8 +5623,10 @@ pub async fn handle_submit_turn(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let idemp = extract_idempotency_key(&headers)
-        .unwrap_or_else(|| format!("turn-{}", current_unix_ms()));
+    let idemp = match require_session_idempotency_key(&headers) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     let now_ms = current_unix_ms();
     let prompt_raw = req.prompt.clone();
     let effective_harness = req
@@ -5646,6 +5711,9 @@ pub async fn handle_submit_turn(
             SessionTurnDispatchError::ConcurrencyCapExceeded { .. } => {
                 (StatusCode::TOO_MANY_REQUESTS, "concurrency_cap_exceeded")
             }
+            SessionTurnDispatchError::TemporalRequired(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "temporal_required")
+            }
             SessionTurnDispatchError::DispatchFailed(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "turn_dispatch_failed")
             }
@@ -5675,6 +5743,54 @@ pub async fn handle_interrupt_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("operator");
+
+    // 1. Verify writer lease and discover persisted active (`queued`/`running`) turn IDs from
+    //    SQLite BEFORE signaling Temporal or mutating ledger state (survives ingress restarts!).
+    let active_turn_ids = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        match guard.verify_session_writer_and_list_active_turns(
+            &session_id,
+            &caller.device_id,
+            req.writer_revision,
+            now_ms,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => return map_session_ledger_err(err),
+        }
+    };
+    let expected_turn_id = active_turn_ids.last().cloned();
+
+    // 2. Signal Temporal / local runtime FIRST and propagate transport/server errors as 503
+    //    (ignoring only `NotFound` / already-finished workflows) so SQLite never falsely claims
+    //    interrupted while the worker keeps running!
+    if let Some(dispatcher) = &state.session_dispatcher {
+        if active_turn_ids.is_empty() {
+            if let Err(err) = dispatcher.interrupt_turn(&session_id, None, by).await {
+                return json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({
+                        "error": err.to_string(),
+                        "code": "interrupt_signal_failed",
+                    }),
+                );
+            }
+        } else {
+            for tid in &active_turn_ids {
+                if let Err(err) = dispatcher.interrupt_turn(&session_id, Some(tid), by).await {
+                    return json_no_store(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({
+                            "error": err.to_string(),
+                            "code": "interrupt_signal_failed",
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Commit ledger interruption (if the local runtime already committed `turn.interrupted`
+    //    during step 2, preserve `expected_turn_id` in the 200 OK response).
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.interrupt_interactive_turn(
@@ -5682,25 +5798,18 @@ pub async fn handle_interrupt_session(
             &caller.device_id,
             req.writer_revision,
             by,
-            now_ms,
+            current_unix_ms(),
         )
     };
     match res {
-        Ok(interrupted_turn_id) => {
-            if let Some(dispatcher) = &state.session_dispatcher {
-                let _ = dispatcher
-                    .interrupt_turn(&session_id, interrupted_turn_id.as_deref(), by)
-                    .await;
-            }
-            json_no_store(
-                StatusCode::OK,
-                &InterruptSessionResponse {
-                    session_id,
-                    interrupted_turn_id,
-                    state: SessionState::Idle,
-                },
-            )
-        }
+        Ok(interrupted_from_db) => json_no_store(
+            StatusCode::OK,
+            &InterruptSessionResponse {
+                session_id,
+                interrupted_turn_id: interrupted_from_db.or(expected_turn_id),
+                state: SessionState::Idle,
+            },
+        ),
         Err(err) => map_session_ledger_err(err),
     }
 }
@@ -5729,8 +5838,10 @@ pub async fn handle_resolve_approval(
         return resp;
     }
 
-    let idemp = extract_idempotency_key(&headers)
-        .unwrap_or_else(|| format!("apr-{approval_id}-{}", current_unix_ms()));
+    let idemp = match require_session_idempotency_key(&headers) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
 
     // Hold per-approval OS `flock` (`<state_dir>/approval-locks/<approval_id>.lock`, `0600`)
     // inside a detached `tokio::spawn` task that OWNS the guard across the entire
@@ -5931,6 +6042,60 @@ pub async fn handle_close_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("operator_closed");
+
+    // 1. Verify writer lease and query persisted active (`queued`/`running`) turn IDs from
+    //    SQLite FIRST (survives ingress restarts!).
+    let active_turn_ids = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        match guard.verify_session_writer_and_list_active_turns(
+            &session_id,
+            &caller.device_id,
+            req.writer_revision,
+            now_ms,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => return map_session_ledger_err(err),
+        }
+    };
+
+    // 2. Signal `InteractiveTurnWorkflow::interrupt_turn` for every active turn BEFORE
+    //    transitioning the session to `closed` in SQLite; if Temporal returns a transport/server
+    //    error (anything other than `NotFound`), surface `503` rather than claiming closed while
+    //    the worker keeps running!
+    if let Some(dispatcher) = &state.session_dispatcher {
+        if active_turn_ids.is_empty() {
+            if let Err(err) = dispatcher
+                .interrupt_turn(&session_id, None, "session_closed")
+                .await
+            {
+                return json_no_store(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({
+                        "error": err.to_string(),
+                        "code": "close_interrupt_failed",
+                    }),
+                );
+            }
+        } else {
+            for tid in &active_turn_ids {
+                if let Err(err) = dispatcher
+                    .interrupt_turn(&session_id, Some(tid), "session_closed")
+                    .await
+                {
+                    return json_no_store(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({
+                            "error": err.to_string(),
+                            "code": "close_interrupt_failed",
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Transition the session to `closed`, interrupt any remaining turns in SQLite, and expire
+    //    pending approvals.
     let res = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         guard.close_interactive_session(
@@ -5938,26 +6103,19 @@ pub async fn handle_close_session(
             &caller.device_id,
             req.writer_revision,
             reason,
-            now_ms,
+            current_unix_ms(),
         )
     };
     match res {
-        Ok(out) => {
-            if let Some(dispatcher) = &state.session_dispatcher {
-                let _ = dispatcher
-                    .interrupt_turn(&session_id, None, "session_closed")
-                    .await;
-            }
-            json_no_store(
-                StatusCode::OK,
-                &CloseSessionResponse {
-                    session_id: out.session_id,
-                    state: SessionState::Closed,
-                    expired_approval_ids: out.expired_approval_ids,
-                    closed_at_ms: out.closed_at_ms,
-                },
-            )
-        }
+        Ok(out) => json_no_store(
+            StatusCode::OK,
+            &CloseSessionResponse {
+                session_id: out.session_id,
+                state: SessionState::Closed,
+                expired_approval_ids: out.expired_approval_ids,
+                closed_at_ms: out.closed_at_ms,
+            },
+        ),
         Err(err) => map_session_ledger_err(err),
     }
 }

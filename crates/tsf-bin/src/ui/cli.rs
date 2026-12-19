@@ -351,15 +351,18 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
 
     // Best-effort connect live Temporal client so `/local/v1/schedules/reconcile`,
     // `/local/v1/releases/*`, `/local/v1/projects/*/publish-public`, inception actions, and
-    // post-bootstrap `DisposableRunner` interactive turns work over Temporal when reachable while
-    // still starting cleanly during pre-Temporal bootstrap B0-B4.
+    // interactive turns route through Temporal P3 capacity admission when reachable while still
+    // starting cleanly during pre-Temporal bootstrap B0-B4 (`BootstrapContainer` only).
+    // If Temporal is unavailable, `DisposableRunner` repo/project turns MUST fail closed (503
+    // `temporal_required`) rather than silently bypassing P3 capacity admission!
     let temporal_client = connect_helper_temporal_best_effort(
         args.address.as_deref(),
         Some(args.namespace.as_str()),
         &args.profile,
     )
     .await;
-    let mut session_dispatcher = LiveSessionTurnDispatcher::new(session_runtime);
+    let mut session_dispatcher =
+        LiveSessionTurnDispatcher::new(session_runtime).with_require_temporal_for_disposable_runner(true);
     if let Some(ref client) = temporal_client {
         session_dispatcher = session_dispatcher.with_temporal_client(Arc::new(
             TemporalInteractiveTurnClient::new(client.clone())

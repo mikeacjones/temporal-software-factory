@@ -18,7 +18,8 @@ use tsf_policy::config::RunnerPool;
 use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, SessionTurnState};
 use tsf_policy::id::RunId;
 use tsf_workflows::activities::{
-    ExecuteInteractiveTurnInput, ExecuteInteractiveTurnOutput, MarkSessionTurnInterruptedInput,
+    ExecuteInteractiveTurnInput, ExecuteInteractiveTurnOutput, MarkSessionTurnFailedInput,
+    MarkSessionTurnFailedOutput, MarkSessionTurnInterruptedInput,
     MarkSessionTurnInterruptedOutput,
 };
 use tsf_workflows::coordinator::{
@@ -35,12 +36,14 @@ enum TurnBehavior {
     GateThenComplete,
     AlwaysFailRetryable,
     WaitForHeartbeatCancellation,
+    YieldAwaitingApproval,
 }
 
 #[derive(Default)]
 struct InteractiveTurnTestState {
     execute_calls: Vec<ExecuteInteractiveTurnInput>,
     interrupted_marks: Vec<MarkSessionTurnInterruptedInput>,
+    failed_marks: Vec<MarkSessionTurnFailedInput>,
     observed_cancellation: bool,
     started_notify: Arc<Notify>,
     release_notify: Arc<Notify>,
@@ -83,6 +86,8 @@ impl InteractiveTurnTestActivities {
                     resumed_from_summary: false,
                     fallback_reason: None,
                     committed_events: 3,
+                    yielded_awaiting_operator: false,
+                    yield_reason: None,
                 })
             }
             TurnBehavior::AlwaysFailRetryable => Err(ActivityError::Application(Box::new(
@@ -90,6 +95,19 @@ impl InteractiveTurnTestActivities {
                     .non_retryable(false)
                     .build(),
             ))),
+            TurnBehavior::YieldAwaitingApproval => Ok(ExecuteInteractiveTurnOutput {
+                session_id: input.session_id,
+                turn_id: input.turn_id,
+                run_id: input.run_id,
+                state: SessionTurnState::Completed,
+                cli_session_ref: Some("cli-ref-yield".into()),
+                continuation_sha256: Some("sha-yield".into()),
+                resumed_from_summary: false,
+                fallback_reason: None,
+                committed_events: 2,
+                yielded_awaiting_operator: true,
+                yield_reason: Some("approval_requested".into()),
+            }),
             TurnBehavior::WaitForHeartbeatCancellation => {
                 let mut tick = tokio::time::interval(Duration::from_millis(100));
                 loop {
@@ -106,6 +124,8 @@ impl InteractiveTurnTestActivities {
                                 resumed_from_summary: false,
                                 fallback_reason: None,
                                 committed_events: 1,
+                                yielded_awaiting_operator: false,
+                                yield_reason: None,
                             });
                         }
                         _ = tick.tick() => {
@@ -125,6 +145,16 @@ impl InteractiveTurnTestActivities {
     ) -> Result<MarkSessionTurnInterruptedOutput, ActivityError> {
         self.state.lock().unwrap().interrupted_marks.push(input);
         Ok(MarkSessionTurnInterruptedOutput { transitioned: true })
+    }
+
+    #[activity(definition = tsf_workflows::activities::MarkSessionTurnFailed)]
+    async fn mark_session_turn_failed(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: MarkSessionTurnFailedInput,
+    ) -> Result<MarkSessionTurnFailedOutput, ActivityError> {
+        self.state.lock().unwrap().failed_marks.push(input);
+        Ok(MarkSessionTurnFailedOutput { transitioned: true })
     }
 }
 
@@ -373,15 +403,23 @@ async fn interactive_turn_acquires_p3_lease_enforces_max_attempts_1_and_releases
             assert!(out_2.lease_released);
             assert!(out_2.error_summary.is_some());
 
-            // Exactly 1 attempt for trn-2 (maximum_attempts = 1 -> zero retries).
-            let trn2_calls = state
-                .lock()
-                .unwrap()
-                .execute_calls
-                .iter()
-                .filter(|c| c.turn_id == "trn-2")
-                .count();
-            assert_eq!(trn2_calls, 1, "ExecuteInteractiveTurn must use maximum_attempts = 1");
+            // Exactly 1 attempt for trn-2 (maximum_attempts = 1 -> zero retries) AND
+            // `mark_session_turn_failed` invoked so the ledger session never wedges.
+            {
+                let st = state.lock().unwrap();
+                let trn2_calls = st
+                    .execute_calls
+                    .iter()
+                    .filter(|c| c.turn_id == "trn-2")
+                    .count();
+                assert_eq!(trn2_calls, 1, "ExecuteInteractiveTurn must use maximum_attempts = 1");
+                assert!(
+                    st.failed_marks
+                        .iter()
+                        .any(|m| m.session_id == "ses-ok" && m.turn_id == "trn-2"),
+                    "failed ExecuteInteractiveTurn MUST invoke MarkSessionTurnFailed"
+                );
+            }
 
             let after_2 = poll_coordinator_status(&client, Duration::from_secs(5), |st| {
                 st.active_leases.is_empty()
@@ -614,6 +652,108 @@ async fn interactive_turn_interrupt_while_queued_cancels_waiter_and_records_inte
             .await;
             assert_eq!(drained.used_agy_slots, 0);
             assert_eq!(drained.used_linux_gib, 0);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn interactive_turn_marks_failed_on_admission_failure_and_releases_immediately_on_yield() {
+    run_interactive_turn_env(
+        CapacityBudget::default(),
+        TurnBehavior::YieldAwaitingApproval,
+        |client, state, _behavior| async move {
+            // 1. Coordinator admission failure MUST invoke MarkSessionTurnFailed so session never wedges (#4).
+            let bad_run_id = RunId::from_parts(1_700_000_000_030, 66);
+            let bad_wf_id = session_turn_workflow_id("ses-admit-fail", "trn-admit-fail");
+            let bad_handle = client
+                .start_workflow(
+                    InteractiveTurnWorkflow::run,
+                    InteractiveTurnWorkflowInput {
+                        session_id: "ses-admit-fail".into(),
+                        turn_id: "trn-admit-fail".into(),
+                        run_id: bad_run_id,
+                        project_id: Some("demo-project".into()),
+                        profile: SessionProfile::ProjectAssist,
+                        execution_mode: SessionExecutionMode::DisposableRunner,
+                        harness: "codex".into(),
+                        adapter_mode: Some("app_server".into()),
+                        model: None,
+                        prompt: "Missing coordinator".into(),
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: CliSlotKind::Codex,
+                        max_duration_secs: Some(1_800),
+                        coordinator_workflow_id: Some("missing-coordinator-wf".into()),
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, bad_wf_id).build(),
+                )
+                .await
+                .expect("start admission-failure workflow");
+            let bad_out = bad_handle.get_result(Default::default()).await.unwrap();
+            assert_eq!(bad_out.state, SessionTurnState::Failed);
+            assert!(!bad_out.lease_acquired);
+            {
+                let st = state.lock().unwrap();
+                let fail_mark = st
+                    .failed_marks
+                    .iter()
+                    .find(|m| m.turn_id == "trn-admit-fail")
+                    .expect("admission failure must invoke MarkSessionTurnFailed");
+                assert_eq!(fail_mark.session_id, "ses-admit-fail");
+                assert_eq!(fail_mark.failure_bucket, "capacity_admission_failed");
+            }
+
+            // 2. Cooperative yield on `approval.requested` returns Completed + releases capacity immediately (#10, #18).
+            let yield_run_id = RunId::from_parts(1_700_000_000_031, 77);
+            let yield_wf_id = session_turn_workflow_id("ses-yield", "trn-yield");
+            let yield_handle = client
+                .start_workflow(
+                    InteractiveTurnWorkflow::run,
+                    InteractiveTurnWorkflowInput {
+                        session_id: "ses-yield".into(),
+                        turn_id: "trn-yield".into(),
+                        run_id: yield_run_id,
+                        project_id: Some("demo-project".into()),
+                        profile: SessionProfile::ProjectAssist,
+                        execution_mode: SessionExecutionMode::DisposableRunner,
+                        harness: "codex".into(),
+                        adapter_mode: Some("app_server".into()),
+                        model: None,
+                        prompt: "Propose action and yield".into(),
+                        pool: RunnerPool::LinuxStandard,
+                        cli_slot: CliSlotKind::Codex,
+                        max_duration_secs: Some(1_800),
+                        coordinator_workflow_id: None,
+                        timing: WorkflowTimingConfig::fast_test(),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, yield_wf_id).build(),
+                )
+                .await
+                .expect("start yield workflow");
+            let yield_out = yield_handle.get_result(Default::default()).await.unwrap();
+            assert_eq!(yield_out.state, SessionTurnState::Completed);
+            assert!(yield_out.yielded_awaiting_operator);
+            assert_eq!(yield_out.yield_reason.as_deref(), Some("approval_requested"));
+            assert!(yield_out.lease_acquired);
+            assert!(yield_out.lease_released);
+            {
+                let st = state.lock().unwrap();
+                let call = st
+                    .execute_calls
+                    .iter()
+                    .find(|c| c.turn_id == "trn-yield")
+                    .expect("yield turn executed");
+                assert_eq!(call.timeout_secs, Some(1_800));
+            }
+
+            let drained = poll_coordinator_status(&client, Duration::from_secs(5), |st| {
+                st.active_leases.is_empty()
+            })
+            .await;
+            assert_eq!(drained.used_linux_gib, 0);
+            assert_eq!(drained.used_codex_slots, 0);
+            assert_eq!(drained.used_agy_slots, 0);
         },
     )
     .await;

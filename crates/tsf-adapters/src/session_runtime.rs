@@ -39,17 +39,23 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Notify, mpsc};
 use tsf_policy::console_contracts::{
-    SessionEventKind, SessionExecutionMode, SessionProfile, SessionTurnDto, SessionTurnState,
+    ACTIVE_ROUTING_POLICY_VERSION, ProposalKind, ProposalOrigin, SessionEventKind,
+    SessionExecutionMode, SessionProfile, SessionTurnDto, SessionTurnState,
 };
 use tsf_policy::id::RunId;
 
 use crate::crypto::sha256_hex;
 use crate::git_mirror::BareMirrorStore;
 use crate::ledger::{ImmediateTx, RunsLedger};
-use crate::ledger_sessions::{SessionLedgerError, scrub_json_value, scrub_secrets};
+use crate::ledger_sessions::{
+    CreateProposalAndApprovalParams, SessionLedgerError, scrub_json_value, scrub_secrets,
+};
 use crate::mcp_session::{
     CONTAINER_MCP_BROKER_SOCKET_PATH, McpSessionContext, McpSessionHostBroker,
+    allowed_tools_for_profile, is_operation_allowed_for_profile,
+    is_proposal_kind_allowed_for_profile, required_authority_for_proposal,
 };
+pub use crate::mcp_session::{TurnYieldReason, TurnYieldSignal};
 use crate::reaper::{
     DOCKER_LABEL_OWNER_WORKFLOW_ID, DOCKER_LABEL_RUN_KIND, RUN_KIND_SESSION_TURN,
     parse_tsf_runner_name,
@@ -68,8 +74,313 @@ pub const DEFAULT_BOOTSTRAP_EGRESS_NETWORK: &str = "tsf-bootstrap-egress";
 /// Environment variable overriding the restricted provider-only egress network for `BootstrapContainer`.
 pub const BOOTSTRAP_EGRESS_NETWORK_ENV: &str = "TSF_BOOTSTRAP_EGRESS_NETWORK";
 
-/// Default per-turn execution deadline (`15 minutes`) enforced on disposable session containers.
-pub const DEFAULT_SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Default per-turn execution deadline (`20 minutes`, Spec §2.5) enforced on disposable session containers.
+pub const DEFAULT_SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
+/// Minimum clamped per-turn execution deadline in seconds (`60s`, Spec §2.5).
+pub const MIN_SESSION_TURN_TIMEOUT_SECS: u64 = 60;
+
+/// Maximum clamped per-turn execution deadline in seconds (`35 minutes`, Spec §2.5).
+pub const MAX_SESSION_TURN_TIMEOUT_SECS: u64 = 35 * 60;
+
+/// Maximum per-turn execution deadline (`35 minutes`, Spec §2.5).
+pub const MAX_SESSION_TURN_TIMEOUT: Duration = Duration::from_secs(MAX_SESSION_TURN_TIMEOUT_SECS);
+
+/// Return `true` iff `network` is an allowed dedicated restricted bootstrap egress network name.
+///
+/// Strictly rejects `host`, `bridge`, `default`, `none`, `container:*`, and arbitrary network names
+/// fail-closed. Only permits [`DEFAULT_BOOTSTRAP_EGRESS_NETWORK`] (`tsf-bootstrap-egress`) or a
+/// validated `tsf-bootstrap-egress-<profile>` restricted profile name (`[a-z0-9_-]`, <= 64 chars).
+pub fn is_valid_bootstrap_egress_network(network: &str) -> bool {
+    let trimmed = network.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    if trimmed == DEFAULT_BOOTSTRAP_EGRESS_NETWORK {
+        return true;
+    }
+    let Some(suffix) = trimmed
+        .strip_prefix("tsf-bootstrap-egress-")
+        .or_else(|| trimmed.strip_prefix("tsf-bootstrap-egress_"))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Sanitized, secret-free host facts snapshot passed via prompt/stdin into zero-mount
+/// `BootstrapContainer` turns (`host_onboarding`, Spec §1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapHostFacts {
+    pub os: String,
+    pub arch: String,
+    pub state_dir_present: bool,
+    pub host_toml_present: bool,
+    pub projects_toml_present: bool,
+    pub codex_auth_present: bool,
+    pub agy_auth_present: bool,
+    #[serde(default)]
+    pub completed_bootstrap_steps: Vec<String>,
+    #[serde(default)]
+    pub pending_bootstrap_steps: Vec<String>,
+}
+
+/// Collect a sanitized, secret-free [`BootstrapHostFacts`] snapshot from `state_dir` and
+/// `RunsLedger` (never includes tokens, keys, or raw private host filesystem paths).
+pub fn collect_sanitized_bootstrap_host_facts(
+    state_dir: Option<&Path>,
+    ledger: Option<&Arc<Mutex<RunsLedger>>>,
+) -> BootstrapHostFacts {
+    let state_dir_present = state_dir.is_some_and(Path::is_dir);
+    let host_toml_present = state_dir.is_some_and(|sd| sd.join("host.toml").is_file());
+    let projects_toml_present = state_dir.is_some_and(|sd| sd.join("projects.toml").is_file());
+    let codex_auth_present =
+        state_dir.is_some_and(|sd| crate::codex_auth::codex_runner_auth_path(sd).is_file());
+    let agy_auth_present = state_dir.is_some_and(|sd| {
+        let dir = sd.join("auth").join("agy-runner");
+        dir.join("antigravity-oauth-token").is_file() && dir.join("credential-user-scope").is_file()
+    });
+    let mut completed_bootstrap_steps = Vec::new();
+    let mut pending_bootstrap_steps = Vec::new();
+    if let Some(ledger_arc) = ledger
+        && let Ok(guard) = ledger_arc.lock()
+        && let Ok(steps) = guard.list_bootstrap_steps()
+    {
+        for step in steps {
+            if step.status.eq_ignore_ascii_case("completed")
+                || step.status.eq_ignore_ascii_case("verified")
+            {
+                completed_bootstrap_steps.push(step.step_id);
+            } else {
+                pending_bootstrap_steps.push(format!("{}:{}", step.step_id, step.status));
+            }
+        }
+    }
+    BootstrapHostFacts {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        state_dir_present,
+        host_toml_present,
+        projects_toml_present,
+        codex_auth_present,
+        agy_auth_present,
+        completed_bootstrap_steps,
+        pending_bootstrap_steps,
+    }
+}
+
+/// Structured proposal JSON envelope emitted on stdout by a zero-mount `BootstrapContainer`
+/// Codex turn and validated + persisted host-side into `RunsLedger` via
+/// `create_proposal_with_approval` (`LocalUds` authority required, zero host mounts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapProposalEnvelope {
+    pub proposal_kind: ProposalKind,
+    pub operation: String,
+    pub target: String,
+    pub summary: String,
+    pub canonical_payload: Value,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub diff_text: Option<String>,
+    #[serde(default)]
+    pub registry_revision: Option<String>,
+    #[serde(default)]
+    pub policy_revision: Option<String>,
+}
+
+/// Format a `BootstrapContainer` turn prompt carrying sanitized [`BootstrapHostFacts`] JSON and
+/// the structured `tsf.bootstrap_proposal` output protocol so Codex can propose host onboarding
+/// actions without any host bind-mount or Unix socket.
+pub fn format_bootstrap_turn_prompt(user_prompt: &str, facts: &BootstrapHostFacts) -> String {
+    let facts_json = serde_json::to_string_pretty(facts).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "## Sanitized HostFacts (read-only)\n```json\n{facts_json}\n```\n\n\
+         ## Structured Proposal Protocol (zero-mount BootstrapContainer)\n\
+         To propose a host onboarding action for operator approval, emit a single-line JSON envelope:\n\
+         `TSF_BOOTSTRAP_PROPOSAL: {{\"type\":\"tsf.bootstrap_proposal\",\"proposal_kind\":\"host_operation\",\"operation\":\"<allowed bootstrap.*/host.* op>\",\"target\":\"host\",\"summary\":\"<short summary>\",\"canonical_payload\":{{...}}}}`\n\
+         Never emit raw secrets or credentials.\n\n\
+         ## Operator Prompt\n{user_prompt}"
+    )
+}
+
+fn try_parse_bootstrap_proposal_value(val: &Value) -> Option<BootstrapProposalEnvelope> {
+    let obj = val.as_object()?;
+    let ty = obj.get("type").and_then(Value::as_str)?;
+    if ty != "tsf.bootstrap_proposal" {
+        return None;
+    }
+    serde_json::from_value::<BootstrapProposalEnvelope>(val.clone()).ok()
+}
+
+/// Extract validated-syntax [`BootstrapProposalEnvelope`] entries from free-form assistant text
+/// or standalone JSON lines (supporting `TSF_BOOTSTRAP_PROPOSAL: {...}` and raw JSON lines with
+/// `"type":"tsf.bootstrap_proposal"`).
+pub fn extract_bootstrap_proposals_from_text(text: &str) -> Vec<BootstrapProposalEnvelope> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = trimmed
+            .strip_prefix("TSF_BOOTSTRAP_PROPOSAL:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if candidate.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(candidate)
+            && let Some(env) = try_parse_bootstrap_proposal_value(&val)
+        {
+            out.push(env);
+        }
+    }
+    out
+}
+
+/// Extract [`BootstrapProposalEnvelope`] entries from raw container stdout JSONL lines and the
+/// final assistant message (inspecting direct JSON envelopes as well as Codex `agentMessage` /
+/// `agent_message` text payloads).
+pub fn extract_bootstrap_proposals_from_output(
+    stdout_lines: &[String],
+    final_message: &str,
+) -> Vec<BootstrapProposalEnvelope> {
+    let mut out = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+
+    let mut push_unique = |env: BootstrapProposalEnvelope| {
+        let key = format!(
+            "{}:{}:{}",
+            env.operation,
+            env.target,
+            serde_json::to_string(&env.canonical_payload).unwrap_or_default()
+        );
+        if seen_keys.insert(key) {
+            out.push(env);
+        }
+    };
+
+    for line in stdout_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(env) = try_parse_bootstrap_proposal_value(&val) {
+                push_unique(env);
+                continue;
+            }
+            for ptr in ["/params/item/text", "/item/text", "/result/response"] {
+                if let Some(txt) = val.pointer(ptr).and_then(Value::as_str) {
+                    for env in extract_bootstrap_proposals_from_text(txt) {
+                        push_unique(env);
+                    }
+                }
+            }
+        } else {
+            for env in extract_bootstrap_proposals_from_text(trimmed) {
+                push_unique(env);
+            }
+        }
+    }
+
+    for env in extract_bootstrap_proposals_from_text(final_message) {
+        push_unique(env);
+    }
+
+    out
+}
+
+/// Validate and persist structured `BootstrapProposalEnvelope`s from a `BootstrapContainer`
+/// (`HostOnboarding`) turn into `RunsLedger` via `create_proposal_with_approval`, enforcing the
+/// exact same profile/operation/authority guardrails as `tsf-mcp-session` (`LocalUds` authority,
+/// `ProposalOrigin::AgentTurn`, `validation_evidence_sha256: None`).
+pub fn persist_bootstrap_proposals_to_ledger(
+    ledger: &RunsLedger,
+    session_id: &str,
+    turn_id: &str,
+    authorized_principal: &str,
+    envelopes: &[BootstrapProposalEnvelope],
+    now_ms: i64,
+) -> Result<usize, SessionLedgerError> {
+    let mut persisted = 0usize;
+    for env in envelopes {
+        if !is_proposal_kind_allowed_for_profile(SessionProfile::HostOnboarding, env.proposal_kind)
+        {
+            tracing::warn!(
+                session_id,
+                turn_id,
+                proposal_kind = ?env.proposal_kind,
+                "rejecting disallowed bootstrap proposal_kind"
+            );
+            continue;
+        }
+        let operation = env.operation.trim();
+        if operation.is_empty()
+            || !is_operation_allowed_for_profile(SessionProfile::HostOnboarding, operation)
+        {
+            tracing::warn!(
+                session_id,
+                turn_id,
+                operation,
+                "rejecting disallowed bootstrap proposal operation"
+            );
+            continue;
+        }
+        let target = env.target.trim();
+        if target.is_empty() || target.contains('\0') || target.contains("..") {
+            tracing::warn!(
+                session_id,
+                turn_id,
+                target,
+                "rejecting invalid bootstrap proposal target"
+            );
+            continue;
+        }
+        if !env.canonical_payload.is_object() {
+            tracing::warn!(
+                session_id,
+                turn_id,
+                operation,
+                "rejecting bootstrap proposal with non-object canonical_payload"
+            );
+            continue;
+        }
+        let canonical_payload =
+            serde_json::to_string(&scrub_json_value(&env.canonical_payload))
+                .unwrap_or_else(|_| "{}".to_string());
+        let required_authority = required_authority_for_proposal(
+            SessionProfile::HostOnboarding,
+            env.proposal_kind,
+            operation,
+        );
+        ledger.create_proposal_with_approval(&CreateProposalAndApprovalParams {
+            session_id: session_id.to_string(),
+            turn_id: Some(turn_id.to_string()),
+            origin: ProposalOrigin::AgentTurn,
+            proposal_kind: env.proposal_kind,
+            operation: operation.to_string(),
+            target: target.to_string(),
+            base_sha: env.base_sha.clone(),
+            diff_text: env.diff_text.clone(),
+            canonical_payload,
+            validation_evidence_sha256: None,
+            registry_revision: env.registry_revision.clone(),
+            policy_revision: env
+                .policy_revision
+                .clone()
+                .or_else(|| Some(format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"))),
+            summary: scrub_secrets(&env.summary),
+            authorized_principal: authorized_principal.to_string(),
+            required_authority,
+            now_ms,
+        })?;
+        persisted += 1;
+    }
+    Ok(persisted)
+}
 
 /// Container-visible ephemeral home directory for `DisposableRunner` sessions.
 pub const CONTAINER_RUNNER_HOME: &str = "/home/runner";
@@ -428,6 +739,51 @@ pub fn render_mcp_session_config_json(
             "tsf-mcp-session": {
                 "command": tsf_bin,
                 "args": args
+            }
+        }
+    });
+    serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Render the staged AGY `.agents/mcp_config.json` / `$AGY_HOME/mcp_config.json` registering
+/// `tsf-session` against the exact container-visible `tsf` binary and host-brokered Unix socket
+/// (with eager tool loading and `background: "off"` for all tools allowed by `profile`).
+pub fn render_agy_mcp_session_config_json(
+    tsf_bin: &str,
+    profile: SessionProfile,
+    session_id: &str,
+    turn_id: &str,
+    broker_socket_container_path: Option<&str>,
+) -> String {
+    let mut args = vec![
+        "mcp-session".to_string(),
+        "--profile".to_string(),
+        profile.as_db_str().to_string(),
+        "--session-id".to_string(),
+        session_id.to_string(),
+        "--turn-id".to_string(),
+        turn_id.to_string(),
+    ];
+    if let Some(sock) = broker_socket_container_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--broker-socket".to_string());
+        args.push(sock.to_string());
+    }
+    let mut tools_map = serde_json::Map::new();
+    for tool_name in allowed_tools_for_profile(profile) {
+        tools_map.insert(
+            (*tool_name).to_string(),
+            json!({ "eager": true, "background": "off" }),
+        );
+    }
+    let cfg = json!({
+        "mcpServers": {
+            "tsf-session": {
+                "command": tsf_bin,
+                "args": args,
+                "tools": Value::Object(tools_map),
             }
         }
     });
@@ -2667,6 +3023,79 @@ impl RunsLedger {
         Ok(())
     }
 
+    /// Mark an active turn `completed` after cooperatively yielding on `approval.requested` or
+    /// `question.requested`, preserving `waiting_approval` / `waiting_input` on the session so
+    /// capacity leases release immediately without marking the turn failed (Spec §2.5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_turn_yielded(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        yield_reason: TurnYieldReason,
+        final_message: &str,
+        duration_ms: i64,
+        cli_session_ref: Option<&str>,
+        continuation_sha256: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), SessionLedgerError> {
+        let scrubbed_final = scrub_secrets(final_message);
+        let transitioned = {
+            let tx = ImmediateTx::begin(&self.conn)?;
+            let changed = self.conn.execute(
+                "UPDATE interactive_turns
+                 SET state = 'completed', finished_at_ms = ?2
+                 WHERE turn_id = ?1 AND state IN ('queued','running')",
+                params![turn_id, now_ms],
+            )?;
+            if changed > 0 {
+                let fallback_state = match yield_reason {
+                    TurnYieldReason::ApprovalRequested => "waiting_approval",
+                    TurnYieldReason::QuestionRequested => "waiting_input",
+                };
+                self.conn.execute(
+                    "UPDATE interactive_sessions
+                     SET state = CASE
+                             WHEN state IN ('waiting_approval','waiting_input','closed') THEN state
+                             ELSE ?2
+                         END,
+                         cli_session_ref = COALESCE(?3, cli_session_ref),
+                         continuation_sha256 = COALESCE(?4, continuation_sha256),
+                         updated_at_ms = ?5
+                     WHERE session_id = ?1",
+                    params![
+                        session_id,
+                        fallback_state,
+                        cli_session_ref,
+                        continuation_sha256,
+                        now_ms
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            changed > 0
+        };
+        if transitioned {
+            let payload = json!({
+                "turn_id": turn_id,
+                "status": "yielded_awaiting_operator",
+                "yielded_awaiting_operator": true,
+                "yield_reason": yield_reason.as_str(),
+                "duration_ms": duration_ms,
+                "final_message_redacted": scrubbed_final,
+                "cli_session_ref": cli_session_ref,
+                "continuation_sha256": continuation_sha256,
+            });
+            self.append_session_event(
+                session_id,
+                Some(turn_id),
+                SessionEventKind::TurnCompleted,
+                &payload,
+                now_ms,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Mark an active turn `failed` and commit `turn.failed` BEFORE waking listeners.
     #[allow(clippy::too_many_arguments)]
     pub fn mark_turn_failed(
@@ -2679,6 +3108,31 @@ impl RunsLedger {
         resumable: bool,
         now_ms: i64,
     ) -> Result<(), SessionLedgerError> {
+        let _ = self.mark_turn_failed_idempotent(
+            session_id,
+            turn_id,
+            failure_bucket,
+            fault_code,
+            message,
+            resumable,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    /// Idempotently mark an active turn `failed`, return the session to `idle` (unless closed),
+    /// and commit `turn.failed` BEFORE waking listeners. Returns `true` iff a transition occurred.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_turn_failed_idempotent(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        failure_bucket: &str,
+        fault_code: Option<&str>,
+        message: &str,
+        resumable: bool,
+        now_ms: i64,
+    ) -> Result<bool, SessionLedgerError> {
         let scrubbed_msg = scrub_secrets(message);
         let transitioned = {
             let tx = ImmediateTx::begin(&self.conn)?;
@@ -2719,7 +3173,7 @@ impl RunsLedger {
                 now_ms,
             )?;
         }
-        Ok(())
+        Ok(transitioned)
     }
 
     /// Idempotently mark an active turn `interrupted` from the session runtime (when not already
@@ -3425,6 +3879,8 @@ pub struct ExecuteTurnAttemptRequest {
     pub container_name: String,
     pub resumed_from_summary: bool,
     pub fallback_reason: Option<String>,
+    /// Optional per-turn execution deadline in seconds (clamped to `60s..=2100s`, 20m default / 35m max).
+    pub timeout_secs: Option<u64>,
 }
 
 /// Alias for [`ExecuteTurnAttemptRequest`].
@@ -3445,6 +3901,9 @@ pub struct ExecuteTurnAttemptOutput {
     pub interrupted: bool,
     /// True when the attempt exceeded [`DockerSessionContainerConfig::turn_timeout`].
     pub timed_out: bool,
+    /// Set when the attempt cooperatively yielded immediately upon persisting `approval.requested`
+    /// or `question.requested` so capacity leases are released with 0 idle RAM / CLI slots.
+    pub yielded_reason: Option<TurnYieldReason>,
     /// Container/CLI process exit code when known (`Some(0)` on clean exit; non-zero fails closed).
     pub exit_code: Option<i32>,
     /// Bounded scrubbed tail of stderr output captured from the disposable container.
@@ -3666,6 +4125,7 @@ pub fn build_session_container_run_args(
     mcp_host_dir: Option<&Path>,
     workspace_host_dir: Option<&Path>,
     broker_socket_host_path: Option<&Path>,
+    bootstrap_env_file: Option<&Path>,
 ) -> Result<Vec<String>, SessionRuntimeError> {
     validate_session_execution_mode(req.profile, req.execution_mode)?;
     validate_session_harness(
@@ -3724,16 +4184,19 @@ pub fn build_session_container_run_args(
     match req.execution_mode {
         SessionExecutionMode::BootstrapContainer => {
             // Strict BootstrapContainer isolation: digest-pinned image, dedicated restricted
-            // provider-only egress network (fail closed if empty), and ZERO host mounts!
+            // provider-only egress network (strict allowlist — fail closed on bridge/host/default/arbitrary),
+            // and ZERO host mounts! Refreshless short-lived credentials are passed ONLY via
+            // ephemeral 0600 `--env-file` (never host bind-mounts or refresh tokens).
             let net = cfg
                 .egress_network
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| is_valid_bootstrap_egress_network(s))
                 .ok_or_else(|| {
-                    SessionRuntimeError::Executor(
-                        "BootstrapContainer requires a non-empty restricted egress_network (default: tsf-bootstrap-egress)".into(),
-                    )
+                    SessionRuntimeError::Executor(format!(
+                        "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'), rejecting {:?}",
+                        cfg.egress_network
+                    ))
                 })?;
             args.extend([
                 format!("--network={net}"),
@@ -3748,6 +4211,10 @@ pub fn build_session_container_run_args(
                 "-e".to_string(),
                 "CODEX_HOME=/tmp/tsf-home/.codex".to_string(),
             ]);
+            if let Some(env_file) = bootstrap_env_file {
+                args.push("--env-file".to_string());
+                args.push(env_file.display().to_string());
+            }
         }
         SessionExecutionMode::DisposableRunner => {
             if let Some(net) = cfg
@@ -3935,9 +4402,76 @@ fn write_mode_0600(path: &Path, bytes: &[u8]) -> Result<(), SessionRuntimeError>
     Ok(())
 }
 
+/// RAII cleanup guard for an ephemeral `0600` `--env-file` delivering refreshless short-lived
+/// Codex credentials into a zero-mount `BootstrapContainer` (never contains `refresh_token`,
+/// never bind-mounted into the container, deleted immediately on Drop).
+struct EphemeralBootstrapEnvFile {
+    path: PathBuf,
+}
+
+impl EphemeralBootstrapEnvFile {
+    fn create_refreshless_if_present(
+        scratch_root: Option<&Path>,
+        state_dir: Option<&Path>,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<Self>, SessionRuntimeError> {
+        let Some(sd) = state_dir else {
+            return Ok(None);
+        };
+        let auth_src = crate::codex_auth::codex_runner_auth_path(sd);
+        if !auth_src.is_file() {
+            return Ok(None);
+        }
+        let refreshless = crate::codex_auth::synthesize_refreshless_codex_auth_json(sd).map_err(
+            |e| {
+                SessionRuntimeError::Executor(format!(
+                    "failed to synthesize refreshless bootstrap codex auth.json: {e}"
+                ))
+            },
+        )?;
+        let compact_val: Value = serde_json::from_str(&refreshless).map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed to parse synthesized refreshless bootstrap auth.json: {e}"
+            ))
+        })?;
+        let compact = serde_json::to_string(&compact_val).map_err(|e| {
+            SessionRuntimeError::Executor(format!(
+                "failed to serialize compact refreshless bootstrap auth.json: {e}"
+            ))
+        })?;
+        let base = scratch_root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::temp_dir().join("tsf-session-turns"));
+        fs::create_dir_all(&base)?;
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+        let path = base.join(format!(
+            "bootstrap-env-{}-{}-{}-{}.env",
+            sanitize_path_segment(session_id),
+            sanitize_path_segment(turn_id),
+            std::process::id(),
+            rand_u16_nonce()
+        ));
+        let content = format!("TSF_BOOTSTRAP_CODEX_AUTH_JSON={compact}\n");
+        write_mode_0600(&path, content.as_bytes())?;
+        Ok(Some(Self { path }))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralBootstrapEnvFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Stage ephemeral vendor home subdirs and factory-owned provider credentials (`<state_dir>/auth/...`)
 /// with `0600` permissions inside `home_dir` (wiped automatically when [`EphemeralTurnStagingDir`]
-/// drops). Never reads operator personal `~/.codex`, `~/.gemini`, or `~/.claude` directories.
+/// drops). Never reads operator personal `~/.codex`, `~/.gemini`, or `~/.claude` directories, and
+/// NEVER copies factory Codex `refresh_token` bytes into disposable containers.
 fn stage_provider_credentials_into_home(
     state_dir: Option<&Path>,
     home_dir: &Path,
@@ -3952,10 +4486,17 @@ fn stage_provider_credentials_into_home(
             let _ = fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o700));
             let _ = fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o700));
             if let Some(sd) = state_dir {
-                let auth_src = sd.join("auth").join("codex-runner").join("auth.json");
+                let auth_src = crate::codex_auth::codex_runner_auth_path(sd);
                 if auth_src.is_file() {
-                    let bytes = fs::read(&auth_src)?;
-                    write_mode_0600(&codex_dir.join("auth.json"), &bytes)?;
+                    let refreshless =
+                        crate::codex_auth::synthesize_refreshless_codex_auth_json(sd).map_err(
+                            |e| {
+                                SessionRuntimeError::Executor(format!(
+                                    "failed to synthesize refreshless codex auth.json: {e}"
+                                ))
+                            },
+                        )?;
+                    write_mode_0600(&codex_dir.join("auth.json"), refreshless.as_bytes())?;
                 }
             }
         }
@@ -4188,8 +4729,17 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             let mut staging: Option<EphemeralTurnStagingDir> = None;
             let mut staged_workspace: Option<PathBuf> = None;
             let mut broker_guard: Option<McpSessionHostBroker> = None;
+            let mut bootstrap_env_file: Option<EphemeralBootstrapEnvFile> = None;
+            let yield_signal = TurnYieldSignal::new();
 
-            if !is_bootstrap {
+            if is_bootstrap {
+                bootstrap_env_file = EphemeralBootstrapEnvFile::create_refreshless_if_present(
+                    self.config.scratch_root.as_deref(),
+                    self.config.state_dir.as_deref(),
+                    &req.session_id,
+                    &req.turn_id,
+                )?;
+            } else {
                 let st = EphemeralTurnStagingDir::create(
                     self.config.scratch_root.as_deref(),
                     &req.session_id,
@@ -4207,7 +4757,8 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 }
 
                 // Start per-turn host-brokered `tsf-mcp-session` Unix socket when host state_dir +
-                // authoritative RunsLedger are configured.
+                // authoritative RunsLedger are configured, wired with cooperative `yield_signal`
+                // so `approval.requested` / `question.requested` immediately releases capacity!
                 if let (Some(state_dir), Some(ledger)) =
                     (self.config.state_dir.as_deref(), self.config.ledger.as_ref())
                 {
@@ -4227,11 +4778,12 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     if let Some(ref ws) = staged_workspace {
                         mcp_ctx = mcp_ctx.with_workspace_root(ws);
                     }
-                    let broker = McpSessionHostBroker::bind_for_turn(
+                    let broker = McpSessionHostBroker::bind_for_turn_with_yield(
                         state_dir,
                         &req.turn_id,
                         mcp_ctx,
                         Arc::clone(ledger),
+                        Some(yield_signal.clone()),
                     )
                     .map_err(|e| {
                         SessionRuntimeError::Executor(format!(
@@ -4253,10 +4805,51 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 );
                 let mcp_config_file = st.mcp_dir.join("tsf-mcp-session.json");
                 write_mode_0600(&mcp_config_file, mcp_json.as_bytes())?;
+
+                // Wire host-brokered `tsf-session` MCP config for AGY inside staged ephemeral dirs
+                // (`.agents/mcp_config.json`, `$HOME/.gemini/config/mcp_config.json`,
+                // `$AGY_HOME/mcp_config.json`, and ephemeral cloned workspace `.agents/mcp_config.json`).
+                if req.adapter_kind == InteractiveCliAdapterKind::AgyStreamJson {
+                    let agy_mcp_json = render_agy_mcp_session_config_json(
+                        &self.config.tsf_bin_container_path,
+                        req.profile,
+                        &req.session_id,
+                        &req.turn_id,
+                        broker_sock_container,
+                    );
+                    let agy_bytes = agy_mcp_json.as_bytes();
+                    write_mode_0600(&st.mcp_dir.join(".agents").join("mcp_config.json"), agy_bytes)?;
+                    write_mode_0600(&st.home_dir.join(".agents").join("mcp_config.json"), agy_bytes)?;
+                    write_mode_0600(
+                        &st.home_dir.join(".gemini").join("config").join("mcp_config.json"),
+                        agy_bytes,
+                    )?;
+                    write_mode_0600(
+                        &st.home_dir
+                            .join(".gemini")
+                            .join("antigravity-cli")
+                            .join("mcp_config.json"),
+                        agy_bytes,
+                    )?;
+                    if staged_workspace.as_deref() == Some(st.workspace_dir.as_path()) {
+                        write_mode_0600(
+                            &st.workspace_dir.join(".agents").join("mcp_config.json"),
+                            agy_bytes,
+                        )?;
+                    }
+                }
                 staging = Some(st);
             }
 
-            // 2. Build CLI invocation and hardened `docker run -i --rm --init` argv.
+            // 2. Compute effective turn deadline (20m default / 35m max, Spec §2.5), build CLI
+            //    invocation and hardened `docker run -i --rm --init` argv.
+            let effective_timeout = match req.timeout_secs {
+                Some(secs) => Duration::from_secs(secs.clamp(
+                    MIN_SESSION_TURN_TIMEOUT_SECS,
+                    MAX_SESSION_TURN_TIMEOUT_SECS,
+                )),
+                None => self.config.turn_timeout.min(MAX_SESSION_TURN_TIMEOUT),
+            };
             let broker_sock_container = broker_guard
                 .as_ref()
                 .map(|_| CONTAINER_MCP_BROKER_SOCKET_PATH);
@@ -4271,7 +4864,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 req.profile,
                 &req.session_id,
                 &req.turn_id,
-                self.config.turn_timeout.as_secs().max(1),
+                effective_timeout.as_secs().max(1),
             );
             let run_args = build_session_container_run_args(
                 &req,
@@ -4282,6 +4875,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 staging.as_ref().map(|s| s.mcp_dir.as_path()),
                 staged_workspace.as_deref(),
                 broker_guard.as_ref().map(|b| b.socket_path()),
+                bootstrap_env_file.as_ref().map(EphemeralBootstrapEnvFile::path),
             )?;
 
             // 3. Spawn real ephemeral container with piped stdin/stdout/stderr.
@@ -4325,12 +4919,13 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             let mut stdout_lines = Vec::new();
             let mut interrupted = false;
             let mut timed_out = false;
+            let mut yielded_reason: Option<TurnYieldReason> = None;
 
             // 4. Execute streaming loop (with real interactive Codex app-server JSON-RPC handshake
             // keeping stdin open across `initialize` -> `initialized` -> `thread/start|resume` ->
-            // `turn/start` with extracted `threadId`), strictly bounded by `self.config.turn_timeout`!
+            // `turn/start` with extracted `threadId`), strictly bounded by `effective_timeout`!
             let stream_result: Result<Result<(), SessionRuntimeError>, tokio::time::error::Elapsed> =
-                tokio::time::timeout(self.config.turn_timeout, async {
+                tokio::time::timeout(effective_timeout, async {
                     if req.adapter_kind == InteractiveCliAdapterKind::CodexAppServer {
                         #[derive(Clone, Copy, PartialEq, Eq)]
                         enum CodexHandshakeStage {
@@ -4373,6 +4968,10 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                             tokio::select! {
                                 _ = cancel.cancelled() => {
                                     interrupted = true;
+                                    break;
+                                }
+                                reason = yield_signal.yielded() => {
+                                    yielded_reason = Some(reason);
                                     break;
                                 }
                                 next = lines_reader.next_line() => {
@@ -4542,6 +5141,10 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                                     interrupted = true;
                                     break;
                                 }
+                                reason = yield_signal.yielded() => {
+                                    yielded_reason = Some(reason);
+                                    break;
+                                }
                                 next = lines_reader.next_line() => {
                                     match next {
                                         Ok(Some(line)) => {
@@ -4585,7 +5188,8 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     return Err(err);
                 }
                 Ok(Ok(())) => {
-                    if interrupted {
+                    if interrupted || yielded_reason.is_some() {
+                        drop(stdin_opt.take());
                         let _ = Self::kill_docker_container(
                             &self.config.docker_bin,
                             &req.container_name,
@@ -4600,7 +5204,16 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 SessionRuntimeError::Executor(format!("failed waiting on session container: {e}"))
             })?;
             let stderr_raw = match stderr_task {
-                Some(h) => h.await.unwrap_or_default(),
+                Some(h) => {
+                    if timed_out || interrupted || yielded_reason.is_some() {
+                        match tokio::time::timeout(Duration::from_millis(200), h).await {
+                            Ok(Ok(s)) => s,
+                            _ => String::new(),
+                        }
+                    } else {
+                        h.await.unwrap_or_default()
+                    }
+                }
                 None => String::new(),
             };
             let stderr_tail = {
@@ -4611,6 +5224,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             if let Some(broker) = broker_guard.take() {
                 broker.shutdown().await;
             }
+            drop(bootstrap_env_file.take());
 
             if timed_out {
                 return Ok(ExecuteTurnAttemptOutput {
@@ -4620,9 +5234,31 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     cli_session_ref: None,
                     interrupted: false,
                     timed_out: true,
+                    yielded_reason: None,
                     exit_code: None,
                     stderr_tail,
                     continuation_oversized: false,
+                });
+            }
+
+            if let Some(y_reason) = yielded_reason.or_else(|| yield_signal.reason()) {
+                let (extracted_continuation_files, continuation_oversized) =
+                    if let Some(ref st) = staging {
+                        capture_continuation_dir(&st.continuation_dir)?
+                    } else {
+                        (BTreeMap::new(), false)
+                    };
+                return Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines,
+                    extracted_continuation_files,
+                    resume_failed_reason: None,
+                    cli_session_ref: None,
+                    interrupted: false,
+                    timed_out: false,
+                    yielded_reason: Some(y_reason),
+                    exit_code: None,
+                    stderr_tail,
+                    continuation_oversized,
                 });
             }
 
@@ -4634,6 +5270,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                     cli_session_ref: None,
                     interrupted: true,
                     timed_out: false,
+                    yielded_reason: None,
                     exit_code: status.code(),
                     stderr_tail,
                     continuation_oversized: false,
@@ -4658,6 +5295,7 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 cli_session_ref: None,
                 interrupted: false,
                 timed_out: false,
+                yielded_reason: None,
                 exit_code,
                 stderr_tail,
                 continuation_oversized,
@@ -4744,6 +5382,8 @@ pub struct RunInteractiveTurnRequest {
     pub adapter_mode: Option<String>,
     pub model: Option<String>,
     pub prompt: String,
+    /// Optional per-turn execution deadline in seconds (clamped to `60s..=2100s`, 20m default / 35m max).
+    pub timeout_secs: Option<u64>,
 }
 
 /// Outcome returned by [`InteractiveSessionRuntime::execute_turn`].
@@ -4757,6 +5397,8 @@ pub struct RunInteractiveTurnOutcome {
     pub resumed_from_summary: bool,
     pub fallback_reason: Option<String>,
     pub committed_events: usize,
+    pub yielded_awaiting_operator: bool,
+    pub yield_reason: Option<TurnYieldReason>,
 }
 
 #[derive(Clone)]
@@ -4805,6 +5447,7 @@ impl Drop for ActiveTurnPermitGuard {
 /// `/interrupt` cancellation + container teardown.
 pub struct InteractiveSessionRuntime {
     ledger: Arc<Mutex<RunsLedger>>,
+    state_dir: PathBuf,
     continuations: ContinuationStore,
     executor: Arc<dyn SessionTurnExecutor>,
     caps: SessionConcurrencyCaps,
@@ -4818,9 +5461,11 @@ impl InteractiveSessionRuntime {
         state_dir: impl AsRef<Path>,
         executor: Arc<dyn SessionTurnExecutor>,
     ) -> Self {
+        let state_dir_buf = state_dir.as_ref().to_path_buf();
         Self {
             ledger,
-            continuations: ContinuationStore::new(state_dir),
+            continuations: ContinuationStore::new(&state_dir_buf),
+            state_dir: state_dir_buf,
             executor,
             caps: SessionConcurrencyCaps::default(),
             allow_claude_opt_in: false,
@@ -5111,6 +5756,17 @@ impl InteractiveSessionRuntime {
             }
         };
 
+        // For zero-mount `BootstrapContainer` turns, enrich the turn prompt with sanitized
+        // `BootstrapHostFacts` JSON + structured `tsf.bootstrap_proposal` output instructions so
+        // Codex can inspect host state and emit typed approval proposals with ZERO host mounts.
+        if req.execution_mode == SessionExecutionMode::BootstrapContainer {
+            let facts = collect_sanitized_bootstrap_host_facts(
+                Some(self.state_dir.as_path()),
+                Some(&self.ledger),
+            );
+            effective_prompt = format_bootstrap_turn_prompt(&effective_prompt, &facts);
+        }
+
         // 2. Execute attempt while streaming stdout lines live into SQLite + SSE listeners
         // (with automatic single-retry fallback to transcript summary if CLI refuses resume).
         let mut attempt_out: ExecuteTurnAttemptOutput;
@@ -5137,6 +5793,7 @@ impl InteractiveSessionRuntime {
                 container_name: container_name.to_string(),
                 resumed_from_summary,
                 fallback_reason: fallback_reason.clone(),
+                timeout_secs: req.timeout_secs,
             };
 
             let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
@@ -5208,6 +5865,8 @@ impl InteractiveSessionRuntime {
                     resumed_from_summary,
                     fallback_reason,
                     committed_events: committed.max(1),
+                    yielded_awaiting_operator: false,
+                    yield_reason: None,
                 });
             }
 
@@ -5259,7 +5918,7 @@ impl InteractiveSessionRuntime {
             .or(cli_session_ref);
         let mut saved_sha: Option<String> = cont_meta.continuation_sha256.clone();
 
-        // 3. Verify timeout, exit status & terminal event presence (FAIL CLOSED!).
+        // 3. Verify timeout, cooperative yield, exit status & terminal event presence (FAIL CLOSED!).
         if attempt_out.timed_out {
             let guard = self
                 .ledger
@@ -5283,6 +5942,61 @@ impl InteractiveSessionRuntime {
                 resumed_from_summary,
                 fallback_reason,
                 committed_events: committer.summary().committed_events + 1,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
+            });
+        }
+
+        // Cooperative yield on `approval.requested` or `question.requested`: save any captured
+        // continuation, finalize the turn cleanly as `Completed` while preserving
+        // `waiting_approval` / `waiting_input` on the session, and return immediately so
+        // `InteractiveTurnWorkflow` releases Runner RAM + CLI slots right away (Spec §2.5).
+        if let Some(yield_reason) = attempt_out.yielded_reason {
+            if !attempt_out.continuation_oversized
+                && let Some(ref c_ref) = final_cli_ref
+                && !attempt_out.extracted_continuation_files.is_empty()
+            {
+                let guard = self.ledger.lock().map_err(|_| {
+                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                })?;
+                if let Ok(saved) = self.continuations.save_sanitized_bundle(
+                    &guard,
+                    &req.session_id,
+                    adapter_kind.harness_str(),
+                    c_ref,
+                    &attempt_out.extracted_continuation_files,
+                    finished_ms,
+                ) {
+                    saved_sha = Some(saved.sha256);
+                }
+            }
+            let final_msg = committer.summary().final_message.clone();
+            {
+                let guard = self.ledger.lock().map_err(|_| {
+                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                })?;
+                guard.mark_turn_yielded(
+                    &req.session_id,
+                    &req.turn_id,
+                    yield_reason,
+                    &final_msg,
+                    duration_ms,
+                    final_cli_ref.as_deref(),
+                    saved_sha.as_deref(),
+                    finished_ms,
+                )?;
+            }
+            return Ok(RunInteractiveTurnOutcome {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                state: SessionTurnState::Completed,
+                cli_session_ref: final_cli_ref,
+                continuation_sha256: saved_sha,
+                resumed_from_summary,
+                fallback_reason,
+                committed_events: committer.summary().committed_events + 1,
+                yielded_awaiting_operator: true,
+                yield_reason: Some(yield_reason),
             });
         }
 
@@ -5296,6 +6010,8 @@ impl InteractiveSessionRuntime {
                 resumed_from_summary,
                 fallback_reason,
                 committed_events: committer.summary().committed_events,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -5337,6 +6053,8 @@ impl InteractiveSessionRuntime {
                 resumed_from_summary,
                 fallback_reason,
                 committed_events: committed,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -5350,6 +6068,8 @@ impl InteractiveSessionRuntime {
                 resumed_from_summary,
                 fallback_reason,
                 committed_events: committer.summary().committed_events,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -5376,6 +6096,8 @@ impl InteractiveSessionRuntime {
                 resumed_from_summary,
                 fallback_reason,
                 committed_events: committer.summary().committed_events + 1,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -5404,6 +6126,8 @@ impl InteractiveSessionRuntime {
                 resumed_from_summary,
                 fallback_reason,
                 committed_events: committer.summary().committed_events + 1,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -5468,8 +6192,33 @@ impl InteractiveSessionRuntime {
             }
         }
 
-        // 5. Finalize completed turn truthfully.
+        // 5. For zero-mount `BootstrapContainer` turns, parse any structured `tsf.bootstrap_proposal`
+        //    JSON envelopes emitted by Codex on stdout and persist validated proposals into
+        //    `RunsLedger` BEFORE finalizing the turn (preserving `waiting_approval`).
         let final_msg = committer.summary().final_message.clone();
+        let mut persisted_bootstrap_proposals = 0usize;
+        if req.execution_mode == SessionExecutionMode::BootstrapContainer {
+            let envelopes =
+                extract_bootstrap_proposals_from_output(&attempt_out.stdout_lines, &final_msg);
+            if !envelopes.is_empty() {
+                let principal = session_principal
+                    .clone()
+                    .unwrap_or_else(|| format!("session:{}", req.session_id));
+                let guard = self.ledger.lock().map_err(|_| {
+                    SessionRuntimeError::Executor("runs-ledger mutex poisoned".into())
+                })?;
+                persisted_bootstrap_proposals = persist_bootstrap_proposals_to_ledger(
+                    &guard,
+                    &req.session_id,
+                    &req.turn_id,
+                    &principal,
+                    &envelopes,
+                    finished_ms,
+                )?;
+            }
+        }
+
+        // 6. Finalize completed turn truthfully.
         {
             let guard = self
                 .ledger
@@ -5494,7 +6243,11 @@ impl InteractiveSessionRuntime {
             continuation_sha256: saved_sha,
             resumed_from_summary,
             fallback_reason,
-            committed_events: committer.summary().committed_events + 1,
+            committed_events: committer.summary().committed_events
+                + 1
+                + persisted_bootstrap_proposals,
+            yielded_awaiting_operator: false,
+            yield_reason: None,
         })
     }
 

@@ -26,7 +26,8 @@ use tsf_policy::console_contracts::{SessionExecutionMode, SessionProfile, Sessio
 use tsf_policy::id::RunId;
 
 use crate::activities::{
-    ExecuteInteractiveTurnInput, MarkSessionTurnInterruptedInput, OrchestratorActivities,
+    ExecuteInteractiveTurnInput, MarkSessionTurnFailedInput, MarkSessionTurnInterruptedInput,
+    OrchestratorActivities,
 };
 use crate::coordinator::{CapacityCoordinatorWorkflow, WorkflowLeaseRequest};
 use crate::run::LeaseGrantNotice;
@@ -104,6 +105,10 @@ pub struct InteractiveTurnWorkflowOutput {
     pub error_summary: Option<String>,
     #[serde(default)]
     pub committed_events: usize,
+    #[serde(default)]
+    pub yielded_awaiting_operator: bool,
+    #[serde(default)]
+    pub yield_reason: Option<String>,
 }
 
 /// Live query snapshot exposed by `InteractiveTurnWorkflow::status`.
@@ -234,6 +239,35 @@ async fn mark_turn_interrupted_best_effort(
         .await;
 }
 
+async fn mark_turn_failed_best_effort(
+    ctx: &mut WorkflowContext<InteractiveTurnWorkflow>,
+    session_id: &str,
+    turn_id: &str,
+    failure_bucket: &str,
+    fault_code: Option<&str>,
+    error_message: &str,
+) {
+    let detached = WorkflowCancellationToken::new();
+    let opts = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
+        .task_queue(ORCHESTRATOR_TASK_QUEUE)
+        .cancellation_token(detached)
+        .build();
+    let _ = ctx
+        .execute_activity(
+            OrchestratorActivities::mark_session_turn_failed,
+            MarkSessionTurnFailedInput {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
+                failure_bucket: failure_bucket.to_string(),
+                fault_code: fault_code.map(str::to_string),
+                error_message: error_message.to_string(),
+                resumable: true,
+            },
+            opts,
+        )
+        .await;
+}
+
 #[workflow_methods]
 impl InteractiveTurnWorkflow {
     #[run]
@@ -274,6 +308,8 @@ impl InteractiveTurnWorkflow {
                 interrupt_reason: Some(reason),
                 error_summary: None,
                 committed_events: 0,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -333,9 +369,21 @@ impl InteractiveTurnWorkflow {
                     interrupt_reason: Some(reason),
                     error_summary: None,
                     committed_events: 0,
+                    yielded_awaiting_operator: false,
+                    yield_reason: None,
                 });
             }
             ctx.state_mut(|s| s.phase = "failed_lease_request".into());
+            let err_msg = format!("failed to request P3 capacity lease from '{coord_id}': {err}");
+            mark_turn_failed_best_effort(
+                ctx,
+                &input.session_id,
+                &input.turn_id,
+                "capacity_admission_failed",
+                Some("lease_request_failed"),
+                &err_msg,
+            )
+            .await;
             return Ok(InteractiveTurnWorkflowOutput {
                 session_id: input.session_id,
                 turn_id: input.turn_id,
@@ -345,10 +393,10 @@ impl InteractiveTurnWorkflow {
                 lease_released: true,
                 interrupted: false,
                 interrupt_reason: None,
-                error_summary: Some(format!(
-                    "failed to request P3 capacity lease from '{coord_id}': {err}"
-                )),
+                error_summary: Some(err_msg),
                 committed_events: 0,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -388,6 +436,8 @@ impl InteractiveTurnWorkflow {
                 interrupt_reason: Some(reason),
                 error_summary: None,
                 committed_events: 0,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -398,8 +448,8 @@ impl InteractiveTurnWorkflow {
             s.phase = "executing_turn".into();
         });
 
-        let turn_timeout =
-            Duration::from_secs(clamp_interactive_turn_timeout_secs(input.max_duration_secs));
+        let turn_timeout_secs = clamp_interactive_turn_timeout_secs(input.max_duration_secs);
+        let turn_timeout = Duration::from_secs(turn_timeout_secs);
         let heartbeat_timeout = interactive_heartbeat_timeout(input.timing);
         let act_token = WorkflowCancellationToken::new();
 
@@ -422,6 +472,7 @@ impl InteractiveTurnWorkflow {
             adapter_mode: input.adapter_mode.clone(),
             model: input.model.clone(),
             prompt: input.prompt.clone(),
+            timeout_secs: Some(turn_timeout_secs),
         };
 
         let (act_res, interrupted_reason) = {
@@ -479,7 +530,13 @@ impl InteractiveTurnWorkflow {
                 } else {
                     out.state
                 };
-                ctx.state_mut(|s| s.phase = final_state.as_db_str().into());
+                ctx.state_mut(|s| {
+                    s.phase = if out.yielded_awaiting_operator && !was_interrupted {
+                        "yielded_awaiting_operator".into()
+                    } else {
+                        final_state.as_db_str().into()
+                    };
+                });
                 Ok(InteractiveTurnWorkflowOutput {
                     session_id: input.session_id,
                     turn_id: input.turn_id,
@@ -491,6 +548,12 @@ impl InteractiveTurnWorkflow {
                     interrupt_reason: interrupted_reason,
                     error_summary: None,
                     committed_events: out.committed_events,
+                    yielded_awaiting_operator: out.yielded_awaiting_operator && !was_interrupted,
+                    yield_reason: if out.yielded_awaiting_operator && !was_interrupted {
+                        out.yield_reason
+                    } else {
+                        None
+                    },
                 })
             }
             Err(err) => {
@@ -520,8 +583,27 @@ impl InteractiveTurnWorkflow {
                         interrupt_reason: Some(reason),
                         error_summary: None,
                         committed_events: 0,
+                        yielded_awaiting_operator: false,
+                        yield_reason: None,
                     })
                 } else {
+                    let err_msg = err.to_string();
+                    let err_lower = err_msg.to_ascii_lowercase();
+                    let (failure_bucket, fault_code) =
+                        if err_lower.contains("timeout") || err_lower.contains("timedout") {
+                            ("timeout_exceeded", Some("activity_timeout"))
+                        } else {
+                            ("runner_fault", Some("activity_failed"))
+                        };
+                    mark_turn_failed_best_effort(
+                        ctx,
+                        &input.session_id,
+                        &input.turn_id,
+                        failure_bucket,
+                        fault_code,
+                        &err_msg,
+                    )
+                    .await;
                     ctx.state_mut(|s| s.phase = "failed".into());
                     Ok(InteractiveTurnWorkflowOutput {
                         session_id: input.session_id,
@@ -532,8 +614,10 @@ impl InteractiveTurnWorkflow {
                         lease_released,
                         interrupted: false,
                         interrupt_reason: None,
-                        error_summary: Some(err.to_string()),
+                        error_summary: Some(err_msg),
                         committed_events: 0,
+                        yielded_awaiting_operator: false,
+                        yield_reason: None,
                     })
                 }
             }

@@ -1178,6 +1178,37 @@ impl RunsLedger {
         Ok(active_turn_id)
     }
 
+    /// Return all active (`queued` or `running`) turn IDs for `session_id` persisted in SQLite
+    /// (survives ingress restarts so `/interrupt` and `/close` always discover live turn workflows).
+    pub fn list_active_turn_ids(&self, session_id: &str) -> Result<Vec<String>, SessionLedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id FROM interactive_turns
+             WHERE session_id = ?1 AND state IN ('queued','running')
+             ORDER BY turn_index ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![session_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Verify active writer lease for `session_id` WITHOUT mutating SQLite, and return all
+    /// currently active (`queued` or `running`) turn IDs so callers can signal Temporal BEFORE
+    /// transitioning ledger state (failing closed on transport errors without falsely closing or
+    /// interrupting the session).
+    pub fn verify_session_writer_and_list_active_turns(
+        &self,
+        session_id: &str,
+        caller_device_id: &str,
+        writer_revision: i64,
+        now_ms: i64,
+    ) -> Result<Vec<String>, SessionLedgerError> {
+        let session = load_session_summary_conn(&self.conn, session_id)?
+            .ok_or_else(|| SessionLedgerError::NotFound(session_id.to_string()))?;
+        verify_active_writer_lease(&session, caller_device_id, writer_revision, now_ms)?;
+        self.list_active_turn_ids(session_id)
+    }
+
     /// Return the currently active (`queued` or `running`) turn for a session, if any.
     pub fn get_active_turn(
         &self,

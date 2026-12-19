@@ -721,10 +721,12 @@ pub async fn run_ingress_daemon(
     })
     .with_state_dir(state_dir.clone())
     .with_session_dispatcher(Arc::new(
-        LiveSessionTurnDispatcher::new(session_runtime).with_temporal_client(Arc::new(
-            TemporalInteractiveTurnClient::new(temporal_client.clone())
-                .with_coordinator(COORDINATOR_WORKFLOW_ID),
-        )),
+        LiveSessionTurnDispatcher::new(session_runtime)
+            .with_require_temporal_for_disposable_runner(true)
+            .with_temporal_client(Arc::new(
+                TemporalInteractiveTurnClient::new(temporal_client.clone())
+                    .with_coordinator(COORDINATOR_WORKFLOW_ID),
+            )),
     ))
     .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
     .with_webhook_processor(Arc::clone(&processor))

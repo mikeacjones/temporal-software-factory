@@ -115,7 +115,7 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
     };
     use tsf_policy::id::RunId;
     use tsf_workflows::activities::{
-        ExecuteInteractiveTurnInput, MarkSessionTurnInterruptedInput,
+        ExecuteInteractiveTurnInput, MarkSessionTurnFailedInput, MarkSessionTurnInterruptedInput,
     };
 
     // 1. Unconfigured worker fails closed on both new Spec §2.5 activities.
@@ -137,6 +137,7 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
                 adapter_mode: Some("stream_json".into()),
                 model: None,
                 prompt: "hello".into(),
+                timeout_secs: None,
             },
         )
         .await;
@@ -158,6 +159,24 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
     assert!(
         mark_err.is_err(),
         "unconfigured mark_session_turn_interrupted must fail closed"
+    );
+
+    let fail_err = unconfigured
+        .run(
+            OrchestratorActivitiesImpl::mark_session_turn_failed,
+            MarkSessionTurnFailedInput {
+                session_id: "ses_1".into(),
+                turn_id: "trn_1".into(),
+                failure_bucket: "capacity_admission_failed".into(),
+                fault_code: Some("lease_request_failed".into()),
+                error_message: "coordinator unavailable".into(),
+                resumable: true,
+            },
+        )
+        .await;
+    assert!(
+        fail_err.is_err(),
+        "unconfigured mark_session_turn_failed must fail closed"
     );
 
     // 2. Configured worker propagates exact `run_id` into `tsf-session-<run_id>` container name
@@ -267,6 +286,7 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
                 adapter_mode: Some("app_server".into()),
                 model: Some("gpt-6.3-astra".into()),
                 prompt: "say hi".into(),
+                timeout_secs: Some(1_800),
             },
         )
         .await
@@ -282,6 +302,7 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
             reqs[0].owner_workflow_id,
             format!("session-turn/{sid}/{tid_done}")
         );
+        assert_eq!(reqs[0].timeout_secs, Some(1_800));
     }
 
     // Submit a second queued turn and verify `mark_session_turn_interrupted` transitions it cleanly.
@@ -318,4 +339,65 @@ async fn orchestrator_activities_binds_interactive_turn_propagates_run_id_and_ha
     let turns = ledger.lock().unwrap().list_session_turns(&sid).unwrap();
     let t2_row = turns.iter().find(|t| t.turn_id == tid2).unwrap();
     assert_eq!(t2_row.state, SessionTurnState::Interrupted);
+
+    // Submit a third queued turn and verify `mark_session_turn_failed` transitions it to Failed
+    // and returns the session to Idle idempotently (#4).
+    let tid3 = {
+        let guard = ledger.lock().unwrap();
+        let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+        guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sid.clone(),
+                caller_device_id: "dev-1".into(),
+                idempotency_key: "turn-3".into(),
+                prompt: "admission fail turn".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: sess.writer_revision,
+                now_ms: 1_700_000_000_300,
+            })
+            .unwrap()
+            .turn_id
+    };
+    let fail_out = env
+        .run(
+            OrchestratorActivitiesImpl::mark_session_turn_failed,
+            MarkSessionTurnFailedInput {
+                session_id: sid.clone(),
+                turn_id: tid3.clone(),
+                failure_bucket: "capacity_admission_failed".into(),
+                fault_code: Some("lease_request_failed".into()),
+                error_message: "coordinator unreachable".into(),
+                resumable: true,
+            },
+        )
+        .await
+        .expect("mark_session_turn_failed succeeded");
+    assert!(fail_out.transitioned);
+    let fail_out_dup = env
+        .run(
+            OrchestratorActivitiesImpl::mark_session_turn_failed,
+            MarkSessionTurnFailedInput {
+                session_id: sid.clone(),
+                turn_id: tid3.clone(),
+                failure_bucket: "capacity_admission_failed".into(),
+                fault_code: Some("lease_request_failed".into()),
+                error_message: "coordinator unreachable".into(),
+                resumable: true,
+            },
+        )
+        .await
+        .expect("idempotent second mark_session_turn_failed succeeded");
+    assert!(!fail_out_dup.transitioned);
+
+    let guard = ledger.lock().unwrap();
+    let turns = guard.list_session_turns(&sid).unwrap();
+    let t3_row = turns.iter().find(|t| t.turn_id == tid3).unwrap();
+    assert_eq!(t3_row.state, SessionTurnState::Failed);
+    assert_eq!(
+        t3_row.failure_bucket.as_deref(),
+        Some("capacity_admission_failed")
+    );
+    let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+    assert_eq!(sess.state, tsf_policy::console_contracts::SessionState::Idle);
 }

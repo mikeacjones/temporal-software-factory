@@ -61,7 +61,8 @@ use tsf_workflows::activities::{
     FetchWorkItemContextOutput, FinalizeClimbCheckOutcomeInput, FinalizeClimbCheckOutcomeOutput,
     FinalizePublicReleaseInput, FinalizePublicReleaseOutput, IngestPublicIssueInput,
     IngestPublicIssueOutput, LookupBaseCheckCacheInput, LookupClimbBaseScoreInput,
-    MarkSessionTurnInterruptedInput, MarkSessionTurnInterruptedOutput,
+    MarkSessionTurnFailedInput, MarkSessionTurnFailedOutput, MarkSessionTurnInterruptedInput,
+    MarkSessionTurnInterruptedOutput,
     PersistUpstreamAssessmentInput, PersistUpstreamAssessmentOutput, PollTestFlightProcessingInput,
     PollTestFlightProcessingOutput, PollUpstreamWatchInput, PollUpstreamWatchOutput,
     PreparePublicReleaseTreeInput, PreparePublicReleaseTreeOutput, ProvisionRepositoryInput,
@@ -1611,6 +1612,8 @@ impl OrchestratorActivitiesImpl {
                 resumed_from_summary: false,
                 fallback_reason: None,
                 committed_events: 0,
+                yielded_awaiting_operator: false,
+                yield_reason: None,
             });
         }
 
@@ -1624,6 +1627,7 @@ impl OrchestratorActivitiesImpl {
             adapter_mode: input.adapter_mode.clone(),
             model: input.model.clone(),
             prompt: input.prompt.clone(),
+            timeout_secs: input.timeout_secs,
         };
 
         // Register active turn handle synchronously before spawning cancellation watcher so
@@ -1700,6 +1704,8 @@ impl OrchestratorActivitiesImpl {
                 resumed_from_summary: out.resumed_from_summary,
                 fallback_reason: out.fallback_reason,
                 committed_events: out.committed_events,
+                yielded_awaiting_operator: out.yielded_awaiting_operator,
+                yield_reason: out.yield_reason.map(|r| r.as_str().to_string()),
             }),
             Err(err) => Err(ActivityError::Application(Box::new(
                 ApplicationFailure::non_retryable(err.to_string()),
@@ -1745,6 +1751,48 @@ impl OrchestratorActivitiesImpl {
                 })?
         };
         Ok(MarkSessionTurnInterruptedOutput { transitioned })
+    }
+
+    #[activity(definition = tsf_workflows::activities::MarkSessionTurnFailed)]
+    pub async fn mark_session_turn_failed(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: MarkSessionTurnFailedInput,
+    ) -> Result<MarkSessionTurnFailedOutput, ActivityError> {
+        let ledger = self
+            .ledger
+            .as_ref()
+            .or_else(|| self.interactive_session_runtime.as_ref().map(|r| r.ledger()));
+        let Some(ledger) = ledger else {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(
+                    "RunsLedger not configured on this worker for MarkSessionTurnFailed",
+                ),
+            )));
+        };
+        let transitioned = {
+            let guard = ledger.lock().map_err(|_| {
+                ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                    "runs-ledger mutex poisoned",
+                )))
+            })?;
+            guard
+                .mark_turn_failed_idempotent(
+                    &input.session_id,
+                    &input.turn_id,
+                    &input.failure_bucket,
+                    input.fault_code.as_deref(),
+                    &input.error_message,
+                    input.resumable,
+                    current_unix_ms(),
+                )
+                .map_err(|e| {
+                    ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                        e.to_string(),
+                    )))
+                })?
+        };
+        Ok(MarkSessionTurnFailedOutput { transitioned })
     }
 }
 

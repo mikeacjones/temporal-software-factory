@@ -9,8 +9,8 @@ use temporalio_client::{
 use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
 use thiserror::Error;
 use tsf_workflows::{
-    CapacityCoordinatorWorkflow, ReleaseStagingWorkflow, RunWorkflow, ScheduledTriggerWorkflow,
-    UpgradeWorkflow, WorkItemWorkflow,
+    CapacityCoordinatorWorkflow, InteractiveTurnWorkflow, ReleaseStagingWorkflow, RunWorkflow,
+    ScheduledTriggerWorkflow, UpgradeWorkflow, WorkItemWorkflow,
 };
 
 #[derive(Debug, Error)]
@@ -53,6 +53,8 @@ pub fn build_replayer() -> Result<WorkflowReplayer, ReplayVerifyError> {
         .register_workflow::<WorkItemWorkflow>()
         .map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))?
         .register_workflow::<ReleaseStagingWorkflow>()
+        .map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))?
+        .register_workflow::<InteractiveTurnWorkflow>()
         .map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))?
         .build();
     WorkflowReplayer::new(opts).map_err(|e| ReplayVerifyError::ReplayerInit(e.to_string()))
@@ -131,4 +133,15 @@ pub async fn verify_live_running_workflows(client: &Client) -> Result<usize, Rep
     }
 
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_replayer_registers_interactive_turn_workflow() {
+        let replayer = build_replayer().expect("replayer must initialize with InteractiveTurnWorkflow");
+        drop(replayer);
+    }
 }

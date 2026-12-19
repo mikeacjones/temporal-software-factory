@@ -44,14 +44,15 @@ use tsf_adapters::reaper::{
 };
 use tsf_adapters::session_runtime::{
     ContinuationRestoreOutcome, ContinuationStore, DEFAULT_BOOTSTRAP_EGRESS_NETWORK,
-    DockerSessionContainerConfig, DockerSessionContainerExecutor, ExecuteTurnAttemptOutput,
-    ExecuteTurnAttemptRequest, InteractiveCliAdapterKind, InteractiveSessionRuntime,
-    MAX_CONTINUATION_BUNDLE_BYTES, RunInteractiveTurnRequest, SessionConcurrencyCaps,
-    SessionRuntimeError, SessionTurnExecutor, TurnCancellationToken, TurnStreamCommitter,
-    build_cli_turn_invocation, build_disposable_turn_container_args, capture_continuation_dir,
-    default_harness_for_profile, is_allowed_continuation_file, is_digest_pinned_image,
-    is_disallowed_continuation_file, session_turn_workflow_id, validate_session_execution_mode,
-    validate_session_harness, vendor_continuation_container_dir,
+    DEFAULT_SESSION_TURN_TIMEOUT, DockerSessionContainerConfig, DockerSessionContainerExecutor,
+    ExecuteTurnAttemptOutput, ExecuteTurnAttemptRequest, InteractiveCliAdapterKind,
+    InteractiveSessionRuntime, MAX_CONTINUATION_BUNDLE_BYTES, MAX_SESSION_TURN_TIMEOUT,
+    RunInteractiveTurnRequest, SessionConcurrencyCaps, SessionRuntimeError, SessionTurnExecutor,
+    TurnCancellationToken, TurnStreamCommitter, TurnYieldReason, build_cli_turn_invocation,
+    build_disposable_turn_container_args, capture_continuation_dir, default_harness_for_profile,
+    extract_bootstrap_proposals_from_text, is_allowed_continuation_file, is_digest_pinned_image,
+    is_disallowed_continuation_file, is_valid_bootstrap_egress_network, session_turn_workflow_id,
+    validate_session_execution_mode, validate_session_harness, vendor_continuation_container_dir,
 };
 use tsf_policy::console_contracts::{
     CallerAuthority, ProposalOrigin, RequiredAuthority, SessionEventKind, SessionExecutionMode,
@@ -476,6 +477,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Check build failure".into(),
+            timeout_secs: None,
         })
         .await
         .expect("turn 1");
@@ -523,6 +525,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Continue check".into(),
+            timeout_secs: None,
         })
         .await
         .expect("turn 2");
@@ -576,6 +579,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "What was the build error?".into(),
+            timeout_secs: None,
         })
         .await
         .expect("turn 3");
@@ -623,6 +627,7 @@ async fn continuation_save_verify_restore_and_transcript_summary_fallback_on_has
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Retry after CLI upgrade".into(),
+            timeout_secs: None,
         })
         .await
         .expect("turn 4");
@@ -803,6 +808,7 @@ async fn zero_bare_host_invariant_concurrency_caps_and_clean_interrupt() {
         adapter_mode: Some("stream_json".into()),
         model: None,
         prompt: "Long turn A".into(),
+        timeout_secs: None,
     };
     let (cancel_a, container_a) = runtime.check_and_register_turn(&req_a).expect("register A");
 
@@ -817,6 +823,7 @@ async fn zero_bare_host_invariant_concurrency_caps_and_clean_interrupt() {
         adapter_mode: Some("stream_json".into()),
         model: None,
         prompt: "Long turn B".into(),
+        timeout_secs: None,
     };
     assert!(matches!(
         runtime.check_and_register_turn(&req_b),
@@ -1640,6 +1647,7 @@ fi
                 adapter_mode: Some("app_server".into()),
                 model: Some("gpt-6.3-astra".into()),
                 prompt: "Check repo readiness".into(),
+                timeout_secs: None,
             })
             .await
     });
@@ -1755,6 +1763,7 @@ fi
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Second turn restoring continuation".into(),
+            timeout_secs: None,
         })
         .await
         .expect("turn 2");
@@ -1827,6 +1836,7 @@ fi
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Crash test".into(),
+            timeout_secs: None,
         })
         .await
         .expect("non-zero exit returns Failed outcome");
@@ -1893,6 +1903,7 @@ fi
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Silent EOF test".into(),
+            timeout_secs: None,
         })
         .await
         .expect("missing terminal event returns Failed outcome");
@@ -1976,6 +1987,7 @@ async fn harness_policy_and_failed_launch_cleanup_never_wedge_session() {
             adapter_mode: Some("stream_json".into()),
             model: None,
             prompt: "Try disabled claude".into(),
+            timeout_secs: None,
         })
         .await
         .expect_err("claude must be rejected without allow_claude_opt_in");
@@ -2018,6 +2030,7 @@ async fn harness_policy_and_failed_launch_cleanup_never_wedge_session() {
             adapter_mode: Some("stream_json".into()),
             model: Some("gemini-4-neon-high".into()),
             prompt: "Now use agy".into(),
+            timeout_secs: None,
         })
         .await
         .expect("follow-up turn succeeds");
@@ -2135,6 +2148,7 @@ async fn continuation_strict_allowlist_and_oversized_16mib_graceful_fallback() {
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Generate huge state".into(),
+            timeout_secs: None,
         })
         .await
         .expect("oversized continuation MUST NOT fail turn");
@@ -2183,6 +2197,7 @@ async fn continuation_strict_allowlist_and_oversized_16mib_graceful_fallback() {
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Follow up after oversize".into(),
+            timeout_secs: None,
         })
         .await
         .expect("turn 2 after oversize");
@@ -2671,6 +2686,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
             adapter_mode: Some("app_server".into()),
             model: None,
             prompt: "Unpinned test".into(),
+            timeout_secs: None,
         })
         .await
         .expect_err("unpinned bootstrap image MUST fail closed");
@@ -2706,6 +2722,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
             adapter_mode: Some("app_server".into()),
             model: None,
             prompt: "Empty net test".into(),
+            timeout_secs: None,
         })
         .await
         .expect_err("empty egress_network MUST fail closed");
@@ -2745,6 +2762,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
             adapter_mode: Some("app_server".into()),
             model: None,
             prompt: "Hardened bootstrap".into(),
+            timeout_secs: None,
         })
         .await
         .expect("pinned bootstrap succeeds");
@@ -2834,6 +2852,7 @@ sleep 10
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Hang forever".into(),
+            timeout_secs: None,
         })
         .await
         .expect("timeout returns Failed outcome");
@@ -2901,10 +2920,26 @@ async fn disposable_runner_stages_pinned_mirror_workspace_provider_auth_and_host
         .unwrap();
     assert!(clone_bare.status.success());
 
-    // 2. Stage factory-owned Codex provider auth under `<state_dir>/auth/codex-runner/auth.json`.
+    // 2. Stage factory-owned Codex provider auth under `<state_dir>/auth/codex-runner/auth.json`
+    //    WITH a factory refresh_token so we prove refresh_token NEVER leaks into containers (#5).
     let codex_auth_dir = state_dir.join("auth").join("codex-runner");
     fs::create_dir_all(&codex_auth_dir).unwrap();
-    fs::write(codex_auth_dir.join("auth.json"), r#"{"token":"factory_staged"}"#).unwrap();
+    fs::write(
+        codex_auth_dir.join("auth.json"),
+        serde_json::to_string_pretty(&json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": null,
+            "last_refresh": "2026-12-19T00:00:00Z",
+            "tokens": {
+                "id_token": "id_tok_factory_staged",
+                "access_token": "acc_tok_factory_staged",
+                "refresh_token": "rt_SECRET_FACTORY_REFRESH_MUST_NEVER_LEAK",
+                "account_id": "acct_factory_1"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 
     // 3. Seed a feature for `proj-widget` in host RunsLedger and create a pinned session.
     let (sid, tid) = {
@@ -3072,6 +3107,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
             adapter_mode: Some("app_server".into()),
             model: Some("gpt-6.3-astra".into()),
             prompt: "Inspect pinned sha".into(),
+            timeout_secs: None,
         })
         .await
         .expect("pinned turn succeeds");
@@ -3080,10 +3116,20 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"
         fs::read_to_string(capture_dir.join("version.txt")).unwrap().trim(),
         "pinned-v1"
     );
+    let staged_auth_raw = fs::read_to_string(capture_dir.join("staged_auth.json")).unwrap();
+    let staged_auth_json: Value = serde_json::from_str(&staged_auth_raw).unwrap();
+    assert_eq!(staged_auth_json["auth_mode"], "chatgptAuthTokens");
+    assert_eq!(
+        staged_auth_json["tokens"]["access_token"],
+        "acc_tok_factory_staged"
+    );
+    assert_eq!(
+        staged_auth_json["tokens"]["refresh_token"], "",
+        "staged container auth.json MUST have empty refresh_token (#5)"
+    );
     assert!(
-        fs::read_to_string(capture_dir.join("staged_auth.json"))
-            .unwrap()
-            .contains("factory_staged")
+        !staged_auth_raw.contains("rt_SECRET_FACTORY_REFRESH_MUST_NEVER_LEAK"),
+        "factory refresh_token MUST NEVER enter container staging dir (#5)"
     );
     assert_eq!(
         fs::read_to_string(capture_dir.join("sock.txt")).unwrap().trim(),
@@ -3262,4 +3308,505 @@ async fn mcp_session_denies_unbound_project_scope_and_rejects_non_object_payload
     }
     assert_eq!(payload_resps[3]["error"]["code"], JSONRPC_ERR_PROFILE_DENIED);
     assert_eq!(payload_resps[3]["error"]["data"]["code"], "target_scope_denied");
+}
+
+#[tokio::test]
+async fn bootstrap_container_strict_egress_allowlist_refreshless_env_file_and_structured_proposals() {
+    // 1. Verify Spec §2.5 turn timeout constants (20m default / 35m max, #18).
+    assert_eq!(DEFAULT_SESSION_TURN_TIMEOUT, Duration::from_secs(20 * 60));
+    assert_eq!(MAX_SESSION_TURN_TIMEOUT, Duration::from_secs(35 * 60));
+
+    // 2. Verify strict egress allowlist for BootstrapContainer (#6).
+    assert!(is_valid_bootstrap_egress_network("tsf-bootstrap-egress"));
+    assert!(is_valid_bootstrap_egress_network("tsf-bootstrap-egress-openai"));
+    assert!(is_valid_bootstrap_egress_network("tsf-bootstrap-egress_v2"));
+    for bad in [
+        "",
+        "   ",
+        "bridge",
+        "host",
+        "default",
+        "none",
+        "container:foo",
+        "custom-net",
+        "tsf-bootstrap-egress-",
+        "tsf-bootstrap-egress-UPPER",
+        "tsf-bootstrap-egress/../escape",
+    ] {
+        assert!(
+            !is_valid_bootstrap_egress_network(bad),
+            "network '{bad}' MUST be rejected for BootstrapContainer"
+        );
+    }
+
+    let (tmp, ledger) = open_temp_ledger();
+    let state_dir = tmp.path();
+    let pinned_image =
+        "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Stage factory Codex auth containing a refresh_token that MUST NEVER reach BootstrapContainer.
+    let codex_auth_dir = state_dir.join("auth").join("codex-runner");
+    fs::create_dir_all(&codex_auth_dir).unwrap();
+    fs::write(
+        codex_auth_dir.join("auth.json"),
+        serde_json::to_string_pretty(&json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": null,
+            "last_refresh": "2026-12-19T00:00:00Z",
+            "tokens": {
+                "id_token": "id_boot_1",
+                "access_token": "acc_boot_short_lived",
+                "refresh_token": "rt_BOOTSTRAP_SECRET_MUST_NOT_LEAK",
+                "account_id": "acct_boot"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let capture_dir = state_dir.join("boot-sec-cap");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let fake_docker = state_dir.join("fake-docker-boot-sec.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--env-file" ]; then
+    cp "$arg" "$CAPTURE_DIR/env_file.txt"
+  fi
+  PREV="$arg"
+done
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-boot"}}}}'
+IFS= read -r _
+IFS= read -r _
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_boot_sec"}}}}}}'
+IFS= read -r TURN_FRAME
+printf '%s\n' "$TURN_FRAME" > "$CAPTURE_DIR/turn_frame.json"
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/started","params":{{"threadId":"thr_boot_sec","model":"gpt-6.3-astra"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"id":"m1","type":"agentMessage","text":"Proposing prereq check.\nTSF_BOOTSTRAP_PROPOSAL: {{\"type\":\"tsf.bootstrap_proposal\",\"proposal_kind\":\"host_operation\",\"operation\":\"bootstrap.probe_prerequisites\",\"target\":\"host\",\"summary\":\"Probe host prerequisites\",\"canonical_payload\":{{\"step\":\"B0\"}}}}\nTSF_BOOTSTRAP_PROPOSAL: {{\"type\":\"tsf.bootstrap_proposal\",\"proposal_kind\":\"config_change\",\"operation\":\"workitem.create_issue\",\"target\":\"host\",\"summary\":\"Disallowed op\",\"canonical_payload\":{{}}}}"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}'
+"#,
+            capture = capture_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Reject `"bridge"` and `"host"` fail-closed!
+    for disallowed_net in ["bridge", "host", "default"] {
+        let (sid_bad, tid_bad) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::HostOnboarding,
+            SessionExecutionMode::BootstrapContainer,
+            "codex",
+            "Disallowed network",
+            &format!("boot-net-{disallowed_net}"),
+        );
+        let rt_bad = InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            state_dir,
+            Arc::new(DockerSessionContainerExecutor::new(
+                DockerSessionContainerConfig::default()
+                    .with_docker_bin(&fake_docker)
+                    .with_bootstrap_image(pinned_image)
+                    .with_egress_network(disallowed_net)
+                    .with_state_dir(state_dir),
+            )),
+        );
+        let err = rt_bad
+            .execute_turn(RunInteractiveTurnRequest {
+                session_id: sid_bad,
+                turn_id: tid_bad,
+                run_id: None,
+                profile: SessionProfile::HostOnboarding,
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                harness: "codex".into(),
+                adapter_mode: Some("app_server".into()),
+                model: None,
+                prompt: "Disallowed network".into(),
+                timeout_secs: None,
+            })
+            .await
+            .expect_err("disallowed egress network MUST fail closed");
+        assert!(err.to_string().contains("egress_network"));
+    }
+
+    // 4. Execute valid BootstrapContainer turn: zero `-v`/`--mount`, refreshless `--env-file`
+    //    without refresh_token, sanitized HostFacts in prompt, and structured proposal persisted!
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Check my Mac host prerequisites",
+        "boot-structured-prop",
+    );
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        state_dir,
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_bootstrap_image(pinned_image)
+                .with_egress_network("tsf-bootstrap-egress-openai")
+                .with_state_dir(state_dir)
+                .with_ledger(Arc::clone(&ledger)),
+        )),
+    );
+    let out = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            run_id: None,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "Check my Mac host prerequisites".into(),
+            timeout_secs: Some(1_800),
+        })
+        .await
+        .expect("bootstrap turn succeeds");
+    assert_eq!(out.state, SessionTurnState::Completed);
+
+    // Zero host mounts (`-v` / `--volume` / `--mount`)!
+    let argv = fs::read_to_string(capture_dir.join("argv.txt")).unwrap();
+    let argv_lines: Vec<&str> = argv.lines().collect();
+    assert!(!argv_lines.iter().any(|a| matches!(*a, "-v" | "--volume" | "--mount")));
+    assert!(argv_lines.contains(&"--network=tsf-bootstrap-egress-openai"));
+    assert!(argv_lines.contains(&"--env-file"));
+
+    // `--env-file` has refreshless access_token and ZERO refresh_token!
+    let env_file_raw = fs::read_to_string(capture_dir.join("env_file.txt")).unwrap();
+    assert!(env_file_raw.starts_with("TSF_BOOTSTRAP_CODEX_AUTH_JSON="));
+    assert!(env_file_raw.contains("acc_boot_short_lived"));
+    assert!(env_file_raw.contains("chatgptAuthTokens"));
+    assert!(
+        !env_file_raw.contains("rt_BOOTSTRAP_SECRET_MUST_NOT_LEAK"),
+        "refresh_token MUST NEVER appear in BootstrapContainer --env-file (#5/#6)"
+    );
+
+    // Prompt sent to Codex includes sanitized HostFacts JSON (without secrets)!
+    let turn_frame = fs::read_to_string(capture_dir.join("turn_frame.json")).unwrap();
+    assert!(turn_frame.contains("Sanitized HostFacts"));
+    assert!(turn_frame.contains("codex_auth_present"));
+    assert!(turn_frame.contains("TSF_BOOTSTRAP_PROPOSAL"));
+    assert!(!turn_frame.contains("rt_BOOTSTRAP_SECRET_MUST_NOT_LEAK"));
+    assert!(!turn_frame.contains("acc_boot_short_lived"));
+
+    // Valid structured BootstrapProposal persisted to RunsLedger with LocalUds authority;
+    // disallowed `workitem.create_issue` proposal was rejected!
+    let guard = ledger.lock().unwrap();
+    let proposals = guard.list_session_proposals(&sid).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].operation, "bootstrap.probe_prerequisites");
+    assert_eq!(proposals[0].origin, ProposalOrigin::AgentTurn);
+    let approvals = guard.list_session_approvals(&sid, true).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].required_authority, RequiredAuthority::LocalUds);
+    let session = guard.get_interactive_session(&sid).unwrap().unwrap();
+    assert_eq!(session.state, SessionState::WaitingApproval);
+
+    // Direct parser unit check
+    let parsed = extract_bootstrap_proposals_from_text(
+        r#"TSF_BOOTSTRAP_PROPOSAL: {"type":"tsf.bootstrap_proposal","proposal_kind":"host_operation","operation":"bootstrap.probe_prerequisites","target":"host","summary":"Probe","canonical_payload":{"ok":true}}"#,
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].operation, "bootstrap.probe_prerequisites");
+}
+
+#[tokio::test]
+async fn agy_disposable_runner_stages_and_mounts_brokered_mcp_config() {
+    let (tmp, ledger) = open_temp_ledger();
+    let state_dir = tmp.path();
+    let capture_dir = state_dir.join("agy-mcp-cap");
+    fs::create_dir_all(&capture_dir).unwrap();
+
+    let fake_docker = state_dir.join("fake-docker-agy-mcp.sh");
+    fs::write(
+        &fake_docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
+HOME_HOST=""
+MCP_HOST=""
+SOCK_HOST=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-v" ]; then
+    case "$arg" in
+      *:/home/runner:rw) HOME_HOST="${{arg%:/home/runner:rw}}" ;;
+      *:/run/tsf-mcp:ro) MCP_HOST="${{arg%:/run/tsf-mcp:ro}}" ;;
+      *:/run/tsf-mcp/broker.sock:rw) SOCK_HOST="${{arg%:/run/tsf-mcp/broker.sock:rw}}" ;;
+    esac
+  fi
+  PREV="$arg"
+done
+cp "$HOME_HOST/.agents/mcp_config.json" "$CAPTURE_DIR/home_agents_mcp.json"
+cp "$HOME_HOST/.gemini/antigravity-cli/mcp_config.json" "$CAPTURE_DIR/agy_home_mcp.json"
+cp "$HOME_HOST/.gemini/config/mcp_config.json" "$CAPTURE_DIR/gemini_cfg_mcp.json"
+cp "$MCP_HOST/.agents/mcp_config.json" "$CAPTURE_DIR/mcp_dir_agents_mcp.json"
+if [ -S "$SOCK_HOST" ]; then echo "socket_ok" > "$CAPTURE_DIR/sock.txt"; fi
+
+printf '%s\n' '{{"event":"init","conversation_id":"conv_agy_mcp","init":{{"model":"gemini-4-neon-high"}}}}'
+printf '%s\n' '{{"event":"result","conversation_id":"conv_agy_mcp","result":{{"response":"AGY MCP wired."}}}}'
+"#,
+            capture = capture_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "agy",
+        "Verify AGY MCP wiring",
+        "agy-mcp-wire",
+    );
+    let rt = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        state_dir,
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&fake_docker)
+                .with_state_dir(state_dir)
+                .with_ledger(Arc::clone(&ledger)),
+        )),
+    );
+    let out = rt
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: Some("stream_json".into()),
+            model: Some("gemini-4-neon-high".into()),
+            prompt: "Verify AGY MCP wiring".into(),
+            timeout_secs: Some(1_500),
+        })
+        .await
+        .expect("agy turn succeeds");
+    assert_eq!(out.state, SessionTurnState::Completed);
+
+    // Verify all staged AGY MCP config files point at `/usr/local/bin/tsf mcp-session ... --broker-socket /run/tsf-mcp/broker.sock` (#7).
+    for file in [
+        "home_agents_mcp.json",
+        "agy_home_mcp.json",
+        "gemini_cfg_mcp.json",
+        "mcp_dir_agents_mcp.json",
+    ] {
+        let raw = fs::read_to_string(capture_dir.join(file)).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        let srv = &parsed["mcpServers"]["tsf-session"];
+        assert_eq!(srv["command"], "/usr/local/bin/tsf", "file={file}");
+        let args: Vec<&str> = srv["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(args[0], "mcp-session");
+        assert!(args.contains(&"--broker-socket"));
+        assert!(args.contains(&CONTAINER_MCP_BROKER_SOCKET_PATH));
+        assert!(args.contains(&sid.as_str()));
+        assert!(args.contains(&tid.as_str()));
+    }
+    assert_eq!(
+        fs::read_to_string(capture_dir.join("sock.txt")).unwrap().trim(),
+        "socket_ok"
+    );
+    // Also verify `--print-timeout 1500s` was propagated from `timeout_secs: Some(1_500)` (#18).
+    let argv = fs::read_to_string(capture_dir.join("argv.txt")).unwrap();
+    assert!(argv.contains("1500s"));
+}
+
+#[tokio::test]
+async fn mcp_propose_action_and_request_question_yield_immediately_and_stop_container() {
+    let (tmp, ledger) = open_temp_ledger();
+    let state_dir = tmp.path();
+
+    for (case_name, tool_call, expected_yield, expected_state) in [
+        (
+            "propose_action",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_PROPOSE_ACTION,
+                    "arguments": {
+                        "proposal_kind": "config_change",
+                        "operation": "workitem.create_issue",
+                        "target": "demo-proj",
+                        "summary": "Create follow-up issue",
+                        "canonical_payload": { "project_id": "demo-proj", "title": "Fix bug" }
+                    }
+                }
+            }),
+            TurnYieldReason::ApprovalRequested,
+            SessionState::WaitingApproval,
+        ),
+        (
+            "request_question",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SESSION_REQUEST_QUESTION,
+                    "arguments": {
+                        "title": "Confirm target branch",
+                        "instructions_md": "Should we target main or release?",
+                        "input_kind": "choice",
+                        "options": ["main", "release"]
+                    }
+                }
+            }),
+            TurnYieldReason::QuestionRequested,
+            SessionState::WaitingInput,
+        ),
+    ] {
+        let capture_dir = state_dir.join(format!("yield-cap-{case_name}"));
+        fs::create_dir_all(&capture_dir).unwrap();
+        let fake_docker = state_dir.join(format!("fake-docker-yield-{case_name}.sh"));
+        fs::write(
+            &fake_docker,
+            format!(
+                r#"#!/bin/sh
+set -eu
+CAPTURE_DIR="{capture}"
+if [ "${{1:-}}" = "rm" ]; then
+  printf '%s\n' "$*" >> "$CAPTURE_DIR/killed.log"
+  exit 0
+fi
+SOCK_HOST=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-v" ]; then
+    case "$arg" in
+      *:/run/tsf-mcp/broker.sock:rw) SOCK_HOST="${{arg%:/run/tsf-mcp/broker.sock:rw}}" ;;
+    esac
+  fi
+  PREV="$arg"
+done
+printf '%s' "$SOCK_HOST" > "$CAPTURE_DIR/sock_path.txt"
+printf '%s\n' '{{"event":"init","conversation_id":"conv_yield","init":{{"model":"gemini-4-neon-high"}}}}'
+printf '%s\n' '{{"event":"agent_response","agent_response":{{"text_delta":"Need operator action."}}}}'
+exec sleep 30
+"#,
+                capture = capture_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (sid, tid) = create_test_session_and_turn(
+            &ledger,
+            SessionProfile::ProjectAssist,
+            SessionExecutionMode::DisposableRunner,
+            "agy",
+            "Perform action requiring operator",
+            &format!("yield-{case_name}"),
+        );
+        let rt = Arc::new(InteractiveSessionRuntime::new(
+            Arc::clone(&ledger),
+            state_dir,
+            Arc::new(DockerSessionContainerExecutor::new(
+                DockerSessionContainerConfig::default()
+                    .with_docker_bin(&fake_docker)
+                    .with_state_dir(state_dir)
+                    .with_ledger(Arc::clone(&ledger))
+                    .with_turn_timeout(Duration::from_secs(30)),
+            )),
+        ));
+
+        let rt_task = Arc::clone(&rt);
+        let sid_task = sid.clone();
+        let tid_task = tid.clone();
+        let turn_handle = tokio::spawn(async move {
+            rt_task
+                .execute_turn(RunInteractiveTurnRequest {
+                    session_id: sid_task,
+                    turn_id: tid_task,
+                    run_id: None,
+                    profile: SessionProfile::ProjectAssist,
+                    execution_mode: SessionExecutionMode::DisposableRunner,
+                    harness: "agy".into(),
+                    adapter_mode: Some("stream_json".into()),
+                    model: Some("gemini-4-neon-high".into()),
+                    prompt: "Perform action requiring operator".into(),
+                    timeout_secs: None,
+                })
+                .await
+        });
+
+        // Wait for fake container to publish its live mounted broker socket path.
+        let sock_file = capture_dir.join("sock_path.txt");
+        let sock_path = loop {
+            if let Ok(raw) = fs::read_to_string(&sock_file)
+                && !raw.trim().is_empty()
+                && Path::new(raw.trim()).exists()
+            {
+                break PathBuf::from(raw.trim());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+
+        // Call `session_propose_action` / `session_request_question` over the live host broker socket.
+        let req_payload = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            tool_call
+        );
+        let mut out_buf = Vec::new();
+        proxy_stdio_to_broker_socket(&sock_path, req_payload.as_bytes(), &mut out_buf)
+            .await
+            .expect("broker tool call succeeds");
+        let resp_str = String::from_utf8(out_buf).unwrap();
+        assert!(
+            !resp_str.contains("\"error\""),
+            "broker tool call returned JSON-RPC error (case={case_name}): {resp_str}"
+        );
+
+        // Turn MUST yield and stop the container immediately (well under the 30s sleep)!
+        let out = tokio::time::timeout(Duration::from_secs(5), turn_handle)
+            .await
+            .expect("turn MUST yield immediately without waiting 30s")
+            .expect("join ok")
+            .expect("turn returned Ok outcome");
+        assert_eq!(
+            out.state,
+            SessionTurnState::Completed,
+            "yielded turn MUST NOT be marked Failed (case={case_name})"
+        );
+        assert!(out.yielded_awaiting_operator);
+        assert_eq!(out.yield_reason, Some(expected_yield));
+
+        let killed_log = fs::read_to_string(capture_dir.join("killed.log")).unwrap_or_default();
+        assert!(
+            killed_log.contains("rm -f tsf-session-"),
+            "container MUST be stopped via docker rm -f on yield (case={case_name})"
+        );
+
+        let guard = ledger.lock().unwrap();
+        let sess = guard.get_interactive_session(&sid).unwrap().unwrap();
+        assert_eq!(sess.state, expected_state, "case={case_name}");
+        let turns = guard.list_session_turns(&sid).unwrap();
+        assert_eq!(turns[0].state, SessionTurnState::Completed, "case={case_name}");
+    }
 }
