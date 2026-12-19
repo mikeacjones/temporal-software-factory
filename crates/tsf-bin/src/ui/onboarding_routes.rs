@@ -15,10 +15,10 @@
 //!   `HostOnboardingDryRunCheckVerifier` before Approval Card #1 and Approval Card #2.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::future::Future;
-use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -31,12 +31,14 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tsf_activities::automerge::RulesetProtectionReconciler;
 use tsf_adapters::crypto::sha256_hex;
 use tsf_adapters::git_mirror::GitAuth;
 use tsf_adapters::host_checks::{CheckStatus, DEFAULT_GH_BIN, DEFAULT_SOFTNET_PATH, check_softnet_suid};
 use tsf_adapters::keychain::random_hex;
 use tsf_adapters::ledger_sessions::{
-    CreateProposalAndApprovalParams, CreateSessionParams, SessionLedgerError, scrub_secrets,
+    AttachSessionParams, CreateProposalAndApprovalParams, CreateSessionParams, SessionLedgerError,
+    scrub_secrets,
 };
 use tsf_adapters::runner::DEFAULT_LINUX_RUNNER_IMAGE;
 use tsf_policy::config::{
@@ -44,10 +46,11 @@ use tsf_policy::config::{
     RunnerPool, ScheduledTicketPolicy,
 };
 use tsf_policy::console_contracts::{
-    ApprovalDecisionRequest, ApprovalManifest, ConflictErrorResponse, ConsoleOperation,
-    ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY, ERROR_CODE_LOCAL_UDS_REQUIRED,
-    ForbiddenErrorResponse, ProposalKind, ProposalOrigin, RequiredAuthority, SessionExecutionMode,
-    SessionProfile, SessionProposalDto, check_operation_authority,
+    ApprovalDecisionRequest, ApprovalManifest, ApprovalStatus, AttachmentMode,
+    ConflictErrorResponse, ConsoleOperation, ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
+    ERROR_CODE_LOCAL_UDS_REQUIRED, ForbiddenErrorResponse, ProposalKind, ProposalOrigin,
+    RequiredAuthority, SessionExecutionMode, SessionProfile, SessionProposalDto,
+    check_operation_authority,
 };
 
 use crate::project::resolve_onboard_git_auth;
@@ -56,8 +59,9 @@ use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::console_routes::{
     OnboardingDryRunCheckReceipt, OnboardingEnrollProposalRequest,
     build_onboarding_enroll_approval_params, compute_enrollment_policy_revision,
-    dry_run_onboarding_registry_merge, handle_resolve_approval, preview_onboarding_rulesets,
-    validate_onboarding_configs, write_onboarding_dry_run_check_receipt,
+    dry_run_onboarding_registry_merge, handle_resolve_approval, list_config_pr_evidences,
+    preview_onboarding_rulesets, read_config_pr_evidence, validate_onboarding_configs,
+    write_onboarding_dry_run_check_receipt,
 };
 
 /// Maximum captured output retained per preflight/check step (16 KiB after secret scrubbing).
@@ -164,12 +168,23 @@ pub(crate) fn is_safe_git_branch_name(branch: &str) -> bool {
     })
 }
 
-/// Validate a relative config file path permitted in `onboarding.open_config_pr` / `config.open_pr`.
-/// Only `.tsf.toml`, `AGENTS.md`, or files under `.tsf/` with safe relative path components are allowed.
+/// Validate a relative `extra_files` path permitted in `onboarding.open_config_pr` /
+/// `config.open_pr` / `pipeline.open_pr`.
+///
+/// Security invariant (P1 #3): `.tsf.toml` (including `./.tsf.toml` or any case-insensitive
+/// variant on case-insensitive filesystems such as macOS APFS) is strictly RESERVED for the
+/// validated `tsf_toml` field covered by `OnboardingDryRunCheckReceipt` and is ALWAYS rejected
+/// inside `extra_files`. Only `AGENTS.md` or files under `.tsf/` with safe relative components
+/// are permitted.
 pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed != path || trimmed.contains('\0') || trimmed.contains('\\') {
         return Err(format!("unsafe config PR file path '{path}'"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with("./") {
+        return Err(format!(
+            "config PR file path '{path}' must be a normalized relative path without leading '/' or './'"
+        ));
     }
     let rel = Path::new(trimmed);
     let mut parts = Vec::new();
@@ -179,26 +194,354 @@ pub(crate) fn validate_config_pr_rel_path(path: &str) -> Result<PathBuf, String>
                 let s = seg
                     .to_str()
                     .ok_or_else(|| format!("non-UTF-8 path component in '{path}'"))?;
-                if s.is_empty() || s == "." || s == ".." || s == ".git" {
+                if s.is_empty() || s == "." || s == ".." || s.eq_ignore_ascii_case(".git") {
                     return Err(format!("forbidden path segment '{s}' in '{path}'"));
                 }
                 parts.push(s.to_string());
             }
-            _ => return Err(format!("config PR file path '{path}' must be relative without '..'")),
+            _ => {
+                return Err(format!(
+                    "config PR file path '{path}' must be relative without '..' or '.'"
+                ));
+            }
         }
     }
     if parts.is_empty() {
         return Err("empty config PR file path".into());
     }
-    let allowed = trimmed == ".tsf.toml"
-        || trimmed == "AGENTS.md"
+    if parts.len() == 1 && parts[0].eq_ignore_ascii_case(".tsf.toml") {
+        return Err(
+            "'.tsf.toml' is reserved for the validated tsf_toml field and is forbidden in extra_files"
+                .into(),
+        );
+    }
+    let allowed = (parts.len() == 1 && parts[0] == "AGENTS.md")
         || (parts.len() >= 2 && parts[0] == ".tsf");
     if !allowed {
         return Err(format!(
-            "config PR file path '{path}' is outside allowlisted config paths (.tsf.toml, .tsf/*, AGENTS.md)"
+            "config PR extra_files path '{path}' is outside allowlisted paths (.tsf/*, AGENTS.md)"
         ));
     }
     Ok(rel.to_path_buf())
+}
+
+/// Extract validated normal path segments for confined scratch I/O (rejecting absolute paths,
+/// `.`, `..`, `.git`, `\0`, `\\`, and empty paths).
+fn validate_confined_rel_segments(rel_path: &Path) -> Result<Vec<String>, String> {
+    let raw = rel_path
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 relative path for confined scratch I/O".to_string())?;
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(format!("unsafe confined path '{raw}'"));
+    }
+    let mut segments = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("non-UTF-8 path component in '{raw}'"))?;
+                if s.is_empty() || s == "." || s == ".." || s.eq_ignore_ascii_case(".git") {
+                    return Err(format!("forbidden path component '{s}' in '{raw}'"));
+                }
+                segments.push(s.to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "confined path '{raw}' must be relative without '..' or root components"
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err("empty confined relative path".into());
+    }
+    Ok(segments)
+}
+
+/// Strictly confined, symlink-rejecting file write inside `scratch_root` (P1 #1).
+///
+/// Security invariants:
+/// - Rejects absolute paths, `..`, `.`, `.git`, `\0`, and `\\`.
+/// - Walks every ancestor component inside `scratch_root` via `symlink_metadata`, refusing to
+///   traverse any symlink (or non-directory) and creating missing directories one segment at a
+///   time while verifying `canonicalize` stays strictly within canonicalized `scratch_root`.
+/// - Rejects any symlink at the target file path via both `symlink_metadata` and kernel
+///   `O_NOFOLLOW` on `open(2)`.
+pub fn write_confined_file(
+    scratch_root: &Path,
+    rel_path: &Path,
+    contents: &[u8],
+) -> Result<PathBuf, String> {
+    let canonical_root = fs::canonicalize(scratch_root).map_err(|e| {
+        format!(
+            "failed to canonicalize scratch root '{}': {e}",
+            scratch_root.display()
+        )
+    })?;
+    if !canonical_root.is_dir() {
+        return Err(format!(
+            "scratch root '{}' is not a directory",
+            canonical_root.display()
+        ));
+    }
+
+    let segments = validate_confined_rel_segments(rel_path)?;
+    let (parents, file_name) = segments.split_at(segments.len() - 1);
+    let file_name = &file_name[0];
+
+    let mut cur = canonical_root.clone();
+    for dir_seg in parents {
+        cur.push(dir_seg);
+        match fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(|err| {
+                    format!(
+                        "failed to create confined directory '{}': {err}",
+                        cur.display()
+                    )
+                })?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to stat confined ancestor '{}': {e}",
+                    cur.display()
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to write through repository symlink ancestor '{}'",
+                        cur.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "confined ancestor '{}' is not a directory",
+                        cur.display()
+                    ));
+                }
+            }
+        }
+        let canon_dir = fs::canonicalize(&cur).map_err(|e| {
+            format!(
+                "failed to canonicalize confined directory '{}': {e}",
+                cur.display()
+            )
+        })?;
+        if !canon_dir.starts_with(&canonical_root) {
+            return Err(format!(
+                "confined directory '{}' escaped scratch root '{}'",
+                canon_dir.display(),
+                canonical_root.display()
+            ));
+        }
+    }
+
+    let target = cur.join(file_name);
+    match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to stat confined target '{}': {e}",
+                target.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite repository symlink at '{}'",
+                    rel_path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-regular file at '{}'",
+                    rel_path.display()
+                ));
+            }
+        }
+    }
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)
+        .map_err(|e| {
+            format!(
+                "confined O_NOFOLLOW open failed for '{}': {e}",
+                rel_path.display()
+            )
+        })?;
+    file.write_all(contents)
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("failed to write confined file '{}': {e}", rel_path.display()))?;
+    drop(file);
+
+    let canon_target = fs::canonicalize(&target).map_err(|e| {
+        format!(
+            "failed to canonicalize confined target '{}': {e}",
+            target.display()
+        )
+    })?;
+    if !canon_target.starts_with(&canonical_root) {
+        return Err(format!(
+            "confined target '{}' escaped scratch root '{}'",
+            canon_target.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(canon_target)
+}
+
+/// Strictly confined, symlink-rejecting UTF-8 file read inside `scratch_root` (P1 #1 / #5).
+/// Returns `Ok(None)` when the target file (or an ancestor directory) does not exist, and
+/// returns `Err(...)` whenever any ancestor or the target itself is a symlink or escapes root.
+pub fn read_confined_file(scratch_root: &Path, rel_path: &Path) -> Result<Option<String>, String> {
+    let canonical_root = fs::canonicalize(scratch_root).map_err(|e| {
+        format!(
+            "failed to canonicalize scratch root '{}': {e}",
+            scratch_root.display()
+        )
+    })?;
+    if !canonical_root.is_dir() {
+        return Err(format!(
+            "scratch root '{}' is not a directory",
+            canonical_root.display()
+        ));
+    }
+
+    let segments = validate_confined_rel_segments(rel_path)?;
+    let (parents, file_name) = segments.split_at(segments.len() - 1);
+    let file_name = &file_name[0];
+
+    let mut cur = canonical_root.clone();
+    for dir_seg in parents {
+        cur.push(dir_seg);
+        match fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "failed to stat confined ancestor '{}': {e}",
+                    cur.display()
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to read through repository symlink ancestor '{}'",
+                        cur.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "confined ancestor '{}' is not a directory",
+                        cur.display()
+                    ));
+                }
+            }
+        }
+        let canon_dir = fs::canonicalize(&cur).map_err(|e| {
+            format!(
+                "failed to canonicalize confined directory '{}': {e}",
+                cur.display()
+            )
+        })?;
+        if !canon_dir.starts_with(&canonical_root) {
+            return Err(format!(
+                "confined directory '{}' escaped scratch root '{}'",
+                canon_dir.display(),
+                canonical_root.display()
+            ));
+        }
+    }
+
+    let target = cur.join(file_name);
+    match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat confined target '{}': {e}",
+                target.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to read repository symlink at '{}'",
+                    rel_path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to read non-regular file at '{}'",
+                    rel_path.display()
+                ));
+            }
+        }
+    }
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)
+        .map_err(|e| {
+            format!(
+                "confined O_NOFOLLOW read open failed for '{}': {e}",
+                rel_path.display()
+            )
+        })?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|e| format!("failed to read confined file '{}': {e}", rel_path.display()))?;
+    let canon_target = fs::canonicalize(&target).map_err(|e| {
+        format!(
+            "failed to canonicalize confined target '{}': {e}",
+            target.display()
+        )
+    })?;
+    if !canon_target.starts_with(&canonical_root) {
+        return Err(format!(
+            "confined target '{}' escaped scratch root '{}'",
+            canon_target.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(Some(content))
+}
+
+/// Deterministic, server-generated config PR branch name derived strictly from `(operation, operation_id)`
+/// so caller-supplied arbitrary branch names (including default branch names like `main`) can NEVER
+/// be pushed directly (P1 #2) and interrupted runs can be conclusively probed during startup
+/// reconciliation (P1 #12).
+pub fn generate_config_pr_branch_name(operation: &str, operation_id: &str) -> String {
+    let prefix = if operation == "onboarding.open_config_pr" {
+        "tsf/onboard-"
+    } else {
+        "tsf/config-"
+    };
+    let trimmed = operation_id.trim();
+    let stripped = trimmed.strip_prefix("op_").unwrap_or(trimmed);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .take(12)
+        .collect();
+    let suffix = if cleaned.len() >= 8 {
+        cleaned
+    } else {
+        sha256_hex(trimmed.as_bytes())[..12].to_string()
+    };
+    format!("{prefix}{suffix}")
+}
+
+/// Returns `true` iff `branch` is a valid server-generated TSF config PR branch (`tsf/onboard-*` or `tsf/config-*`).
+pub(crate) fn is_server_generated_config_pr_branch(branch: &str) -> bool {
+    is_safe_git_branch_name(branch)
+        && (branch.starts_with("tsf/onboard-") || branch.starts_with("tsf/config-"))
 }
 
 fn parse_strict_repo_slug(raw: &str) -> Result<ProjectRepoEntry, String> {
@@ -243,22 +586,135 @@ fn encode_base64_standard(input: &[u8]) -> String {
     out
 }
 
+fn git_http_origin_prefix(remote_url: &str) -> String {
+    let trimmed = remote_url.trim();
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = trimmed.strip_prefix(scheme) {
+            let host = rest.split('/').next().unwrap_or("");
+            if !host.is_empty() {
+                return format!("{scheme}{host}/");
+            }
+        }
+    }
+    "https://github.com/".to_string()
+}
+
 /// Build a safe host `git` command that NEVER runs repository hooks and injects HTTPS bearer auth
 /// strictly via `GIT_CONFIG_*` environment variables (never argv or `.git/config`).
 fn build_safe_git_command(auth: &GitAuth) -> Command {
-    let mut cmd = Command::new("git");
+    build_safe_git_command_with_bin(Path::new("git"), auth, None)
+}
+
+fn build_safe_git_command_with_bin(
+    git_bin: &Path,
+    auth: &GitAuth,
+    remote_url: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(git_bin);
     cmd.args(["-c", "core.hooksPath=/dev/null"]);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let GitAuth::HttpsBearerToken(token) = auth {
         let encoded = encode_base64_standard(format!("x-access-token:{}", token.as_str()).as_bytes());
+        let origin = remote_url
+            .map(git_http_origin_prefix)
+            .unwrap_or_else(|| "https://github.com/".to_string());
         cmd.env("GIT_CONFIG_COUNT", "1");
-        cmd.env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader");
+        cmd.env("GIT_CONFIG_KEY_0", format!("http.{origin}.extraHeader"));
         cmd.env(
             "GIT_CONFIG_VALUE_0",
             format!("AUTHORIZATION: basic {encoded}"),
         );
     }
     cmd
+}
+
+/// Scrub any bearer token (raw or base64-encoded `x-access-token:<tok>`) in addition to generic
+/// secret patterns before surfacing git stderr.
+fn scrub_git_output_with_auth(raw: &str, auth: &GitAuth, max_bytes: usize) -> String {
+    let mut cleaned = raw.to_string();
+    if let GitAuth::HttpsBearerToken(token) = auth {
+        let raw_tok = token.as_str();
+        if !raw_tok.is_empty() {
+            cleaned = cleaned.replace(raw_tok, "[REDACTED]");
+            let encoded = encode_base64_standard(format!("x-access-token:{raw_tok}").as_bytes());
+            cleaned = cleaned.replace(&encoded, "[REDACTED]");
+        }
+    }
+    truncate_and_scrub(&cleaned, max_bytes)
+}
+
+/// Resolve operator git push credentials for opening configuration PRs (P1 #4).
+///
+/// Security invariant:
+/// - NEVER uses a `contents: read` GitHub App installation token (which fails on push).
+/// - For local filesystem / `file://` URLs (tests / local overrides), returns `GitAuth::None`.
+/// - For HTTPS URLs, strictly obtains the operator's authenticated token via `gh auth token`
+///   (`GH_PROMPT_DISABLED=1`) and fails closed if operator credentials are unavailable.
+pub fn resolve_operator_push_git_auth(
+    remote_url: &str,
+    gh_bin: Option<&Path>,
+) -> Result<GitAuth, String> {
+    let trimmed = remote_url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Ok(GitAuth::None);
+    }
+
+    let candidates: Vec<PathBuf> = match gh_bin {
+        Some(p) => vec![p.to_path_buf()],
+        None => vec![
+            default_gh_bin(),
+            PathBuf::from("gh"),
+            PathBuf::from("/usr/local/bin/gh"),
+        ],
+    };
+
+    let mut last_err: Option<String> = None;
+    for bin in candidates {
+        match Command::new(&bin)
+            .args(["auth", "token"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !token.is_empty() {
+                    return Ok(GitAuth::https_bearer_token(token));
+                }
+                last_err = Some(format!(
+                    "'{} auth token' returned an empty operator token",
+                    bin.display()
+                ));
+            }
+            Ok(out) => {
+                let stderr = truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 512);
+                last_err = Some(format!("'{} auth token' failed: {stderr}", bin.display()));
+            }
+            Err(e) => {
+                last_err = Some(format!("failed to invoke '{}': {e}", bin.display()));
+            }
+        }
+        if gh_bin.is_some() {
+            break;
+        }
+    }
+    Err(format!(
+        "operator git push credentials unavailable (run 'gh auth login'; refusing to push with read-only GitHub App token): {}",
+        last_err.unwrap_or_else(|| "no gh binary found".to_string())
+    ))
+}
+
+/// Parse `ref: refs/heads/<branch>\tHEAD` from `git ls-remote --symref origin HEAD` stdout.
+fn parse_ls_remote_default_branch(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/")
+            && let Some(branch) = rest.split_whitespace().next()
+            && is_safe_git_branch_name(branch)
+        {
+            return Some(branch.to_string());
+        }
+    }
+    None
 }
 
 fn truncate_and_scrub(raw: &str, max_bytes: usize) -> String {
@@ -305,6 +761,150 @@ pub fn render_file_canonical_diff(rel_path: &str, before: &str, after: &str) -> 
     out
 }
 
+/// Render a deterministic multi-file unified diff across `.tsf.toml` and `extra_files` in sorted
+/// path order against actual pinned checkout contents (`existing_files`).
+pub fn render_config_pr_canonical_diff(
+    existing_files: &BTreeMap<String, Option<String>>,
+    tsf_toml: Option<&str>,
+    extra_files: &BTreeMap<String, String>,
+) -> String {
+    let mut targets: BTreeMap<&str, &str> = BTreeMap::new();
+    if let Some(after) = tsf_toml {
+        targets.insert(".tsf.toml", after);
+    }
+    for (rel_path, after) in extra_files {
+        targets.insert(rel_path.as_str(), after.as_str());
+    }
+    let mut out = String::new();
+    for (rel_path, after) in targets {
+        let before = existing_files
+            .get(rel_path)
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or("");
+        let part = render_file_canonical_diff(rel_path, before, after);
+        if !part.is_empty() {
+            out.push_str(&part);
+        }
+    }
+    out
+}
+
+/// Deterministic SHA-256 commitment over sorted `extra_files` contents.
+pub fn compute_extra_files_sha256(extra_files: &BTreeMap<String, String>) -> String {
+    let mut material = String::from("tsf-extra-files-v1\n");
+    for (path, content) in extra_files {
+        material.push_str(&format!("{path}={}\n", sha256_hex(content.as_bytes())));
+    }
+    sha256_hex(material.as_bytes())
+}
+
+/// Compute canonical `policy_revision` for `onboarding.open_config_pr`, `config.open_pr`, and
+/// `pipeline.open_pr` bound to live host `app_ids` and (when present) `project_entry`.
+pub fn compute_config_pr_policy_revision(
+    repo_slug: &str,
+    default_branch: &str,
+    project_entry: Option<&ProjectEntry>,
+    app_ids: &BTreeMap<String, u64>,
+) -> String {
+    if let Some(entry) = project_entry {
+        compute_enrollment_policy_revision(entry, app_ids)
+    } else {
+        let owner = repo_slug
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let app_id = app_ids.get(&owner).copied();
+        let material = format!(
+            "tsf-config-pr-policy-v1\nrepo={}\ndefault_branch={}\napp_id={:?}\n",
+            repo_slug.trim().to_ascii_lowercase(),
+            default_branch.trim(),
+            app_id,
+        );
+        format!("sha256:{}", sha256_hex(material.as_bytes()))
+    }
+}
+
+/// Compute canonical `validation_evidence_sha256` for `onboarding.open_config_pr`,
+/// `config.open_pr`, and `pipeline.open_pr` at BOTH proposal creation time and execution time
+/// (P1 #5).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_config_pr_validation_evidence(
+    state_dir: &Path,
+    ruleset_reconciler: Option<&dyn RulesetProtectionReconciler>,
+    app_ids: &BTreeMap<String, u64>,
+    base_sha: &str,
+    tsf_toml: Option<&str>,
+    project_entry: Option<&ProjectEntry>,
+    extra_files: &BTreeMap<String, String>,
+    dry_run_checks_sha256: Option<&str>,
+) -> Result<String, String> {
+    let extra_sha = compute_extra_files_sha256(extra_files);
+    if let Some(tsf_raw) = tsf_toml {
+        let checks_sha = dry_run_checks_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "disposable Runner dry-run receipt digest is required when modifying .tsf.toml"
+                    .to_string()
+            })?;
+        let repo_cfg = RepoConfig::from_toml_str(tsf_raw)
+            .map_err(|e| format!(".tsf.toml validation error: {e}"))?;
+        let tsf_toml_sha256 = sha256_hex(tsf_raw.as_bytes());
+        if let Some(entry) = project_entry {
+            repo_cfg
+                .validate_against_project(entry)
+                .map_err(|e| format!("cross-config validation error: {e}"))?;
+            if let Some(reconciler) = ruleset_reconciler {
+                let previews = preview_onboarding_rulesets(entry, reconciler, app_ids)
+                    .map_err(|e| e.join("; "))?;
+                let reg_sha = dry_run_onboarding_registry_merge(state_dir, entry)
+                    .map_err(|e| e.join("; "))?;
+                let base = validate_onboarding_configs(
+                    tsf_raw,
+                    Some(entry),
+                    Some(&previews),
+                    Some(&reg_sha),
+                )
+                .map_err(|e| e.join("; "))?;
+                let material = format!(
+                    "tsf-open-config-pr-evidence-v2\nbase_evidence={base}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n"
+                );
+                Ok(sha256_hex(material.as_bytes()))
+            } else {
+                let canonical_project_toml = (ProjectsConfig {
+                    version: 1,
+                    projects: vec![entry.clone()],
+                })
+                .to_toml_string()
+                .map_err(|e| format!("project_entry validation error: {e}"))?;
+                let material = format!(
+                    "tsf-open-config-pr-evidence-v2\nrepo_toml_sha256={tsf_toml_sha256}\nproject_entry_sha256={}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
+                    sha256_hex(canonical_project_toml.as_bytes()),
+                );
+                Ok(sha256_hex(material.as_bytes()))
+            }
+        } else {
+            validate_onboarding_configs(tsf_raw, None, None, None).map_err(|e| e.join("; "))?;
+            let material = format!(
+                "tsf-config-pr-evidence-v2\nbase_sha={}\nrepo_toml_sha256={tsf_toml_sha256}\ndry_run_checks_sha256={checks_sha}\nextra_files_sha256={extra_sha}\n",
+                base_sha.trim().to_ascii_lowercase(),
+            );
+            Ok(sha256_hex(material.as_bytes()))
+        }
+    } else {
+        if extra_files.is_empty() {
+            return Err("config PR has neither .tsf.toml nor extra_files".into());
+        }
+        let material = format!(
+            "tsf-config-pr-extra-only-v2\nbase_sha={}\nextra_files_sha256={extra_sha}\n",
+            base_sha.trim().to_ascii_lowercase(),
+        );
+        Ok(sha256_hex(material.as_bytes()))
+    }
+}
+
 fn resolve_live_app_ids_for_onboarding(
     state: &UiConsoleState,
 ) -> Result<BTreeMap<String, u64>, String> {
@@ -331,7 +931,7 @@ fn ensure_deterministic_onboarding_session(
     repo_slug: &str,
     pinned_sha: Option<&str>,
     now_ms: i64,
-) -> Result<String, SessionLedgerError> {
+) -> Result<(String, i64), SessionLedgerError> {
     let canonical = repo_slug.trim().to_ascii_lowercase();
     let params = CreateSessionParams {
         profile: SessionProfile::RepoOnboarding,
@@ -350,7 +950,19 @@ fn ensure_deterministic_onboarding_session(
     };
     let guard = state.ledger.lock().expect("runs-ledger mutex");
     let (summary, _att) = guard.create_interactive_session(&params)?;
-    Ok(summary.session_id)
+    // P2 #15: Always acquire/renew the caller's writer lease on the deterministic wizard session
+    // so a normal human PR review/merge delay (>60s) between Card #1 and Card #2 never leaves the
+    // wizard holding an expired lease or stale `writer_revision`.
+    let att = guard.attach_session(&AttachSessionParams {
+        session_id: summary.session_id.clone(),
+        device_id: caller.device_id.clone(),
+        mode: AttachmentMode::Writer,
+        takeover: true,
+        expected_writer_revision: None,
+        caller_authority: caller.authority,
+        now_ms,
+    })?;
+    Ok((summary.session_id, att.writer_revision))
 }
 
 fn resolve_or_ensure_onboarding_session(
@@ -360,7 +972,7 @@ fn resolve_or_ensure_onboarding_session(
     repo_slug: &str,
     pinned_sha: Option<&str>,
     now_ms: i64,
-) -> Result<String, Response> {
+) -> Result<(String, i64), Response> {
     if let Some(sid) = requested_session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -370,7 +982,51 @@ fn resolve_or_ensure_onboarding_session(
             guard.get_interactive_session(sid)
         };
         match existing {
-            Ok(Some(_)) => Ok(sid.to_string()),
+            Ok(Some(sess)) => {
+                // Renew or acquire writer lease for the caller device when the session is a
+                // deterministic wizard session, when the caller already holds the lease, or when
+                // the previous lease expired (preserving fencing against another active writer).
+                let takeover = sess.adapter_mode == "deterministic_wizard";
+                let attached = {
+                    let guard = state.ledger.lock().expect("runs-ledger mutex");
+                    guard.attach_session(&AttachSessionParams {
+                        session_id: sid.to_string(),
+                        device_id: caller.device_id.clone(),
+                        mode: AttachmentMode::Writer,
+                        takeover,
+                        expected_writer_revision: None,
+                        caller_authority: caller.authority,
+                        now_ms,
+                    })
+                };
+                match attached {
+                    Ok(att) => Ok((sid.to_string(), att.writer_revision)),
+                    Err(SessionLedgerError::WriterConflict {
+                        current_writer_device_id,
+                        writer_revision,
+                        lease_expires_at_ms,
+                    }) => Err(json_no_store(
+                        StatusCode::CONFLICT,
+                        &ConflictErrorResponse {
+                            error: "writer lease conflict on requested onboarding session"
+                                .to_string(),
+                            code: "writer_lease_conflict".to_string(),
+                            current_writer_device_id,
+                            current_writer_name: None,
+                            writer_revision: Some(writer_revision),
+                            lease_expires_at_ms,
+                        },
+                    )),
+                    Err(SessionLedgerError::LocalUdsRequired) => Err(forbidden_response(
+                        "operation requires Local Mac UDS authority",
+                        ERROR_CODE_LOCAL_UDS_REQUIRED,
+                    )),
+                    Err(err) => Err(json_no_store(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({ "error": format!("failed to renew onboarding session writer lease: {err}") }),
+                    )),
+                }
+            }
             Ok(None) => Err(json_no_store(
                 StatusCode::NOT_FOUND,
                 &json!({ "error": format!("session '{sid}' not found") }),
@@ -406,7 +1062,17 @@ pub struct InspectedRepoSnapshot {
     pub detected_stacks: Vec<String>,
 }
 
-/// Injectable read-only repository inspector for Step 1 (`POST /local/v1/onboarding/inspect`).
+/// Read-only snapshot of actual repository files at a pinned commit `base_sha` and the live
+/// remote default branch (P1 #5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedRepoFilesSnapshot {
+    pub default_branch: String,
+    pub base_sha: String,
+    pub files: BTreeMap<String, Option<String>>,
+}
+
+/// Injectable read-only repository inspector for Step 1 (`POST /local/v1/onboarding/inspect`)
+/// and pinned-commit file verification (P1 #5).
 pub trait OnboardingInspector: Send + Sync {
     fn inspect_repo<'a>(
         &'a self,
@@ -414,6 +1080,43 @@ pub trait OnboardingInspector: Send + Sync {
         owner: &'a str,
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<InspectedRepoSnapshot, String>> + Send + 'a>>;
+
+    /// Read actual existing repository files at exact commit `base_sha` (and verify the remote
+    /// default branch) so Approval Card #1 preview & execution NEVER trust client-supplied
+    /// `existing_tsf_toml`.
+    fn read_pinned_files<'a>(
+        &'a self,
+        state_dir: Option<&'a Path>,
+        owner: &'a str,
+        repo: &'a str,
+        base_sha: &'a str,
+        rel_paths: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<PinnedRepoFilesSnapshot, String>> + Send + 'a>> {
+        let base_sha_owned = base_sha.trim().to_ascii_lowercase();
+        let rel_paths_owned = rel_paths.to_vec();
+        Box::pin(async move {
+            let snap = self.inspect_repo(state_dir, owner, repo).await?;
+            if !snap.pinned_sha.eq_ignore_ascii_case(&base_sha_owned) {
+                return Err(format!(
+                    "pinned base_sha '{base_sha_owned}' does not match inspected repository commit '{}'",
+                    snap.pinned_sha
+                ));
+            }
+            let mut files = BTreeMap::new();
+            for rel in rel_paths_owned {
+                if rel == ".tsf.toml" {
+                    files.insert(rel, snap.existing_tsf_toml.clone());
+                } else {
+                    files.insert(rel, None);
+                }
+            }
+            Ok(PinnedRepoFilesSnapshot {
+                default_branch: snap.default_branch,
+                base_sha: base_sha_owned,
+                files,
+            })
+        })
+    }
 }
 
 /// Production [`OnboardingInspector`] performing a read-only `git clone --depth 1` into an
@@ -421,11 +1124,20 @@ pub trait OnboardingInspector: Send + Sync {
 #[derive(Debug, Default, Clone)]
 pub struct LiveOnboardingInspector {
     gh_bin: Option<PathBuf>,
+    remote_url_override: Option<String>,
 }
 
 impl LiveOnboardingInspector {
     pub fn new(gh_bin: Option<PathBuf>) -> Self {
-        Self { gh_bin }
+        Self {
+            gh_bin,
+            remote_url_override: None,
+        }
+    }
+
+    pub fn with_remote_url_override(mut self, remote_url: impl Into<String>) -> Self {
+        self.remote_url_override = Some(remote_url.into());
+        self
     }
 }
 
@@ -634,11 +1346,20 @@ impl OnboardingInspector for LiveOnboardingInspector {
         let owner_owned = owner.to_string();
         let repo_owned = repo.to_string();
         let gh_bin = self.gh_bin.clone();
+        let remote_override = self.remote_url_override.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<InspectedRepoSnapshot, String> {
                 let scratch = ScratchTempDir::new("onboard-inspect")?;
                 let checkout_dir = scratch.path().join("repo");
-                let remote_url = format!("https://github.com/{owner_owned}/{repo_owned}.git");
+                let remote_url = remote_override
+                    .or_else(|| {
+                        std::env::var("TSF_ONBOARD_GIT_REMOTE_OVERRIDE")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| {
+                        format!("https://github.com/{owner_owned}/{repo_owned}.git")
+                    });
                 let auth_state_dir = state_dir_owned
                     .as_deref()
                     .unwrap_or_else(|| scratch.path());
@@ -650,15 +1371,20 @@ impl OnboardingInspector for LiveOnboardingInspector {
                     gh_bin.as_deref(),
                 );
 
-                let clone_out = build_safe_git_command(&auth)
-                    .args(["clone", "--depth", "1", "--no-recurse-submodules", "--"])
-                    .arg(&remote_url)
-                    .arg(&checkout_dir)
-                    .output()
-                    .map_err(|e| format!("failed to spawn git clone for inspect: {e}"))?;
+                let clone_out = build_safe_git_command_with_bin(
+                    Path::new("git"),
+                    &auth,
+                    Some(&remote_url),
+                )
+                .args(["clone", "--depth", "1", "--no-recurse-submodules", "--"])
+                .arg(&remote_url)
+                .arg(&checkout_dir)
+                .output()
+                .map_err(|e| format!("failed to spawn git clone for inspect: {e}"))?;
                 if !clone_out.status.success() {
-                    let stderr = truncate_and_scrub(
+                    let stderr = scrub_git_output_with_auth(
                         &String::from_utf8_lossy(&clone_out.stderr),
+                        &auth,
                         2048,
                     );
                     return Err(format!(
@@ -705,13 +1431,7 @@ impl OnboardingInspector for LiveOnboardingInspector {
                     ));
                 }
 
-                let tsf_toml_path = checkout_dir.join(".tsf.toml");
-                let existing_tsf_toml = match fs::symlink_metadata(&tsf_toml_path) {
-                    Ok(meta) if meta.file_type().is_file() => fs::read_to_string(&tsf_toml_path)
-                        .map(Some)
-                        .map_err(|e| format!("failed to read existing .tsf.toml: {e}"))?,
-                    _ => None,
-                };
+                let existing_tsf_toml = read_confined_file(&checkout_dir, Path::new(".tsf.toml"))?;
 
                 let detected_stacks = detect_repo_stacks(&checkout_dir);
                 // `scratch` TempDir is dropped and deleted here automatically.
@@ -726,6 +1446,112 @@ impl OnboardingInspector for LiveOnboardingInspector {
             })
             .await
             .map_err(|e| format!("inspect task join failed: {e}"))?
+        })
+    }
+
+    fn read_pinned_files<'a>(
+        &'a self,
+        state_dir: Option<&'a Path>,
+        owner: &'a str,
+        repo: &'a str,
+        base_sha: &'a str,
+        rel_paths: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<PinnedRepoFilesSnapshot, String>> + Send + 'a>> {
+        let state_dir_owned = state_dir.map(Path::to_path_buf);
+        let owner_owned = owner.to_string();
+        let repo_owned = repo.to_string();
+        let base_sha_owned = base_sha.trim().to_ascii_lowercase();
+        let rel_paths_owned = rel_paths.to_vec();
+        let gh_bin = self.gh_bin.clone();
+        let remote_override = self.remote_url_override.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || -> Result<PinnedRepoFilesSnapshot, String> {
+                if !is_valid_40_hex_sha(&base_sha_owned) {
+                    return Err(format!(
+                        "invalid 40-hex base_sha '{base_sha_owned}' for pinned file read"
+                    ));
+                }
+                let scratch = ScratchTempDir::new("onboard-pinned-read")?;
+                let checkout_dir = scratch.path().join("repo");
+                fs::create_dir_all(&checkout_dir)
+                    .map_err(|e| format!("failed to create pinned-read workdir: {e}"))?;
+
+                let remote_url = remote_override
+                    .or_else(|| {
+                        std::env::var("TSF_ONBOARD_GIT_REMOTE_OVERRIDE")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| {
+                        format!("https://github.com/{owner_owned}/{repo_owned}.git")
+                    });
+                let auth_state_dir = state_dir_owned
+                    .as_deref()
+                    .unwrap_or_else(|| scratch.path());
+                let auth = resolve_onboard_git_auth(
+                    auth_state_dir,
+                    &remote_url,
+                    &owner_owned,
+                    &repo_owned,
+                    gh_bin.as_deref(),
+                );
+
+                let run_git = |args: &[&str], with_auth: bool| -> Result<String, String> {
+                    let effective_auth = if with_auth { &auth } else { &GitAuth::None };
+                    let out = build_safe_git_command_with_bin(
+                        Path::new("git"),
+                        effective_auth,
+                        Some(&remote_url),
+                    )
+                    .arg("-C")
+                    .arg(&checkout_dir)
+                    .args(args)
+                    .output()
+                    .map_err(|e| format!("failed to spawn git {args:?}: {e}"))?;
+                    if !out.status.success() {
+                        let stderr = scrub_git_output_with_auth(
+                            &String::from_utf8_lossy(&out.stderr),
+                            effective_auth,
+                            2048,
+                        );
+                        return Err(format!("git {args:?} failed: {stderr}"));
+                    }
+                    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+                };
+
+                run_git(&["init"], false)?;
+                run_git(&["remote", "add", "origin", &remote_url], false)?;
+                let symref_out = run_git(&["ls-remote", "--symref", "origin", "HEAD"], true)?;
+                let default_branch = parse_ls_remote_default_branch(&symref_out).ok_or_else(|| {
+                    format!(
+                        "unable to verify remote default branch for '{owner_owned}/{repo_owned}'"
+                    )
+                })?;
+
+                run_git(&["fetch", "--depth", "1", "origin", &base_sha_owned], true)?;
+                run_git(&["checkout", "--detach", "FETCH_HEAD"], false)?;
+                let actual_sha = run_git(&["rev-parse", "HEAD"], false)?
+                    .trim()
+                    .to_ascii_lowercase();
+                if !actual_sha.eq_ignore_ascii_case(&base_sha_owned) {
+                    return Err(format!(
+                        "pinned checkout HEAD '{actual_sha}' does not match expected '{base_sha_owned}'"
+                    ));
+                }
+
+                let mut files = BTreeMap::new();
+                for rel in rel_paths_owned {
+                    let content = read_confined_file(&checkout_dir, Path::new(&rel))?;
+                    files.insert(rel, content);
+                }
+                Ok(PinnedRepoFilesSnapshot {
+                    default_branch,
+                    base_sha: base_sha_owned,
+                    files,
+                })
+            })
+            .await
+            .map_err(|e| format!("pinned file read task join failed: {e}"))?
         })
     }
 }
@@ -899,17 +1725,35 @@ pub trait OnboardingDryRunExecutor: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingDryRunExecutionOutput, String>> + Send + 'a>>;
 }
 
+/// Mint a unique, safe Docker container name (`tsf-onboard-dryrun-<24-hex>`) so timed-out
+/// or interrupted dry-run containers can ALWAYS be terminated via `docker rm -f <name>` (P2 #14).
+pub fn mint_disposable_docker_container_name() -> Result<String, String> {
+    let suffix = random_hex(12)
+        .map_err(|e| format!("failed to mint disposable Docker container name: {e}"))?;
+    Ok(format!("tsf-onboard-dryrun-{}", suffix.as_str()))
+}
+
 /// Build the hardened `docker run` argument vector for a disposable `linux-standard` / `linux-heavy`
-/// onboarding dry-run container (Spec §6.2):
-/// - `--rm --init --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true`
+/// onboarding dry-run container with an explicit unique `--name <container_name>` (Spec §6.2, P2 #14):
+/// - `--rm --name <container_name> --init --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true`
 /// - `--tmpfs /tmp:rw,noexec,nosuid,size=1g`
 /// - Mounts ONLY the isolated scratch checkout at `/workspace` (NEVER executes on host shell!).
-pub fn build_disposable_docker_dry_run_args(
+pub fn build_disposable_docker_dry_run_args_with_name(
     workspace_dir: &Path,
     image: &str,
     pool: RunnerPool,
+    container_name: &str,
     command_script: &str,
 ) -> Result<Vec<String>, String> {
+    let name = container_name.trim();
+    if name.is_empty()
+        || !name.starts_with("tsf-onboard-dryrun-")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!("unsafe disposable Docker container name '{container_name}'"));
+    }
     let (memory_flag, cpus_flag) = match pool {
         RunnerPool::LinuxStandard => ("4g", "4"),
         RunnerPool::LinuxHeavy => ("8g", "8"),
@@ -925,6 +1769,8 @@ pub fn build_disposable_docker_dry_run_args(
     Ok(vec![
         "run".to_string(),
         "--rm".to_string(),
+        "--name".to_string(),
+        name.to_string(),
         "--init".to_string(),
         "--network=none".to_string(),
         "--read-only".to_string(),
@@ -952,6 +1798,24 @@ pub fn build_disposable_docker_dry_run_args(
     ])
 }
 
+/// Convenience wrapper minting a fresh unique `tsf-onboard-dryrun-<hex>` container name and
+/// building the hardened `docker run` argument vector.
+pub fn build_disposable_docker_dry_run_args(
+    workspace_dir: &Path,
+    image: &str,
+    pool: RunnerPool,
+    command_script: &str,
+) -> Result<Vec<String>, String> {
+    let container_name = mint_disposable_docker_container_name()?;
+    build_disposable_docker_dry_run_args_with_name(
+        workspace_dir,
+        image,
+        pool,
+        &container_name,
+        command_script,
+    )
+}
+
 /// Production [`OnboardingDryRunExecutor`] running drafted `[preflight]` + `[[checks]]` strictly
 /// inside an ephemeral OrbStack Docker container (`--network=none --read-only --cap-drop=ALL`)
 /// for Linux pools or a cloned Tart VM over `softnet` for `macos-xcode` (NEVER on the host shell).
@@ -963,6 +1827,7 @@ pub struct LiveDisposableOnboardingDryRunExecutor {
     pub tart_base_image: String,
     pub softnet_bin: PathBuf,
     pub gh_bin: Option<PathBuf>,
+    pub remote_url_override: Option<String>,
 }
 
 impl Default for LiveDisposableOnboardingDryRunExecutor {
@@ -974,7 +1839,83 @@ impl Default for LiveDisposableOnboardingDryRunExecutor {
             tart_base_image: DEFAULT_ONBOARDING_TART_BASE_IMAGE.to_string(),
             softnet_bin: PathBuf::from(DEFAULT_SOFTNET_PATH),
             gh_bin: None,
+            remote_url_override: None,
         }
+    }
+}
+
+/// Bounded `docker rm -f <container_name>` teardown helper ensuring untrusted containers are
+/// forcibly terminated and removed when `docker run` times out, errors, or is cancelled (P2 #14).
+fn force_remove_docker_container_bounded(
+    docker_bin: &Path,
+    container_name: &str,
+    timeout: Duration,
+) {
+    let Ok(mut child) = Command::new(docker_bin)
+        .args(["rm", "-f", container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+}
+
+struct DockerContainerCleanupGuard {
+    docker_bin: PathBuf,
+    container_name: String,
+    active: bool,
+}
+
+impl DockerContainerCleanupGuard {
+    fn new(docker_bin: PathBuf, container_name: String) -> Self {
+        Self {
+            docker_bin,
+            container_name,
+            active: true,
+        }
+    }
+
+    fn force_remove_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        force_remove_docker_container_bounded(
+            &self.docker_bin,
+            &self.container_name,
+            Duration::from_secs(10),
+        );
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DockerContainerCleanupGuard {
+    fn drop(&mut self) {
+        self.force_remove_now();
     }
 }
 
@@ -998,13 +1939,25 @@ impl Drop for TartVmCleanupGuard {
     }
 }
 
+struct BoundedCommandResult {
+    exit_code: i32,
+    output: String,
+    duration_ms: u64,
+    timed_out: bool,
+}
+
 fn run_command_bounded(
     cmd: &mut Command,
     deadline: Instant,
-) -> Result<(i32, String, u64), String> {
+) -> Result<BoundedCommandResult, String> {
     let started = Instant::now();
     if Instant::now() >= deadline {
-        return Err("onboarding dry-run exceeded bounded timeout ceiling".into());
+        return Ok(BoundedCommandResult {
+            exit_code: 124,
+            output: "disposable runner step exceeded bounded timeout ceiling".to_string(),
+            duration_ms: 0,
+            timed_out: true,
+        });
     }
     let mut child = cmd
         .stdin(Stdio::null())
@@ -1037,13 +1990,18 @@ fn run_command_bounded(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    return Ok((
-                        124,
-                        "disposable runner step timed out before completing".to_string(),
-                        started.elapsed().as_millis() as u64,
-                    ));
+                    // Do NOT block on `stdout_thread`/`stderr_thread` joins here so callers
+                    // (e.g. `DockerContainerCleanupGuard` running `docker rm -f <name>`) can
+                    // immediately terminate the underlying container without deadlocking on an
+                    // inherited pipe fd held open by a container grandchild process.
+                    drop(stdout_thread);
+                    drop(stderr_thread);
+                    return Ok(BoundedCommandResult {
+                        exit_code: 124,
+                        output: "disposable runner step timed out before completing".to_string(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        timed_out: true,
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -1071,11 +2029,12 @@ fn run_command_bounded(
     }
     let exit_code = status.code().unwrap_or(-1);
     let duration_ms = started.elapsed().as_millis() as u64;
-    Ok((
+    Ok(BoundedCommandResult {
         exit_code,
-        truncate_and_scrub(&combined, MAX_DRY_RUN_CHECK_OUTPUT_BYTES),
+        output: truncate_and_scrub(&combined, MAX_DRY_RUN_CHECK_OUTPUT_BYTES),
         duration_ms,
-    ))
+        timed_out: false,
+    })
 }
 
 fn prepare_pinned_scratch_checkout(
@@ -1085,13 +2044,21 @@ fn prepare_pinned_scratch_checkout(
     base_sha: &str,
     tsf_toml: &str,
     gh_bin: Option<&Path>,
+    remote_url_override: Option<&str>,
 ) -> Result<(ScratchTempDir, PathBuf), String> {
     let scratch = ScratchTempDir::new("onboard-dry-run")?;
     let workspace = scratch.path().join("workspace");
     fs::create_dir_all(&workspace)
         .map_err(|e| format!("failed to create dry-run scratch workspace: {e}"))?;
 
-    let remote_url = format!("https://github.com/{owner}/{repo}.git");
+    let remote_url = remote_url_override
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("TSF_ONBOARD_GIT_REMOTE_OVERRIDE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| format!("https://github.com/{owner}/{repo}.git"));
     let auth = resolve_onboard_git_auth(state_dir, &remote_url, owner, repo, gh_bin);
 
     let init_out = build_safe_git_command(&GitAuth::None)
@@ -1120,7 +2087,7 @@ fn prepare_pinned_scratch_checkout(
         ));
     }
 
-    let fetch_out = build_safe_git_command(&auth)
+    let fetch_out = build_safe_git_command_with_bin(Path::new("git"), &auth, Some(&remote_url))
         .arg("-C")
         .arg(&workspace)
         .args(["fetch", "--depth", "1", "origin", base_sha])
@@ -1129,7 +2096,7 @@ fn prepare_pinned_scratch_checkout(
     if !fetch_out.status.success() {
         return Err(format!(
             "git fetch pinned base_sha '{base_sha}' failed: {}",
-            truncate_and_scrub(&String::from_utf8_lossy(&fetch_out.stderr), 2048)
+            scrub_git_output_with_auth(&String::from_utf8_lossy(&fetch_out.stderr), &auth, 2048)
         ));
     }
 
@@ -1161,9 +2128,9 @@ fn prepare_pinned_scratch_checkout(
         ));
     }
 
-    // Overlay the candidate `.tsf.toml` into the isolated scratch checkout.
-    fs::write(workspace.join(".tsf.toml"), tsf_toml)
-        .map_err(|e| format!("failed to overlay candidate .tsf.toml: {e}"))?;
+    // P1 #1: Overlay the candidate `.tsf.toml` strictly via symlink-rejecting confined write!
+    write_confined_file(&workspace, Path::new(".tsf.toml"), tsf_toml.as_bytes())
+        .map_err(|e| format!("failed to overlay candidate .tsf.toml safely: {e}"))?;
     Ok((scratch, workspace))
 }
 
@@ -1192,6 +2159,43 @@ fn build_preflight_script(cfg: &RepoConfig) -> Option<String> {
 }
 
 impl LiveDisposableOnboardingDryRunExecutor {
+    /// Execute one isolated Docker dry-run step with an explicit unique container `--name` and
+    /// guaranteed bounded `docker rm -f <container_name>` teardown on timeout, error, or drop
+    /// (P2 #14). Returns `(exit_code, output, duration_ms, timed_out, container_name)`.
+    pub fn run_disposable_docker_step(
+        &self,
+        workspace: &Path,
+        pool: RunnerPool,
+        script: &str,
+        deadline: Instant,
+    ) -> Result<(i32, String, u64, bool, String), String> {
+        let container_name = mint_disposable_docker_container_name()?;
+        let args = build_disposable_docker_dry_run_args_with_name(
+            workspace,
+            &self.linux_image,
+            pool,
+            &container_name,
+            script,
+        )?;
+        let mut cleanup =
+            DockerContainerCleanupGuard::new(self.docker_bin.clone(), container_name.clone());
+        let mut cmd = Command::new(&self.docker_bin);
+        cmd.args(&args);
+        let res = run_command_bounded(&mut cmd, deadline)?;
+        if res.timed_out {
+            cleanup.force_remove_now();
+        } else {
+            cleanup.disarm();
+        }
+        Ok((
+            res.exit_code,
+            res.output,
+            res.duration_ms,
+            res.timed_out,
+            container_name,
+        ))
+    }
+
     fn execute_linux_docker(
         &self,
         workspace: &Path,
@@ -1202,15 +2206,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
         let mut preflight_passed = true;
 
         if let Some(preflight_script) = build_preflight_script(&input.repo_cfg) {
-            let args = build_disposable_docker_dry_run_args(
-                workspace,
-                &self.linux_image,
-                input.pool,
-                &preflight_script,
-            )?;
-            let mut cmd = Command::new(&self.docker_bin);
-            cmd.args(&args);
-            let (code, output, duration_ms) = run_command_bounded(&mut cmd, deadline)?;
+            let (code, output, duration_ms, _timed_out, _container_name) =
+                self.run_disposable_docker_step(workspace, input.pool, &preflight_script, deadline)?;
             let passed = code == 0;
             preflight_passed = passed;
             results.push(OnboardingDryRunCheckResult {
@@ -1233,15 +2230,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
 
         let mut checks_passed = true;
         for check in &input.repo_cfg.checks {
-            let args = build_disposable_docker_dry_run_args(
-                workspace,
-                &self.linux_image,
-                input.pool,
-                &check.cmd,
-            )?;
-            let mut cmd = Command::new(&self.docker_bin);
-            cmd.args(&args);
-            let (code, output, duration_ms) = run_command_bounded(&mut cmd, deadline)?;
+            let (code, output, duration_ms, _timed_out, _container_name) =
+                self.run_disposable_docker_step(workspace, input.pool, &check.cmd, deadline)?;
             let passed = code == 0;
             if !passed {
                 checks_passed = false;
@@ -1324,7 +2314,8 @@ impl LiveDisposableOnboardingDryRunExecutor {
                 "-c",
                 &format!("cd '/Volumes/My Shared Files/workspace' && {script}"),
             ]);
-            run_command_bounded(&mut cmd, deadline)
+            let res = run_command_bounded(&mut cmd, deadline)?;
+            Ok((res.exit_code, res.output, res.duration_ms))
         };
 
         // Wait briefly for Tart guest agent readiness.
@@ -1412,6 +2403,7 @@ impl OnboardingDryRunExecutor for LiveDisposableOnboardingDryRunExecutor {
                     &input.base_sha,
                     &input.tsf_toml,
                     executor.gh_bin.as_deref(),
+                    executor.remote_url_override.as_deref(),
                 )?;
                 let timeout_mins = input.timeout_minutes.clamp(1, MAX_DRY_RUN_TIMEOUT_MINUTES);
                 let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_mins) * 60);
@@ -1654,6 +2646,19 @@ pub async fn handle_onboarding_dry_run(
 //          + Injectable `OnboardingPrOpener` for `onboarding.open_config_pr` / `config.open_pr`
 // ---------------------------------------------------------------------------
 
+/// Structured PR metadata persisted inside durable `ApprovalExecutionEvidence` and returned in
+/// Approval Card #1 execution responses so Step 5 (`/local/v1/onboarding/pr-status`) can strictly
+/// bind merge verification to the approved configuration PR (P1 #12, P2 #16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedConfigPrEvidence {
+    pub repo: String,
+    pub pr_number: u64,
+    pub pr_url: String,
+    pub branch_name: String,
+    pub head_sha: String,
+    pub default_branch: String,
+}
+
 /// Canonical JSON payload bound inside Approval Card #1 (`onboarding.open_config_pr`,
 /// `config.open_pr`, `pipeline.open_pr`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1661,11 +2666,17 @@ pub struct OpenConfigPrPayload {
     pub repo: String,
     pub default_branch: String,
     pub base_sha: String,
+    /// Optional client/preview hint — IGNORED at execution time in favor of a fresh deterministic
+    /// server-generated branch (`tsf/onboard-<op>` / `tsf/config-<op>`) strictly distinct from the
+    /// verified remote default branch (P1 #2).
+    #[serde(default)]
     pub branch_name: String,
     #[serde(default)]
     pub tsf_toml: Option<String>,
     #[serde(default)]
     pub tsf_toml_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_entry: Option<ProjectEntry>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -1685,6 +2696,7 @@ pub struct OpenConfigPrExecutionRequest {
     pub branch_name: String,
     pub tsf_toml: Option<String>,
     pub extra_files: BTreeMap<String, String>,
+    pub expected_diff_sha256: Option<String>,
     pub title: String,
     pub body: String,
     pub state_dir: Option<PathBuf>,
@@ -1697,6 +2709,24 @@ pub struct OpenedConfigPrResult {
     pub pr_url: String,
     pub branch_name: String,
     pub head_sha: String,
+    pub default_branch: String,
+}
+
+/// Structured error returned by [`OnboardingPrOpener::open_config_pr`] distinguishing clean
+/// pre-mutation failures (safe for terminal `Failed`) from post-mutation / ambiguous failures once
+/// `git push` or `gh pr create` has started (MUST transition to `uncertain_reconciling`, P1 #12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenConfigPrError {
+    PreMutation(String),
+    PostMutationUncertain(String),
+}
+
+impl std::fmt::Display for OpenConfigPrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreMutation(msg) | Self::PostMutationUncertain(msg) => f.write_str(msg),
+        }
+    }
 }
 
 /// Injectable host-side PR opener for `onboarding.open_config_pr` / `config.open_pr` / `pipeline.open_pr`.
@@ -1704,21 +2734,27 @@ pub trait OnboardingPrOpener: Send + Sync {
     fn open_config_pr<'a>(
         &'a self,
         req: OpenConfigPrExecutionRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<OpenedConfigPrResult, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<OpenedConfigPrResult, OpenConfigPrError>> + Send + 'a>>;
 }
 
-/// Production [`OnboardingPrOpener`] creating branch `tsf/onboard-<short-sha>` off `base_sha`
-/// inside an isolated `TempDir` checkout with `git -c core.hooksPath=/dev/null` (NEVER running any
-/// repository hooks or scripts), pushing, and opening the PR via operator `gh`.
+/// Production [`OnboardingPrOpener`] creating a server-generated branch
+/// (`tsf/onboard-<short-op>` / `tsf/config-<short-op>`) off `base_sha` inside an isolated
+/// `TempDir` checkout with `git -c core.hooksPath=/dev/null` (NEVER running any repository hooks
+/// or following symlinks), pushing strictly with operator credentials (NEVER a read-only App
+/// token), and opening the PR via operator `gh`.
 #[derive(Debug, Clone)]
 pub struct LiveGhOnboardingPrOpener {
     gh_bin: PathBuf,
+    git_bin: PathBuf,
+    remote_url_override: Option<String>,
 }
 
 impl Default for LiveGhOnboardingPrOpener {
     fn default() -> Self {
         Self {
             gh_bin: default_gh_bin(),
+            git_bin: PathBuf::from("git"),
+            remote_url_override: None,
         }
     }
 }
@@ -1727,123 +2763,394 @@ impl LiveGhOnboardingPrOpener {
     pub fn new(gh_bin: impl Into<PathBuf>) -> Self {
         Self {
             gh_bin: gh_bin.into(),
+            git_bin: PathBuf::from("git"),
+            remote_url_override: None,
         }
     }
+
+    pub fn with_git_bin(mut self, git_bin: impl Into<PathBuf>) -> Self {
+        self.git_bin = git_bin.into();
+        self
+    }
+
+    pub fn with_remote_url_override(mut self, remote_url: impl Into<String>) -> Self {
+        self.remote_url_override = Some(remote_url.into());
+        self
+    }
+}
+
+/// Ensure PR body always contains an explicit `Operation-Id: <operation_id>` marker so startup
+/// reconciliation can conclusively verify PR ownership (P1 #12).
+fn ensure_operation_id_in_pr_body(body: &str, operation_id: &str) -> String {
+    let marker = format!("Operation-Id: {operation_id}");
+    if body.contains(&marker) {
+        body.to_string()
+    } else if body.trim().is_empty() {
+        marker
+    } else {
+        format!("{}\n\n{marker}", body.trim_end())
+    }
+}
+
+/// Probe GitHub via `gh pr list` for an open or merged PR on the exact deterministic server-generated
+/// branch `expected_branch` targeting `expected_default_branch` whose body contains
+/// `Operation-Id: <operation_id>` (used by startup reconciliation when durable evidence is missing,
+/// P1 #12). Returns `Some(ApprovedConfigPrEvidence)` ONLY on a conclusive match.
+pub fn probe_config_pr_for_reconciliation(
+    owner: &str,
+    repo: &str,
+    expected_branch: &str,
+    expected_default_branch: &str,
+    operation_id: &str,
+    gh_bin: Option<&Path>,
+) -> Option<ApprovedConfigPrEvidence> {
+    if !is_server_generated_config_pr_branch(expected_branch)
+        || !is_safe_git_branch_name(expected_default_branch)
+        || operation_id.trim().is_empty()
+    {
+        return None;
+    }
+    let bin = gh_bin.map(Path::to_path_buf).unwrap_or_else(default_gh_bin);
+    let full_repo = format!("{owner}/{repo}");
+    let out = Command::new(&bin)
+        .args([
+            "pr",
+            "list",
+            "--repo",
+            &full_repo,
+            "--head",
+            expected_branch,
+            "--state",
+            "all",
+            "--json",
+            "number,url,state,body,headRefName,baseRefName,headRefOid",
+        ])
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+    let marker = format!("Operation-Id: {operation_id}");
+    for item in items {
+        let state = item
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if !matches!(state.as_str(), "OPEN" | "MERGED") {
+            continue;
+        }
+        let head_ref = item
+            .get("headRefName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let base_ref = item
+            .get("baseRefName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let body = item
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let pr_number = item
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)?;
+        let pr_url = item
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let head_sha = item
+            .get("headRefOid")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|s| is_valid_40_hex_sha(s))
+            .unwrap_or_default();
+        if head_ref == expected_branch
+            && base_ref == expected_default_branch
+            && body.contains(&marker)
+            && !pr_url.is_empty()
+        {
+            return Some(ApprovedConfigPrEvidence {
+                repo: full_repo,
+                pr_number,
+                pr_url,
+                branch_name: expected_branch.to_string(),
+                head_sha,
+                default_branch: expected_default_branch.to_string(),
+            });
+        }
+    }
+    None
 }
 
 impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
     fn open_config_pr<'a>(
         &'a self,
         req: OpenConfigPrExecutionRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<OpenedConfigPrResult, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<OpenedConfigPrResult, OpenConfigPrError>> + Send + 'a>> {
         let gh_bin = self.gh_bin.clone();
+        let git_bin = self.git_bin.clone();
+        let remote_override = self.remote_url_override.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || -> Result<OpenedConfigPrResult, String> {
+            tokio::task::spawn_blocking(move || -> Result<OpenedConfigPrResult, OpenConfigPrError> {
                 if !is_valid_40_hex_sha(&req.base_sha) {
-                    return Err(format!("invalid 40-hex base_sha '{}'", req.base_sha));
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "invalid 40-hex base_sha '{}'",
+                        req.base_sha
+                    )));
                 }
-                if !is_safe_git_branch_name(&req.default_branch)
-                    || !is_safe_git_branch_name(&req.branch_name)
-                {
-                    return Err("unsafe git branch name in config PR request".into());
+                if !is_safe_git_branch_name(&req.default_branch) {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "unsafe default_branch '{}' in config PR request",
+                        req.default_branch
+                    )));
+                }
+                // P1 #2: Require server-generated branch prefix and NEVER allow pushing to default_branch.
+                if !is_server_generated_config_pr_branch(&req.branch_name) {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "refusing non-server-generated config PR branch '{}' (must start with 'tsf/onboard-' or 'tsf/config-')",
+                        req.branch_name
+                    )));
+                }
+                if req.branch_name.eq_ignore_ascii_case(&req.default_branch) {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "refusing to push config PR directly to default branch '{}'",
+                        req.default_branch
+                    )));
+                }
+                // P1 #3: Reject `.tsf.toml` or unsafe paths inside `extra_files` before touching git.
+                for rel_path in req.extra_files.keys() {
+                    validate_config_pr_rel_path(rel_path)
+                        .map_err(OpenConfigPrError::PreMutation)?;
                 }
 
-                let scratch = ScratchTempDir::new("onboard-config-pr")?;
+                let scratch = ScratchTempDir::new("onboard-config-pr")
+                    .map_err(OpenConfigPrError::PreMutation)?;
                 let workdir = scratch.path().join("repo");
-                fs::create_dir_all(&workdir)
-                    .map_err(|e| format!("failed to create config PR workdir: {e}"))?;
+                fs::create_dir_all(&workdir).map_err(|e| {
+                    OpenConfigPrError::PreMutation(format!(
+                        "failed to create config PR workdir: {e}"
+                    ))
+                })?;
 
-                let remote_url = format!("https://github.com/{}/{}.git", req.owner, req.repo);
+                let remote_url = remote_override
+                    .or_else(|| {
+                        std::env::var("TSF_ONBOARD_GIT_REMOTE_OVERRIDE")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| {
+                        format!("https://github.com/{}/{}.git", req.owner, req.repo)
+                    });
                 let auth_dir = req.state_dir.as_deref().unwrap_or_else(|| scratch.path());
-                let auth = resolve_onboard_git_auth(
+                let fetch_auth = resolve_onboard_git_auth(
                     auth_dir,
                     &remote_url,
                     &req.owner,
                     &req.repo,
                     Some(&gh_bin),
                 );
+                // P1 #4: Resolve operator push credentials strictly from `gh auth token` (or local
+                // file remote override) — NEVER from a `contents: read` GitHub App installation token.
+                let push_auth = resolve_operator_push_git_auth(&remote_url, Some(&gh_bin))
+                    .map_err(OpenConfigPrError::PreMutation)?;
 
-                let run_git = |args: &[&str], with_auth: bool| -> Result<String, String> {
-                    let mut cmd = build_safe_git_command(if with_auth {
-                        &auth
-                    } else {
-                        &GitAuth::None
-                    });
+                let run_git = |args: &[&str], auth: &GitAuth| -> Result<String, String> {
+                    let mut cmd =
+                        build_safe_git_command_with_bin(&git_bin, auth, Some(&remote_url));
                     cmd.arg("-C").arg(&workdir).args(args);
                     let out = cmd
                         .output()
                         .map_err(|e| format!("failed to spawn git {args:?}: {e}"))?;
                     if !out.status.success() {
-                        let stderr =
-                            truncate_and_scrub(&String::from_utf8_lossy(&out.stderr), 2048);
+                        let stderr = scrub_git_output_with_auth(
+                            &String::from_utf8_lossy(&out.stderr),
+                            auth,
+                            2048,
+                        );
                         return Err(format!("git {args:?} failed: {stderr}"));
                     }
                     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
                 };
 
-                run_git(&["init"], false)?;
-                run_git(&["remote", "add", "origin", &remote_url], false)?;
-                run_git(&["fetch", "--depth", "1", "origin", &req.base_sha], true)?;
-                run_git(&["checkout", "-b", &req.branch_name, "FETCH_HEAD"], false)?;
+                run_git(&["init"], &GitAuth::None).map_err(OpenConfigPrError::PreMutation)?;
+                run_git(&["remote", "add", "origin", &remote_url], &GitAuth::None)
+                    .map_err(OpenConfigPrError::PreMutation)?;
 
+                // P1 #2: Verify actual live remote default branch before checkout or push.
+                let symref_out = run_git(&["ls-remote", "--symref", "origin", "HEAD"], &fetch_auth)
+                    .or_else(|_| run_git(&["ls-remote", "--symref", "origin", "HEAD"], &push_auth))
+                    .map_err(OpenConfigPrError::PreMutation)?;
+                let verified_default_branch = parse_ls_remote_default_branch(&symref_out)
+                    .ok_or_else(|| {
+                        OpenConfigPrError::PreMutation(format!(
+                            "unable to verify remote default branch for '{}/{}'",
+                            req.owner, req.repo
+                        ))
+                    })?;
+                if verified_default_branch != req.default_branch {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "default_branch '{}' does not match verified remote default branch '{verified_default_branch}'",
+                        req.default_branch
+                    )));
+                }
+                if req.branch_name.eq_ignore_ascii_case(&verified_default_branch) {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "refusing to push config PR to live remote default branch '{verified_default_branch}'"
+                    )));
+                }
+
+                // Fetch pinned commit using read-only auth (falling back to operator auth if app
+                // is not yet installed on a private repo).
+                run_git(&["fetch", "--depth", "1", "origin", &req.base_sha], &fetch_auth)
+                    .or_else(|_| {
+                        run_git(&["fetch", "--depth", "1", "origin", &req.base_sha], &push_auth)
+                    })
+                    .map_err(OpenConfigPrError::PreMutation)?;
+                run_git(
+                    &["checkout", "-b", &req.branch_name, "FETCH_HEAD"],
+                    &GitAuth::None,
+                )
+                .map_err(OpenConfigPrError::PreMutation)?;
+
+                let checked_out_sha = run_git(&["rev-parse", "HEAD"], &GitAuth::None)
+                    .map_err(OpenConfigPrError::PreMutation)?
+                    .to_ascii_lowercase();
+                if !checked_out_sha.eq_ignore_ascii_case(&req.base_sha) {
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "checked out HEAD '{checked_out_sha}' does not match pinned base_sha '{}'",
+                        req.base_sha
+                    )));
+                }
+
+                // P1 #5: Defense-in-depth — recompute canonical diff against actual checked-out
+                // pinned files (via confined symlink-rejecting reads) BEFORE writing or pushing!
+                if let Some(ref expected_diff) = req.expected_diff_sha256 {
+                    let mut existing_files = BTreeMap::new();
+                    if req.tsf_toml.is_some() {
+                        let existing = read_confined_file(&workdir, Path::new(".tsf.toml"))
+                            .map_err(OpenConfigPrError::PreMutation)?;
+                        existing_files.insert(".tsf.toml".to_string(), existing);
+                    }
+                    for rel_path in req.extra_files.keys() {
+                        let validated = validate_config_pr_rel_path(rel_path)
+                            .map_err(OpenConfigPrError::PreMutation)?;
+                        let existing = read_confined_file(&workdir, &validated)
+                            .map_err(OpenConfigPrError::PreMutation)?;
+                        existing_files.insert(rel_path.clone(), existing);
+                    }
+                    let recomputed = render_config_pr_canonical_diff(
+                        &existing_files,
+                        req.tsf_toml.as_deref(),
+                        &req.extra_files,
+                    );
+                    if recomputed.is_empty() {
+                        return Err(OpenConfigPrError::PreMutation(
+                            "recomputed config PR diff against pinned checkout is empty".into(),
+                        ));
+                    }
+                    let actual_diff_sha = sha256_hex(recomputed.as_bytes());
+                    if actual_diff_sha != *expected_diff {
+                        return Err(OpenConfigPrError::PreMutation(format!(
+                            "reviewed diff_sha256 mismatch against pinned checkout: expected '{expected_diff}', computed '{actual_diff_sha}'"
+                        )));
+                    }
+                }
+
+                // P1 #1: Write `.tsf.toml` and `extra_files` strictly via symlink-rejecting
+                // confined writes (`O_NOFOLLOW` + per-component `symlink_metadata` + `canonicalize`).
                 let mut files_to_stage = Vec::new();
                 if let Some(ref tsf_toml) = req.tsf_toml {
-                    fs::write(workdir.join(".tsf.toml"), tsf_toml)
-                        .map_err(|e| format!("failed to write .tsf.toml: {e}"))?;
+                    write_confined_file(&workdir, Path::new(".tsf.toml"), tsf_toml.as_bytes())
+                        .map_err(|e| {
+                            OpenConfigPrError::PreMutation(format!(
+                                "failed to write .tsf.toml safely: {e}"
+                            ))
+                        })?;
                     files_to_stage.push(".tsf.toml".to_string());
                 }
                 for (rel_path, content) in &req.extra_files {
-                    let validated = validate_config_pr_rel_path(rel_path)?;
-                    let dst = workdir.join(&validated);
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("failed to create parent dir for '{rel_path}': {e}"))?;
-                    }
-                    fs::write(&dst, content)
-                        .map_err(|e| format!("failed to write '{rel_path}': {e}"))?;
+                    let validated = validate_config_pr_rel_path(rel_path)
+                        .map_err(OpenConfigPrError::PreMutation)?;
+                    write_confined_file(&workdir, &validated, content.as_bytes()).map_err(|e| {
+                        OpenConfigPrError::PreMutation(format!(
+                            "failed to write '{rel_path}' safely: {e}"
+                        ))
+                    })?;
                     files_to_stage.push(rel_path.clone());
                 }
                 if files_to_stage.is_empty() {
-                    return Err("config PR request has no files to commit".into());
+                    return Err(OpenConfigPrError::PreMutation(
+                        "config PR request has no files to commit".into(),
+                    ));
                 }
 
                 let mut add_args = vec!["add", "--"];
                 for path in &files_to_stage {
                     add_args.push(path.as_str());
                 }
-                run_git(&add_args, false)?;
+                run_git(&add_args, &GitAuth::None).map_err(OpenConfigPrError::PreMutation)?;
 
                 let commit_msg = format!(
                     "{}\n\nOperation-Id: {}",
                     req.title.trim(),
                     req.operation_id
                 );
-                let commit_out = build_safe_git_command(&GitAuth::None)
-                    .arg("-C")
-                    .arg(&workdir)
-                    .args([
-                        "-c",
-                        "user.name=TSF Operator",
-                        "-c",
-                        "user.email=tsf-operator@users.noreply.github.com",
-                        "-c",
-                        "commit.gpgsign=false",
-                        "commit",
-                        "-m",
-                        &commit_msg,
-                    ])
-                    .output()
-                    .map_err(|e| format!("failed to invoke git commit: {e}"))?;
+                let commit_out =
+                    build_safe_git_command_with_bin(&git_bin, &GitAuth::None, None)
+                        .arg("-C")
+                        .arg(&workdir)
+                        .args([
+                            "-c",
+                            "user.name=TSF Operator",
+                            "-c",
+                            "user.email=tsf-operator@users.noreply.github.com",
+                            "-c",
+                            "commit.gpgsign=false",
+                            "commit",
+                            "-m",
+                            &commit_msg,
+                        ])
+                        .output()
+                        .map_err(|e| {
+                            OpenConfigPrError::PreMutation(format!(
+                                "failed to invoke git commit: {e}"
+                            ))
+                        })?;
                 if !commit_out.status.success() {
                     let stderr =
                         truncate_and_scrub(&String::from_utf8_lossy(&commit_out.stderr), 2048);
-                    return Err(format!("git commit failed: {stderr}"));
+                    return Err(OpenConfigPrError::PreMutation(format!(
+                        "git commit failed: {stderr}"
+                    )));
                 }
 
-                let head_sha = run_git(&["rev-parse", "HEAD"], false)?.to_ascii_lowercase();
-                run_git(&["push", "-u", "origin", &req.branch_name], true)?;
+                let head_sha = run_git(&["rev-parse", "HEAD"], &GitAuth::None)
+                    .map_err(OpenConfigPrError::PreMutation)?
+                    .to_ascii_lowercase();
+
+                // ------------------------------------------------------------------
+                // EXTERNAL MUTATION BOUNDARY (P1 #12):
+                // Once `git push` begins, ANY failure here or in `gh pr create` /
+                // output parsing MUST return `PostMutationUncertain` (NEVER terminal
+                // `Failed`) so startup/operator reconciliation can safely probe!
+                // ------------------------------------------------------------------
+                // P1 #2 & #4: Explicit non-force refspec + operator push credentials ONLY.
+                let refspec = format!("refs/heads/{}:refs/heads/{}", req.branch_name, req.branch_name);
+                run_git(&["push", "-u", "origin", &refspec], &push_auth)
+                    .map_err(OpenConfigPrError::PostMutationUncertain)?;
 
                 let full_repo = format!("{}/{}", req.owner, req.repo);
+                let pr_body = ensure_operation_id_in_pr_body(&req.body, &req.operation_id);
                 let pr_create = Command::new(&gh_bin)
                     .args([
                         "pr",
@@ -1851,16 +3158,22 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         "--repo",
                         &full_repo,
                         "--base",
-                        &req.default_branch,
+                        &verified_default_branch,
                         "--head",
                         &req.branch_name,
                         "--title",
                         &req.title,
                         "--body",
-                        &req.body,
+                        &pr_body,
                     ])
+                    .env("GH_PROMPT_DISABLED", "1")
                     .output()
-                    .map_err(|e| format!("failed to invoke gh pr create: {e}"))?;
+                    .map_err(|e| {
+                        OpenConfigPrError::PostMutationUncertain(format!(
+                            "pushed branch '{}' ({head_sha}) but failed to invoke gh pr create: {e}",
+                            req.branch_name
+                        ))
+                    })?;
 
                 let pr_url = if pr_create.status.success() {
                     String::from_utf8_lossy(&pr_create.stdout)
@@ -1870,45 +3183,35 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                         .trim()
                         .to_string()
                 } else {
-                    // Idempotently check if an open PR already exists for this exact head branch.
-                    let existing = Command::new(&gh_bin)
-                        .args([
-                            "pr",
-                            "view",
-                            &req.branch_name,
-                            "--repo",
-                            &full_repo,
-                            "--json",
-                            "number,url",
-                        ])
-                        .output()
-                        .map_err(|e| format!("failed to invoke gh pr view: {e}"))?;
-                    if !existing.status.success() {
-                        let stderr = truncate_and_scrub(
-                            &String::from_utf8_lossy(&pr_create.stderr),
-                            2048,
-                        );
-                        return Err(format!("gh pr create failed: {stderr}"));
+                    // Idempotently check if an open PR already exists for this exact branch + operation_id.
+                    if let Some(found) = probe_config_pr_for_reconciliation(
+                        &req.owner,
+                        &req.repo,
+                        &req.branch_name,
+                        &verified_default_branch,
+                        &req.operation_id,
+                        Some(&gh_bin),
+                    ) {
+                        return Ok(OpenedConfigPrResult {
+                            pr_number: found.pr_number,
+                            pr_url: found.pr_url,
+                            branch_name: found.branch_name,
+                            head_sha: if is_valid_40_hex_sha(&found.head_sha) {
+                                found.head_sha
+                            } else {
+                                head_sha
+                            },
+                            default_branch: verified_default_branch,
+                        });
                     }
-                    let parsed: serde_json::Value = serde_json::from_slice(&existing.stdout)
-                        .map_err(|e| format!("invalid JSON from gh pr view: {e}"))?;
-                    let pr_number = parsed
-                        .get("number")
-                        .and_then(serde_json::Value::as_u64)
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| "gh pr view missing positive PR number".to_string())?;
-                    let pr_url = parsed
-                        .get("url")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    return Ok(OpenedConfigPrResult {
-                        pr_number,
-                        pr_url,
-                        branch_name: req.branch_name,
-                        head_sha,
-                    });
+                    let stderr = truncate_and_scrub(
+                        &String::from_utf8_lossy(&pr_create.stderr),
+                        2048,
+                    );
+                    return Err(OpenConfigPrError::PostMutationUncertain(format!(
+                        "pushed branch '{}' ({head_sha}) but gh pr create failed: {stderr}",
+                        req.branch_name
+                    )));
                 };
 
                 let pr_number = pr_url
@@ -1916,17 +3219,27 @@ impl OnboardingPrOpener for LiveGhOnboardingPrOpener {
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
                     .filter(|&n| n > 0)
-                    .ok_or_else(|| format!("unable to parse PR number from gh output '{pr_url}'"))?;
+                    .ok_or_else(|| {
+                        OpenConfigPrError::PostMutationUncertain(format!(
+                            "pushed branch '{}' and gh pr create exited 0 but unable to parse PR number from '{pr_url}'",
+                            req.branch_name
+                        ))
+                    })?;
 
                 Ok(OpenedConfigPrResult {
                     pr_number,
                     pr_url,
                     branch_name: req.branch_name,
                     head_sha,
+                    default_branch: verified_default_branch,
                 })
             })
             .await
-            .map_err(|e| format!("config PR opener task join failed: {e}"))?
+            .map_err(|e| {
+                OpenConfigPrError::PostMutationUncertain(format!(
+                    "config PR opener task join failed (remote push/PR state uncertain): {e}"
+                ))
+            })?
         })
     }
 }
@@ -1938,8 +3251,14 @@ pub struct OnboardingOpenConfigPrRequest {
     pub base_sha: String,
     pub tsf_toml: String,
     pub project_entry: ProjectEntry,
+    /// Optional client hint — NEVER trusted to compute the preview diff; if supplied and
+    /// inconsistent with the actual `.tsf.toml` at `base_sha`, the request is rejected `409` (P1 #5).
     #[serde(default)]
     pub existing_tsf_toml: Option<String>,
+    /// Optional additional allowlisted files (`.tsf/*`, `AGENTS.md`); `.tsf.toml` is strictly
+    /// forbidden here (P1 #3).
+    #[serde(default)]
+    pub extra_files: BTreeMap<String, String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -1949,6 +3268,7 @@ pub struct OnboardingOpenConfigPrRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnboardingProposalResponse {
     pub session_id: String,
+    pub writer_revision: i64,
     pub proposal: SessionProposalDto,
     pub approval: ApprovalManifest,
     pub diff_sha256: String,
@@ -1959,8 +3279,9 @@ pub struct OnboardingProposalResponse {
 }
 
 /// `POST /local/v1/onboarding/open-config-pr` — Step 4 (Local Mac UDS only, Spec §6.2).
-/// Verifies Step 2 config validation AND Step 3 disposable Runner dry-run receipt, then creates
-/// an immutable 15-minute `ApprovalManifest` (`operation = "onboarding.open_config_pr"`) in `RunsLedger`.
+/// Verifies Step 2 config validation, Step 3 disposable Runner dry-run receipt, and real pinned
+/// repository contents at `base_sha`, then creates an immutable 15-minute `ApprovalManifest`
+/// (`operation = "onboarding.open_config_pr"`) in `RunsLedger`.
 pub async fn handle_onboarding_open_config_pr(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -2004,6 +3325,15 @@ pub async fn handle_onboarding_open_config_pr(
             ERROR_CODE_AUTONOMY_GRADUATION_CLI_ONLY,
         );
     }
+    // P1 #3: Reject `.tsf.toml` or unsafe paths inside `extra_files` at proposal time.
+    for rel_path in req.extra_files.keys() {
+        if let Err(err) = validate_config_pr_rel_path(rel_path) {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": err, "code": "forbidden_extra_file_path" }),
+            );
+        }
+    }
     let full_slug = parsed_repo.full_name();
     let Some(primary_repo) = req
         .project_entry
@@ -2038,20 +3368,17 @@ pub async fn handle_onboarding_open_config_pr(
             );
         }
     };
-    let canonical_project_toml = match (ProjectsConfig {
+    if let Err(err) = (ProjectsConfig {
         version: 1,
         projects: vec![req.project_entry.clone()],
     })
     .to_toml_string()
     {
-        Ok(rendered) => rendered,
-        Err(err) => {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("project_entry validation error: {err}") }),
-            );
-        }
-    };
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": format!("project_entry validation error: {err}") }),
+        );
+    }
     if let Err(err) = repo_cfg.validate_against_project(&req.project_entry) {
         return json_no_store(
             StatusCode::BAD_REQUEST,
@@ -2071,6 +3398,55 @@ pub async fn handle_onboarding_open_config_pr(
             &json!({ "error": "host state_dir is not configured" }),
         );
     };
+
+    // P1 #5: Read actual existing `.tsf.toml` (and any existing `extra_files`) from the pinned
+    // repository checkout at `base_sha`. NEVER trust client-supplied `existing_tsf_toml` to spoof
+    // the preview diff!
+    let mut paths_to_read = vec![".tsf.toml".to_string()];
+    for rel in req.extra_files.keys() {
+        paths_to_read.push(rel.clone());
+    }
+    let pinned_snapshot = match state
+        .onboarding_inspector
+        .read_pinned_files(
+            Some(&state_dir),
+            &parsed_repo.owner,
+            &parsed_repo.name,
+            &base_sha,
+            &paths_to_read,
+        )
+        .await
+    {
+        Ok(snap) => snap,
+        Err(err) => {
+            return conflict_response(
+                format!("failed to read pinned repository files at '{base_sha}': {err}"),
+                "pinned_checkout_read_failed",
+            );
+        }
+    };
+    if pinned_snapshot.default_branch != req.default_branch {
+        return conflict_response(
+            format!(
+                "requested default_branch '{}' does not match verified repository default branch '{}'",
+                req.default_branch, pinned_snapshot.default_branch
+            ),
+            "default_branch_mismatch",
+        );
+    }
+    if let Some(ref supplied_existing) = req.existing_tsf_toml {
+        let actual_existing = pinned_snapshot
+            .files
+            .get(".tsf.toml")
+            .and_then(|o| o.as_deref())
+            .unwrap_or("");
+        if supplied_existing != actual_existing {
+            return conflict_response(
+                "client-supplied existing_tsf_toml does not match actual pinned repository .tsf.toml at base_sha",
+                "existing_tsf_toml_mismatch",
+            );
+        }
+    }
 
     // Step 3 verification: confirm passing disposable Runner dry-run receipt exists for
     // exact `(repo, base_sha, tsf_toml_sha256)`.
@@ -2115,67 +3491,59 @@ pub async fn handle_onboarding_open_config_pr(
             );
         }
     };
-    let policy_revision = compute_enrollment_policy_revision(&req.project_entry, &app_ids);
+    let policy_revision = compute_config_pr_policy_revision(
+        &full_slug,
+        &pinned_snapshot.default_branch,
+        Some(&req.project_entry),
+        &app_ids,
+    );
 
-    // If a live Rulesets reconciler is attached, also incorporate full `validate_onboarding_configs`
-    // preview evidence; otherwise bind `.tsf.toml`, `ProjectEntry`, and disposable dry-run receipt.
-    let validation_evidence_sha256 = if let Some(reconciler) = state.ruleset_reconciler.clone() {
-        let entry_cl = req.project_entry.clone();
-        let state_dir_ev = state_dir.clone();
-        let tsf_raw = req.tsf_toml.clone();
-        let checks_sha = dry_run_checks_sha256.clone();
-        let app_ids_ev = app_ids.clone();
-        match tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let previews =
-                preview_onboarding_rulesets(&entry_cl, reconciler.as_ref(), &app_ids_ev)
-                    .map_err(|e| e.join("; "))?;
-            let reg_sha = dry_run_onboarding_registry_merge(&state_dir_ev, &entry_cl)
-                .map_err(|e| e.join("; "))?;
-            let base = validate_onboarding_configs(
-                &tsf_raw,
-                Some(&entry_cl),
-                Some(&previews),
-                Some(&reg_sha),
-            )
-            .map_err(|e| e.join("; "))?;
-            let material = format!(
-                "tsf-open-config-pr-evidence-v1\nbase_evidence={base}\ndry_run_checks_sha256={checks_sha}\n"
+    let state_dir_ev = state_dir.clone();
+    let reconciler_ev = state.ruleset_reconciler.clone();
+    let app_ids_ev = app_ids.clone();
+    let base_sha_ev = base_sha.clone();
+    let tsf_raw_ev = req.tsf_toml.clone();
+    let entry_ev = req.project_entry.clone();
+    let extra_ev = req.extra_files.clone();
+    let checks_sha_ev = dry_run_checks_sha256.clone();
+    let validation_evidence_sha256 = match tokio::task::spawn_blocking(move || {
+        compute_config_pr_validation_evidence(
+            &state_dir_ev,
+            reconciler_ev.as_deref(),
+            &app_ids_ev,
+            &base_sha_ev,
+            Some(&tsf_raw_ev),
+            Some(&entry_ev),
+            &extra_ev,
+            Some(&checks_sha_ev),
+        )
+    })
+    .await
+    {
+        Ok(Ok(digest)) => digest,
+        Ok(Err(err)) => return conflict_response(err, "onboarding_validation_failed"),
+        Err(err) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": format!("validation task failed: {err}") }),
             );
-            Ok(sha256_hex(material.as_bytes()))
-        })
-        .await
-        {
-            Ok(Ok(digest)) => digest,
-            Ok(Err(err)) => return conflict_response(err, "onboarding_validation_failed"),
-            Err(err) => {
-                return json_no_store(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({ "error": format!("validation task failed: {err}") }),
-                );
-            }
         }
-    } else {
-        let material = format!(
-            "tsf-open-config-pr-evidence-v1\nrepo_toml_sha256={tsf_toml_sha256}\nproject_entry_sha256={}\ndry_run_checks_sha256={dry_run_checks_sha256}\n",
-            sha256_hex(canonical_project_toml.as_bytes()),
-        );
-        sha256_hex(material.as_bytes())
     };
 
-    let canonical_diff = render_file_canonical_diff(
-        ".tsf.toml",
-        req.existing_tsf_toml.as_deref().unwrap_or(""),
-        &req.tsf_toml,
+    let canonical_diff = render_config_pr_canonical_diff(
+        &pinned_snapshot.files,
+        Some(&req.tsf_toml),
+        &req.extra_files,
     );
     if canonical_diff.is_empty() {
         return conflict_response(
-            "candidate .tsf.toml matches existing .tsf.toml (empty diff)",
+            "candidate config matches pinned repository files (empty diff)",
             "empty_config_diff",
         );
     }
 
     let now_ms = current_unix_ms();
-    let session_id = match resolve_or_ensure_onboarding_session(
+    let (session_id, writer_revision) = match resolve_or_ensure_onboarding_session(
         &state,
         &caller,
         req.session_id.as_deref(),
@@ -2183,7 +3551,7 @@ pub async fn handle_onboarding_open_config_pr(
         Some(&base_sha),
         now_ms,
     ) {
-        Ok(sid) => sid,
+        Ok(res) => res,
         Err(resp) => return resp,
     };
 
@@ -2200,19 +3568,20 @@ pub async fn handle_onboarding_open_config_pr(
     };
 
     let short_sha = &base_sha[..8];
-    let branch_name = format!("tsf/onboard-{short_sha}");
+    let preview_branch_hint = format!("tsf/onboard-{short_sha}");
     let payload = OpenConfigPrPayload {
         repo: full_slug.clone(),
-        default_branch: req.default_branch.clone(),
+        default_branch: pinned_snapshot.default_branch.clone(),
         base_sha: base_sha.clone(),
-        branch_name: branch_name.clone(),
+        branch_name: preview_branch_hint,
         tsf_toml: Some(req.tsf_toml.clone()),
         tsf_toml_sha256: Some(tsf_toml_sha256),
+        project_entry: Some(req.project_entry.clone()),
         title: Some(format!("chore(tsf): add .tsf.toml for {full_slug}")),
         body: Some(format!(
             "Adds validated `.tsf.toml` v1 configuration verified via isolated disposable Runner dry-run at pinned commit `{base_sha}`.\n\nDry-run evidence digest: `{dry_run_checks_sha256}`"
         )),
-        extra_files: BTreeMap::new(),
+        extra_files: req.extra_files,
     };
     let canonical_payload = match serde_json::to_string(&payload) {
         Ok(s) => s,
@@ -2224,7 +3593,7 @@ pub async fn handle_onboarding_open_config_pr(
         }
     };
 
-    let target = format!("{full_slug}@{}", req.default_branch);
+    let target = format!("{full_slug}@{}", pinned_snapshot.default_branch);
     let params = CreateProposalAndApprovalParams {
         session_id: session_id.clone(),
         turn_id,
@@ -2239,7 +3608,7 @@ pub async fn handle_onboarding_open_config_pr(
         registry_revision: None,
         policy_revision: Some(policy_revision.clone()),
         summary: format!(
-            "Open .tsf.toml onboarding PR ({branch_name}) for '{full_slug}' off {base_sha}"
+            "Open .tsf.toml onboarding PR for '{full_slug}' off {base_sha} (fresh server-generated tsf/onboard-* branch)"
         ),
         authorized_principal: caller.principal(),
         required_authority: RequiredAuthority::LocalUds,
@@ -2257,6 +3626,7 @@ pub async fn handle_onboarding_open_config_pr(
                 StatusCode::OK,
                 &OnboardingProposalResponse {
                     session_id,
+                    writer_revision,
                     proposal,
                     approval,
                     diff_sha256,
@@ -2289,7 +3659,17 @@ pub struct OnboardingPrStatusResult {
     pub pr_url: String,
     pub state: String,
     pub merged: bool,
+    /// Actual live remote default branch reported by GitHub (NEVER a client override).
     pub default_branch: String,
+    /// PR target base branch (`pr.base.ref`) verified against `default_branch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// PR head branch (`pr.head.ref`) verified against the approved config PR branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_branch: Option<String>,
+    /// PR head commit SHA (`pr.head.sha`) verified against the approved config PR `head_sha`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
     pub merge_commit_sha: Option<String>,
     /// Exact post-merge default-branch `HEAD` SHA (strict 40-hex) when `merged == true`.
     pub enrolled_base_sha: Option<String>,
@@ -2330,6 +3710,7 @@ impl LiveGhOnboardingPrStatusChecker {
     fn run_gh_json(&self, endpoint: &str) -> Result<serde_json::Value, String> {
         let out = Command::new(&self.gh_bin)
             .args(["api", endpoint])
+            .env("GH_PROMPT_DISABLED", "1")
             .output()
             .map_err(|e| format!("failed to invoke '{}' api {endpoint}: {e}", self.gh_bin.display()))?;
         if !out.status.success() {
@@ -2347,14 +3728,29 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
         owner: &'a str,
         repo: &'a str,
         pr_number: u64,
-        default_branch: Option<&'a str>,
+        _default_branch: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<OnboardingPrStatusResult, String>> + Send + 'a>> {
         let checker = self.clone();
         let owner_cl = owner.to_string();
         let repo_cl = repo.to_string();
-        let branch_override = default_branch.map(str::to_string);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || -> Result<OnboardingPrStatusResult, String> {
+                // P2 #16: ALWAYS query the actual live remote default branch from GitHub rather
+                // than trusting any client-supplied branch override!
+                let repo_json =
+                    checker.run_gh_json(&format!("repos/{owner_cl}/{repo_cl}"))?;
+                let actual_default_branch = repo_json
+                    .get("default_branch")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_safe_git_branch_name(s))
+                    .ok_or_else(|| {
+                        format!(
+                            "GitHub repository '{owner_cl}/{repo_cl}' response missing valid default_branch"
+                        )
+                    })?
+                    .to_string();
+
                 let pr_json = checker
                     .run_gh_json(&format!("repos/{owner_cl}/{repo_cl}/pulls/{pr_number}"))?;
                 let pr_url = pr_json
@@ -2379,20 +3775,37 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_ascii_lowercase);
-                let base_ref = pr_json
+                let base_branch = pr_json
                     .get("base")
                     .and_then(|b| b.get("ref"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| is_safe_git_branch_name(s))
                     .map(str::to_string);
-                let resolved_branch = branch_override
-                    .or(base_ref)
-                    .unwrap_or_else(|| "main".to_string());
+                let head_branch = pr_json
+                    .get("head")
+                    .and_then(|h| h.get("ref"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_safe_git_branch_name(s))
+                    .map(str::to_string);
+                let head_sha = pr_json
+                    .get("head")
+                    .and_then(|h| h.get("sha"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .filter(|s| is_valid_40_hex_sha(s));
 
                 let enrolled_base_sha = if merged {
+                    if base_branch.as_deref() != Some(actual_default_branch.as_str()) {
+                        return Err(format!(
+                            "PR #{pr_number} targeted base branch {:?}, not actual remote default branch '{actual_default_branch}'",
+                            base_branch
+                        ));
+                    }
                     let head_json = checker.run_gh_json(&format!(
-                        "repos/{owner_cl}/{repo_cl}/commits/{resolved_branch}"
+                        "repos/{owner_cl}/{repo_cl}/commits/{actual_default_branch}"
                     ))?;
                     let sha = head_json
                         .get("sha")
@@ -2402,7 +3815,7 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
                         .filter(|s| is_valid_40_hex_sha(s))
                         .ok_or_else(|| {
                             format!(
-                                "post-merge default branch '{resolved_branch}' HEAD missing valid 40-hex sha"
+                                "post-merge default branch '{actual_default_branch}' HEAD missing valid 40-hex sha"
                             )
                         })?;
                     Some(sha)
@@ -2416,7 +3829,10 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
                     pr_url,
                     state,
                     merged,
-                    default_branch: resolved_branch,
+                    default_branch: actual_default_branch,
+                    base_branch,
+                    head_branch,
+                    head_sha,
                     merge_commit_sha,
                     enrolled_base_sha,
                 })
@@ -2430,13 +3846,259 @@ impl OnboardingPrStatusChecker for LiveGhOnboardingPrStatusChecker {
 #[derive(Debug, Clone, Deserialize)]
 pub struct OnboardingPrStatusRequest {
     pub repo: String,
-    pub pr_number: u64,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    /// Optional client hint — validated against the approved config PR's verified default branch
+    /// and NEVER trusted as an override (P2 #16).
     #[serde(default)]
     pub default_branch: Option<String>,
 }
 
-/// `POST /local/v1/onboarding/pr-status` — Step 5 (Local Mac UDS only, Spec §6.2).
-/// Checks PR merge state and captures exact post-merge default-branch `HEAD` SHA (`enrolled_base_sha`).
+fn is_config_pr_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "onboarding.open_config_pr" | "config.open_pr" | "pipeline.open_pr"
+    )
+}
+
+/// Resolve and strictly verify the approved configuration PR record bound to `approval_id`,
+/// `operation_id`, or `pr_number` (P2 #16). Rejects unapproved/arbitrary PR numbers or repos!
+fn resolve_bound_approved_config_pr(
+    state: &UiConsoleState,
+    full_slug: &str,
+    req: &OnboardingPrStatusRequest,
+) -> Result<ApprovedConfigPrEvidence, Response> {
+    let Some(state_dir) = state.state_dir.as_deref() else {
+        return Err(json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "error": "host state_dir is not configured to verify approved config PR evidence",
+                "code": "state_dir_unavailable",
+            }),
+        ));
+    };
+
+    let approval_id = req
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let operation_id = req
+        .operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if approval_id.is_none() && operation_id.is_none() && req.pr_number.is_none() {
+        return Err(json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": "pr-status requires approval_id, operation_id, or approved pr_number",
+                "code": "missing_pr_binding",
+            }),
+        ));
+    }
+    if let Some(0) = req.pr_number {
+        return Err(json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "pr_number must be > 0", "code": "invalid_pr_number" }),
+        ));
+    }
+
+    let bound_evidence = if let Some(aid) = approval_id {
+        let rec = {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            guard.get_approval(aid)
+        };
+        let record = match rec {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return Err(conflict_response(
+                    format!("approved config PR approval '{aid}' not found"),
+                    "unapproved_config_pr",
+                ));
+            }
+            Err(err) => {
+                return Err(json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("ledger error: {err}") }),
+                ));
+            }
+        };
+        if !is_config_pr_operation(&record.manifest.operation) {
+            return Err(conflict_response(
+                format!(
+                    "approval '{aid}' is for operation '{}', not a config PR approval",
+                    record.manifest.operation
+                ),
+                "unapproved_config_pr",
+            ));
+        }
+        if record.manifest.status != ApprovalStatus::Executed {
+            return Err(conflict_response(
+                format!(
+                    "config PR approval '{aid}' is not executed (status: {:?})",
+                    record.manifest.status
+                ),
+                "config_pr_not_executed",
+            ));
+        }
+        let Some(rec_op_id) = record.operation_id.as_deref() else {
+            return Err(conflict_response(
+                format!("config PR approval '{aid}' is missing operation_id"),
+                "unapproved_config_pr",
+            ));
+        };
+        if let Some(req_op_id) = operation_id
+            && req_op_id != rec_op_id
+        {
+            return Err(conflict_response(
+                format!(
+                    "operation_id '{req_op_id}' does not match approval '{aid}' operation_id '{rec_op_id}'"
+                ),
+                "config_pr_operation_mismatch",
+            ));
+        }
+        let Some(ev) = read_config_pr_evidence(state_dir, rec_op_id) else {
+            return Err(conflict_response(
+                format!("durable evidence for config PR operation '{rec_op_id}' not found"),
+                "unapproved_config_pr",
+            ));
+        };
+        if ev.approval_id != aid || !is_config_pr_operation(&ev.operation) {
+            return Err(conflict_response(
+                format!("durable evidence for '{rec_op_id}' failed approval binding check"),
+                "unapproved_config_pr",
+            ));
+        }
+        ev.config_pr
+    } else if let Some(op_id) = operation_id {
+        let Some(ev) = read_config_pr_evidence(state_dir, op_id) else {
+            return Err(conflict_response(
+                format!("durable evidence for config PR operation '{op_id}' not found"),
+                "unapproved_config_pr",
+            ));
+        };
+        if !is_config_pr_operation(&ev.operation) {
+            return Err(conflict_response(
+                format!("operation '{op_id}' is not a config PR operation"),
+                "unapproved_config_pr",
+            ));
+        }
+        let ledger_ok = {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            matches!(
+                guard.get_approval(&ev.approval_id),
+                Ok(Some(rec))
+                    if rec.manifest.status == ApprovalStatus::Executed
+                        && rec.operation_id.as_deref() == Some(op_id)
+            )
+        };
+        if !ledger_ok {
+            return Err(conflict_response(
+                format!(
+                    "config PR operation '{op_id}' is not backed by an executed approval in ledger"
+                ),
+                "unapproved_config_pr",
+            ));
+        }
+        ev.config_pr
+    } else {
+        let requested_pr = req.pr_number.expect("checked above");
+        let evidences = list_config_pr_evidences(state_dir);
+        let mut matched: Option<ApprovedConfigPrEvidence> = None;
+        for ev in evidences {
+            if !is_config_pr_operation(&ev.operation) {
+                continue;
+            }
+            let pr = &ev.config_pr;
+            if pr.pr_number == requested_pr && pr.repo.eq_ignore_ascii_case(full_slug) {
+                let ledger_ok = {
+                    let guard = state.ledger.lock().expect("runs-ledger mutex");
+                    matches!(
+                        guard.get_approval(&ev.approval_id),
+                        Ok(Some(rec))
+                            if rec.manifest.status == ApprovalStatus::Executed
+                                && rec.operation_id.as_deref() == Some(ev.operation_id.as_str())
+                    )
+                };
+                if ledger_ok {
+                    matched = Some(pr.clone());
+                    break;
+                }
+            }
+        }
+        match matched {
+            Some(pr) => pr,
+            None => {
+                return Err(conflict_response(
+                    format!(
+                        "PR #{requested_pr} for '{full_slug}' does not match any approved config PR execution"
+                    ),
+                    "unapproved_config_pr",
+                ));
+            }
+        }
+    };
+
+    if !bound_evidence.repo.eq_ignore_ascii_case(full_slug) {
+        return Err(conflict_response(
+            format!(
+                "requested repo '{full_slug}' does not match approved config PR repo '{}'",
+                bound_evidence.repo
+            ),
+            "config_pr_repo_mismatch",
+        ));
+    }
+    if let Some(requested_pr) = req.pr_number
+        && requested_pr != bound_evidence.pr_number
+    {
+        return Err(conflict_response(
+            format!(
+                "requested pr_number #{requested_pr} does not match approved config PR #{}",
+                bound_evidence.pr_number
+            ),
+            "config_pr_number_mismatch",
+        ));
+    }
+    if let Some(requested_branch) = req
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_safe_git_branch_name(requested_branch) {
+            return Err(json_no_store(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": format!("unsafe default_branch '{requested_branch}'"),
+                    "code": "invalid_default_branch",
+                }),
+            ));
+        }
+        if requested_branch != bound_evidence.default_branch {
+            return Err(conflict_response(
+                format!(
+                    "requested default_branch '{requested_branch}' does not match approved config PR default branch '{}'",
+                    bound_evidence.default_branch
+                ),
+                "default_branch_mismatch",
+            ));
+        }
+    }
+
+    Ok(bound_evidence)
+}
+
+/// `POST /local/v1/onboarding/pr-status` — Step 5 (Local Mac UDS only, Spec §6.2, P2 #16).
+/// Strictly binds PR merge tracking to an approved configuration PR (`approval_id` /
+/// `operation_id` / verified `pr_number`), verifies head branch, head SHA, and actual remote
+/// default branch (never trusting client branch overrides), and captures exact post-merge
+/// default-branch `HEAD` SHA (`enrolled_base_sha`).
 pub async fn handle_onboarding_pr_status(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -2455,26 +4117,10 @@ pub async fn handle_onboarding_pr_status(
             );
         }
     };
-    if req.pr_number == 0 {
-        return json_no_store(
-            StatusCode::BAD_REQUEST,
-            &json!({ "error": "pr_number must be > 0", "code": "invalid_pr_number" }),
-        );
-    }
-    let default_branch = match req
-        .default_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(b) if is_safe_git_branch_name(b) => Some(b),
-        Some(b) => {
-            return json_no_store(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("unsafe default_branch '{b}'"), "code": "invalid_default_branch" }),
-            );
-        }
-        None => None,
+    let full_slug = parsed_repo.full_name();
+    let bound_pr = match resolve_bound_approved_config_pr(&state, &full_slug, &req) {
+        Ok(pr) => pr,
+        Err(resp) => return resp,
     };
 
     let status = match state
@@ -2482,8 +4128,8 @@ pub async fn handle_onboarding_pr_status(
         .check_pr_status(
             &parsed_repo.owner,
             &parsed_repo.name,
-            req.pr_number,
-            default_branch,
+            bound_pr.pr_number,
+            None,
         )
         .await
     {
@@ -2498,6 +4144,58 @@ pub async fn handle_onboarding_pr_status(
             );
         }
     };
+
+    if !status.repo.eq_ignore_ascii_case(&bound_pr.repo)
+        || status.pr_number != bound_pr.pr_number
+    {
+        return conflict_response(
+            format!(
+                "PR status checker returned '{}#{}' which does not match approved '{}#{}'",
+                status.repo, status.pr_number, bound_pr.repo, bound_pr.pr_number
+            ),
+            "config_pr_number_mismatch",
+        );
+    }
+    if status.default_branch != bound_pr.default_branch {
+        return conflict_response(
+            format!(
+                "actual remote default branch '{}' does not match approved config PR default branch '{}'",
+                status.default_branch, bound_pr.default_branch
+            ),
+            "default_branch_mismatch",
+        );
+    }
+    if status.base_branch.as_deref() != Some(status.default_branch.as_str()) {
+        return conflict_response(
+            format!(
+                "PR #{} base branch {:?} does not match actual default branch '{}'",
+                bound_pr.pr_number, status.base_branch, status.default_branch
+            ),
+            "pr_base_branch_mismatch",
+        );
+    }
+    if status.head_branch.as_deref() != Some(bound_pr.branch_name.as_str()) {
+        return conflict_response(
+            format!(
+                "PR #{} head branch {:?} does not match approved config PR branch '{}'",
+                bound_pr.pr_number, status.head_branch, bound_pr.branch_name
+            ),
+            "pr_head_branch_mismatch",
+        );
+    }
+    if !status
+        .head_sha
+        .as_deref()
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(&bound_pr.head_sha))
+    {
+        return conflict_response(
+            format!(
+                "PR #{} head SHA {:?} does not match approved config PR head SHA '{}'",
+                bound_pr.pr_number, status.head_sha, bound_pr.head_sha
+            ),
+            "pr_head_sha_mismatch",
+        );
+    }
 
     if status.merged {
         let valid_sha = status
@@ -2604,7 +4302,7 @@ pub async fn handle_onboarding_enroll(
     }
 
     let now_ms = current_unix_ms();
-    let session_id = match resolve_or_ensure_onboarding_session(
+    let (session_id, writer_revision) = match resolve_or_ensure_onboarding_session(
         &state,
         &caller,
         req.session_id.as_deref(),
@@ -2612,7 +4310,7 @@ pub async fn handle_onboarding_enroll(
         Some(&enrolled_base_sha),
         now_ms,
     ) {
-        Ok(sid) => sid,
+        Ok(res) => res,
         Err(resp) => return resp,
     };
 
@@ -2681,6 +4379,7 @@ pub async fn handle_onboarding_enroll(
                 StatusCode::OK,
                 &OnboardingProposalResponse {
                     session_id,
+                    writer_revision,
                     proposal,
                     approval,
                     diff_sha256,
@@ -2712,7 +4411,7 @@ pub async fn handle_resolve_onboarding_approval(
     Extension(caller): Extension<AuthenticatedCaller>,
     headers: HeaderMap,
     AxumPath(approval_id): AxumPath<String>,
-    Json(req): Json<ApprovalDecisionRequest>,
+    Json(mut req): Json<ApprovalDecisionRequest>,
 ) -> Response {
     if let Err(resp) = require_local_onboarding_authority(&caller) {
         return resp;
@@ -2759,6 +4458,38 @@ pub async fn handle_resolve_onboarding_approval(
     }
 
     let session_id = record.manifest.session_id;
+    // P2 #15: For a deterministic onboarding wizard session, renew the same-device writer lease
+    // if it expired during human review/merge within the 15-minute manifest TTL, ONLY when the
+    // caller matches `writer_device_id` and echoes the exact current `writer_revision` (preserving
+    // stale `writer_revision` fencing!).
+    let maybe_session = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard.get_interactive_session(&session_id).ok().flatten()
+    };
+    let now_ms = current_unix_ms();
+    if let Some(sess) = maybe_session
+        && sess.adapter_mode == "deterministic_wizard"
+        && sess.writer_device_id.as_deref() == Some(caller.device_id.as_str())
+        && sess.writer_revision == req.writer_revision
+        && sess.writer_lease_exp_ms.unwrap_or(0) <= now_ms
+    {
+        let renewed = {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            guard.attach_session(&AttachSessionParams {
+                session_id: sess.session_id.clone(),
+                device_id: caller.device_id.clone(),
+                mode: AttachmentMode::Writer,
+                takeover: true,
+                expected_writer_revision: Some(req.writer_revision),
+                caller_authority: caller.authority,
+                now_ms,
+            })
+        };
+        if let Ok(att) = renewed {
+            req.writer_revision = att.writer_revision;
+        }
+    }
+
     handle_resolve_approval(
         State(state),
         Extension(caller),

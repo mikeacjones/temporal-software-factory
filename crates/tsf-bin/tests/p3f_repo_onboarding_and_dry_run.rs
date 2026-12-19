@@ -8,7 +8,9 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Body;
@@ -25,6 +27,7 @@ use tsf_adapters::gh_rulesets::{
     ImmutableReleasesOutcome, ReconcileRepoProtectionsRequest, RepoProtectionReport,
     RulesetReconcileOutcome,
 };
+use tsf_adapters::git_mirror::GitAuth;
 use tsf_adapters::keychain::InMemorySecretStore;
 use tsf_adapters::ledger::RunsLedger;
 use tsf_adapters::ledger_sessions::{
@@ -33,22 +36,27 @@ use tsf_adapters::ledger_sessions::{
 use tsf_adapters::time::current_unix_ms;
 use tsf_bin::ui::auth::{AuthenticatedCaller, LOCAL_CAPABILITY_HEADER};
 use tsf_bin::ui::console_routes::{
+    ApprovalReconciliationOutcome, DefaultApprovalOperationExecutor,
     HostOnboardingDryRunCheckVerifier, OnboardingDryRunCheckVerifier, OnboardingRepoHeadVerifier,
     VerifiedRepoHead,
 };
 use tsf_bin::ui::helper_uds::build_local_helper_router;
 use tsf_bin::ui::onboarding_routes::{
-    InspectedRepoSnapshot, OnboardingDryRunCheckResult, OnboardingDryRunExecutionInput,
+    InspectedRepoSnapshot, LiveDisposableOnboardingDryRunExecutor, LiveGhOnboardingPrOpener,
+    LiveGhOnboardingPrStatusChecker, OnboardingDryRunCheckResult, OnboardingDryRunExecutionInput,
     OnboardingDryRunExecutionOutput, OnboardingDryRunExecutor, OnboardingDryRunRequest,
     OnboardingDryRunResponse, OnboardingEnrollRequest, OnboardingInspectRequest,
     OnboardingInspectResponse, OnboardingInspector, OnboardingOpenConfigPrRequest,
     OnboardingPrOpener, OnboardingPrStatusChecker, OnboardingPrStatusRequest,
-    OnboardingPrStatusResult, OnboardingProposalResponse, OpenConfigPrExecutionRequest,
-    OpenConfigPrPayload, OpenedConfigPrResult, build_disposable_docker_dry_run_args,
-    detect_repo_stacks, handle_onboarding_dry_run, handle_onboarding_enroll,
-    handle_onboarding_inspect, handle_onboarding_open_config_pr, handle_onboarding_pr_status,
-    handle_resolve_onboarding_approval, render_file_canonical_diff, synthesize_draft_project_entry,
-    synthesize_draft_tsf_toml,
+    OnboardingPrStatusResult, OnboardingProposalResponse, OpenConfigPrError,
+    OpenConfigPrExecutionRequest, OpenConfigPrPayload, OpenedConfigPrResult,
+    build_disposable_docker_dry_run_args, compute_config_pr_policy_revision,
+    compute_config_pr_validation_evidence, detect_repo_stacks, generate_config_pr_branch_name,
+    handle_onboarding_dry_run, handle_onboarding_enroll, handle_onboarding_inspect,
+    handle_onboarding_open_config_pr, handle_onboarding_pr_status,
+    handle_resolve_onboarding_approval, render_config_pr_canonical_diff,
+    render_file_canonical_diff, resolve_operator_push_git_auth, synthesize_draft_project_entry,
+    synthesize_draft_tsf_toml, write_confined_file,
 };
 use tsf_bin::ui::{UiConsoleConfig, UiConsoleState, build_console_router};
 use tsf_policy::config::{AutonomyMode, ProjectsConfig, RepoConfig, RunnerPool};
@@ -68,7 +76,19 @@ const POST_MERGE_SHA: &str = "2222222222222222222222222222222222222222";
 const MOVED_HEAD_SHA: &str = "3333333333333333333333333333333333333333";
 
 struct MockInspector {
-    snapshot: InspectedRepoSnapshot,
+    snapshot: Mutex<InspectedRepoSnapshot>,
+}
+
+impl MockInspector {
+    fn new(snapshot: InspectedRepoSnapshot) -> Self {
+        Self {
+            snapshot: Mutex::new(snapshot),
+        }
+    }
+
+    fn set_existing_tsf_toml(&self, existing: Option<String>) {
+        self.snapshot.lock().unwrap().existing_tsf_toml = existing;
+    }
 }
 
 impl OnboardingInspector for MockInspector {
@@ -78,7 +98,7 @@ impl OnboardingInspector for MockInspector {
         owner: &'a str,
         repo: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<InspectedRepoSnapshot, String>> + Send + 'a>> {
-        let mut snap = self.snapshot.clone();
+        let mut snap = self.snapshot.lock().unwrap().clone();
         snap.owner = owner.to_string();
         snap.repo = repo.to_string();
         Box::pin(async move { Ok(snap) })
@@ -162,9 +182,12 @@ impl OnboardingDryRunExecutor for MockDryRunExecutor {
     }
 }
 
+const MOCK_PR_HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
 struct MockPrOpener {
     requests: Mutex<Vec<OpenConfigPrExecutionRequest>>,
     next_pr_number: Mutex<u64>,
+    forced_error: Mutex<Option<OpenConfigPrError>>,
 }
 
 impl MockPrOpener {
@@ -172,7 +195,12 @@ impl MockPrOpener {
         Self {
             requests: Mutex::new(Vec::new()),
             next_pr_number: Mutex::new(pr_number),
+            forced_error: Mutex::new(None),
         }
+    }
+
+    fn set_forced_error(&self, err: Option<OpenConfigPrError>) {
+        *self.forced_error.lock().unwrap() = err;
     }
 
     fn captured(&self) -> Vec<OpenConfigPrExecutionRequest> {
@@ -184,7 +212,8 @@ impl OnboardingPrOpener for MockPrOpener {
     fn open_config_pr<'a>(
         &'a self,
         req: OpenConfigPrExecutionRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<OpenedConfigPrResult, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<OpenedConfigPrResult, OpenConfigPrError>> + Send + 'a>> {
+        let forced = self.forced_error.lock().unwrap().clone();
         let pr_number = {
             let mut g = self.next_pr_number.lock().unwrap();
             let n = *g;
@@ -192,15 +221,20 @@ impl OnboardingPrOpener for MockPrOpener {
             n
         };
         let branch_name = req.branch_name.clone();
+        let default_branch = req.default_branch.clone();
         let owner = req.owner.clone();
         let repo = req.repo.clone();
         self.requests.lock().unwrap().push(req);
         Box::pin(async move {
+            if let Some(err) = forced {
+                return Err(err);
+            }
             Ok(OpenedConfigPrResult {
                 pr_number,
                 pr_url: format!("https://github.com/{owner}/{repo}/pull/{pr_number}"),
                 branch_name,
-                head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                head_sha: MOCK_PR_HEAD_SHA.to_string(),
+                default_branch,
             })
         })
     }
@@ -340,6 +374,7 @@ fn empty_projects_config() -> ProjectsConfig {
 struct TestHarness {
     tmp: TempDir,
     state: Arc<UiConsoleState>,
+    inspector: Arc<MockInspector>,
     dry_run: Arc<MockDryRunExecutor>,
     pr_opener: Arc<MockPrOpener>,
     pr_status: Arc<MockPrStatusChecker>,
@@ -354,16 +389,14 @@ fn build_test_harness() -> TestHarness {
     let projects = Arc::new(StaticProjectsProvider::new(empty_projects_config()));
     let secrets = Arc::new(InMemorySecretStore::new());
 
-    let inspector = Arc::new(MockInspector {
-        snapshot: InspectedRepoSnapshot {
-            owner: "mikeacjones".to_string(),
-            repo: "sample-rust".to_string(),
-            default_branch: "main".to_string(),
-            pinned_sha: INITIAL_PINNED_SHA.to_string(),
-            existing_tsf_toml: None,
-            detected_stacks: vec!["rust".to_string()],
-        },
-    });
+    let inspector = Arc::new(MockInspector::new(InspectedRepoSnapshot {
+        owner: "mikeacjones".to_string(),
+        repo: "sample-rust".to_string(),
+        default_branch: "main".to_string(),
+        pinned_sha: INITIAL_PINNED_SHA.to_string(),
+        existing_tsf_toml: None,
+        detected_stacks: vec!["rust".to_string()],
+    }));
     let dry_run = Arc::new(MockDryRunExecutor::passing());
     let pr_opener = Arc::new(MockPrOpener::new(42));
     let pr_status = Arc::new(MockPrStatusChecker::new(OnboardingPrStatusResult {
@@ -373,6 +406,9 @@ fn build_test_harness() -> TestHarness {
         state: "open".to_string(),
         merged: false,
         default_branch: "main".to_string(),
+        base_branch: Some("main".to_string()),
+        head_branch: None,
+        head_sha: Some(MOCK_PR_HEAD_SHA.to_string()),
         merge_commit_sha: None,
         enrolled_base_sha: None,
     }));
@@ -393,7 +429,7 @@ fn build_test_harness() -> TestHarness {
         .with_state_dir(tmp.path().to_path_buf())
         .with_ruleset_reconciler(reconciler.clone())
         .with_repo_head_verifier(head_verifier.clone())
-        .with_onboarding_inspector(inspector)
+        .with_onboarding_inspector(inspector.clone())
         .with_onboarding_dry_run_executor(dry_run.clone())
         .with_onboarding_pr_opener(pr_opener.clone())
         .with_onboarding_pr_status_checker(pr_status.clone()),
@@ -402,6 +438,7 @@ fn build_test_harness() -> TestHarness {
     TestHarness {
         tmp,
         state,
+        inspector,
         dry_run,
         pr_opener,
         pr_status,
@@ -445,7 +482,10 @@ fn remote_caller() -> AuthenticatedCaller {
     }
 }
 
-fn approve_body_for(manifest: &tsf_policy::console_contracts::ApprovalManifest) -> Value {
+fn approve_body_for_rev(
+    manifest: &tsf_policy::console_contracts::ApprovalManifest,
+    writer_revision: i64,
+) -> Value {
     serde_json::to_value(ApprovalDecisionRequest {
         decision: ApprovalDecision::Approve,
         expected_nonce: manifest.nonce.clone(),
@@ -454,9 +494,13 @@ fn approve_body_for(manifest: &tsf_policy::console_contracts::ApprovalManifest) 
         expected_validation_evidence_sha256: manifest.validation_evidence_sha256.clone(),
         expected_registry_revision: manifest.registry_revision.clone(),
         expected_policy_revision: manifest.policy_revision.clone(),
-        writer_revision: 1,
+        writer_revision,
     })
     .unwrap()
+}
+
+fn approve_body_for(manifest: &tsf_policy::console_contracts::ApprovalManifest) -> Value {
+    approve_body_for_rev(manifest, 1)
 }
 
 #[tokio::test]
@@ -497,6 +541,7 @@ async fn p3f_all_onboarding_endpoints_enforce_local_uds_and_hide_from_remote_rou
                 tsf_toml: draft_toml.clone(),
                 project_entry: draft_entry.clone(),
                 existing_tsf_toml: None,
+                extra_files: BTreeMap::new(),
                 session_id: None,
                 turn_id: None,
             }),
@@ -507,7 +552,9 @@ async fn p3f_all_onboarding_endpoints_enforce_local_uds_and_hide_from_remote_rou
             Extension(remote.clone()),
             Json(OnboardingPrStatusRequest {
                 repo: "mikeacjones/sample-rust".into(),
-                pr_number: 42,
+                pr_number: Some(42),
+                approval_id: None,
+                operation_id: None,
                 default_branch: Some("main".into()),
             }),
         )
@@ -596,6 +643,7 @@ async fn p3f_end_to_end_6_step_deterministic_onboarding_flow() {
         pr_status,
         head_verifier,
         reconciler,
+        ..
     } = build_test_harness();
     let router = build_local_helper_router(
         state.clone(),
@@ -811,13 +859,25 @@ async fn p3f_end_to_end_6_step_deterministic_onboarding_flow() {
     let (st4_res, body4_res) = post_local_json(
         &router,
         &format!("/local/v1/onboarding/approvals/{}", card1.approval.approval_id),
-        &approve_body_for(&card1.approval),
+        &approve_body_for_rev(&card1.approval, card1.writer_revision),
         Some("idem-p3f-card1"),
     )
     .await;
     assert_eq!(st4_res, StatusCode::OK, "card 1 approve failed: {body4_res}");
+    assert_eq!(body4_res["config_pr"]["pr_number"], 42);
+    assert_eq!(body4_res["config_pr"]["default_branch"], "main");
+    assert_eq!(body4_res["config_pr"]["head_sha"], MOCK_PR_HEAD_SHA);
+    let card1_branch = body4_res["config_pr"]["branch_name"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let card1_decision: ApprovalDecisionResponse = serde_json::from_value(body4_res).unwrap();
     assert_eq!(card1_decision.status, ApprovalStatus::Executed);
+    let card1_op_id = card1_decision.operation_id.clone().unwrap();
+    assert_eq!(
+        card1_branch,
+        generate_config_pr_branch_name("onboarding.open_config_pr", &card1_op_id)
+    );
     assert!(
         card1_decision
             .execution_result
@@ -827,7 +887,7 @@ async fn p3f_end_to_end_6_step_deterministic_onboarding_flow() {
     );
     let opened_reqs = pr_opener.captured();
     assert_eq!(opened_reqs.len(), 1);
-    assert_eq!(opened_reqs[0].branch_name, "tsf/onboard-11111111");
+    assert_eq!(opened_reqs[0].branch_name, card1_branch);
     assert_eq!(opened_reqs[0].base_sha, INITIAL_PINNED_SHA);
     assert_eq!(
         opened_reqs[0].tsf_toml.as_deref(),
@@ -837,18 +897,31 @@ async fn p3f_end_to_end_6_step_deterministic_onboarding_flow() {
     // ------------------------------------------------------------------
     // Step 5: POST /local/v1/onboarding/pr-status (unmerged -> merged + post-merge HEAD)
     // ------------------------------------------------------------------
+    pr_status.set(OnboardingPrStatusResult {
+        repo: "mikeacjones/sample-rust".to_string(),
+        pr_number: 42,
+        pr_url: "https://github.com/mikeacjones/sample-rust/pull/42".to_string(),
+        state: "open".to_string(),
+        merged: false,
+        default_branch: "main".to_string(),
+        base_branch: Some("main".to_string()),
+        head_branch: Some(card1_branch.clone()),
+        head_sha: Some(MOCK_PR_HEAD_SHA.to_string()),
+        merge_commit_sha: None,
+        enrolled_base_sha: None,
+    });
     let (st5_open, body5_open) = post_local_json(
         &router,
         "/local/v1/onboarding/pr-status",
         &json!({
             "repo": "mikeacjones/sample-rust",
+            "approval_id": card1.approval.approval_id,
             "pr_number": 42,
-            "default_branch": "main",
         }),
         None,
     )
     .await;
-    assert_eq!(st5_open, StatusCode::OK);
+    assert_eq!(st5_open, StatusCode::OK, "pr-status open failed: {body5_open}");
     let pr_open: OnboardingPrStatusResult = serde_json::from_value(body5_open).unwrap();
     assert!(!pr_open.merged);
     assert!(pr_open.enrolled_base_sha.is_none());
@@ -861,6 +934,9 @@ async fn p3f_end_to_end_6_step_deterministic_onboarding_flow() {
         state: "closed".to_string(),
         merged: true,
         default_branch: "main".to_string(),
+        base_branch: Some("main".to_string()),
+        head_branch: Some(card1_branch.clone()),
+        head_sha: Some(MOCK_PR_HEAD_SHA.to_string()),
         merge_commit_sha: Some(POST_MERGE_SHA.to_string()),
         enrolled_base_sha: Some(POST_MERGE_SHA.to_string()),
     });
@@ -872,13 +948,14 @@ async fn p3f_end_to_end_6_step_deterministic_onboarding_flow() {
         "/local/v1/onboarding/pr-status",
         &json!({
             "repo": "mikeacjones/sample-rust",
+            "approval_id": card1.approval.approval_id,
+            "operation_id": card1_op_id,
             "pr_number": 42,
-            "default_branch": "main",
         }),
         None,
     )
     .await;
-    assert_eq!(st5_merged, StatusCode::OK);
+    assert_eq!(st5_merged, StatusCode::OK, "pr-status merged failed: {body5_merged}");
     let pr_merged: OnboardingPrStatusResult = serde_json::from_value(body5_merged).unwrap();
     assert!(pr_merged.merged);
     assert_eq!(pr_merged.enrolled_base_sha.as_deref(), Some(POST_MERGE_SHA));
@@ -944,7 +1021,7 @@ async fn p3f_end_to_end_6_step_deterministic_onboarding_flow() {
     let (st6_res, body6_res) = post_local_json(
         &router,
         &format!("/local/v1/onboarding/approvals/{}", card2.approval.approval_id),
-        &approve_body_for(&card2.approval),
+        &approve_body_for_rev(&card2.approval, card2.writer_revision),
         Some("idem-p3f-card2"),
     )
     .await;
@@ -1079,7 +1156,11 @@ async fn p3f_enroll_fails_409_on_concurrent_registry_edit_or_moved_head() {
 #[tokio::test]
 async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remote() {
     let TestHarness {
-        state, pr_opener, ..
+        tmp,
+        state,
+        pr_opener,
+        reconciler,
+        ..
     } = build_test_harness();
     let uds_router = build_local_helper_router(
         state.clone(),
@@ -1088,8 +1169,44 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
     let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
     let watch_toml = "version = 1\nname = \"nightly-watch\"\n";
 
-    // Create a `pipeline_authoring` session, a real turn, and a `config.open_pr` approval card.
+    // Produce a real disposable Runner dry-run receipt for the candidate `.tsf.toml`.
+    let (st_dry, body_dry) = post_local_json(
+        &uds_router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK, "dry-run failed: {body_dry}");
+    let dry_res: OnboardingDryRunResponse = serde_json::from_value(body_dry).unwrap();
+    let dry_run_digest = dry_res.dry_run_checks_sha256.unwrap();
+
+    // Create a `pipeline_authoring` session, a real turn, and a validated `config.open_pr` card.
     let now_ms = current_unix_ms();
+    let mut extra_files = BTreeMap::new();
+    extra_files.insert(".tsf/watches/nightly.toml".to_string(), watch_toml.to_string());
+    let existing_files = BTreeMap::new();
+    let canonical_diff =
+        render_config_pr_canonical_diff(&existing_files, Some(&draft_toml), &extra_files);
+    let app_ids = BTreeMap::new();
+    let policy_revision =
+        compute_config_pr_policy_revision("mikeacjones/sample-rust", "main", None, &app_ids);
+    let validation_evidence = compute_config_pr_validation_evidence(
+        tmp.path(),
+        Some(reconciler.as_ref()),
+        &app_ids,
+        INITIAL_PINNED_SHA,
+        Some(&draft_toml),
+        None,
+        &extra_files,
+        Some(&dry_run_digest),
+    )
+    .unwrap();
+
     let (session_id, approval) = {
         let guard = state.ledger.lock().unwrap();
         let (sess, _) = guard
@@ -1121,8 +1238,6 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
                 now_ms: now_ms + 50,
             })
             .unwrap();
-        let mut extra_files = BTreeMap::new();
-        extra_files.insert(".tsf/watches/nightly.toml".to_string(), watch_toml.to_string());
         let payload = OpenConfigPrPayload {
             repo: "mikeacjones/sample-rust".to_string(),
             default_branch: "main".to_string(),
@@ -1130,6 +1245,7 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
             branch_name: "tsf/pipeline-11111111".to_string(),
             tsf_toml: Some(draft_toml.clone()),
             tsf_toml_sha256: Some(sha256_hex(draft_toml.as_bytes())),
+            project_entry: None,
             title: Some("chore(tsf): add nightly watch".to_string()),
             body: Some("Adds .tsf/watches/nightly.toml".to_string()),
             extra_files,
@@ -1143,11 +1259,11 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
                 operation: "config.open_pr".into(),
                 target: "mikeacjones/sample-rust@main".into(),
                 base_sha: Some(INITIAL_PINNED_SHA.into()),
-                diff_text: Some(render_file_canonical_diff(".tsf.toml", "", &draft_toml)),
+                diff_text: Some(canonical_diff),
                 canonical_payload: serde_json::to_string(&payload).unwrap(),
-                validation_evidence_sha256: Some(sha256_hex(draft_toml.as_bytes())),
+                validation_evidence_sha256: Some(validation_evidence),
                 registry_revision: None,
-                policy_revision: Some("sha256:test".into()),
+                policy_revision: Some(policy_revision),
                 summary: "Open pipeline config PR".into(),
                 authorized_principal: "device:dev_local_uds".into(),
                 required_authority: RequiredAuthority::LocalUds,
@@ -1190,10 +1306,16 @@ async fn p3f_config_open_pr_pipeline_authoring_executes_locally_and_rejects_remo
     )
     .await;
     assert_eq!(st_ok, StatusCode::OK, "config.open_pr failed: {body_ok}");
+    assert_eq!(body_ok["config_pr"]["pr_number"], 42);
     let dec: ApprovalDecisionResponse = serde_json::from_value(body_ok).unwrap();
     assert_eq!(dec.status, ApprovalStatus::Executed);
     let captured = pr_opener.captured();
     assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0].branch_name.starts_with("tsf/config-"),
+        "expected server-generated tsf/config-* branch, got '{}'",
+        captured[0].branch_name
+    );
     assert_eq!(
         captured[0].extra_files.get(".tsf/watches/nightly.toml").map(String::as_str),
         Some(watch_toml)
@@ -1348,6 +1470,7 @@ async fn p3f_dry_run_rejects_invalid_toml_non_isolated_runner_and_unsafe_extra_f
             branch_name: "tsf/bad-path".to_string(),
             tsf_toml: None,
             tsf_toml_sha256: None,
+            project_entry: None,
             title: Some("bad".to_string()),
             body: Some("bad".to_string()),
             extra_files,
@@ -1386,4 +1509,1448 @@ async fn p3f_dry_run_rejects_invalid_toml_non_isolated_runner_and_unsafe_extra_f
     let bad_dec: ApprovalDecisionResponse = serde_json::from_value(body_bad_pr).unwrap();
     assert_eq!(bad_dec.status, ApprovalStatus::Failed);
     assert!(pr_opener.captured().is_empty());
+}
+
+// ===========================================================================
+// Codex Review Regression Tests — Findings #1, #2, #3, #4, #5, #12, #14, #15, #16
+// ===========================================================================
+
+fn run_git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write_executable_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Helper creating a real local bare git repo with default branch `main`, returning
+/// `(bare_repo_path, head_sha)`. Optionally invokes `populate` to create tracked files/symlinks.
+fn create_local_bare_repo<F>(root: &Path, populate: F) -> (std::path::PathBuf, String)
+where
+    F: FnOnce(&Path),
+{
+    let bare = root.join("origin.git");
+    let seed = root.join("seed");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    run_git_ok(&bare, &["init", "--bare", "--initial-branch=main"]);
+    run_git_ok(&seed, &["init", "--initial-branch=main"]);
+    run_git_ok(&seed, &["config", "user.name", "Test"]);
+    run_git_ok(&seed, &["config", "user.email", "test@example.com"]);
+    run_git_ok(&seed, &["config", "commit.gpgsign", "false"]);
+    fs::write(seed.join("README.md"), "# test\n").unwrap();
+    populate(&seed);
+    run_git_ok(&seed, &["add", "-A"]);
+    run_git_ok(&seed, &["commit", "-m", "initial"]);
+    let sha = run_git_ok(&seed, &["rev-parse", "HEAD"]);
+    run_git_ok(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    run_git_ok(&seed, &["push", "-u", "origin", "main"]);
+    run_git_ok(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    (bare, sha)
+}
+
+#[tokio::test]
+async fn p3f_finding1_symlink_escape_rejected_in_dry_run_and_pr_preparation() {
+    let tmp = TempDir::new().unwrap();
+    let sentinel = tmp.path().join("outside-sentinel.txt");
+    fs::write(&sentinel, "UNTOUCHED_SENTINEL").unwrap();
+    let outside_dir = tmp.path().join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // Direct confined-write traversal / symlink rejections.
+    let direct_root = tmp.path().join("confined-root");
+    fs::create_dir_all(&direct_root).unwrap();
+    assert!(write_confined_file(&direct_root, Path::new("../escape"), b"x").is_err());
+    assert!(write_confined_file(&direct_root, Path::new("/etc/passwd"), b"x").is_err());
+    assert!(write_confined_file(&direct_root, Path::new(".git/hooks/pre-commit"), b"x").is_err());
+
+    // 1. Bare repo with tracked symlink `.tsf.toml -> sentinel` MUST be rejected by BOTH
+    //    dry-run overlay AND config PR preparation, leaving `sentinel` completely untouched!
+    let repo_a_root = tmp.path().join("repo-a");
+    let (bare_a, sha_a) = create_local_bare_repo(&repo_a_root, |seed| {
+        std::os::unix::fs::symlink(&sentinel, seed.join(".tsf.toml")).unwrap();
+    });
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let repo_cfg = RepoConfig::from_toml_str(&draft_toml).unwrap();
+
+    let dry_exec = LiveDisposableOnboardingDryRunExecutor {
+        remote_url_override: Some(bare_a.to_str().unwrap().to_string()),
+        ..Default::default()
+    };
+    let dry_err = dry_exec
+        .execute_dry_run(OnboardingDryRunExecutionInput {
+            owner: "mikeacjones".into(),
+            repo: "symlink-repo".into(),
+            base_sha: sha_a.clone(),
+            tsf_toml: draft_toml.clone(),
+            repo_cfg,
+            pool: RunnerPool::LinuxStandard,
+            timeout_minutes: 5,
+            state_dir: tmp.path().to_path_buf(),
+        })
+        .await
+        .expect_err("dry-run overlay must reject symlinked .tsf.toml");
+    assert!(
+        dry_err.contains("symlink"),
+        "expected symlink error in dry-run overlay, got: {dry_err}"
+    );
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "UNTOUCHED_SENTINEL");
+
+    let fake_gh = tmp.path().join("fake-gh");
+    write_executable_script(
+        &fake_gh,
+        "#!/bin/sh\necho 'https://github.com/mikeacjones/symlink-repo/pull/99'\n",
+    );
+    let pr_opener_a =
+        LiveGhOnboardingPrOpener::new(&fake_gh).with_remote_url_override(bare_a.to_str().unwrap());
+    let pr_err_a = pr_opener_a
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            operation_id: "op_symlink_a_123456".into(),
+            owner: "mikeacjones".into(),
+            repo: "symlink-repo".into(),
+            default_branch: "main".into(),
+            base_sha: sha_a,
+            branch_name: "tsf/onboard-symlinka1234".into(),
+            tsf_toml: Some(draft_toml.clone()),
+            extra_files: BTreeMap::new(),
+            expected_diff_sha256: None,
+            title: "add .tsf.toml".into(),
+            body: "body".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect_err("PR preparation must reject symlinked .tsf.toml");
+    assert!(
+        matches!(&pr_err_a, OpenConfigPrError::PreMutation(msg) if msg.contains("symlink")),
+        "expected PreMutation symlink error, got: {pr_err_a:?}"
+    );
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "UNTOUCHED_SENTINEL");
+
+    // 2. Bare repo with tracked ancestor symlink `.tsf -> outside_dir` MUST reject writing
+    //    `extra_files[".tsf/watches/nightly.toml"]`, leaving `outside_dir` completely untouched!
+    let repo_b_root = tmp.path().join("repo-b");
+    let (bare_b, sha_b) = create_local_bare_repo(&repo_b_root, |seed| {
+        std::os::unix::fs::symlink(&outside_dir, seed.join(".tsf")).unwrap();
+    });
+    let pr_opener_b =
+        LiveGhOnboardingPrOpener::new(&fake_gh).with_remote_url_override(bare_b.to_str().unwrap());
+    let mut extras = BTreeMap::new();
+    extras.insert(".tsf/watches/nightly.toml".into(), "pwned = true\n".into());
+    let pr_err_b = pr_opener_b
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            operation_id: "op_symlink_b_123456".into(),
+            owner: "mikeacjones".into(),
+            repo: "symlink-repo-b".into(),
+            default_branch: "main".into(),
+            base_sha: sha_b,
+            branch_name: "tsf/config-symlinkb1234".into(),
+            tsf_toml: None,
+            extra_files: extras,
+            expected_diff_sha256: None,
+            title: "add watch".into(),
+            body: "body".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect_err("PR preparation must reject symlinked .tsf ancestor directory");
+    assert!(
+        matches!(&pr_err_b, OpenConfigPrError::PreMutation(msg) if msg.contains("symlink")),
+        "expected PreMutation symlink ancestor error, got: {pr_err_b:?}"
+    );
+    assert!(!outside_dir.join("watches").exists());
+}
+
+#[tokio::test]
+async fn p3f_finding2_config_pr_forbids_default_branch_and_uses_server_generated_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, base_sha) = create_local_bare_repo(tmp.path(), |_| {});
+    let fake_gh = tmp.path().join("fake-gh");
+    write_executable_script(
+        &fake_gh,
+        "#!/bin/sh\necho 'https://github.com/mikeacjones/sample-rust/pull/77'\n",
+    );
+
+    // 1. Direct call to LiveGhOnboardingPrOpener with `branch_name == "main"` MUST be rejected!
+    let live_opener = Arc::new(
+        LiveGhOnboardingPrOpener::new(&fake_gh).with_remote_url_override(bare.to_str().unwrap()),
+    );
+    let direct_err = live_opener
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            operation_id: "op_direct_main_123456".into(),
+            owner: "mikeacjones".into(),
+            repo: "sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha: base_sha.clone(),
+            branch_name: "main".into(),
+            tsf_toml: None,
+            extra_files: BTreeMap::from([("AGENTS.md".into(), "# Agents\n".into())]),
+            expected_diff_sha256: None,
+            title: "attempt push to main".into(),
+            body: "body".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect_err("direct push to main must fail");
+    assert!(matches!(direct_err, OpenConfigPrError::PreMutation(_)));
+    assert_eq!(run_git_ok(&bare, &["rev-parse", "refs/heads/main"]), base_sha);
+
+    // 2. Approval payload supplying `branch_name: "main"` MUST be ignored by the executor and
+    //    replaced with a fresh server-generated `tsf/config-*` branch; `refs/heads/main` stays
+    //    at `base_sha`!
+    let ledger = RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap();
+    let inspector = Arc::new(MockInspector::new(InspectedRepoSnapshot {
+        owner: "mikeacjones".into(),
+        repo: "sample-rust".into(),
+        default_branch: "main".into(),
+        pinned_sha: base_sha.clone(),
+        existing_tsf_toml: None,
+        detected_stacks: vec!["rust".into()],
+    }));
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::new(Mutex::new(ledger)),
+            projects: Arc::new(StaticProjectsProvider::new(empty_projects_config())),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.1/32".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 500,
+        })
+        .with_state_dir(tmp.path().to_path_buf())
+        .with_onboarding_inspector(inspector)
+        .with_onboarding_pr_opener(live_opener),
+    );
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+
+    let extra_files = BTreeMap::from([("AGENTS.md".into(), "# TSF Agents\n".into())]);
+    let canonical_diff = render_config_pr_canonical_diff(&BTreeMap::new(), None, &extra_files);
+    let app_ids = BTreeMap::new();
+    let policy_rev =
+        compute_config_pr_policy_revision("mikeacjones/sample-rust", "main", None, &app_ids);
+    let val_ev = compute_config_pr_validation_evidence(
+        tmp.path(),
+        None,
+        &app_ids,
+        &base_sha,
+        None,
+        None,
+        &extra_files,
+        None,
+    )
+    .unwrap();
+    let now_ms = current_unix_ms();
+    let (session_id, approval) = {
+        let guard = state.ledger.lock().unwrap();
+        let (sess, _) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::PipelineAuthoring,
+                project_id: Some("sample-rust".into()),
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(base_sha.clone()),
+                harness: None,
+                adapter_mode: "deterministic_wizard".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "test".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("finding2-sess".into()),
+                now_ms,
+            })
+            .unwrap();
+        let payload = OpenConfigPrPayload {
+            repo: "mikeacjones/sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha: base_sha.clone(),
+            branch_name: "main".into(), // malicious attempt to push straight to default branch!
+            tsf_toml: None,
+            tsf_toml_sha256: None,
+            project_entry: None,
+            title: Some("chore(tsf): update AGENTS.md".into()),
+            body: Some("updates AGENTS.md".into()),
+            extra_files,
+        };
+        let (_, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "config.open_pr".into(),
+                target: "mikeacjones/sample-rust@main".into(),
+                base_sha: Some(base_sha.clone()),
+                diff_text: Some(canonical_diff),
+                canonical_payload: serde_json::to_string(&payload).unwrap(),
+                validation_evidence_sha256: Some(val_ev),
+                registry_revision: None,
+                policy_revision: Some(policy_rev),
+                summary: "Update AGENTS.md".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (sess.session_id, apr)
+    };
+
+    let (st, body) = post_local_json(
+        &router,
+        &format!("/local/v1/sessions/{session_id}/approvals/{}", approval.approval_id),
+        &approve_body_for(&approval),
+        Some("idem-finding2-main"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected server-generated branch push: {body}");
+    let branch_used = body["config_pr"]["branch_name"].as_str().unwrap();
+    assert!(
+        branch_used.starts_with("tsf/config-"),
+        "server MUST use fresh tsf/config-* branch, got '{branch_used}'"
+    );
+    assert_ne!(branch_used, "main");
+    // Verify real bare repo `main` is completely untouched and new branch was pushed!
+    assert_eq!(run_git_ok(&bare, &["rev-parse", "refs/heads/main"]), base_sha);
+    let pushed_sha = run_git_ok(&bare, &["rev-parse", &format!("refs/heads/{branch_used}")]);
+    assert_ne!(pushed_sha, base_sha);
+}
+
+#[tokio::test]
+async fn p3f_finding3_tsf_toml_forbidden_in_extra_files_at_proposal_and_execution() {
+    let TestHarness {
+        state, pr_opener, ..
+    } = build_test_harness();
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 25);
+
+    // 1. Proposal creation rejects `.tsf.toml`, `./.tsf.toml`, and `.TSF.TOML` in `extra_files` with 400.
+    for bad_key in [".tsf.toml", "./.tsf.toml", ".TSF.TOML"] {
+        let (st, body) = post_local_json(
+            &router,
+            "/local/v1/onboarding/open-config-pr",
+            &json!({
+                "repo": "mikeacjones/sample-rust",
+                "default_branch": "main",
+                "base_sha": INITIAL_PINNED_SHA,
+                "tsf_toml": draft_toml,
+                "project_entry": draft_entry,
+                "extra_files": {
+                    bad_key: "version = 1\n[runner]\npool = \"linux-standard\"\ntimeout_minutes = 999\n"
+                },
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for extra_files key '{bad_key}': {body}"
+        );
+        assert_eq!(body["code"], "forbidden_extra_file_path");
+    }
+
+    // 2. Execution time ALSO rejects `.tsf.toml` / `./.tsf.toml` / `.TSF.TOML` in `extra_files`!
+    let now_ms = current_unix_ms();
+    for (idx, bad_key) in [".tsf.toml", "./.tsf.toml", ".TSF.TOML"].iter().enumerate() {
+        let (session_id, apr) = {
+            let guard = state.ledger.lock().unwrap();
+            let (sess, _) = guard
+                .create_interactive_session(&CreateSessionParams {
+                    profile: SessionProfile::PipelineAuthoring,
+                    project_id: Some("sample-rust".into()),
+                    repo: Some("mikeacjones/sample-rust".into()),
+                    workitem_id: None,
+                    pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                    harness: None,
+                    adapter_mode: "deterministic_wizard".into(),
+                    execution_mode: SessionExecutionMode::DisposableRunner,
+                    title: format!("bad extra {idx}"),
+                    created_by_device: "dev_local_uds".into(),
+                    caller_authority: CallerAuthority::LocalMacUds,
+                    idempotency_key: Some(format!("finding3-sess-{idx}")),
+                    now_ms,
+                })
+                .unwrap();
+            let turn = guard
+                .submit_interactive_turn(&SubmitTurnParams {
+                    session_id: sess.session_id.clone(),
+                    caller_device_id: "dev_local_uds".into(),
+                    idempotency_key: format!("finding3-turn-{idx}"),
+                    prompt: "tamper extra_files".into(),
+                    harness: "codex".into(),
+                    model: None,
+                    writer_revision: 1,
+                    now_ms: now_ms + 5,
+                })
+                .unwrap();
+            let payload = OpenConfigPrPayload {
+                repo: "mikeacjones/sample-rust".into(),
+                default_branch: "main".into(),
+                base_sha: INITIAL_PINNED_SHA.into(),
+                branch_name: "tsf/config-badextra".into(),
+                tsf_toml: Some(draft_toml.clone()),
+                tsf_toml_sha256: Some(sha256_hex(draft_toml.as_bytes())),
+                project_entry: None,
+                title: Some("tamper".into()),
+                body: Some("tamper".into()),
+                extra_files: BTreeMap::from([((*bad_key).to_string(), "tampered".into())]),
+            };
+            let (_, apr) = guard
+                .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                    session_id: sess.session_id.clone(),
+                    turn_id: Some(turn.turn_id),
+                    origin: ProposalOrigin::AgentTurn,
+                    proposal_kind: ProposalKind::ConfigChange,
+                    operation: "config.open_pr".into(),
+                    target: "mikeacjones/sample-rust@main".into(),
+                    base_sha: Some(INITIAL_PINNED_SHA.into()),
+                    diff_text: Some("+tampered\n".into()),
+                    canonical_payload: serde_json::to_string(&payload).unwrap(),
+                    validation_evidence_sha256: Some("ev".into()),
+                    registry_revision: None,
+                    policy_revision: Some("pol".into()),
+                    summary: "tamper".into(),
+                    authorized_principal: "device:dev_local_uds".into(),
+                    required_authority: RequiredAuthority::LocalUds,
+                    now_ms: now_ms + 10,
+                })
+                .unwrap();
+            (sess.session_id, apr)
+        };
+        let (st, body) = post_local_json(
+            &router,
+            &format!("/local/v1/sessions/{session_id}/approvals/{}", apr.approval_id),
+            &approve_body_for(&apr),
+            Some(&format!("idem-finding3-{idx}")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "execution must reject '{bad_key}': {body}");
+        let dec: ApprovalDecisionResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(dec.status, ApprovalStatus::Failed);
+    }
+    assert!(pr_opener.captured().is_empty());
+}
+
+fn sample_host_toml_with_app(owner: &str, app_id: u64) -> String {
+    let rendered = format!(
+        r#"version = 1
+
+[temporal]
+profile = "factory"
+
+[ingress]
+webhook_bind = "0.0.0.0:7335"
+ui_bind = "0.0.0.0:7334"
+trusted_webhook_proxies = ["127.0.0.1"]
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[capacity]
+total_ram_gib = 128
+host_reserve_gib = 32
+linux_pool_gib = 48
+macos_slot_gib = 24
+macos_slots = 1
+tart_base_image = "tsf-macos-base"
+runner_cache_ceiling_gib = 40
+run_archive_ceiling_gib = 10
+free_ssd_floor_gib = 80
+max_concurrent_agy = 2
+max_concurrent_claude = 2
+max_concurrent_codex = 2
+reserve_pct_agy_gemini = 15
+reserve_pct_claude_max = 0
+reserve_pct_agy_3p = 0
+reserve_pct_codex_chatgpt = 0
+
+[signing]
+committer_name = "Test Operator"
+committer_email = "test@example.org"
+ssh_signing_keychain_account = "github-ssh-signing-ed25519"
+codesign_cert_sha1 = ""
+
+[github.apps.{owner}]
+app_slug = "tsf-test-app"
+app_id = {app_id}
+installation_id = 789012
+private_key_keychain_account = "github-app-private-key-{owner}"
+webhook_secret_keychain_account = "github-app-webhook-secret-{owner}"
+
+[observability]
+ops_repo = "{owner}/tsf-ops"
+desktop_notifications = false
+"#
+    );
+    tsf_policy::config::HostConfig::from_toml_str(&rendered)
+        .expect("sample_host_toml_with_app must parse as valid HostConfig");
+    rendered
+}
+
+#[tokio::test]
+async fn p3f_finding4_config_pr_push_uses_operator_credentials_not_app_token() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, base_sha) = create_local_bare_repo(tmp.path(), |_| {});
+
+    // Write a valid `host.toml` configuring a GitHub App for `mikeacjones` (whose read-only App
+    // token MUST NEVER be used for config PR push!).
+    fs::write(
+        tmp.path().join("host.toml"),
+        sample_host_toml_with_app("mikeacjones", 123456),
+    )
+    .unwrap();
+
+    let operator_token = "gho_OperatorPushSecret999888777666555";
+    let fake_gh = tmp.path().join("fake-gh");
+    write_executable_script(
+        &fake_gh,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then\n  echo '{operator_token}'\n  exit 0\nfi\necho 'https://github.com/mikeacjones/sample-rust/pull/88'\n"
+        ),
+    );
+
+    // 1. Unit check: `resolve_operator_push_git_auth` returns the operator token for HTTPS and
+    //    fails closed when `gh auth token` fails (never falling back to App token or None).
+    match resolve_operator_push_git_auth(
+        "https://github.com/mikeacjones/sample-rust.git",
+        Some(&fake_gh),
+    )
+    .unwrap()
+    {
+        GitAuth::HttpsBearerToken(tok) => assert_eq!(tok.as_str(), operator_token),
+        other => panic!("expected operator HttpsBearerToken, got {other:?}"),
+    }
+    let broken_gh = tmp.path().join("broken-gh");
+    write_executable_script(&broken_gh, "#!/bin/sh\nexit 1\n");
+    assert!(
+        resolve_operator_push_git_auth(
+            "https://github.com/mikeacjones/sample-rust.git",
+            Some(&broken_gh),
+        )
+        .is_err(),
+        "missing operator gh auth token must fail closed"
+    );
+
+    // 2. End-to-end check: invoke `LiveGhOnboardingPrOpener` targeting an HTTPS GitHub URL via
+    //    a fake `git` wrapper that rewrites the HTTPS URL to our local bare repo while logging
+    //    the exact `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0` env passed on `git push` AND
+    //    verifying `.git/config` never stores any token!
+    let push_env_log = tmp.path().join("push-env.log");
+    let git_config_log = tmp.path().join("git-config.log");
+    let fake_git = tmp.path().join("fake-git");
+    write_executable_script(
+        &fake_git,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+BARE="{bare}"
+PUSH_LOG="{push_log}"
+CFG_LOG="{cfg_log}"
+WORKDIR=""
+SUBCMD=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-C" ]; then
+    WORKDIR="$arg"
+  fi
+  prev="$arg"
+done
+# Rewrite https://github.com/... remote URL to local bare repo for actual git execution.
+new_args=""
+for arg in "$@"; do
+  case "$arg" in
+    https://github.com/*) arg="$BARE" ;;
+    push) SUBCMD="push" ;;
+  esac
+  new_args="$new_args '$(printf %s "$arg" | sed "s/'/'\\\\''/g")'"
+done
+if [ "$SUBCMD" = "push" ]; then
+  printf 'KEY=%s\nVAL=%s\n' "${{GIT_CONFIG_KEY_0:-}}" "${{GIT_CONFIG_VALUE_0:-}}" > "$PUSH_LOG"
+  if [ -n "$WORKDIR" ] && [ -f "$WORKDIR/.git/config" ]; then
+    cp "$WORKDIR/.git/config" "$CFG_LOG"
+  fi
+fi
+eval exec /usr/bin/git $new_args
+"#,
+            bare = bare.display(),
+            push_log = push_env_log.display(),
+            cfg_log = git_config_log.display(),
+        ),
+    );
+
+    let opener = LiveGhOnboardingPrOpener::new(&fake_gh).with_git_bin(&fake_git);
+    let opened = opener
+        .open_config_pr(OpenConfigPrExecutionRequest {
+            operation_id: "op_finding4_push_auth".into(),
+            owner: "mikeacjones".into(),
+            repo: "sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha,
+            branch_name: "tsf/config-finding4auth".into(),
+            tsf_toml: None,
+            extra_files: BTreeMap::from([("AGENTS.md".into(), "# Operator Push\n".into())]),
+            expected_diff_sha256: None,
+            title: "chore(tsf): operator auth test".into(),
+            body: "body".into(),
+            state_dir: Some(tmp.path().to_path_buf()),
+        })
+        .await
+        .expect("operator push should succeed");
+    assert_eq!(opened.pr_number, 88);
+
+    let logged_env = fs::read_to_string(&push_env_log).unwrap();
+    assert!(
+        logged_env.contains("KEY=http.https://github.com/.extraHeader"),
+        "push must scope extraHeader to https://github.com/: {logged_env}"
+    );
+    // Decode base64 value in VAL=AUTHORIZATION: basic <b64> and verify exact operator token!
+    let expected_raw = format!("x-access-token:{operator_token}");
+    let expected_b64 = base64_encode_test(expected_raw.as_bytes());
+    assert!(
+        logged_env.contains(&format!("VAL=AUTHORIZATION: basic {expected_b64}")),
+        "push must use operator gh auth token (never read-only App token): {logged_env}"
+    );
+    let saved_git_cfg = fs::read_to_string(&git_config_log).unwrap();
+    assert!(
+        !saved_git_cfg.contains(operator_token) && !saved_git_cfg.contains(&expected_b64),
+        "tokens must NEVER be embedded into .git/config: {saved_git_cfg}"
+    );
+}
+
+fn base64_encode_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[tokio::test]
+async fn p3f_finding5_card1_enforces_real_diff_validation_evidence_and_policy_revision() {
+    let TestHarness {
+        tmp,
+        state,
+        inspector,
+        pr_opener,
+        ..
+    } = build_test_harness();
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 25);
+
+    // Produce passing disposable Runner dry-run receipt first.
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    // Case A: Tampered client-supplied `existing_tsf_toml` is rejected with 409!
+    let (st_tamper_existing, body_tamper_existing) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+            "existing_tsf_toml": "# spoofed existing content to hide diff\n",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_tamper_existing, StatusCode::CONFLICT);
+    assert_eq!(body_tamper_existing["code"], "existing_tsf_toml_mismatch");
+
+    // Case B: Agent proposal missing `validation_evidence_sha256` fails closed at execution!
+    let now_ms = current_unix_ms();
+    let (agent_sid, unvalidated_apr) = {
+        let guard = state.ledger.lock().unwrap();
+        let (sess, _) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::RepoOnboarding,
+                project_id: None,
+                repo: Some("mikeacjones/sample-rust".into()),
+                workitem_id: None,
+                pinned_sha: Some(INITIAL_PINNED_SHA.into()),
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::DisposableRunner,
+                title: "agent unvalidated".into(),
+                created_by_device: "dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                idempotency_key: Some("finding5-agent".into()),
+                now_ms,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: "dev_local_uds".into(),
+                idempotency_key: "finding5-agent-turn".into(),
+                prompt: "propose without validation".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: 1,
+                now_ms: now_ms + 5,
+            })
+            .unwrap();
+        let payload = OpenConfigPrPayload {
+            repo: "mikeacjones/sample-rust".into(),
+            default_branch: "main".into(),
+            base_sha: INITIAL_PINNED_SHA.into(),
+            branch_name: "tsf/onboard-agent".into(),
+            tsf_toml: Some(draft_toml.clone()),
+            tsf_toml_sha256: Some(sha256_hex(draft_toml.as_bytes())),
+            project_entry: Some(draft_entry.clone()),
+            title: Some("agent proposal".into()),
+            body: Some("body".into()),
+            extra_files: BTreeMap::new(),
+        };
+        let (_, apr) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: Some(turn.turn_id),
+                origin: ProposalOrigin::AgentTurn,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "onboarding.open_config_pr".into(),
+                target: "mikeacjones/sample-rust@main".into(),
+                base_sha: Some(INITIAL_PINNED_SHA.into()),
+                diff_text: Some(render_file_canonical_diff(".tsf.toml", "", &draft_toml)),
+                canonical_payload: serde_json::to_string(&payload).unwrap(),
+                validation_evidence_sha256: None, // missing validation evidence!
+                registry_revision: None,
+                policy_revision: Some("sha256:anything".into()),
+                summary: "unvalidated agent proposal".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 10,
+            })
+            .unwrap();
+        (sess.session_id, apr)
+    };
+    let (st_unval, body_unval) = post_local_json(
+        &router,
+        &format!("/local/v1/sessions/{agent_sid}/approvals/{}", unvalidated_apr.approval_id),
+        &approve_body_for(&unvalidated_apr),
+        Some("idem-finding5-unval"),
+    )
+    .await;
+    assert_eq!(st_unval, StatusCode::CONFLICT, "missing validation evidence must fail: {body_unval}");
+    assert!(
+        body_unval["execution_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("validation_evidence_sha256")
+    );
+
+    // Case C: Policy revision drift (`host.toml` app_id changes after Card #1 created) -> rejected!
+    let (st_c1, body_c1) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK, "card 1 creation failed: {body_c1}");
+    let card_pol: OnboardingProposalResponse = serde_json::from_value(body_c1).unwrap();
+    fs::write(
+        tmp.path().join("host.toml"),
+        sample_host_toml_with_app("mikeacjones", 999999),
+    )
+    .unwrap();
+    let (st_pol_fail, body_pol_fail) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card_pol.approval.approval_id),
+        &approve_body_for_rev(&card_pol.approval, card_pol.writer_revision),
+        Some("idem-finding5-policy-drift"),
+    )
+    .await;
+    assert_eq!(st_pol_fail, StatusCode::CONFLICT, "policy drift must fail: {body_pol_fail}");
+    assert!(
+        body_pol_fail["execution_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("policy_revision mismatch")
+    );
+    fs::remove_file(tmp.path().join("host.toml")).unwrap();
+
+    // Case D: Tampered/drifted diff at execution time -> rejected!
+    let (st_c2, body_c2) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c2, StatusCode::OK);
+    let card_diff: OnboardingProposalResponse = serde_json::from_value(body_c2).unwrap();
+    // Simulate pinned repo having different existing `.tsf.toml` than reviewed diff assumed!
+    inspector.set_existing_tsf_toml(Some("# different existing file\n".into()));
+    let (st_diff_fail, body_diff_fail) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card_diff.approval.approval_id),
+        &approve_body_for_rev(&card_diff.approval, card_diff.writer_revision),
+        Some("idem-finding5-diff-drift"),
+    )
+    .await;
+    assert_eq!(st_diff_fail, StatusCode::CONFLICT, "diff drift must fail: {body_diff_fail}");
+    assert!(
+        body_diff_fail["execution_result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("diff_sha256 mismatch")
+    );
+    inspector.set_existing_tsf_toml(None);
+
+    // Case E: Mismatched `validation_evidence_sha256` (dry-run receipt removed before execution) -> rejected!
+    let (st_c3, body_c3) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c3, StatusCode::OK);
+    let card_ev: OnboardingProposalResponse = serde_json::from_value(body_c3).unwrap();
+    let receipt_path = tmp
+        .path()
+        .join("onboarding-dry-run")
+        .join(format!("mikeacjones__sample-rust__{INITIAL_PINNED_SHA}.json"));
+    fs::remove_file(&receipt_path).unwrap();
+    let (st_ev_fail, body_ev_fail) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card_ev.approval.approval_id),
+        &approve_body_for_rev(&card_ev.approval, card_ev.writer_revision),
+        Some("idem-finding5-ev-missing"),
+    )
+    .await;
+    assert_eq!(st_ev_fail, StatusCode::CONFLICT, "missing receipt must fail: {body_ev_fail}");
+    assert!(pr_opener.captured().is_empty());
+}
+
+#[tokio::test]
+async fn p3f_finding12_post_mutation_failure_and_evidence_write_failure_enter_uncertain_and_reconcile() {
+    let TestHarness {
+        tmp,
+        state,
+        pr_opener,
+        ..
+    } = build_test_harness();
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 25);
+
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    // 1. Post-mutation error from `open_config_pr` MUST return 202 + `UncertainReconciling` (NEVER Failed!).
+    let (st1, body1) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let card_a: OnboardingProposalResponse = serde_json::from_value(body1).unwrap();
+    pr_opener.set_forced_error(Some(OpenConfigPrError::PostMutationUncertain(
+        "network dropped after git push".into(),
+    )));
+    let (st1_res, body1_res) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card_a.approval.approval_id),
+        &approve_body_for_rev(&card_a.approval, card_a.writer_revision),
+        Some("idem-finding12-post-mut"),
+    )
+    .await;
+    assert_eq!(st1_res, StatusCode::ACCEPTED, "post-mutation error must return 202: {body1_res}");
+    let dec_a: ApprovalDecisionResponse = serde_json::from_value(body1_res).unwrap();
+    assert_eq!(dec_a.status, ApprovalStatus::UncertainReconciling);
+    let op_id_a = dec_a.operation_id.clone().unwrap();
+    pr_opener.set_forced_error(None);
+
+    // 2. Startup reconciliation when durable evidence is missing:
+    //    - With no matching PR on GitHub -> stays `StillUncertain` (NEVER falsely `Failed`!).
+    //    - With a conclusively matched PR on `tsf/onboard-<op>` containing `Operation-Id: <op_id>`
+    //      -> reconciles `-> Executed` and writes durable evidence!
+    let (manifest_a, payload_a) = {
+        let guard = state.ledger.lock().unwrap();
+        let rec = guard.get_approval(&card_a.approval.approval_id).unwrap().unwrap();
+        let payload = guard
+            .get_proposal_canonical_payload(&rec.manifest.proposal_id)
+            .unwrap()
+            .unwrap();
+        (rec.manifest, payload)
+    };
+    let fake_gh_empty = tmp.path().join("fake-gh-empty");
+    write_executable_script(&fake_gh_empty, "#!/bin/sh\necho '[]'\n");
+    let rec_still = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id_a,
+        &manifest_a,
+        &payload_a,
+        Some(tmp.path()),
+        Some(&fake_gh_empty),
+    );
+    assert!(
+        matches!(rec_still, ApprovalReconciliationOutcome::StillUncertain { .. }),
+        "missing PR must stay StillUncertain, got: {rec_still:?}"
+    );
+
+    let expected_branch = generate_config_pr_branch_name("onboarding.open_config_pr", &op_id_a);
+    let fake_gh_match = tmp.path().join("fake-gh-match");
+    let pr_list_json = serde_json::to_string(&json!([{
+        "number": 55,
+        "url": "https://github.com/mikeacjones/sample-rust/pull/55",
+        "state": "OPEN",
+        "body": format!("Adds .tsf.toml\n\nOperation-Id: {op_id_a}"),
+        "headRefName": expected_branch,
+        "baseRefName": "main",
+        "headRefOid": MOCK_PR_HEAD_SHA,
+    }]))
+    .unwrap();
+    write_executable_script(
+        &fake_gh_match,
+        &format!("#!/bin/sh\nprintf '%s' '{}'\n", pr_list_json.replace('\'', "'\\''")),
+    );
+    let rec_exec = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id_a,
+        &manifest_a,
+        &payload_a,
+        Some(tmp.path()),
+        Some(&fake_gh_match),
+    );
+    assert!(
+        matches!(&rec_exec, ApprovalReconciliationOutcome::Executed { summary } if summary.contains("PR #55")),
+        "conclusive live PR probe must reconcile to Executed, got: {rec_exec:?}"
+    );
+    // Durable evidence was recovered so subsequent reconciliation succeeds offline!
+    let rec_cached = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking_with_gh_bin(
+        &op_id_a,
+        &manifest_a,
+        &payload_a,
+        Some(tmp.path()),
+        Some(&fake_gh_empty),
+    );
+    assert!(matches!(rec_cached, ApprovalReconciliationOutcome::Executed { .. }));
+
+    // 3. Failure to persist durable evidence AFTER `open_config_pr` succeeds MUST return 202 + Uncertain!
+    let (st2, body2) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let card_b: OnboardingProposalResponse = serde_json::from_value(body2).unwrap();
+    // Replace `approval-evidence` directory with a regular file so evidence persistence fails!
+    let ev_dir = tmp.path().join("approval-evidence");
+    let _ = fs::remove_dir_all(&ev_dir);
+    fs::write(&ev_dir, "block dir creation").unwrap();
+    let (st2_res, body2_res) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card_b.approval.approval_id),
+        &approve_body_for_rev(&card_b.approval, card_b.writer_revision),
+        Some("idem-finding12-ev-fail"),
+    )
+    .await;
+    assert_eq!(
+        st2_res,
+        StatusCode::ACCEPTED,
+        "evidence write failure after PR creation must return 202 Uncertain: {body2_res}"
+    );
+    let dec_b: ApprovalDecisionResponse = serde_json::from_value(body2_res).unwrap();
+    assert_eq!(dec_b.status, ApprovalStatus::UncertainReconciling);
+}
+
+#[test]
+fn p3f_finding14_docker_timeout_passes_explicit_name_and_forces_rm_f() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("docker-invocations.log");
+    let fake_docker = tmp.path().join("fake-docker");
+    write_executable_script(
+        &fake_docker,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+if [ "$1" = "run" ]; then
+  exec sleep 10
+fi
+exit 0
+"#,
+            log = log_file.display()
+        ),
+    );
+
+    let executor = LiveDisposableOnboardingDryRunExecutor {
+        docker_bin: fake_docker,
+        ..Default::default()
+    };
+    let (code, output, _dur_ms, timed_out, container_name) = executor
+        .run_disposable_docker_step(
+            tmp.path(),
+            RunnerPool::LinuxStandard,
+            "sleep 10",
+            Instant::now() + Duration::from_millis(150),
+        )
+        .expect("timed-out step should return Ok with timed_out=true");
+
+    assert!(timed_out, "expected timed_out=true");
+    assert_eq!(code, 124);
+    assert!(output.contains("timed out"));
+    assert!(
+        container_name.starts_with("tsf-onboard-dryrun-"),
+        "expected unique tsf-onboard-dryrun-* name, got '{container_name}'"
+    );
+
+    let invocations = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = invocations.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("run ") && l.contains(&format!("--name {container_name}"))),
+        "docker run must receive explicit --name {container_name}: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| *l == format!("rm -f {container_name}")),
+        "timeout MUST invoke `docker rm -f {container_name}`: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn p3f_finding15_deterministic_onboarding_renews_expired_writer_lease_and_returns_writer_revision() {
+    let TestHarness {
+        tmp,
+        state,
+        head_verifier,
+        ..
+    } = build_test_harness();
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 25);
+
+    // Produce dry-run receipts for both Card #1 (INITIAL_PINNED_SHA) and Card #2 (POST_MERGE_SHA).
+    for sha in [INITIAL_PINNED_SHA, POST_MERGE_SHA] {
+        let (st, _) = post_local_json(
+            &router,
+            "/local/v1/onboarding/dry-run",
+            &json!({
+                "repo": "mikeacjones/sample-rust",
+                "base_sha": sha,
+                "tsf_toml": draft_toml,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 1. Create Card #1 -> returns `writer_revision == 1`.
+    let (st1, body1) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let card1: OnboardingProposalResponse = serde_json::from_value(body1).unwrap();
+    assert_eq!(card1.writer_revision, 1);
+
+    // Simulate >60s human review delay BEFORE approving Card #1 by expiring the lease in SQLite!
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("runs-ledger.db")).unwrap();
+        let expired_ms = current_unix_ms() - 120_000;
+        conn.execute(
+            "UPDATE interactive_sessions SET writer_lease_exp_ms = ?1 WHERE session_id = ?2",
+            rusqlite::params![expired_ms, card1.session_id],
+        )
+        .unwrap();
+    }
+    let (st1_res, body1_res) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card1.approval.approval_id),
+        &approve_body_for_rev(&card1.approval, card1.writer_revision),
+        Some("idem-finding15-card1"),
+    )
+    .await;
+    assert_eq!(
+        st1_res,
+        StatusCode::OK,
+        "Card #1 approval must succeed after >60s human delay: {body1_res}"
+    );
+
+    // 2. Simulate another >60s human PR merge delay BEFORE calling `/local/v1/onboarding/enroll`!
+    {
+        let conn = rusqlite::Connection::open(tmp.path().join("runs-ledger.db")).unwrap();
+        let expired_ms = current_unix_ms() - 180_000;
+        conn.execute(
+            "UPDATE interactive_sessions SET writer_lease_exp_ms = ?1 WHERE session_id = ?2",
+            rusqlite::params![expired_ms, card1.session_id],
+        )
+        .unwrap();
+    }
+    head_verifier.set_head_sha(POST_MERGE_SHA);
+    head_verifier.set_tsf_toml(&draft_toml);
+
+    let (st2, body2) = post_local_json(
+        &router,
+        "/local/v1/onboarding/enroll",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "enrolled_base_sha": POST_MERGE_SHA,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "Card #2 creation failed: {body2}");
+    let card2: OnboardingProposalResponse = serde_json::from_value(body2).unwrap();
+    assert_eq!(card2.session_id, card1.session_id);
+    assert!(
+        card2.writer_revision > card1.writer_revision,
+        "expired lease renewal must advance writer_revision (card1={}, card2={})",
+        card1.writer_revision,
+        card2.writer_revision
+    );
+
+    // Approve Card #2 using the exact `card2.writer_revision` returned by `/onboarding/enroll`!
+    let (st2_res, body2_res) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card2.approval.approval_id),
+        &approve_body_for_rev(&card2.approval, card2.writer_revision),
+        Some("idem-finding15-card2"),
+    )
+    .await;
+    assert_eq!(
+        st2_res,
+        StatusCode::OK,
+        "Card #2 approval must succeed with renewed writer_revision: {body2_res}"
+    );
+    let dec2: ApprovalDecisionResponse = serde_json::from_value(body2_res).unwrap();
+    assert_eq!(dec2.status, ApprovalStatus::Executed);
+}
+
+#[tokio::test]
+async fn p3f_finding16_pr_status_bound_to_approved_config_pr_and_rejects_overrides() {
+    let TestHarness {
+        tmp,
+        state,
+        pr_status,
+        ..
+    } = build_test_harness();
+    let router = build_local_helper_router(
+        state.clone(),
+        Zeroizing::new(TEST_CAPABILITY.to_string()),
+    );
+    let draft_toml = synthesize_draft_tsf_toml("main", &["rust".to_string()]);
+    let draft_entry = synthesize_draft_project_entry("mikeacjones", "sample-rust", 25);
+
+    // Run dry-run + Card #1 approval (opens PR #42).
+    let (st_dry, _) = post_local_json(
+        &router,
+        "/local/v1/onboarding/dry-run",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+
+    let (st_c1, body_c1) = post_local_json(
+        &router,
+        "/local/v1/onboarding/open-config-pr",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "default_branch": "main",
+            "base_sha": INITIAL_PINNED_SHA,
+            "tsf_toml": draft_toml,
+            "project_entry": draft_entry,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::OK);
+    let card1: OnboardingProposalResponse = serde_json::from_value(body_c1).unwrap();
+
+    let (st_res, body_res) = post_local_json(
+        &router,
+        &format!("/local/v1/onboarding/approvals/{}", card1.approval.approval_id),
+        &approve_body_for_rev(&card1.approval, card1.writer_revision),
+        Some("idem-finding16-card1"),
+    )
+    .await;
+    assert_eq!(st_res, StatusCode::OK);
+    // Structured PR metadata MUST be returned directly in the approval response!
+    assert_eq!(body_res["config_pr"]["pr_number"], 42);
+    assert_eq!(
+        body_res["config_pr"]["pr_url"],
+        "https://github.com/mikeacjones/sample-rust/pull/42"
+    );
+    assert_eq!(body_res["config_pr"]["default_branch"], "main");
+    assert_eq!(body_res["config_pr"]["head_sha"], MOCK_PR_HEAD_SHA);
+    let approved_branch = body_res["config_pr"]["branch_name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Arbitrary unapproved PR number (#999) MUST be rejected with 409!
+    let (st_unapproved, body_unapproved) = post_local_json(
+        &router,
+        "/local/v1/onboarding/pr-status",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "pr_number": 999,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_unapproved, StatusCode::CONFLICT);
+    assert_eq!(body_unapproved["code"], "unapproved_config_pr");
+
+    // 2. Mismatched pr_number paired with valid approval_id MUST be rejected with 409!
+    let (st_mismatch_num, body_mismatch_num) = post_local_json(
+        &router,
+        "/local/v1/onboarding/pr-status",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "approval_id": card1.approval.approval_id,
+            "pr_number": 999,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_mismatch_num, StatusCode::CONFLICT);
+    assert_eq!(body_mismatch_num["code"], "config_pr_number_mismatch");
+
+    // 3. Client-supplied arbitrary `default_branch` override MUST be rejected with 409!
+    let (st_branch_override, body_branch_override) = post_local_json(
+        &router,
+        "/local/v1/onboarding/pr-status",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "approval_id": card1.approval.approval_id,
+            "default_branch": "attacker-branch",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_branch_override, StatusCode::CONFLICT);
+    assert_eq!(body_branch_override["code"], "default_branch_mismatch");
+
+    // 4. PR merged into a non-default base branch MUST be rejected with 409!
+    pr_status.set(OnboardingPrStatusResult {
+        repo: "mikeacjones/sample-rust".into(),
+        pr_number: 42,
+        pr_url: "https://github.com/mikeacjones/sample-rust/pull/42".into(),
+        state: "closed".into(),
+        merged: true,
+        default_branch: "main".into(),
+        base_branch: Some("develop".into()),
+        head_branch: Some(approved_branch.clone()),
+        head_sha: Some(MOCK_PR_HEAD_SHA.into()),
+        merge_commit_sha: Some(POST_MERGE_SHA.into()),
+        enrolled_base_sha: Some(POST_MERGE_SHA.into()),
+    });
+    let (st_bad_base, body_bad_base) = post_local_json(
+        &router,
+        "/local/v1/onboarding/pr-status",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "approval_id": card1.approval.approval_id,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_base, StatusCode::CONFLICT);
+    assert_eq!(body_bad_base["code"], "pr_base_branch_mismatch");
+
+    // 5. PR whose `head_sha` drifted after Card #1 approval MUST be rejected with 409!
+    pr_status.set(OnboardingPrStatusResult {
+        repo: "mikeacjones/sample-rust".into(),
+        pr_number: 42,
+        pr_url: "https://github.com/mikeacjones/sample-rust/pull/42".into(),
+        state: "closed".into(),
+        merged: true,
+        default_branch: "main".into(),
+        base_branch: Some("main".into()),
+        head_branch: Some(approved_branch.clone()),
+        head_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+        merge_commit_sha: Some(POST_MERGE_SHA.into()),
+        enrolled_base_sha: Some(POST_MERGE_SHA.into()),
+    });
+    let (st_bad_sha, body_bad_sha) = post_local_json(
+        &router,
+        "/local/v1/onboarding/pr-status",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "approval_id": card1.approval.approval_id,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_sha, StatusCode::CONFLICT);
+    assert_eq!(body_bad_sha["code"], "pr_head_sha_mismatch");
+
+    // 6. ONLY the exact approved config PR merged into actual `main` yields `enrolled_base_sha`!
+    pr_status.set(OnboardingPrStatusResult {
+        repo: "mikeacjones/sample-rust".into(),
+        pr_number: 42,
+        pr_url: "https://github.com/mikeacjones/sample-rust/pull/42".into(),
+        state: "closed".into(),
+        merged: true,
+        default_branch: "main".into(),
+        base_branch: Some("main".into()),
+        head_branch: Some(approved_branch.clone()),
+        head_sha: Some(MOCK_PR_HEAD_SHA.into()),
+        merge_commit_sha: Some(POST_MERGE_SHA.into()),
+        enrolled_base_sha: Some(POST_MERGE_SHA.into()),
+    });
+    let (st_ok, body_ok) = post_local_json(
+        &router,
+        "/local/v1/onboarding/pr-status",
+        &json!({
+            "repo": "mikeacjones/sample-rust",
+            "approval_id": card1.approval.approval_id,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "exact approved PR must succeed: {body_ok}");
+    assert_eq!(body_ok["merged"], true);
+    assert_eq!(body_ok["enrolled_base_sha"], POST_MERGE_SHA);
+
+    // 7. LiveGhOnboardingPrStatusChecker ignores client `default_branch` override and queries
+    //    `repos/{owner}/{repo}` for actual remote default branch, rejecting non-default merges!
+    let fake_gh = tmp.path().join("fake-gh-pr-status");
+    write_executable_script(
+        &fake_gh,
+        &format!(
+            r#"#!/bin/sh
+case "$2" in
+  repos/mikeacjones/sample-rust)
+    echo '{{"default_branch":"main"}}'
+    ;;
+  repos/mikeacjones/sample-rust/pulls/42)
+    echo '{{"html_url":"https://github.com/mikeacjones/sample-rust/pull/42","state":"closed","merged":true,"merge_commit_sha":"{post}","base":{{"ref":"release"}},"head":{{"ref":"{branch}","sha":"{head}"}}}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            post = POST_MERGE_SHA,
+            branch = approved_branch,
+            head = MOCK_PR_HEAD_SHA
+        ),
+    );
+    let live_checker = LiveGhOnboardingPrStatusChecker::new(&fake_gh);
+    let live_err = live_checker
+        .check_pr_status("mikeacjones", "sample-rust", 42, Some("release"))
+        .await
+        .expect_err("LiveGhOnboardingPrStatusChecker must ignore override and reject merge into non-default branch");
+    assert!(
+        live_err.contains("not actual remote default branch 'main'"),
+        "unexpected error: {live_err}"
+    );
 }
