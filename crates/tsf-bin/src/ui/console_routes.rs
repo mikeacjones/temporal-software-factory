@@ -950,95 +950,103 @@ pub async fn handle_create_feature(
         resolve_project_feature_limits(project.feature_planning.as_ref(), req.involvement);
     let now_ms = current_unix_ms();
 
-    // Check `RunsLedger` for an existing idempotent feature request BEFORE creating any
-    // GitHub parent issue so HTTP retries never create duplicate parent issues!
-    let existing_idempotent = if let Some(key) = idemp
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let lookup = {
-            let guard = state.ledger.lock().expect("runs-ledger mutex");
-            guard.lookup_idempotent_feature_request(
-                &project_id,
-                &repo,
-                &request_body,
-                involvement,
-                &caller.principal(),
-                key,
-            )
-        };
-        match lookup {
-            Ok(existing) => existing,
-            Err(err) => return map_session_ledger_err(err),
-        }
+    // Atomically claim the idempotent feature row (`BEGIN IMMEDIATE` in SQLite) FIRST with
+    // `parent_issue_number = 0` when omitted (#15). If an earlier or concurrent caller already
+    // claimed this key (`already_existed == true`), return immediately with ZERO GitHub API calls!
+    // Only the single winning creator provisions a GitHub parent issue and updates SQLite
+    // (falling back cleanly to `EnsureFeatureParentIssue` in the Temporal workflow if GitHub fails).
+    let requested_parent_issue_number = req.parent_issue_number.unwrap_or(0);
+    let initial_workitem_id = if requested_parent_issue_number > 0 && !primary_owner.is_empty() {
+        tsf_policy::webhook::workitem_issue_workflow_id(
+            &primary_owner,
+            &primary_repo,
+            requested_parent_issue_number,
+        )
+    } else if requested_parent_issue_number > 0 {
+        format!("workitem/{project_id}/issue/{requested_parent_issue_number}")
     } else {
-        None
+        format!("workitem/feature/{project_id}/{now_ms}")
     };
 
-    let summary = if let Some(existing) = existing_idempotent {
-        existing
-    } else {
-        let mut parent_issue_number = req.parent_issue_number.unwrap_or(0);
-        if parent_issue_number == 0
-            && !primary_owner.is_empty()
-            && let Some(gh) = &state.gh_operator
+    let claimed = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard.create_feature_request_idempotent_claim(
+            &CreateFeatureRequestParams {
+                project_id,
+                repo,
+                parent_issue_number: requested_parent_issue_number,
+                workitem_id: initial_workitem_id,
+                involvement,
+                request_body: request_body.clone(),
+                policy_revision: format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"),
+                limits,
+                created_by_principal: caller.principal(),
+                now_ms,
+            },
+            idemp.as_deref(),
+        )
+    };
+    let (mut summary, already_existed) = match claimed {
+        Ok(pair) => pair,
+        Err(err) => return map_session_ledger_err(err),
+    };
+
+    if !already_existed
+        && summary.parent_issue_number == 0
+        && !primary_owner.is_empty()
+        && let Some(gh) = &state.gh_operator
+    {
+        match create_github_feature_parent_issue(
+            Arc::clone(gh),
+            primary_owner.clone(),
+            primary_repo.clone(),
+            request_body.clone(),
+        )
+        .await
         {
-            match create_github_feature_parent_issue(
-                Arc::clone(gh),
-                primary_owner.clone(),
-                primary_repo.clone(),
-                request_body.clone(),
-            )
-            .await
-            {
-                Ok(created_num) => parent_issue_number = created_num,
-                Err(err) => {
-                    return json_no_store(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &json!({
-                            "error": format!("failed to create GitHub feature parent issue: {err}"),
-                            "code": "github_parent_issue_creation_failed",
-                        }),
-                    );
+            Ok(created_num) if created_num > 0 => {
+                let guard = state.ledger.lock().expect("runs-ledger mutex");
+                match guard.record_feature_parent_issue_number(
+                    &summary.feature_id,
+                    created_num,
+                    current_unix_ms(),
+                ) {
+                    Ok(true) => {
+                        summary.parent_issue_number = created_num;
+                    }
+                    Ok(false) => {
+                        if let Ok(Some(persisted)) =
+                            guard.get_feature_request(&summary.feature_id)
+                            && persisted.parent_issue_number > 0
+                        {
+                            summary = persisted;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            feature_id = %summary.feature_id,
+                            parent_issue_number = created_num,
+                            error = %err,
+                            "failed to persist GitHub parent issue number in RunsLedger; falling back to EnsureFeatureParentIssue"
+                        );
+                    }
                 }
             }
+            Ok(_) => {
+                tracing::warn!(
+                    feature_id = %summary.feature_id,
+                    "create_github_feature_parent_issue returned 0; falling back to EnsureFeatureParentIssue"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    feature_id = %summary.feature_id,
+                    error = %err,
+                    "failed to eagerly create GitHub feature parent issue; falling back to EnsureFeatureParentIssue"
+                );
+            }
         }
-        let workitem_id = if parent_issue_number > 0 && !primary_owner.is_empty() {
-            tsf_policy::webhook::workitem_issue_workflow_id(
-                &primary_owner,
-                &primary_repo,
-                parent_issue_number,
-            )
-        } else if parent_issue_number > 0 {
-            format!("workitem/{project_id}/issue/{parent_issue_number}")
-        } else {
-            format!("workitem/feature/{project_id}/{now_ms}")
-        };
-
-        let created = {
-            let guard = state.ledger.lock().expect("runs-ledger mutex");
-            guard.create_feature_request_idempotent(
-                &CreateFeatureRequestParams {
-                    project_id,
-                    repo,
-                    parent_issue_number,
-                    workitem_id,
-                    involvement,
-                    request_body: request_body.clone(),
-                    policy_revision: format!("v3:{ACTIVE_ROUTING_POLICY_VERSION}"),
-                    limits,
-                    created_by_principal: caller.principal(),
-                    now_ms,
-                },
-                idemp.as_deref(),
-            )
-        };
-        match created {
-            Ok(summary) => summary,
-            Err(err) => return map_session_ledger_err(err),
-        }
-    };
+    }
 
     if let Some(orch) = &state.orchestrator {
         let base_branch =
@@ -1214,11 +1222,45 @@ pub async fn handle_approve_feature_stage(
             None,
         );
     }
+    if feature.plan_authorization_state
+        != tsf_policy::console_contracts::ConsolePlanAuthorizationState::AwaitingOperator
+    {
+        return conflict_response(
+            format!(
+                "stage approval rejected: feature '{}' plan is already authorized ({:?})",
+                feature.feature_id, feature.plan_authorization_state
+            ),
+            "plan_conflict",
+            None,
+            None,
+            None,
+        );
+    }
     if feature.planning_revision != req.planning_revision {
         return conflict_response(
             format!(
                 "planning_revision mismatch: expected {}, current {}",
                 req.planning_revision, feature.planning_revision
+            ),
+            "plan_conflict",
+            None,
+            None,
+            None,
+        );
+    }
+    let pending_checkpoint_exists = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard
+            .get_pending_feature_checkpoint(&feature_id)
+            .ok()
+            .flatten()
+            .is_some_and(|cp| cp.planning_revision == req.planning_revision)
+    };
+    if pending_checkpoint_exists {
+        return conflict_response(
+            format!(
+                "stage approval rejected: feature '{}' rev {} has already compiled a pending checkpoint awaiting plan approval",
+                feature.feature_id, req.planning_revision
             ),
             "plan_conflict",
             None,
@@ -1487,19 +1529,32 @@ pub async fn handle_resolve_feature_blocker(
     };
 
     if let Some(orch) = &state.orchestrator {
-        // Route `resolve_human_blocker` to the parent Feature `WorkItemWorkflow` (which owns
-        // `feature_planning.active_blockers` & `parked_branches`), falling back to
-        // `blocker.workitem_id` if the feature row has no workflow ID.
-        let target_workflow_id = {
+        // #16: Transition SQLite `open -> verifying` FIRST BEFORE signaling Temporal so fast
+        // worker verification (`verifying -> resolved` or `verifying -> open`) can NEVER race
+        // ahead of HTTP and get clobbered or cause a spurious 409! If the Temporal signal fails,
+        // roll back SQLite `verifying -> open` and return 503.
+        let now_ms = current_unix_ms();
+        let (target_workflow_id, verifying) = {
             let guard = state.ledger.lock().expect("runs-ledger mutex");
-            guard
+            let wf_id = guard
                 .get_feature_request(&feature_id)
                 .ok()
                 .flatten()
                 .map(|f| f.workitem_id)
                 .filter(|w| !w.trim().is_empty())
-                .unwrap_or_else(|| blocker.workitem_id.clone())
+                .unwrap_or_else(|| blocker.workitem_id.clone());
+            let verifying = match guard.mark_human_only_blocker_verifying(
+                &feature_id,
+                &blocker_id,
+                &caller.principal(),
+                &evidence,
+            ) {
+                Ok(v) => v,
+                Err(err) => return map_session_ledger_err(err),
+            };
+            (wf_id, verifying)
         };
+
         if !target_workflow_id.trim().is_empty() {
             let resolution_note = req
                 .verification_note
@@ -1518,6 +1573,11 @@ pub async fn handle_resolve_feature_blocker(
                 .signal_resolve_human_blocker(target_workflow_id.clone(), sig)
                 .await
             {
+                let guard = state.ledger.lock().expect("runs-ledger mutex");
+                let _ = guard.reopen_human_only_blocker_after_failed_verification(
+                    &feature_id,
+                    &blocker_id,
+                );
                 return json_no_store(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &json!({
@@ -1530,34 +1590,18 @@ pub async fn handle_resolve_feature_blocker(
             }
         }
 
-        // With a live Temporal orchestrator wired, transition SQLite to `verifying` (NOT
-        // `resolved`): authoritative worker verification marks `resolved` via
-        // `SyncFeatureLedgerState(MarkBlockerResolved)` or reopens to `open` on failure!
-        let now_ms = current_unix_ms();
-        let res = {
-            let guard = state.ledger.lock().expect("runs-ledger mutex");
-            guard.mark_human_only_blocker_verifying(
-                &feature_id,
-                &blocker_id,
-                &caller.principal(),
-                &evidence,
-            )
-        };
-        return match res {
-            Ok(verifying) => json_no_store(
-                StatusCode::OK,
-                &ResolveBlockerResponse {
-                    blocker_id: verifying.blocker_id,
-                    feature_id: verifying.feature_id,
-                    status: verifying.status,
-                    resolved_by_principal: verifying
-                        .resolved_by_principal
-                        .unwrap_or_else(|| caller.principal()),
-                    resolved_at_ms: verifying.resolved_at_ms.unwrap_or(now_ms),
-                },
-            ),
-            Err(err) => map_session_ledger_err(err),
-        };
+        return json_no_store(
+            StatusCode::OK,
+            &ResolveBlockerResponse {
+                blocker_id: verifying.blocker_id,
+                feature_id: verifying.feature_id,
+                status: verifying.status,
+                resolved_by_principal: verifying
+                    .resolved_by_principal
+                    .unwrap_or_else(|| caller.principal()),
+                resolved_at_ms: verifying.resolved_at_ms.unwrap_or(now_ms),
+            },
+        );
     }
 
     let now_ms = current_unix_ms();

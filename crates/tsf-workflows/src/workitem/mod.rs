@@ -37,6 +37,7 @@ use tsf_policy::config::{AutonomyMode, RunnerPool};
 use tsf_policy::contract::VerificationContract;
 use tsf_policy::explore::ExploreTriggerMode;
 use tsf_policy::fault::{CheckRunConclusion, FaultCode};
+use tsf_policy::feature::{FeatureInvolvement, FeaturePlanningStage};
 use tsf_policy::harness::{ModelFamily, UsageStats};
 use tsf_policy::id::RunId;
 use tsf_policy::mcp::{ChangeKind, ReviewFinding};
@@ -63,13 +64,13 @@ use explore::run_explore_task;
 pub use feature_planning::{
     ApproveFeaturePlanSignal, ApproveFeatureStageSignal, ArbiterRoundsOutcome,
     FEATURE_AUTONOMOUS_APPROVE_V2_PATCH, FEATURE_BLOCKER_VERIFY_FAILED_SYNC_PATCH,
-    FEATURE_EMPTY_APPROVAL_GUARD_PATCH, FEATURE_INVOLVEMENT_PATCH, FEATURE_LEDGER_SYNC_PATCH,
-    FEATURE_PARENT_ISSUE_PROVISION_PATCH, FeaturePlanningState, FeaturePlanningStatus,
-    NotifyChildMergedSignal, ParkBranchBlockerSignal, RequestFeaturePlanChangesSignal,
-    RequestFeatureStageChangesSignal, ResolveHumanBlockerSignal, StartFeaturePlanningSignal,
-    run_decision_arbiter_rounds,
+    FEATURE_CAP_OVERRIDE_ADVANCE_PATCH, FEATURE_INVOLVEMENT_PATCH, FEATURE_LEDGER_SYNC_PATCH,
+    FEATURE_LEGACY_REAUTH_SYNC_PATCH, FEATURE_PARENT_ISSUE_PROVISION_PATCH, FeaturePlanningState,
+    FeaturePlanningStatus, NotifyChildMergedSignal, ParkBranchBlockerSignal,
+    RequestFeaturePlanChangesSignal, RequestFeatureStageChangesSignal, ResolveHumanBlockerSignal,
+    StartFeaturePlanningSignal, run_decision_arbiter_rounds,
 };
-use feature_planning::{ParkedBranchBlocker, PendingStageDecision, advance_feature_planning_step};
+use feature_planning::{PendingStageDecision, advance_feature_planning_step};
 use implement::{publish_implement_effects, run_implement_task};
 pub use inception::{InceptionSnapshot, InceptionWorkflowSpec, PickInceptionSlugSignal};
 use review::{
@@ -2266,6 +2267,8 @@ impl WorkItemWorkflow {
     }
 
     /// Approve the current `hands_on` planning stage (`Wayfinder` or `SpecAuthoring`).
+    /// Strictly rejects premature approvals arriving before the stage artifact has completed
+    /// (never queuing approvals while in `Wayfinder` or `SpecAuthoring`).
     #[signal(name = "approve_feature_stage")]
     pub fn approve_feature_stage(
         &mut self,
@@ -2274,6 +2277,41 @@ impl WorkItemWorkflow {
     ) {
         self.received_signals = self.received_signals.saturating_add(1);
         if let Some(fp) = &mut self.feature_planning {
+            if fp.feature_request.involvement != FeatureInvolvement::HandsOn {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "premature_stage_approval: stage approval is only valid for hands_on involvement (got '{}')",
+                    fp.feature_request.involvement.as_str()
+                ));
+                return;
+            }
+            if signal.planning_revision != fp.planning_revision {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "premature_stage_approval: stale planning_revision {} (current {})",
+                    signal.planning_revision, fp.planning_revision
+                ));
+                return;
+            }
+            let ready = match (fp.stage, signal.stage) {
+                (
+                    FeaturePlanningStage::AwaitingWayfinderApproval,
+                    FeaturePlanningStage::Wayfinder
+                    | FeaturePlanningStage::AwaitingWayfinderApproval,
+                ) => !fp.wayfinder_decisions.is_empty(),
+                (
+                    FeaturePlanningStage::AwaitingSpecApproval,
+                    FeaturePlanningStage::SpecAuthoring
+                    | FeaturePlanningStage::AwaitingSpecApproval,
+                ) => !fp.spec_summary_md.trim().is_empty(),
+                _ => false,
+            };
+            if !ready {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "premature_stage_approval: cannot approve stage '{}' while workflow is in stage '{}'",
+                    signal.stage.as_str(),
+                    fp.stage.as_str()
+                ));
+                return;
+            }
             fp.pending_stage_decisions.push(PendingStageDecision {
                 stage: signal.stage,
                 planning_revision: signal.planning_revision,
@@ -2292,6 +2330,41 @@ impl WorkItemWorkflow {
     ) {
         self.received_signals = self.received_signals.saturating_add(1);
         if let Some(fp) = &mut self.feature_planning {
+            if fp.feature_request.involvement != FeatureInvolvement::HandsOn {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "premature_stage_approval: stage change requests are only valid for hands_on involvement (got '{}')",
+                    fp.feature_request.involvement.as_str()
+                ));
+                return;
+            }
+            if signal.planning_revision != fp.planning_revision {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "premature_stage_approval: stale stage change revision {} (current {})",
+                    signal.planning_revision, fp.planning_revision
+                ));
+                return;
+            }
+            let ready = match (fp.stage, signal.stage) {
+                (
+                    FeaturePlanningStage::AwaitingWayfinderApproval,
+                    FeaturePlanningStage::Wayfinder
+                    | FeaturePlanningStage::AwaitingWayfinderApproval,
+                ) => !fp.wayfinder_decisions.is_empty(),
+                (
+                    FeaturePlanningStage::AwaitingSpecApproval,
+                    FeaturePlanningStage::SpecAuthoring
+                    | FeaturePlanningStage::AwaitingSpecApproval,
+                ) => !fp.spec_summary_md.trim().is_empty(),
+                _ => false,
+            };
+            if !ready {
+                fp.last_plan_rejection_reason = Some(format!(
+                    "premature_stage_approval: cannot request changes for stage '{}' while workflow is in stage '{}'",
+                    signal.stage.as_str(),
+                    fp.stage.as_str()
+                ));
+                return;
+            }
             fp.pending_stage_decisions.push(PendingStageDecision {
                 stage: signal.stage,
                 planning_revision: signal.planning_revision,
@@ -2342,6 +2415,10 @@ impl WorkItemWorkflow {
 
     /// Park a specific delivery child branch on a typed `HumanOnlyBlocker` at zero idle leases
     /// while allowing independent parallel branches to continue (Spec §8.5).
+    ///
+    /// Sync-before-park: queues the incoming request into `pending_branch_blocker_signals` without
+    /// inserting into `active_blockers`/`parked_branches` yet; the workflow loop syncs it durably
+    /// into `RunsLedger` FIRST (applying canonical `ledger_blocker_id`) and then parks atomically.
     #[signal(name = "park_feature_branch_blocker")]
     pub fn park_feature_branch_blocker(
         &mut self,
@@ -2352,21 +2429,7 @@ impl WorkItemWorkflow {
         if let Some(fp) = &mut self.feature_planning
             && signal.blocker.validate().is_ok()
         {
-            let blocker_id = signal.blocker.blocker_id.clone();
-            if !fp.active_blockers.iter().any(|b| b.blocker_id == blocker_id) {
-                fp.pending_ledger_blocker_syncs.push(signal.blocker.clone());
-                fp.active_blockers.push(signal.blocker);
-            }
-            if !fp
-                .parked_branches
-                .iter()
-                .any(|p| p.branch_issue_number == signal.branch_issue_number && p.blocker_id == blocker_id)
-            {
-                fp.parked_branches.push(ParkedBranchBlocker {
-                    branch_issue_number: signal.branch_issue_number,
-                    blocker_id,
-                });
-            }
+            fp.pending_branch_blocker_signals.push(signal);
         }
     }
 

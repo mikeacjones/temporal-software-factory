@@ -2642,6 +2642,20 @@ impl RunsLedger {
         p: &CreateFeatureRequestParams,
         idempotency_key: Option<&str>,
     ) -> Result<FeatureSummaryDto, SessionLedgerError> {
+        self.create_feature_request_idempotent_claim(p, idempotency_key)
+            .map(|(dto, _)| dto)
+    }
+
+    /// Atomic `BEGIN IMMEDIATE` idempotent claim for Feature Request creation.
+    ///
+    /// Returns `(summary, already_existed)` where `already_existed == true` indicates an earlier
+    /// or concurrent caller already claimed this idempotency key so the caller MUST NOT perform
+    /// duplicate external side effects (e.g. creating a duplicate GitHub parent issue).
+    pub fn create_feature_request_idempotent_claim(
+        &self,
+        p: &CreateFeatureRequestParams,
+        idempotency_key: Option<&str>,
+    ) -> Result<(FeatureSummaryDto, bool), SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
         let request_body_sha256 = sha256_hex(p.request_body.as_bytes());
         let idemp_trimmed = idempotency_key
@@ -2663,7 +2677,7 @@ impl RunsLedger {
                     ));
                 }
                 tx.commit()?;
-                return Ok(existing);
+                return Ok((existing, true));
             }
             derived_id
         } else {
@@ -2708,24 +2722,27 @@ impl RunsLedger {
         tx.commit()?;
         self.bump_ui_change();
 
-        Ok(FeatureSummaryDto {
-            feature_id,
-            project_id: p.project_id.clone(),
-            repo: p.repo.clone(),
-            parent_issue_number: p.parent_issue_number,
-            workitem_id: p.workitem_id.clone(),
-            involvement: p.involvement,
-            request_body_sha256,
-            planning_revision: 1,
-            policy_revision: p.policy_revision.clone(),
-            plan_authorization_state: plan_state,
-            authorized_plan_sha256: None,
-            limits: p.limits.clone(),
-            open_blocker_count: 0,
-            created_by_principal: p.created_by_principal.clone(),
-            created_at_ms: p.now_ms,
-            updated_at_ms: p.now_ms,
-        })
+        Ok((
+            FeatureSummaryDto {
+                feature_id,
+                project_id: p.project_id.clone(),
+                repo: p.repo.clone(),
+                parent_issue_number: p.parent_issue_number,
+                workitem_id: p.workitem_id.clone(),
+                involvement: p.involvement,
+                request_body_sha256,
+                planning_revision: 1,
+                policy_revision: p.policy_revision.clone(),
+                plan_authorization_state: plan_state,
+                authorized_plan_sha256: None,
+                limits: p.limits.clone(),
+                open_blocker_count: 0,
+                created_by_principal: p.created_by_principal.clone(),
+                created_at_ms: p.now_ms,
+                updated_at_ms: p.now_ms,
+            },
+            false,
+        ))
     }
 
     pub fn get_feature_request(

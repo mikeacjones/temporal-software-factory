@@ -4507,6 +4507,9 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
         blockers_resolved: Mutex<Vec<(String, ResolveHumanBlockerSignal)>>,
         child_merges: Mutex<Vec<(String, NotifyChildMergedSignal)>>,
         fail_next_blocker_signal: Mutex<bool>,
+        /// Optional `(ledger, feature_id)` hook to simulate a fast worker verifying & resolving
+        /// the blocker inside `signal_resolve_human_blocker` BEFORE HTTP returns (#16)!
+        fast_worker_resolve_hook: Mutex<Option<(Arc<Mutex<RunsLedger>>, String)>>,
     }
 
     impl UiOrchestratorClient for RecordingFeatureOrchestrator {
@@ -4576,6 +4579,28 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
             if *should_fail {
                 *should_fail = false;
                 return Box::pin(async { Err("temporal rpc unavailable".to_string()) });
+            }
+            let hook = self.fast_worker_resolve_hook.lock().unwrap().take();
+            if let Some((ledger, feature_id)) = hook {
+                let guard = ledger.lock().unwrap();
+                let before = guard
+                    .get_human_only_blocker(&signal.blocker_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    before.status,
+                    tsf_policy::console_contracts::ConsoleHumanOnlyBlockerStatus::Verifying,
+                    "SQLite MUST transition open -> verifying BEFORE signaling Temporal (#16)"
+                );
+                guard
+                    .resolve_human_only_blocker(
+                        &feature_id,
+                        &signal.blocker_id,
+                        "worker",
+                        "verified on worker",
+                        1_700_000_000_999,
+                    )
+                    .expect("fast worker resolves blocker during signal");
             }
             self.blockers_resolved
                 .lock()
@@ -4807,6 +4832,16 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
     .await;
     assert_eq!(st_blk_503, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_blk_503["code"], "orchestrator_dispatch_failed");
+    // #16: Failed Temporal signal MUST roll back SQLite `verifying -> open` cleanly!
+    {
+        let guard = ledger.lock().unwrap();
+        let row = guard.get_human_only_blocker(&blk.blocker_id).unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            tsf_policy::console_contracts::ConsoleHumanOnlyBlockerStatus::Open,
+            "503 signal failure must roll back verifying -> open"
+        );
+    }
 
     let (st_blk_ok, body_blk_ok) = post_api(
         &router,
@@ -5190,6 +5225,65 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
         1
     );
 
+    // #13: Once a pending checkpoint exists for `ho_feature_id` rev 1, `approve-stage` MUST reject 409!
+    let (st_stage_after_cp, _) = post_api(
+        &router,
+        &remote_token,
+        &format!("/api/v1/features/{ho_feature_id}/approve-stage"),
+        json!({ "stage": "spec", "planning_revision": 1 }),
+    )
+    .await;
+    assert_eq!(
+        st_stage_after_cp,
+        StatusCode::CONFLICT,
+        "approve-stage must reject 409 once pending checkpoint is compiled"
+    );
+
+    // #16: Fast worker resolving SQLite `verifying -> resolved` DURING `signal_resolve_human_blocker`
+    // MUST NOT fail HTTP with 409 or clobber SQLite back to `verifying`!
+    let fast_blk = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_human_only_blocker(&CreateHumanOnlyBlockerParams {
+                feature_id: feature_id.clone(),
+                workitem_id: workitem_id.clone(),
+                kind: ConsoleHumanOnlyBlockerKind::ExternalDashboardSetup,
+                summary: "Fast worker race test".into(),
+                required_action: "Confirm fast-race-key".into(),
+                verification: serde_json::to_value(VerificationRequirement::OperatorConfirmation {
+                    confirmation_key: "fast-race-key".into(),
+                })
+                .unwrap(),
+                planning_revision: 1,
+                now_ms: 1_700_000_000_800,
+            })
+            .unwrap()
+    };
+    *orch.fast_worker_resolve_hook.lock().unwrap() = Some((Arc::clone(&ledger), feature_id.clone()));
+    let (st_fast_ok, body_fast_ok) = post_api(
+        &router,
+        &remote_token,
+        &format!(
+            "/api/v1/features/{feature_id}/blockers/{}/resolve",
+            fast_blk.blocker_id
+        ),
+        json!({ "verification_note": "fast-race-key" }),
+    )
+    .await;
+    assert_eq!(st_fast_ok, StatusCode::OK, "body: {body_fast_ok}");
+    {
+        let guard = ledger.lock().unwrap();
+        let row = guard
+            .get_human_only_blocker(&fast_blk.blocker_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.status,
+            tsf_policy::console_contracts::ConsoleHumanOnlyBlockerStatus::Resolved,
+            "HTTP must NEVER overwrite fast worker's Resolved status back to Verifying!"
+        );
+    }
+
     // 8. #15: Idempotent `POST /api/v1/features` retry checks `RunsLedger` BEFORE invoking
     //    `gh_operator` so retries never create duplicate GitHub parent issues!
     struct CountingFailingGhOperator {
@@ -5378,6 +5472,57 @@ async fn p3e_finding10_feature_http_to_temporal_wiring_and_merged_pr_child_notif
             .verify_calls
             .load(std::sync::atomic::Ordering::SeqCst),
         0
+    );
+
+    // #15: Concurrent `POST /api/v1/features` requests with the SAME `Idempotency-Key` and
+    // omitted `parent_issue_number` claim SQLite (`BEGIN IMMEDIATE`) FIRST so AT MOST ONE
+    // winning creator invokes `gh_operator` (and falls back cleanly to `EnsureFeatureParentIssue`
+    // when GitHub creation fails instead of failing the request or duplicating issues)!
+    let make_concurrent_req = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/features")
+            .header("authorization", format!("Bearer {remote_token}"))
+            .header("host", "127.0.0.1:7334")
+            .header("content-type", "application/json")
+            .header("idempotency-key", "idem-concurrent-single-gh-claim")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "project_id": "temporal-sdk-zig",
+                    "request": "Concurrent feature creation single GitHub claim",
+                    "involvement": "checkpoint"
+                }))
+                .unwrap(),
+            ))
+            .unwrap()
+    };
+    let (r1, r2) = tokio::join!(
+        router_with_gh.clone().oneshot(make_concurrent_req()),
+        router_with_gh.clone().oneshot(make_concurrent_req()),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    assert_eq!(r2.status(), StatusCode::CREATED);
+    let b1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let b2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b1["feature_id"], b2["feature_id"]);
+    assert_eq!(
+        counting_gh
+            .verify_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly ONE winning creator must invoke gh_operator across concurrent idempotent creates"
     );
 }
 

@@ -59,9 +59,9 @@ use tsf_workflows::activities::{
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, BrokerContextItemDto,
     BrokerContextSnapshot, DecomposeEffectKind, EnsureFeatureParentIssueInput,
     EnsureFeatureParentIssueOutput, FetchDecomposeContextInput, FetchDecomposeContextOutput,
-    PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput, ReconcileFeatureFrontierInput,
-    ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput, SyncFeatureLedgerStateOutput,
-    VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
+    LEGACY_PLAN_SNAPSHOT_MISSING_CODE, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
+    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput,
+    SyncFeatureLedgerStateOutput, VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
 };
 use tsf_workflows::workitem::{WorkItemSignal, WorkItemWorkflowInput};
 
@@ -530,16 +530,44 @@ pub fn sync_feature_ledger_state_with_ledger(
                     })
                 })
                 .collect();
+            let contracts_by_issue: BTreeMap<u64, &tsf_policy::feature::CheckpointTicketContract> =
+                package
+                    .verification_contracts
+                    .iter()
+                    .map(|c| (c.issue_number, c))
+                    .collect();
             let verification_contracts: Vec<serde_json::Value> = package
                 .ticket_dag
                 .iter()
                 .map(|n| {
+                    let attached = contracts_by_issue.get(&n.issue_number).copied();
+                    let contract_obj = attached.and_then(|c| c.verification_contract.as_ref());
+                    let verifications = contract_obj
+                        .map(|vc| serde_json::to_value(&vc.verifications).unwrap_or_default())
+                        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                    let behavioral_criteria = contract_obj
+                        .map(|vc| vc.behavioral_criteria.clone())
+                        .unwrap_or_default();
+                    let must_touch_globs = contract_obj
+                        .map(|vc| vc.must_touch_globs.clone())
+                        .unwrap_or_default();
+                    let must_not_modify_globs = contract_obj
+                        .map(|vc| vc.must_not_modify_globs.clone())
+                        .unwrap_or_default();
+                    let expected_change_kind = contract_obj
+                        .and_then(|vc| serde_json::to_value(vc.expected_change_kind).ok());
                     serde_json::json!({
                         "issue_number": n.issue_number,
                         "node_slug": n.node_slug,
                         "title": n.title,
                         "contract_sha256": n.contract_sha256,
                         "blocked_by_issue_numbers": n.blocked_by_issue_numbers,
+                        "verification_contract": contract_obj.and_then(|vc| serde_json::to_value(vc).ok()),
+                        "expected_change_kind": expected_change_kind,
+                        "verifications": verifications,
+                        "behavioral_criteria": behavioral_criteria,
+                        "must_touch_globs": must_touch_globs,
+                        "must_not_modify_globs": must_not_modify_globs,
                     })
                 })
                 .collect();
@@ -560,6 +588,17 @@ pub fn sync_feature_ledger_state_with_ledger(
             extras.insert(
                 "pending_impasses".to_string(),
                 serde_json::Value::Array(pending_impasses),
+            );
+            extras.insert(
+                "risks".to_string(),
+                serde_json::Value::Array(
+                    package
+                        .assumptions_and_risks
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
             );
 
             let guard = ledger.lock().expect("poisoned RunsLedger mutex");
@@ -1253,10 +1292,10 @@ impl LiveDecomposeExecutor {
         plan_auth: &PlanAuthorization,
         subs: &[SubIssueSummary],
         live_deps_by_issue: &BTreeMap<u64, Vec<u64>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), (Option<&'static str>, String)> {
         let (planning_revision, expected_plan_sha, approved_children) = match plan_auth {
             PlanAuthorization::AwaitingOperator => {
-                return Err("plan_authorization is awaiting_operator".into());
+                return Err((None, "plan_authorization is awaiting_operator".into()));
             }
             PlanAuthorization::OperatorApproved {
                 planning_revision,
@@ -1274,10 +1313,10 @@ impl LiveDecomposeExecutor {
             ),
         };
         if approved_children.is_empty() {
-            return Err("approved_child_issue_numbers must not be empty".into());
+            return Err((None, "approved_child_issue_numbers must not be empty".into()));
         }
         if expected_plan_sha.trim().is_empty() {
-            return Err("plan_authorization.plan_sha256 must not be empty".into());
+            return Err((None, "plan_authorization.plan_sha256 must not be empty".into()));
         }
 
         let subs_by_num: BTreeMap<u64, &SubIssueSummary> =
@@ -1287,30 +1326,45 @@ impl LiveDecomposeExecutor {
 
         for &num in approved_children {
             let Some(&sub) = subs_by_num.get(&num) else {
-                return Err(format!(
-                    "post-approval DAG integrity failure: approved child #{num} is missing from parent #{parent_issue_number}"
+                return Err((
+                    None,
+                    format!(
+                        "post-approval DAG integrity failure: approved child #{num} is missing from parent #{parent_issue_number}"
+                    ),
                 ));
             };
             let Some(marker) = parse_decompose_marker(&sub.body) else {
-                return Err(format!(
-                    "post-approval DAG integrity failure: approved child #{num} is missing <!-- tsf-decompose --> marker"
+                return Err((
+                    None,
+                    format!(
+                        "post-approval DAG integrity failure: approved child #{num} is missing <!-- tsf-decompose --> marker"
+                    ),
                 ));
             };
             if marker.parent_issue_number != parent_issue_number {
-                return Err(format!(
-                    "post-approval DAG integrity failure: approved child #{num} marker points to parent #{} instead of #{parent_issue_number}",
-                    marker.parent_issue_number
+                return Err((
+                    None,
+                    format!(
+                        "post-approval DAG integrity failure: approved child #{num} marker points to parent #{} instead of #{parent_issue_number}",
+                        marker.parent_issue_number
+                    ),
                 ));
             }
             let parsed_contract = parse_verification_contract(&sub.body)
                 .map_err(|err| {
-                    format!(
-                        "post-approval DAG integrity failure: approved child #{num} VerificationContract invalid: {err}"
+                    (
+                        None,
+                        format!(
+                            "post-approval DAG integrity failure: approved child #{num} VerificationContract invalid: {err}"
+                        ),
                     )
                 })?
                 .ok_or_else(|| {
-                    format!(
-                        "post-approval DAG integrity failure: approved child #{num} is missing VerificationContract"
+                    (
+                        None,
+                        format!(
+                            "post-approval DAG integrity failure: approved child #{num} is missing VerificationContract"
+                        ),
                     )
                 })?;
 
@@ -1342,21 +1396,37 @@ impl LiveDecomposeExecutor {
         // so we recompute canonical `compute_feature_plan_sha256` from LIVE GitHub children & edges!
         let auth_snap_path = plan_auth_snapshot_path(&self.cfg.state_dir, expected_plan_sha);
         let raw_auth = fs::read_to_string(&auth_snap_path).map_err(|err| {
-            format!(
-                "post-approval DAG integrity failure: frozen plan-auth snapshot missing or unreadable at '{}': {err}",
-                auth_snap_path.display()
+            let is_missing = err.kind() == std::io::ErrorKind::NotFound;
+            let code = is_missing.then_some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE);
+            let prefix = if is_missing {
+                format!("{LEGACY_PLAN_SNAPSHOT_MISSING_CODE}: ")
+            } else {
+                String::new()
+            };
+            (
+                code,
+                format!(
+                    "{prefix}post-approval DAG integrity failure: frozen plan-auth snapshot missing or unreadable at '{}': {err}",
+                    auth_snap_path.display()
+                ),
             )
         })?;
         let snap: FrozenPlanAuthSnapshot = serde_json::from_str(&raw_auth).map_err(|err| {
-            format!(
-                "post-approval DAG integrity failure: corrupt frozen plan-auth snapshot at '{}': {err}",
-                auth_snap_path.display()
+            (
+                None,
+                format!(
+                    "post-approval DAG integrity failure: corrupt frozen plan-auth snapshot at '{}': {err}",
+                    auth_snap_path.display()
+                ),
             )
         })?;
         if snap.planning_revision != planning_revision {
-            return Err(format!(
-                "post-approval plan revision mismatch: frozen snapshot rev {}, plan_auth rev {planning_revision}",
-                snap.planning_revision
+            return Err((
+                None,
+                format!(
+                    "post-approval plan revision mismatch: frozen snapshot rev {}, plan_auth rev {planning_revision}",
+                    snap.planning_revision
+                ),
             ));
         }
         let mut live_nodes_for_plan = Vec::with_capacity(snap.ticket_dag.len());
@@ -1365,22 +1435,31 @@ impl LiveDecomposeExecutor {
                 live_nodes_for_plan.push(live_node.clone());
             } else if let Some(&sub) = subs_by_num.get(&expected_node.issue_number) {
                 let marker = parse_decompose_marker(&sub.body).ok_or_else(|| {
-                    format!(
-                        "post-approval DAG mutation: child #{} missing decompose marker",
-                        expected_node.issue_number
+                    (
+                        None,
+                        format!(
+                            "post-approval DAG mutation: child #{} missing decompose marker",
+                            expected_node.issue_number
+                        ),
                     )
                 })?;
                 let parsed_contract = parse_verification_contract(&sub.body)
                     .map_err(|e| {
-                        format!(
-                            "post-approval DAG mutation: child #{} invalid VerificationContract: {e}",
-                            expected_node.issue_number
+                        (
+                            None,
+                            format!(
+                                "post-approval DAG mutation: child #{} invalid VerificationContract: {e}",
+                                expected_node.issue_number
+                            ),
                         )
                     })?
                     .ok_or_else(|| {
-                        format!(
-                            "post-approval DAG mutation: child #{} missing VerificationContract",
-                            expected_node.issue_number
+                        (
+                            None,
+                            format!(
+                                "post-approval DAG mutation: child #{} missing VerificationContract",
+                                expected_node.issue_number
+                            ),
                         )
                     })?;
                 let mut deps = live_deps_by_issue
@@ -1397,9 +1476,12 @@ impl LiveDecomposeExecutor {
                     contract_sha256: parsed_contract.contract_sha256,
                 });
             } else {
-                return Err(format!(
-                    "post-approval DAG mutation: child #{} from approved plan is missing on GitHub",
-                    expected_node.issue_number
+                return Err((
+                    None,
+                    format!(
+                        "post-approval DAG mutation: child #{} from approved plan is missing on GitHub",
+                        expected_node.issue_number
+                    ),
                 ));
             }
         }
@@ -1409,8 +1491,11 @@ impl LiveDecomposeExecutor {
             &live_nodes_for_plan,
         );
         if recomputed_plan_sha != expected_plan_sha {
-            return Err(format!(
-                "post-approval DAG mutation detected: recomputed plan_sha256 '{recomputed_plan_sha}' does not match authorized '{expected_plan_sha}'"
+            return Err((
+                None,
+                format!(
+                    "post-approval DAG mutation detected: recomputed plan_sha256 '{recomputed_plan_sha}' does not match authorized '{expected_plan_sha}'"
+                ),
             ));
         }
 
@@ -1419,24 +1504,108 @@ impl LiveDecomposeExecutor {
         let parent_snap_path =
             parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number);
         let raw_parent = fs::read_to_string(&parent_snap_path).map_err(|err| {
-            format!(
-                "post-approval DAG integrity failure: frozen parent DAG snapshot missing or unreadable at '{}': {err}",
-                parent_snap_path.display()
+            let is_missing = err.kind() == std::io::ErrorKind::NotFound;
+            let code = is_missing.then_some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE);
+            let prefix = if is_missing {
+                format!("{LEGACY_PLAN_SNAPSHOT_MISSING_CODE}: ")
+            } else {
+                String::new()
+            };
+            (
+                code,
+                format!(
+                    "{prefix}post-approval DAG integrity failure: frozen parent DAG snapshot missing or unreadable at '{}': {err}",
+                    parent_snap_path.display()
+                ),
             )
         })?;
         let parent_snap: FrozenParentDagSnapshot =
             serde_json::from_str(&raw_parent).map_err(|err| {
-                format!(
-                    "post-approval DAG integrity failure: corrupt frozen parent DAG snapshot at '{}': {err}",
-                    parent_snap_path.display()
+                (
+                    None,
+                    format!(
+                        "post-approval DAG integrity failure: corrupt frozen parent DAG snapshot at '{}': {err}",
+                        parent_snap_path.display()
+                    ),
                 )
             })?;
         verify_live_decompose_dag_integrity(
             approved_children,
             &parent_snap.children,
             &live_snapshots,
-        )?;
+        )
+        .map_err(|reason| (None, reason))?;
 
+        Ok(())
+    }
+
+    async fn capture_frozen_parent_dag_snapshot_if_missing(
+        &self,
+        owner: &str,
+        repo: &str,
+        parent_issue_number: u64,
+        ticket_dag: &[CheckpointTicketNode],
+    ) -> Result<(), ActivityError> {
+        let parent_snap_path =
+            parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number);
+        if parent_snap_path.exists() || ticket_dag.is_empty() {
+            return Ok(());
+        }
+        let (subs, _) = self
+            .collect_parent_sub_issues(owner, repo, parent_issue_number)
+            .await?;
+        let subs_by_num: BTreeMap<u64, &SubIssueSummary> =
+            subs.iter().map(|s| (s.number, s)).collect();
+        let mut snapshot_children = Vec::with_capacity(ticket_dag.len());
+        for node in ticket_dag {
+            let Some(&sub) = subs_by_num.get(&node.issue_number) else {
+                return Ok(());
+            };
+            let Some(marker) = parse_decompose_marker(&sub.body) else {
+                return Ok(());
+            };
+            if marker.parent_issue_number != parent_issue_number {
+                return Ok(());
+            }
+            let Ok(Some(parsed_contract)) = parse_verification_contract(&sub.body) else {
+                return Ok(());
+            };
+            let mut deps = self
+                .fetch_live_blocked_by_deps(
+                    owner,
+                    repo,
+                    sub.number,
+                    "list_blocked_by_dependencies(legacy_reauth_snapshot)",
+                )
+                .await?
+                .map(|list| list.into_iter().map(|d| d.number).collect::<Vec<_>>())
+                .unwrap_or_else(|| node.blocked_by_issue_numbers.clone());
+            deps.sort_unstable();
+            deps.dedup();
+            snapshot_children.push(LiveDecomposeChildSnapshot {
+                issue_number: node.issue_number,
+                node_slug: marker.node_slug,
+                title: sub.title.clone(),
+                issue_body_sha256: compute_issue_body_sha256(&sub.body),
+                contract_sha256: parsed_contract.contract_sha256,
+                blocked_by_issue_numbers: deps,
+            });
+        }
+        let parent_snapshot = FrozenParentDagSnapshot {
+            parent_issue_number,
+            live_dag_sha256: compute_live_decompose_dag_sha256(&snapshot_children),
+            children: snapshot_children,
+        };
+        let bytes = serde_json::to_vec_pretty(&parent_snapshot).map_err(|err| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "failed to serialize legacy reauth parent DAG snapshot: {err}"
+            ))))
+        })?;
+        atomic_write_json_bytes(&parent_snap_path, &bytes).map_err(|err| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "failed to persist legacy reauth parent DAG snapshot: {err}"
+            ))))
+        })?;
         Ok(())
     }
 
@@ -2736,7 +2905,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                     &subs,
                     &live_deps_nums,
                 )
-                .map_err(|reason| {
+                .map_err(|(_code, reason)| {
                     ActivityError::Application(Box::new(ApplicationFailure::non_retryable(reason)))
                 })?;
             }
@@ -2963,6 +3132,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         "child issue #{} closed without a merged default-branch PR (pr_number missing)",
                         input.merged_child_issue_number.unwrap_or(0)
                     )),
+                    failure_code: None,
                     promoted_issue_numbers: Vec::new(),
                     started_frontier_issue_numbers: Vec::new(),
                     blocked_issue_numbers: Vec::new(),
@@ -2974,11 +3144,12 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
             let mut verified_merged_child_issues: Vec<u64> = Vec::new();
             let mut verified_detail: Option<String> = None;
 
-            let reject = |reason: String| {
+            let reject = |code: Option<&'static str>, reason: String| {
                 Ok(ReconcileFeatureFrontierOutput {
                     parent_issue_number: input.parent_issue_number,
                     merge_verified: false,
                     verification_detail: Some(reason),
+                    failure_code: code.map(str::to_string),
                     promoted_issue_numbers: Vec::new(),
                     started_frontier_issue_numbers: Vec::new(),
                     blocked_issue_numbers: Vec::new(),
@@ -3005,7 +3176,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                         }
                         verified_detail = Some(detail);
                     }
-                    Err(reason) => return reject(reason),
+                    Err(reason) => return reject(None, reason),
                 }
             }
 
@@ -3045,7 +3216,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
 
             // Post-approval DAG mutation check (Finding 6B): fail closed if any child contract,
             // title, body, `blocked_by` edge, or recomputed `plan_sha256` drifted after approval!
-            if let Err(reason) = self.verify_live_dag_against_plan_authorization(
+            if let Err((code, reason)) = self.verify_live_dag_against_plan_authorization(
                 &input.owner,
                 &input.repo,
                 input.parent_issue_number,
@@ -3053,7 +3224,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 &subs,
                 &live_deps_nums,
             ) {
-                return reject(reason);
+                return reject(code, reason);
             }
 
             let mut closed_issue_numbers = Vec::new();
@@ -3197,6 +3368,7 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                 parent_issue_number: input.parent_issue_number,
                 merge_verified: true,
                 verification_detail: verified_detail,
+                failure_code: None,
                 promoted_issue_numbers,
                 started_frontier_issue_numbers,
                 blocked_issue_numbers: promotion.blocked_issue_numbers,
@@ -3221,6 +3393,25 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
         Box<dyn Future<Output = Result<SyncFeatureLedgerStateOutput, ActivityError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if let SyncFeatureLedgerStateInput::RecordApprovedPlanSnapshot {
+                ref owner,
+                ref repo,
+                parent_issue_number,
+                ref ticket_dag,
+                ..
+            } = input
+                && parent_issue_number > 0
+                && !owner.trim().is_empty()
+                && !repo.trim().is_empty()
+            {
+                self.capture_frozen_parent_dag_snapshot_if_missing(
+                    owner,
+                    repo,
+                    parent_issue_number,
+                    ticket_dag,
+                )
+                .await?;
+            }
             sync_feature_ledger_state_with_ledger(
                 &self.cfg.ledger,
                 Some(&self.cfg.state_dir),
@@ -3309,9 +3500,11 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
             }
             // Persist `parent_issue_number` immediately into `RunsLedger` so activity retries
             // read the persisted issue number instead of creating a duplicate GitHub issue!
-            {
+            // If another concurrent attempt already persisted a canonical non-zero parent issue
+            // number (`persisted == false`), re-read and return the persisted canonical number.
+            let canonical_parent_issue_number = {
                 let guard = self.cfg.ledger.lock().expect("poisoned RunsLedger mutex");
-                guard
+                let persisted = guard
                     .record_feature_parent_issue_number(
                         &input.feature_id,
                         created_num,
@@ -3324,9 +3517,26 @@ impl DecomposeExecutor for LiveDecomposeExecutor {
                             ),
                         )))
                     })?;
-            }
+                if persisted {
+                    created_num
+                } else {
+                    guard
+                        .get_feature_request(&input.feature_id)
+                        .map_err(|err| {
+                            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(
+                                format!(
+                                    "failed to re-read canonical parent issue for '{}' from RunsLedger: {err}",
+                                    input.feature_id
+                                ),
+                            )))
+                        })?
+                        .map(|f| f.parent_issue_number)
+                        .filter(|&n| n > 0)
+                        .unwrap_or(created_num)
+                }
+            };
             Ok(EnsureFeatureParentIssueOutput {
-                parent_issue_number: created_num,
+                parent_issue_number: canonical_parent_issue_number,
                 base_branch: resolved_base_branch,
             })
         })
@@ -4578,6 +4788,7 @@ mod plan_auth_executor_tests {
             wayfinder_decisions: vec![],
             arbiter_summaries: vec![],
             ticket_dag: ticket_dag.clone(),
+            verification_contracts: vec![],
             setup_prerequisites: vec![],
             assumptions_and_risks: vec![],
             limits: FeaturePlanningLimits::default(),
@@ -4985,6 +5196,11 @@ mod plan_auth_executor_tests {
             .expect("reconcile response");
         assert!(!rec_missing_auth.merge_verified);
         assert!(rec_missing_auth.started_frontier_issue_numbers.is_empty());
+        assert_eq!(
+            rec_missing_auth.failure_code.as_deref(),
+            Some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE),
+            "missing frozen plan-auth snapshot must emit typed legacy_plan_snapshot_missing code"
+        );
         assert!(
             rec_missing_auth
                 .verification_detail
@@ -5045,6 +5261,10 @@ mod plan_auth_executor_tests {
             .await
             .expect("reconcile corrupt auth");
         assert!(!rec_corrupt_auth.merge_verified);
+        assert_eq!(
+            rec_corrupt_auth.failure_code, None,
+            "corrupt snapshot must NOT emit legacy_plan_snapshot_missing"
+        );
         assert!(
             rec_corrupt_auth
                 .verification_detail
@@ -5094,8 +5314,29 @@ mod plan_auth_executor_tests {
             wayfinder_decisions: vec![],
             arbiter_summaries: vec![],
             ticket_dag: ticket_dag.clone(),
+            verification_contracts: vec![
+                tsf_policy::feature::CheckpointTicketContract {
+                    node_slug: ticket_dag[0].node_slug.clone(),
+                    issue_number: ticket_dag[0].issue_number,
+                    title: ticket_dag[0].title.clone(),
+                    contract_sha256: ticket_dag[0].contract_sha256.clone(),
+                    blocked_by_issue_numbers: ticket_dag[0].blocked_by_issue_numbers.clone(),
+                    verification_contract: Some(mk_contract("echo a")),
+                },
+                tsf_policy::feature::CheckpointTicketContract {
+                    node_slug: ticket_dag[1].node_slug.clone(),
+                    issue_number: ticket_dag[1].issue_number,
+                    title: ticket_dag[1].title.clone(),
+                    contract_sha256: ticket_dag[1].contract_sha256.clone(),
+                    blocked_by_issue_numbers: ticket_dag[1].blocked_by_issue_numbers.clone(),
+                    verification_contract: Some(mk_contract("echo b")),
+                },
+            ],
             setup_prerequisites: vec![],
-            assumptions_and_risks: vec![],
+            assumptions_and_risks: vec![
+                "Risk: migration requires schema lock".into(),
+                "Assumption: single writer".into(),
+            ],
             limits: FeaturePlanningLimits::default(),
             plan_authorization: PlanAuthorization::AwaitingOperator,
             pending_impasse_blockers: vec![impasse],
@@ -5118,6 +5359,16 @@ mod plan_auth_executor_tests {
         assert_eq!(cp_json["blocked_by_edges"][0]["issue_number"], 102);
         assert_eq!(cp_json["blocked_by_edges"][0]["blocked_by_issue_number"], 101);
         assert_eq!(cp_json["verification_contracts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            cp_json["verification_contracts"][0]["verifications"][0]["cmd"],
+            "echo a"
+        );
+        assert_eq!(
+            cp_json["verification_contracts"][0]["behavioral_criteria"][0],
+            "Positive: verified"
+        );
+        assert_eq!(cp_json["risks"].as_array().unwrap().len(), 2);
+        assert_eq!(cp_json["assumptions_and_risks"].as_array().unwrap().len(), 2);
         assert_eq!(cp_json["pending_impasses"].as_array().unwrap().len(), 1);
 
         exec.sync_feature_ledger_state(SyncFeatureLedgerStateInput::RecordApprovedPlanSnapshot {
@@ -5203,6 +5454,11 @@ mod plan_auth_executor_tests {
             .await
             .expect("reconcile missing parent");
         assert!(!rec_missing_parent.merge_verified);
+        assert_eq!(
+            rec_missing_parent.failure_code.as_deref(),
+            Some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE),
+            "missing frozen parent DAG snapshot must emit typed legacy_plan_snapshot_missing code"
+        );
         assert!(
             rec_missing_parent
                 .verification_detail

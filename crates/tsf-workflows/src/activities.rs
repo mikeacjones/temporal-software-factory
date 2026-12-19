@@ -2407,6 +2407,12 @@ pub struct ReconcileFeatureFrontierInput {
     pub verified_merged_issue_numbers: Vec<u64>,
 }
 
+/// Typed failure code returned on `ReconcileFeatureFrontierOutput::failure_code` when an upgraded
+/// legacy feature lacks frozen plan/DAG snapshot files on disk, signaling the parent workflow to
+/// park cleanly in `AwaitingPlanApproval` for explicit operator reauthorization rather than
+/// bypassing integrity checks or deadlocking permanently.
+pub const LEGACY_PLAN_SNAPSHOT_MISSING_CODE: &str = "legacy_plan_snapshot_missing";
+
 /// Output from `OrchestratorActivities::reconcile_feature_frontier` (Spec §8.3, ADR-0019).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileFeatureFrontierOutput {
@@ -2415,6 +2421,10 @@ pub struct ReconcileFeatureFrontierOutput {
     pub merge_verified: bool,
     #[serde(default)]
     pub verification_detail: Option<String>,
+    /// Optional typed failure code when reconciliation fails closed (e.g.
+    /// `LEGACY_PLAN_SNAPSHOT_MISSING_CODE`).
+    #[serde(default)]
+    pub failure_code: Option<String>,
     #[serde(default)]
     pub promoted_issue_numbers: Vec<u64>,
     #[serde(default)]

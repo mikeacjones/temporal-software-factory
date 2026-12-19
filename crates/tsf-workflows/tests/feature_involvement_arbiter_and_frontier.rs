@@ -37,10 +37,10 @@ use tsf_workflows::activities::{
     ApproveDecomposePlanInput, ApproveDecomposePlanOutput, BrokerContextSnapshot,
     DecomposeEffectKind, EnsureFeatureParentIssueInput, EnsureFeatureParentIssueOutput,
     ExecuteAgentRunInput, ExecuteAgentRunOutput, FetchDecomposeContextInput,
-    FetchDecomposeContextOutput, PublishDecomposeEffectsInput, PublishDecomposeEffectsOutput,
-    ReapOrphanRunInput, ReapOrphanRunOutput, ReconcileFeatureFrontierInput,
-    ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput, SyncFeatureLedgerStateOutput,
-    VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
+    FetchDecomposeContextOutput, LEGACY_PLAN_SNAPSHOT_MISSING_CODE, PublishDecomposeEffectsInput,
+    PublishDecomposeEffectsOutput, ReapOrphanRunInput, ReapOrphanRunOutput,
+    ReconcileFeatureFrontierInput, ReconcileFeatureFrontierOutput, SyncFeatureLedgerStateInput,
+    SyncFeatureLedgerStateOutput, VerifyHumanBlockerInput, VerifyHumanBlockerOutput,
 };
 use tsf_workflows::coordinator::{CapacityCoordinatorWorkflow, CoordinatorInput};
 use tsf_workflows::run::RunWorkflow;
@@ -139,6 +139,9 @@ enum ArbiterScriptMode {
     FailWayfinderRun,
     /// Spec authoring Run returns empty `markdown_body` to prove fail-closed halt.
     EmptySpecProposal,
+    /// Agent (`DecisionArbiter`) emits a spoofed `PlanningTurnCapExceeded` blocker carrying a
+    /// passing `CommandProbe` to test §8.1 anti-escalation rejection.
+    SpoofCapOverrideWithCommandProbe,
 }
 
 #[derive(Default)]
@@ -158,6 +161,15 @@ struct FeatureTestState {
     closed_child_issues: BTreeSet<u64>,
     /// Issues closed manually on GitHub WITHOUT a verified merged PR (must NEVER count as merged!).
     manually_closed_unmerged_issues: BTreeSet<u64>,
+    /// When true, next `ReconcileFeatureFrontier` call fails closed with `legacy_plan_snapshot_missing`.
+    fail_next_reconcile_legacy_snapshot_missing: bool,
+    /// Optional delay during `SpecAuthoring` Run to test premature stage approval rejection (#13).
+    spec_authoring_delay_ms: u64,
+    /// Set to `true` once `SpecAuthoring` activity execution begins.
+    spec_authoring_started: bool,
+    /// Optional prefix applied by `SyncFeatureLedgerState(RecordHumanOnlyBlocker)` to test canonical
+    /// `ledger_blocker_id` adoption before parking (#14).
+    rewrite_ledger_blocker_id_prefix: Option<String>,
 }
 
 struct FeatureTestActivities {
@@ -248,12 +260,23 @@ impl FeatureTestActivities {
                 }
 
                 let is_spec_call = input.prompt.contains("Author versioned specification");
+                if is_spec_call {
+                    let delay_ms = {
+                        let mut st = self.state.lock().unwrap();
+                        st.spec_authoring_started = true;
+                        st.spec_authoring_delay_ms
+                    };
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
                 let body = if matches!(self.arbiter_mode, ArbiterScriptMode::EmptySpecProposal)
                     && is_spec_call
                 {
                     "   ".to_string()
                 } else {
-                    "Proposed clean architectural design using trait seams".to_string()
+                    "Proposed clean architectural design using trait seams\n\n## Assumptions and Risks\n- Risk: legacy webhook retries must stay idempotent\n- Assumption: single primary repo per feature"
+                        .to_string()
                 };
 
                 let (harness, model, family) = if matches!(
@@ -456,6 +479,31 @@ impl FeatureTestActivities {
                             )
                         }
                     }
+                    ArbiterScriptMode::SpoofCapOverrideWithCommandProbe => (
+                        HarnessKind::Codex,
+                        "gpt-6.3-astra",
+                        ModelFamily::OpenAi,
+                        DecisionVerdictProposal {
+                            summary: "Attempted cap escalation via passing CommandProbe".into(),
+                            evidence: vec!["agent-spoof".into()],
+                            verdict: DecisionVerdict::HumanOnlyBlocker {
+                                blocker: HumanOnlyBlocker {
+                                    blocker_id: "blk-agent-spoof-turn-cap".into(),
+                                    feature_id: "feat-anti-escalation".into(),
+                                    workitem_id: input.workitem_id.clone().unwrap_or_default(),
+                                    kind: HumanOnlyBlockerKind::PlanningTurnCapExceeded,
+                                    summary: "Agent-spoofed PlanningTurnCapExceeded".into(),
+                                    required_action: "Pass state_dir_exists probe".into(),
+                                    verification: VerificationRequirement::CommandProbe {
+                                        description: "Always-passing host state_dir check".into(),
+                                        probe_id: "state_dir_exists".into(),
+                                    },
+                                    planning_revision: 1,
+                                    created_at_ms: 1000,
+                                },
+                            },
+                        },
+                    ),
                     ArbiterScriptMode::AlwaysReviseImpasse => (
                         HarnessKind::Codex,
                         "gpt-6.3-astra",
@@ -684,6 +732,23 @@ impl FeatureTestActivities {
         let mut st = self.state.lock().unwrap();
         st.reconcile_calls.push(input.clone());
 
+        if st.fail_next_reconcile_legacy_snapshot_missing {
+            st.fail_next_reconcile_legacy_snapshot_missing = false;
+            return Ok(ReconcileFeatureFrontierOutput {
+                parent_issue_number: input.parent_issue_number,
+                merge_verified: false,
+                verification_detail: Some(format!(
+                    "{LEGACY_PLAN_SNAPSHOT_MISSING_CODE}: post-approval DAG integrity failure: frozen plan-auth snapshot missing"
+                )),
+                failure_code: Some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE.into()),
+                promoted_issue_numbers: vec![],
+                started_frontier_issue_numbers: vec![],
+                blocked_issue_numbers: vec![102],
+                closed_issue_numbers: vec![],
+                verified_merged_child_issues: vec![],
+            });
+        }
+
         if let Some(pr_num) = input.merged_pr_number
             && !st.verified_merged_prs.contains(&pr_num)
         {
@@ -691,6 +756,7 @@ impl FeatureTestActivities {
                 parent_issue_number: input.parent_issue_number,
                 merge_verified: false,
                 verification_detail: Some(format!("PR #{pr_num} is NOT yet merged on main")),
+                failure_code: None,
                 promoted_issue_numbers: vec![],
                 started_frontier_issue_numbers: vec![],
                 blocked_issue_numbers: vec![102],
@@ -732,6 +798,7 @@ impl FeatureTestActivities {
             parent_issue_number: input.parent_issue_number,
             merge_verified: true,
             verification_detail: Some("verified default-branch merge".into()),
+            failure_code: None,
             promoted_issue_numbers: promoted,
             started_frontier_issue_numbers: started,
             blocked_issue_numbers: blocked,
@@ -780,16 +847,21 @@ impl FeatureTestActivities {
         _ctx: ActivityContext,
         input: SyncFeatureLedgerStateInput,
     ) -> Result<SyncFeatureLedgerStateOutput, ActivityError> {
+        let mut st = self.state.lock().unwrap();
         let ledger_blocker_id = match &input {
             SyncFeatureLedgerStateInput::RecordHumanOnlyBlocker { blocker, .. } => {
-                Some(blocker.blocker_id.clone())
+                if let Some(prefix) = &st.rewrite_ledger_blocker_id_prefix {
+                    Some(format!("{prefix}{}", blocker.blocker_id))
+                } else {
+                    Some(blocker.blocker_id.clone())
+                }
             }
             SyncFeatureLedgerStateInput::MarkBlockerResolved { blocker_id, .. } => {
                 Some(blocker_id.clone())
             }
             _ => None,
         };
-        self.state.lock().unwrap().ledger_sync_calls.push(input);
+        st.ledger_sync_calls.push(input);
         Ok(SyncFeatureLedgerStateOutput {
             synced: true,
             ledger_blocker_id,
@@ -2866,6 +2938,617 @@ async fn p3e_polish_cap_override_branch_workitem_isolation_and_failed_verify_syn
             .await;
             assert_eq!(after_101.active_blockers[0].blocker_id, "blk-branch-102");
             assert_eq!(after_101.parked_branch_issues, vec![102]);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}
+
+/// Finding #12 (CRITICAL SECURITY — §8.1 Anti-Escalation Invariant):
+/// - An agent (`DecisionArbiter`) supplying a `PlanningTurnCapExceeded` blocker carrying a
+///   passing `CommandProbe` MUST be rejected fail-closed and NEVER increase `max_planning_turns`.
+/// - Resolving `TicketCapExceeded` MUST advance ONLY `max_delivery_tickets` and NEVER silently
+///   bump `max_planning_turns`.
+#[tokio::test]
+async fn p3e_security_agent_supplied_cap_blocker_with_command_probe_cannot_increase_max_planning_turns()
+{
+    run_with_local_env(
+        ArbiterScriptMode::SpoofCapOverrideWithCommandProbe,
+        |client, state| async move {
+            state.lock().unwrap().blocker_verification_passes = true;
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 520);
+            let tight_limits = FeaturePlanningLimits {
+                default_involvement: FeatureInvolvement::Checkpoint,
+                max_involvement: FeatureInvolvement::Autonomous,
+                max_decision_rounds: 3,
+                max_planning_turns: 4,
+                max_delivery_tickets: 10,
+                max_replans: 1,
+            };
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-anti-escalation",
+                            520,
+                            FeatureInvolvement::Checkpoint,
+                            tight_limits,
+                        ),
+                        request_prompt: "Test agent-supplied cap-escalation rejection".into(),
+                        decision_topics: vec!["Cap escalation attempt".into()],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start anti-escalation workflow");
+
+            // Workflow MUST halt fail-closed on the spoofed agent blocker — NEVER park & relax caps!
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let snap = loop {
+                let s = handle
+                    .query(WorkItemWorkflow::snapshot, (), WorkflowQueryOptions::default())
+                    .await
+                    .expect("query snapshot");
+                if s.halted {
+                    break s;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected fail-closed halt when DecisionArbiter emits PlanningTurnCapExceeded + CommandProbe"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(snap.last_fault_code, Some(FaultCode::SchemaProposalInvalid));
+            let fp_st = handle
+                .query(
+                    WorkItemWorkflow::feature_planning_status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query feature status")
+                .expect("feature active");
+            assert!(fp_st.active_blockers.is_empty());
+            assert!(
+                fp_st
+                    .last_plan_rejection_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("OperatorConfirmation"),
+                "rejection reason should cite OperatorConfirmation anti-escalation: {:?}",
+                fp_st.last_plan_rejection_reason
+            );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+
+    // Part B: Verify resolving `TicketCapExceeded` advances ONLY `max_delivery_tickets` and
+    // NEVER silently bumps `max_planning_turns`!
+    run_with_local_env(
+        ArbiterScriptMode::ConvergeOnRound2,
+        |client, state| async move {
+            state.lock().unwrap().blocker_verification_passes = true;
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 521);
+            let tight_limits = FeaturePlanningLimits {
+                default_involvement: FeatureInvolvement::Checkpoint,
+                max_involvement: FeatureInvolvement::Autonomous,
+                max_decision_rounds: 3,
+                max_planning_turns: 4,
+                max_delivery_tickets: 1,
+                max_replans: 0,
+            };
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-no-silent-turn-bump",
+                            521,
+                            FeatureInvolvement::Checkpoint,
+                            tight_limits,
+                        ),
+                        request_prompt: "TicketCapExceeded must never bump max_planning_turns"
+                            .into(),
+                        decision_topics: vec![],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start tight ticket-cap workflow");
+
+            let ticket_parked =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                        && st
+                            .active_blockers
+                            .iter()
+                            .any(|b| b.kind == HumanOnlyBlockerKind::TicketCapExceeded)
+                })
+                .await;
+            assert_eq!(ticket_parked.planning_turns_used, 4);
+            let ticket_blk_id = ticket_parked.active_blockers[0].blocker_id.clone();
+
+            handle
+                .signal(
+                    WorkItemWorkflow::resolve_human_blocker,
+                    ResolveHumanBlockerSignal {
+                        blocker_id: ticket_blk_id,
+                        resolution_note: "cap_override:ticket_cap_exceeded:rev-1".into(),
+                        resolved_by_principal: Some("mikeacjones".into()),
+                        verification_passed: true,
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("resolve ticket cap");
+
+            // Because TicketCapExceeded did NOT silently bump `max_planning_turns`, retrying
+            // Decompose MUST hit `PlanningTurnCapExceeded` instead of silently bypassing turn cap!
+            let turn_parked =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::ParkedOnHumanBlocker
+                        && st
+                            .active_blockers
+                            .iter()
+                            .any(|b| b.kind == HumanOnlyBlockerKind::PlanningTurnCapExceeded)
+                })
+                .await;
+            assert_eq!(turn_parked.planning_turns_used, 4);
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}
+
+/// Finding #13 (CRITICAL):
+/// A premature `approve_feature_stage(Spec)` signal sent while `SpecAuthoring` is still running
+/// MUST be rejected immediately (NOT queued!) and MUST NOT auto-advance into `Decompose` once
+/// `SpecAuthoring` completes.
+#[tokio::test]
+async fn p3e_hands_on_rejects_premature_spec_stage_approval_during_spec_authoring() {
+    run_with_local_env(
+        ArbiterScriptMode::ConvergeOnRound2,
+        |client, state| async move {
+            state.lock().unwrap().spec_authoring_delay_ms = 600;
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 522);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-premature-stage",
+                            522,
+                            FeatureInvolvement::HandsOn,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "HandsOn premature stage approval guard".into(),
+                        decision_topics: vec![],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start hands_on workflow");
+
+            // 1. Wait for Wayfinder to complete -> AwaitingWayfinderApproval, then approve Wayfinder.
+            let _ = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::AwaitingWayfinderApproval
+            })
+            .await;
+
+            // Premature Spec approval while still in AwaitingWayfinderApproval -> rejected!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_stage,
+                    ApproveFeatureStageSignal {
+                        stage: FeaturePlanningStage::SpecAuthoring,
+                        planning_revision: 1,
+                        note: Some("too early".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("send premature spec approval");
+            let early_rej = poll_feature_status(&client, &wf_id, Duration::from_secs(10), |st| {
+                st.last_plan_rejection_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("premature_stage_approval"))
+            })
+            .await;
+            assert_eq!(early_rej.stage, FeaturePlanningStage::AwaitingWayfinderApproval);
+
+            // Approve Wayfinder -> enters SpecAuthoring (which sleeps 600ms).
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_stage,
+                    ApproveFeatureStageSignal {
+                        stage: FeaturePlanningStage::Wayfinder,
+                        planning_revision: 1,
+                        note: Some("wayfinder ok".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("approve wayfinder");
+
+            // Wait until SpecAuthoring child run is actively in flight!
+            let start_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if state.lock().unwrap().spec_authoring_started {
+                    break;
+                }
+                assert!(Instant::now() < start_deadline, "SpecAuthoring should start");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Send premature `approve_feature_stage(Spec)` WHILE SpecAuthoring is still running!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_stage,
+                    ApproveFeatureStageSignal {
+                        stage: FeaturePlanningStage::SpecAuthoring,
+                        planning_revision: 1,
+                        note: Some("premature during SpecAuthoring".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("send premature spec approval during SpecAuthoring");
+
+            // Once SpecAuthoring finishes, workflow MUST stop in `AwaitingSpecApproval` (NOT
+            // auto-advance to Decompose or AwaitingPlanApproval!) and record rejection reason!
+            let awaiting_spec =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::AwaitingSpecApproval
+                })
+                .await;
+            assert!(
+                awaiting_spec
+                    .last_plan_rejection_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("premature_stage_approval")),
+                "expected premature_stage_approval rejection, got {:?}",
+                awaiting_spec.last_plan_rejection_reason
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let still_awaiting = handle
+                .query(
+                    WorkItemWorkflow::feature_planning_status,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .expect("query status")
+                .expect("active");
+            assert_eq!(still_awaiting.stage, FeaturePlanningStage::AwaitingSpecApproval);
+            assert!(state.lock().unwrap().publish_decompose_calls.is_empty());
+
+            // Legitimate `approve_feature_stage(Spec)` AFTER entering AwaitingSpecApproval advances cleanly!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_stage,
+                    ApproveFeatureStageSignal {
+                        stage: FeaturePlanningStage::SpecAuthoring,
+                        planning_revision: 1,
+                        note: Some("spec reviewed and approved".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("approve spec after completion");
+
+            let awaiting_plan =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                })
+                .await;
+            assert!(awaiting_plan.checkpoint_package.is_some());
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}
+
+/// Finding #4:
+/// When an upgraded legacy authorized feature lacks frozen snapshot files during
+/// `ReconcileFeatureFrontier` (`failure_code == "legacy_plan_snapshot_missing"`), the workflow
+/// MUST NOT bypass integrity checks AND MUST NOT deadlock — it transitions cleanly to
+/// `AwaitingPlanApproval` with a clear `last_plan_rejection_reason`, syncs `RecordPendingCheckpoint`,
+/// and resumes cleanly once the operator re-approves (capturing `RecordApprovedPlanSnapshot` and
+/// re-reconciling the deferred child merge).
+#[tokio::test]
+async fn p3e_legacy_missing_snapshot_parks_for_reauth_and_resumes_after_reapproval() {
+    run_with_local_env(
+        ArbiterScriptMode::ConvergeOnRound2,
+        |client, state| async move {
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 523);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-legacy-reauth",
+                            523,
+                            FeatureInvolvement::Autonomous,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "Legacy snapshot missing reauthorization test".into(),
+                        decision_topics: vec![],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start legacy reauth workflow");
+
+            let _ = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::FrontierActive
+            })
+            .await;
+
+            // Simulate upgraded legacy feature lacking frozen snapshot files on child #101 merge!
+            {
+                let mut st = state.lock().unwrap();
+                st.verified_merged_prs.insert(301);
+                st.fail_next_reconcile_legacy_snapshot_missing = true;
+            }
+            handle
+                .signal(
+                    WorkItemWorkflow::notify_child_merged,
+                    NotifyChildMergedSignal {
+                        child_issue_number: 101,
+                        pr_number: 301,
+                        merged_commit_sha: Some("sha301".into()),
+                        target_branch: Some("main".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("notify child 101 merged");
+
+            // Workflow MUST transition cleanly to AwaitingPlanApproval with reauth reason & checkpoint!
+            let parked_reauth =
+                poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                    st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                        && st.plan_authorization == PlanAuthorization::AwaitingOperator
+                })
+                .await;
+            assert_eq!(
+                parked_reauth.last_plan_rejection_reason.as_deref(),
+                Some(
+                    "Legacy authorized plan lacks frozen DAG snapshot; re-approve consolidated checkpoint to capture immutable snapshot before resuming frontier promotion"
+                )
+            );
+            let pkg = parked_reauth
+                .checkpoint_package
+                .clone()
+                .expect("reauth checkpoint package synthesized");
+            assert!(
+                state.lock().unwrap().ledger_sync_calls.iter().any(|op| {
+                    matches!(op, SyncFeatureLedgerStateInput::RecordPendingCheckpoint { .. })
+                }),
+                "legacy snapshot missing must sync RecordPendingCheckpoint for operator re-approval"
+            );
+
+            // Operator explicitly re-approves consolidated checkpoint -> captures immutable
+            // snapshot (`RecordApprovedPlanSnapshot`), re-runs `ApproveDecomposePlan`, and
+            // re-reconciles deferred child #101 merge to promote child #102!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_plan,
+                    ApproveFeaturePlanSignal {
+                        planning_revision: pkg.planning_revision,
+                        plan_sha256: pkg.plan_sha256,
+                        approved_child_issue_numbers: vec![101, 102],
+                        operator_login: Some("mikeacjones".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("re-approve checkpoint");
+
+            let resumed = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::FrontierActive
+                    && st.merged_child_issues.contains(&101)
+                    && st.dispatched_child_issues.contains(&102)
+            })
+            .await;
+            assert!(matches!(
+                resumed.plan_authorization,
+                PlanAuthorization::OperatorApproved { .. }
+            ));
+            assert!(
+                state.lock().unwrap().ledger_sync_calls.iter().any(|op| {
+                    matches!(
+                        op,
+                        SyncFeatureLedgerStateInput::RecordApprovedPlanSnapshot {
+                            plan_authorization_state: Some(s),
+                            ..
+                        } if s == "operator_approved"
+                    )
+                }),
+                "re-approval must capture immutable RecordApprovedPlanSnapshot before resuming"
+            );
+
+            handle
+                .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())
+                .await
+                .expect("close");
+            let _ = handle.get_result(Default::default()).await.expect("result");
+        },
+    )
+    .await;
+}
+
+/// Findings #14 & #17:
+/// - #17: Compiled `CheckpointReviewPackage` includes full per-child `verification_contracts`
+///   (verifications/checks & behavioral criteria) AND populated `assumptions_and_risks` (from
+///   arbiter objections + spec assumptions/risks, never hardcoded empty!).
+/// - #14: `park_feature_branch_blocker` syncs `RecordHumanOnlyBlocker` to `RunsLedger` FIRST,
+///   adopts the canonical `ledger_blocker_id`, and THEN atomically inserts into `active_blockers`
+///   and `parked_branch_issues`.
+#[tokio::test]
+async fn p3e_sync_before_park_branch_blocker_and_complete_checkpoint_contracts_and_risks() {
+    run_with_local_env(
+        ArbiterScriptMode::ConvergeOnRound2,
+        |client, state| async move {
+            state.lock().unwrap().rewrite_ledger_blocker_id_prefix = Some("ledger-".into());
+            let wf_id = workitem_issue_workflow_id("mikeacjones", "demo", 524);
+            let handle = client
+                .signal_with_start_workflow(
+                    WorkItemWorkflow::run,
+                    parent_workflow_input(
+                        &wf_id,
+                        AutonomyMode::HumanMerge,
+                        Some(COORDINATOR_WORKFLOW_ID.into()),
+                    ),
+                    WorkItemWorkflow::start_feature_planning,
+                    StartFeaturePlanningSignal {
+                        feature_request: sample_feature_request(
+                            "feat-complete-cp-sync-park",
+                            524,
+                            FeatureInvolvement::Checkpoint,
+                            FeaturePlanningLimits::default(),
+                        ),
+                        request_prompt: "Complete checkpoint contracts, risks, and sync-before-park"
+                            .into(),
+                        decision_topics: vec!["Replay safety".into()],
+                        max_parallel_tickets: Some(2),
+                    },
+                    WorkflowStartOptions::new(ORCHESTRATOR_TASK_QUEUE, wf_id.clone()).build(),
+                )
+                .await
+                .expect("start checkpoint workflow");
+
+            let awaiting = poll_feature_status(&client, &wf_id, Duration::from_secs(20), |st| {
+                st.stage == FeaturePlanningStage::AwaitingPlanApproval
+                    && st.checkpoint_package.is_some()
+            })
+            .await;
+            let pkg = awaiting.checkpoint_package.clone().expect("checkpoint pkg");
+
+            // #17: Full VerificationContract contents AND populated assumptions_and_risks!
+            assert_eq!(pkg.verification_contracts.len(), 2);
+            for vc_entry in &pkg.verification_contracts {
+                let vc = vc_entry
+                    .verification_contract
+                    .as_ref()
+                    .expect("actual VerificationContract must be attached");
+                assert!(!vc.verifications.is_empty());
+                assert!(!vc.behavioral_criteria.is_empty());
+            }
+            assert!(
+                !pkg.assumptions_and_risks.is_empty(),
+                "assumptions_and_risks must be populated from arbiter/spec instead of hardcoded vec![]"
+            );
+            assert!(
+                pkg.assumptions_and_risks
+                    .iter()
+                    .any(|r| r.contains("replay_safety") || r.contains("legacy webhook")),
+                "unexpected assumptions_and_risks: {:?}",
+                pkg.assumptions_and_risks
+            );
+
+            // Approve plan -> FrontierActive, then park branch #102 blocker and verify canonical
+            // `ledger-blk-raw-102` ID was adopted from SyncFeatureLedgerState BEFORE parking!
+            handle
+                .signal(
+                    WorkItemWorkflow::approve_feature_plan,
+                    ApproveFeaturePlanSignal {
+                        planning_revision: pkg.planning_revision,
+                        plan_sha256: pkg.plan_sha256,
+                        approved_child_issue_numbers: vec![101, 102],
+                        operator_login: Some("mikeacjones".into()),
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("approve plan");
+            let _ = poll_feature_status(&client, &wf_id, Duration::from_secs(15), |st| {
+                st.stage == FeaturePlanningStage::FrontierActive
+            })
+            .await;
+
+            handle
+                .signal(
+                    WorkItemWorkflow::park_feature_branch_blocker,
+                    ParkBranchBlockerSignal {
+                        branch_issue_number: 102,
+                        blocker: HumanOnlyBlocker {
+                            blocker_id: "blk-raw-102".into(),
+                            feature_id: "feat-complete-cp-sync-park".into(),
+                            workitem_id: workitem_issue_workflow_id("mikeacjones", "demo", 102),
+                            kind: HumanOnlyBlockerKind::MissingCredential,
+                            summary: "Need deploy token".into(),
+                            required_action: "Add deploy token".into(),
+                            verification: VerificationRequirement::CredentialPresent {
+                                account: "deploy-tok".into(),
+                            },
+                            planning_revision: 1,
+                            created_at_ms: 2000,
+                        },
+                    },
+                    WorkflowSignalOptions::default(),
+                )
+                .await
+                .expect("park branch 102");
+
+            let parked = poll_feature_status(&client, &wf_id, Duration::from_secs(15), |st| {
+                !st.active_blockers.is_empty() && st.parked_branch_issues == vec![102]
+            })
+            .await;
+            assert_eq!(
+                parked.active_blockers[0].blocker_id, "ledger-blk-raw-102",
+                "branch blocker must adopt canonical ledger_blocker_id from sync-before-park"
+            );
 
             handle
                 .signal(WorkItemWorkflow::close, (), WorkflowSignalOptions::default())

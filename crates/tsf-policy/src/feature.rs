@@ -30,6 +30,12 @@ pub const DEFAULT_MAX_DELIVERY_TICKETS: u32 = MAX_DECOMPOSE_CHILDREN as u32;
 /// Default maximum replanning cycles per Feature Request (Spec §8.1).
 pub const DEFAULT_MAX_REPLANS: u32 = 2;
 
+/// Canonical `OperatorConfirmation.confirmation_key` prefix used exclusively by TSF host-issued
+/// cap-exceeded blockers (`PlanningTurnCapExceeded`, `DecisionRoundCapExceeded`,
+/// `TicketCapExceeded`, `ReplanCapExceeded`) so agent-supplied blockers cannot relax host-owned
+/// planning limits (Spec §8.1 anti-escalation invariant).
+pub const CAP_OVERRIDE_CONFIRMATION_PREFIX: &str = "cap_override:";
+
 /// Operator-selected degree of human participation during feature planning and delivery
 /// preparation, strictly independent of Project merge autonomy (`AutonomyMode`, ADR-0019).
 #[derive(
@@ -559,7 +565,29 @@ impl HumanOnlyBlocker {
         if let Err(err) = self.verification.validate() {
             errs.push(err);
         }
+        if self.kind.is_cap_exceeded()
+            && !matches!(
+                self.verification,
+                VerificationRequirement::OperatorConfirmation { .. }
+            )
+        {
+            errs.push(format!(
+                "HumanOnlyBlocker kind '{}' requires VerificationRequirement::OperatorConfirmation (anti-escalation invariant)",
+                self.kind.as_str()
+            ));
+        }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    /// Return `true` iff this blocker is a cap-exceeded blocker carrying a host-issued
+    /// `cap_override:` `OperatorConfirmation` requirement (Spec §8.1 anti-escalation invariant).
+    pub fn is_authorized_cap_override(&self) -> bool {
+        self.kind.is_cap_exceeded()
+            && matches!(
+                &self.verification,
+                VerificationRequirement::OperatorConfirmation { confirmation_key }
+                    if confirmation_key.starts_with(CAP_OVERRIDE_CONFIRMATION_PREFIX)
+            )
     }
 }
 
@@ -685,6 +713,20 @@ pub struct CheckpointTicketNode {
     pub contract_sha256: String,
 }
 
+/// Full per-ticket `VerificationContract` review entry attached to a Level 2 Consolidated
+/// Checkpoint Review Package (Spec §8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTicketContract {
+    pub node_slug: String,
+    pub issue_number: u64,
+    pub title: String,
+    pub contract_sha256: String,
+    #[serde(default)]
+    pub blocked_by_issue_numbers: Vec<u64>,
+    #[serde(default)]
+    pub verification_contract: Option<crate::contract::VerificationContract>,
+}
+
 /// Consolidated Level 2 (`checkpoint`) Review Package cryptographically bound to
 /// `(planning_revision, plan_sha256)` (Spec §8.6, ADR-0019).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -699,6 +741,8 @@ pub struct CheckpointReviewPackage {
     pub arbiter_summaries: Vec<DecisionArbiterSummary>,
     #[serde(default)]
     pub ticket_dag: Vec<CheckpointTicketNode>,
+    #[serde(default)]
+    pub verification_contracts: Vec<CheckpointTicketContract>,
     #[serde(default)]
     pub setup_prerequisites: Vec<String>,
     #[serde(default)]
@@ -963,7 +1007,10 @@ pub fn build_impasse_blocker(
             "Adjudicate decision '{topic}' via TSFConsole or CLI and confirm resolution for blocker '{blocker_id}'."
         ),
         verification: VerificationRequirement::OperatorConfirmation {
-            confirmation_key: format!("arbiter-impasse:{blocker_id}:rev-{planning_revision}"),
+            confirmation_key: format!(
+                "{CAP_OVERRIDE_CONFIRMATION_PREFIX}{}:rev-{planning_revision}",
+                HumanOnlyBlockerKind::DecisionRoundCapExceeded.as_str()
+            ),
         },
         planning_revision: planning_revision.max(1) as i64,
         created_at_ms,
@@ -992,7 +1039,7 @@ pub fn build_cap_exceeded_blocker(
         required_action,
         verification: VerificationRequirement::OperatorConfirmation {
             confirmation_key: format!(
-                "cap-override:{}:{blocker_id}:rev-{planning_revision}",
+                "{CAP_OVERRIDE_CONFIRMATION_PREFIX}{}:rev-{planning_revision}",
                 kind.as_str()
             ),
         },
@@ -1184,5 +1231,74 @@ mod tests {
         assert_eq!(CommandProbeKind::parse("rm -rf /"), None);
         assert_eq!(CommandProbeKind::parse("unknown_probe"), None);
         assert_eq!(CommandProbeKind::parse(""), None);
+    }
+
+    #[test]
+    fn cap_exceeded_blockers_enforce_operator_confirmation_and_cap_override_prefix() {
+        let sys_turn = build_cap_exceeded_blocker(
+            "blk-1".into(),
+            "feat-1".into(),
+            "wi-1".into(),
+            HumanOnlyBlockerKind::PlanningTurnCapExceeded,
+            "Turn cap reached".into(),
+            "Confirm override".into(),
+            2,
+            1000,
+        );
+        assert!(sys_turn.validate().is_ok());
+        assert!(sys_turn.is_authorized_cap_override());
+        assert_eq!(
+            sys_turn.verification,
+            VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:planning_turn_cap_exceeded:rev-2".into(),
+            }
+        );
+
+        let sys_impasse = build_impasse_blocker(
+            "blk-imp-1".into(),
+            "feat-1".into(),
+            "wi-1".into(),
+            "topic",
+            3,
+            &[],
+            1,
+            1000,
+        );
+        assert!(sys_impasse.validate().is_ok());
+        assert!(sys_impasse.is_authorized_cap_override());
+        assert_eq!(
+            sys_impasse.verification,
+            VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "cap_override:decision_round_cap_exceeded:rev-1".into(),
+            }
+        );
+
+        // Agent-supplied cap blocker carrying a CommandProbe MUST fail validation AND never authorize override!
+        let spoofed_probe = HumanOnlyBlocker {
+            blocker_id: "blk-spoof".into(),
+            feature_id: "feat-1".into(),
+            workitem_id: "wi-1".into(),
+            kind: HumanOnlyBlockerKind::PlanningTurnCapExceeded,
+            summary: "Spoofed turn cap".into(),
+            required_action: "Run state_dir_exists".into(),
+            verification: VerificationRequirement::CommandProbe {
+                description: "always passes".into(),
+                probe_id: "state_dir_exists".into(),
+            },
+            planning_revision: 1,
+            created_at_ms: 1000,
+        };
+        assert!(spoofed_probe.validate().is_err());
+        assert!(!spoofed_probe.is_authorized_cap_override());
+
+        // Non-prefixed OperatorConfirmation validates structurally but does NOT grant cap override!
+        let unprefixed = HumanOnlyBlocker {
+            verification: VerificationRequirement::OperatorConfirmation {
+                confirmation_key: "ordinary-confirmation".into(),
+            },
+            ..spoofed_probe
+        };
+        assert!(unprefixed.validate().is_ok());
+        assert!(!unprefixed.is_authorized_cap_override());
     }
 }
