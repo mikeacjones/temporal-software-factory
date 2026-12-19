@@ -1306,6 +1306,49 @@ impl RunsLedger {
             .map_err(SessionLedgerError::from)
     }
 
+    /// Verify inside SQLite that `turn_id` is still active (`'queued'` or `'running'`) and the
+    /// parent session is NOT `'closed'` immediately before spawning a container (supporting both
+    /// initial attempt and continuation fallback attempt #2 while rejecting interrupted/closed turns).
+    pub fn ensure_turn_active_for_spawn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<(), SessionLedgerError> {
+        let session_state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM interactive_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session_state) = session_state else {
+            return Err(SessionLedgerError::NotFound(session_id.to_string()));
+        };
+        if session_state == "closed" {
+            return Err(SessionLedgerError::Conflict(format!(
+                "turn_already_terminal: session '{session_id}' is closed"
+            )));
+        }
+        let turn_state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM interactive_turns WHERE turn_id = ?1 AND session_id = ?2",
+                params![turn_id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(turn_state) = turn_state else {
+            return Err(SessionLedgerError::NotFound(turn_id.to_string()));
+        };
+        if turn_state != "queued" && turn_state != "running" {
+            return Err(SessionLedgerError::Conflict(format!(
+                "turn_already_terminal: turn '{turn_id}' is already '{turn_state}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// Verify inside SQLite that `turn_id` for `session_id` is still `'queued'` and the parent
     /// session is NOT `'closed'` before launching a container or committing `turn.started` (#11).
     ///
@@ -2981,6 +3024,15 @@ impl RunsLedger {
                 updated_at_ms = excluded.updated_at_ms",
             params![feature_id, planning_revision as i64, stage_trimmed, now_ms],
         )?;
+        // Keep `feature_requests.planning_revision` synchronized whenever revision-changing
+        // feedback advances `planning_revision` so `POST /features/{id}/approve-stage` agrees.
+        self.conn.execute(
+            "UPDATE feature_requests
+             SET planning_revision = MAX(planning_revision, ?2),
+                 updated_at_ms = ?3
+             WHERE feature_id = ?1",
+            params![feature_id, planning_revision as i64, now_ms],
+        )?;
         tx.commit()?;
         self.bump_ui_change();
         Ok(true)
@@ -3368,11 +3420,36 @@ impl RunsLedger {
             ));
         }
         let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS blocker_verifying_claims (
+                blocker_id TEXT PRIMARY KEY,
+                claimed_at_ms INTEGER NOT NULL
+             );",
+        )?;
         let existing = self
             .get_human_only_blocker(blocker_id)?
             .filter(|b| b.feature_id == feature_id)
             .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))?;
-        if existing.status != ConsoleHumanOnlyBlockerStatus::Open {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        const VERIFYING_CLAIM_STALE_MS: i64 = 60_000;
+        let can_reclaim_stale_verifying =
+            if existing.status == ConsoleHumanOnlyBlockerStatus::Verifying {
+                let claimed_at: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT claimed_at_ms FROM blocker_verifying_claims WHERE blocker_id = ?1",
+                        params![blocker_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                claimed_at.is_some_and(|ts| now_ms.saturating_sub(ts) >= VERIFYING_CLAIM_STALE_MS)
+            } else {
+                false
+            };
+        if existing.status != ConsoleHumanOnlyBlockerStatus::Open && !can_reclaim_stale_verifying {
             return Err(SessionLedgerError::Conflict(format!(
                 "blocker '{blocker_id}' is already {:?}",
                 existing.status
@@ -3388,22 +3465,52 @@ impl RunsLedger {
             .validate()
             .map_err(SessionLedgerError::BlockerVerificationFailed)?;
 
-        let changed = self.conn.execute(
-            "UPDATE human_only_blockers
-             SET status = 'verifying',
-                 resolved_by_principal = ?3
-             WHERE blocker_id = ?1 AND feature_id = ?2 AND status = 'open'",
-            params![blocker_id, feature_id, resolved_by_principal],
-        )?;
+        let changed = if can_reclaim_stale_verifying {
+            self.conn.execute(
+                "UPDATE human_only_blockers
+                 SET status = 'verifying',
+                     resolved_by_principal = ?3
+                 WHERE blocker_id = ?1 AND feature_id = ?2 AND status = 'verifying'",
+                params![blocker_id, feature_id, resolved_by_principal],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE human_only_blockers
+                 SET status = 'verifying',
+                     resolved_by_principal = ?3
+                 WHERE blocker_id = ?1 AND feature_id = ?2 AND status = 'open'",
+                params![blocker_id, feature_id, resolved_by_principal],
+            )?
+        };
         if changed == 0 {
             return Err(SessionLedgerError::Conflict(format!(
                 "blocker '{blocker_id}' is already verifying or resolved"
             )));
         }
+        self.conn.execute(
+            "INSERT INTO blocker_verifying_claims (blocker_id, claimed_at_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(blocker_id) DO UPDATE SET claimed_at_ms = excluded.claimed_at_ms",
+            params![blocker_id, now_ms],
+        )?;
         tx.commit()?;
         self.bump_ui_change();
         self.get_human_only_blocker(blocker_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(blocker_id.to_string()))
+    }
+
+    /// Delete an abandoned unprovisioned (`parent_issue_number = 0`) feature claim when both
+    /// GitHub creation and Temporal workflow dispatch failed so retrying with the same
+    /// `Idempotency-Key` can succeed cleanly (#9).
+    pub fn delete_abandoned_feature_claim(&self, feature_id: &str) -> Result<(), SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn.execute(
+            "DELETE FROM feature_requests WHERE feature_id = ?1 AND parent_issue_number = 0",
+            params![feature_id],
+        )?;
+        tx.commit()?;
+        self.bump_ui_change();
+        Ok(())
     }
 
     /// Revert a `verifying` human-only blocker back to `open` when authoritative worker-side

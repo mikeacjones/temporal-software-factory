@@ -1107,6 +1107,10 @@ pub async fn handle_create_feature(
             max_parallel_tickets: None,
         };
         if let Err(err) = orch.start_feature_workitem(wf_input, start_signal).await {
+            if !already_existed && summary.parent_issue_number == 0 {
+                let guard = state.ledger.lock().expect("runs-ledger mutex");
+                let _ = guard.delete_abandoned_feature_claim(&summary.feature_id);
+            }
             return json_no_store(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({

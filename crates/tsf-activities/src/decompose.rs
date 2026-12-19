@@ -399,6 +399,43 @@ fn parent_dag_snapshot_path(
     ))
 }
 
+/// Plan-bound immutable `FrozenParentDagSnapshot` path keyed by `(owner, repo, parent, plan_sha256)`
+/// so subsequent reauthorization captures can NEVER silently overwrite an earlier approved snapshot (#6).
+fn parent_dag_snapshot_path_for_plan(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    parent_issue_number: u64,
+    plan_sha256: &str,
+) -> PathBuf {
+    state_dir.join("decompose-snapshots").join(format!(
+        "{}__{}__parent-{parent_issue_number}__plan-{}.json",
+        sanitize_snapshot_token(owner),
+        sanitize_snapshot_token(repo),
+        sanitize_snapshot_token(plan_sha256)
+    ))
+}
+
+/// Extract the canonical `- live_dag_sha256: \`<hex>\`` digest embedded inside a pre-approval
+/// reauthorization checkpoint's `spec_summary_md` (which is cryptographically hashed into `plan_sha256`).
+fn extract_frozen_live_dag_sha256(spec_summary_md: &str) -> Option<String> {
+    const START_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:start -->";
+    const END_MARKER: &str = "<!-- tsf-frozen-dag-snapshot:end -->";
+    let start = spec_summary_md.find(START_MARKER)?;
+    let end = spec_summary_md[start..].find(END_MARKER).map(|rel| start + rel)?;
+    let block = &spec_summary_md[start..end];
+    for line in block.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- live_dag_sha256: `")
+            && let Some(hex) = rest.strip_suffix('`')
+            && !hex.trim().is_empty()
+        {
+            return Some(hex.trim().to_string());
+        }
+    }
+    None
+}
+
 fn plan_auth_snapshot_path(state_dir: &Path, plan_sha256: &str) -> PathBuf {
     state_dir.join("decompose-snapshots").join(format!(
         "plan-auth-{}.json",
@@ -1539,8 +1576,20 @@ impl LiveDecomposeExecutor {
 
         // Check 2 (fail-closed, Spec §8.3): Frozen parent DAG snapshot MUST exist and parse cleanly
         // so live child titles, bodies, VerificationContracts, and `blocked_by` edges are verified!
-        let parent_snap_path =
-            parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number);
+        // Prefer the immutable plan-bound snapshot path when present so a later capture can NEVER
+        // overwrite an earlier approved snapshot (#6).
+        let plan_bound_parent_path = parent_dag_snapshot_path_for_plan(
+            &self.cfg.state_dir,
+            owner,
+            repo,
+            parent_issue_number,
+            expected_plan_sha,
+        );
+        let parent_snap_path = if plan_bound_parent_path.exists() {
+            plan_bound_parent_path
+        } else {
+            parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number)
+        };
         let raw_parent = fs::read_to_string(&parent_snap_path).map_err(|err| {
             let is_missing = err.kind() == std::io::ErrorKind::NotFound;
             let code = is_missing.then_some(LEGACY_PLAN_SNAPSHOT_MISSING_CODE);
@@ -1567,6 +1616,28 @@ impl LiveDecomposeExecutor {
                     ),
                 )
             })?;
+        let actual_parent_dag_sha = compute_live_decompose_dag_sha256(&parent_snap.children);
+        if !parent_snap.live_dag_sha256.is_empty()
+            && actual_parent_dag_sha != parent_snap.live_dag_sha256
+        {
+            return Err((
+                None,
+                format!(
+                    "post-approval DAG integrity failure: FrozenParentDagSnapshot internal live_dag_sha256 mismatch (stored '{}', recomputed '{actual_parent_dag_sha}')",
+                    parent_snap.live_dag_sha256
+                ),
+            ));
+        }
+        if let Some(expected_dag_sha) = extract_frozen_live_dag_sha256(&snap.spec_summary_md)
+            && actual_parent_dag_sha != expected_dag_sha
+        {
+            return Err((
+                None,
+                format!(
+                    "post-approval DAG integrity failure: FrozenParentDagSnapshot body digest '{actual_parent_dag_sha}' does not match approved spec digest '{expected_dag_sha}'"
+                ),
+            ));
+        }
         verify_live_decompose_dag_integrity(
             approved_children,
             &parent_snap.children,
@@ -1689,17 +1760,17 @@ impl LiveDecomposeExecutor {
                 blocked_by_issue_numbers: deps.clone(),
                 contract_sha256: parsed_contract.contract_sha256.clone(),
             });
-            let preserved_contract = existing_contracts_by_num
-                .get(&node.issue_number)
-                .and_then(|c| c.verification_contract.clone())
-                .or(Some(parsed_contract.contract));
+            // Always populate the freshly parsed live GitHub VerificationContract matching
+            // `parsed_contract.contract_sha256` so the operator reviews the exact contract
+            // contents that will be enforced after reauthorization (#18).
+            let _ = &existing_contracts_by_num;
             updated_contracts.push(CheckpointTicketContract {
                 node_slug: marker.node_slug,
                 issue_number: node.issue_number,
                 title: sub.title.clone(),
                 contract_sha256: parsed_contract.contract_sha256,
                 blocked_by_issue_numbers: deps,
-                verification_contract: preserved_contract,
+                verification_contract: Some(parsed_contract.contract),
             });
         }
 
@@ -1710,18 +1781,6 @@ impl LiveDecomposeExecutor {
             live_dag_sha256: live_dag_sha256.clone(),
             children: snapshot_children.clone(),
         };
-        let parent_snap_path =
-            parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number);
-        let bytes = serde_json::to_vec_pretty(&parent_snapshot).map_err(|err| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                "failed to serialize pre-approval reauth parent DAG snapshot: {err}"
-            ))))
-        })?;
-        atomic_write_json_bytes(&parent_snap_path, &bytes).map_err(|err| {
-            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
-                "failed to persist pre-approval reauth parent DAG snapshot: {err}"
-            ))))
-        })?;
 
         // Strip any prior canonical reauth digest block before appending the freshly frozen one so
         // retries stay idempotent and the operator reviews + signs the exact child body hashes.
@@ -1774,6 +1833,33 @@ impl LiveDecomposeExecutor {
             &package.spec_summary_md,
             &package.ticket_dag,
         );
+
+        let bytes = serde_json::to_vec_pretty(&parent_snapshot).map_err(|err| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "failed to serialize pre-approval reauth parent DAG snapshot: {err}"
+            ))))
+        })?;
+        // Persist immutably keyed by `package.plan_sha256` (#6) so a later capture can NEVER
+        // silently replace an earlier operator-reviewed snapshot, and also update the legacy path.
+        let plan_bound_snap_path = parent_dag_snapshot_path_for_plan(
+            &self.cfg.state_dir,
+            owner,
+            repo,
+            parent_issue_number,
+            &package.plan_sha256,
+        );
+        atomic_write_json_bytes(&plan_bound_snap_path, &bytes).map_err(|err| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "failed to persist plan-bound pre-approval reauth parent DAG snapshot: {err}"
+            ))))
+        })?;
+        let parent_snap_path =
+            parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number);
+        atomic_write_json_bytes(&parent_snap_path, &bytes).map_err(|err| {
+            ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
+                "failed to persist pre-approval reauth parent DAG snapshot: {err}"
+            ))))
+        })?;
         Ok(())
     }
 
@@ -1792,8 +1878,21 @@ impl LiveDecomposeExecutor {
         spec_summary_md: &str,
         ticket_dag: &[CheckpointTicketNode],
     ) -> Result<(), ActivityError> {
-        let parent_snap_path =
-            parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number);
+        let plan_bound_snap_path = if !plan_sha256.trim().is_empty() {
+            Some(parent_dag_snapshot_path_for_plan(
+                &self.cfg.state_dir,
+                owner,
+                repo,
+                parent_issue_number,
+                plan_sha256,
+            ))
+        } else {
+            None
+        };
+        let parent_snap_path = match plan_bound_snap_path {
+            Some(p) if p.exists() => p,
+            _ => parent_dag_snapshot_path(&self.cfg.state_dir, owner, repo, parent_issue_number),
+        };
         let raw_parent = fs::read_to_string(&parent_snap_path).map_err(|err| {
             ActivityError::Application(Box::new(ApplicationFailure::non_retryable(format!(
                 "RecordApprovedPlanSnapshot refused to trust unreviewed post-approval GitHub state: pre-approval FrozenParentDagSnapshot missing or unreadable at '{}': {err}",
@@ -1812,6 +1911,26 @@ impl LiveDecomposeExecutor {
                 ApplicationFailure::non_retryable(format!(
                     "RecordApprovedPlanSnapshot failed closed: FrozenParentDagSnapshot parent #{} does not match #{parent_issue_number}",
                     parent_snap.parent_issue_number
+                )),
+            )));
+        }
+        let actual_snap_dag_sha = compute_live_decompose_dag_sha256(&parent_snap.children);
+        if !parent_snap.live_dag_sha256.is_empty()
+            && actual_snap_dag_sha != parent_snap.live_dag_sha256
+        {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "RecordApprovedPlanSnapshot failed closed: FrozenParentDagSnapshot internal digest mismatch (stored '{}', recomputed '{actual_snap_dag_sha}')",
+                    parent_snap.live_dag_sha256
+                )),
+            )));
+        }
+        if let Some(expected_dag_sha) = extract_frozen_live_dag_sha256(spec_summary_md)
+            && actual_snap_dag_sha != expected_dag_sha
+        {
+            return Err(ActivityError::Application(Box::new(
+                ApplicationFailure::non_retryable(format!(
+                    "RecordApprovedPlanSnapshot failed closed: FrozenParentDagSnapshot body digest '{actual_snap_dag_sha}' does not match approved spec digest '{expected_dag_sha}' (#6)"
                 )),
             )));
         }

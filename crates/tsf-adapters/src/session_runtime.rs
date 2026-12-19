@@ -5203,6 +5203,43 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
                 bootstrap_env_file.as_ref().map(EphemeralBootstrapEnvFile::path),
             )?;
 
+            // Recheck cancellation and ledger eligibility IMMEDIATELY before spawning Docker
+            // so a turn interrupted during workspace/auth staging never launches a container (#11).
+            if cancel.is_cancelled() {
+                return Ok(ExecuteTurnAttemptOutput {
+                    stdout_lines: Vec::new(),
+                    extracted_continuation_files: BTreeMap::new(),
+                    resume_failed_reason: None,
+                    cli_session_ref: None,
+                    interrupted: true,
+                    timed_out: false,
+                    yielded_reason: None,
+                    exit_code: None,
+                    stderr_tail: None,
+                    continuation_oversized: false,
+                });
+            }
+            if let Some(ledger) = &self.config.ledger {
+                let guard = ledger.lock().expect("runs-ledger mutex");
+                if guard
+                    .ensure_turn_active_for_spawn(&req.session_id, &req.turn_id)
+                    .is_err()
+                {
+                    return Ok(ExecuteTurnAttemptOutput {
+                        stdout_lines: Vec::new(),
+                        extracted_continuation_files: BTreeMap::new(),
+                        resume_failed_reason: None,
+                        cli_session_ref: None,
+                        interrupted: true,
+                        timed_out: false,
+                        yielded_reason: None,
+                        exit_code: None,
+                        stderr_tail: None,
+                        continuation_oversized: false,
+                    });
+                }
+            }
+
             // 3. Spawn real ephemeral container with piped stdin/stdout/stderr.
             let mut child = TokioCommand::new(&self.config.docker_bin)
                 .args(&run_args)
