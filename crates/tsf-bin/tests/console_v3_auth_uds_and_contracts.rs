@@ -48,7 +48,9 @@ use tsf_bin::ingress::{
     run_ingress_servers_with_ui_and_control,
 };
 use tsf_bin::ui::auth::LOCAL_CAPABILITY_HEADER;
-use tsf_bin::ui::console_routes::compute_console_schema_sha256;
+use tsf_bin::ui::console_routes::{
+    compute_console_schema_sha256, render_projects_toml_canonical_diff,
+};
 use tsf_bin::ui::contract_fixtures::build_golden_console_fixtures;
 use tsf_bin::ui::helper_uds::{
     HelperUdsError, run_helper_stdio_loop, send_http1_over_uds, spawn_console_helper_uds_server,
@@ -1489,6 +1491,16 @@ role = "primary"
     let unwired_json: Value = serde_json::from_slice(&raw_unwired).unwrap();
     assert_eq!(unwired_json["status"], "failed");
 
+    let before_projects_raw = fs::read_to_string(state_dir.join("projects.toml")).unwrap();
+    let projects_rev = format!(
+        "sha256:{}",
+        tsf_adapters::crypto::sha256_hex(before_projects_raw.as_bytes())
+    );
+    let mut expected_after_cfg = ProjectsConfig::from_toml_str(&before_projects_raw).unwrap();
+    expected_after_cfg.projects[0].max_timeout_minutes = 35;
+    let expected_after_toml = expected_after_cfg.to_toml_string().unwrap();
+    let canonical_settings_diff =
+        render_projects_toml_canonical_diff(&before_projects_raw, &expected_after_toml);
     let (_, settings_manifest) = {
         let guard = ledger.lock().unwrap();
         guard
@@ -1500,14 +1512,14 @@ role = "primary"
                 operation: "projects.settings.patch".into(),
                 target: "host:projects.toml:temporal-sdk-zig".into(),
                 base_sha: None,
-                diff_text: Some("+max_timeout_minutes = 35\n".into()),
+                diff_text: Some(canonical_settings_diff),
                 canonical_payload: json!({
                     "project_id": "temporal-sdk-zig",
                     "max_timeout_minutes": 35
                 })
                 .to_string(),
                 validation_evidence_sha256: None,
-                registry_revision: None,
+                registry_revision: Some(projects_rev.clone()),
                 policy_revision: None,
                 summary: "Raise timeout to 35m".into(),
                 authorized_principal: "device:dev_local_uds".into(),
@@ -1520,6 +1532,7 @@ role = "primary"
         "decision": "approve",
         "expected_nonce": settings_manifest.nonce,
         "expected_diff_sha256": settings_manifest.diff_sha256,
+        "expected_registry_revision": projects_rev,
         "writer_revision": 1
     }))
     .unwrap();
@@ -1871,6 +1884,2258 @@ role = "primary"
             .any(|c| c.name == "host-checks-collection" && c.status == "fail"),
         "expected failing host-checks-collection check, got: {:?}",
         doc_err.checks
+    );
+
+    let _ = helper_tx.send(());
+    let _ = helper_bound.server_task.await;
+}
+
+/// Regression tests for the final 8 surgical P1 review findings:
+/// - Finding 1: Approval execution binding (`payload_sha256`, Local Mac UDS authority, `target`,
+///   mandatory `manifest.registry_revision` CAS with no payload fallback, `base_sha` consistency).
+/// - Finding 2: Startup crash-recovery actually reconciles `uncertain_reconciling` by `operation_id`
+///   into `executed` (when durable evidence or live `projects.toml` landed) or `failed` (when
+///   `projects.toml` stayed unchanged at `manifest.registry_revision`).
+/// - Finding 3: Post-register revocation recheck on SSE `/stream` & long-poll `/events`, `attach`
+///   rejection on revoked remote device, and fail-closed `release_device_writer_leases` propagation.
+/// - Finding 4: Cross-device `idempotency_key` replay fails `409 idempotency_conflict` without
+///   disclosing local-only session metadata.
+/// - Finding 7: `.p12` cleanup trap distinguishes probe/sudo failure from confirmed absence.
+/// - Finding 8: Live `/local/v1/inception/{id}/authorize-enroll`, `/local/v1/projects/{id}/publish-public`,
+///   and `tsf console helper` `--address` / `--namespace` CLI flags.
+#[tokio::test]
+async fn wave1_final_p1_regressions_approvals_reconcile_revocation_idempotency_and_local_ops() {
+    use clap::Parser;
+    use std::future::Future;
+    use std::pin::Pin;
+    use tsf_adapters::console_auth::ConsoleAuthError;
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::ledger_sessions::{ClaimApprovalParams, ClaimedApproval};
+    use tsf_bin::ctl_release::{
+        ReleaseCliError, ReleaseDispatchReport, ReleaseRestageArgs, ReleaseStageArgs,
+    };
+    use tsf_bin::project::{ProjectCliError, PublishPublicReport};
+    use tsf_bin::ui::auth::AuthenticatedCaller;
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
+        DefaultApprovalOperationExecutor,
+    };
+    use tsf_bin::ui::ingress_control::revoke_device_and_teardown;
+    use tsf_bin::ui::{UiOrchestratorClient, UiReleaseClient};
+    use tsf_policy::console_contracts::{
+        ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus,
+    };
+
+    struct MockOrchestrator {
+        picked: Mutex<Vec<(String, String)>>,
+    }
+    impl UiOrchestratorClient for MockOrchestrator {
+        fn start_inception_workflow<'a>(
+            &'a self,
+            input: WorkItemWorkflowInput,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move { Ok(input.workitem_id) })
+        }
+        fn pick_inception_slug<'a>(
+            &'a self,
+            workflow_id: String,
+            choice: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            self.picked.lock().unwrap().push((workflow_id, choice));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct MockReleaseClient {
+        published: Mutex<Vec<(String, String)>>,
+    }
+    impl UiReleaseClient for MockReleaseClient {
+        fn stage_release<'a>(
+            &'a self,
+            _args: ReleaseStageArgs,
+        ) -> Pin<Box<dyn Future<Output = Result<ReleaseDispatchReport, ReleaseCliError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Err(ReleaseCliError::InvalidArgument("unused in test".into()))
+            })
+        }
+        fn restage_release<'a>(
+            &'a self,
+            _args: ReleaseRestageArgs,
+        ) -> Pin<Box<dyn Future<Output = Result<ReleaseDispatchReport, ReleaseCliError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Err(ReleaseCliError::InvalidArgument("unused in test".into()))
+            })
+        }
+        fn publish_public<'a>(
+            &'a self,
+            project_id: String,
+            tag: String,
+        ) -> Pin<Box<dyn Future<Output = Result<PublishPublicReport, ProjectCliError>> + Send + 'a>>
+        {
+            self.published
+                .lock()
+                .unwrap()
+                .push((project_id.clone(), tag.clone()));
+            Box::pin(async move {
+                Ok(PublishPublicReport {
+                    project_id: project_id.clone(),
+                    primary_repo: format!("mikeacjones/{project_id}"),
+                    public_release_repo: format!("mikeacjones/{project_id}-public"),
+                    tag: tag.clone(),
+                    workflow_id: format!("workitem/mikeacjones/{project_id}/release/{tag}"),
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().to_path_buf();
+    let initial_projects_toml = r#"
+version = 1
+
+[[projects]]
+project_id = "temporal-sdk-zig"
+enabled = true
+autonomy_mode = "human_merge"
+max_timeout_minutes = 20
+max_concurrent_workitems = 2
+explore_auto_ready = false
+schedules_enabled = false
+max_scheduled_runs_per_day = 4
+scheduled_ticket_policy = "intake"
+
+[[projects.repos]]
+owner = "mikeacjones"
+name = "temporal-sdk-zig"
+role = "primary"
+"#;
+    ProjectsConfig::from_toml_str(initial_projects_toml).unwrap();
+    fs::write(state_dir.join("projects.toml"), initial_projects_toml).unwrap();
+    let rev0 = format!("sha256:{}", sha256_hex(initial_projects_toml.as_bytes()));
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let remote_dev = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .provision_console_device(
+                "iPhone",
+                ConsoleDevicePlatform::Ios,
+                CallerAuthority::RemotePairedDevice,
+                Some("pin1"),
+                1_797_695_000_000,
+            )
+            .unwrap()
+    };
+    let remote_auth = format!("Bearer {}", remote_dev.raw_token.as_str());
+
+    let orch = Arc::new(MockOrchestrator {
+        picked: Mutex::new(Vec::new()),
+    });
+    let rel = Arc::new(MockReleaseClient {
+        published: Mutex::new(Vec::new()),
+    });
+
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&[
+                "127.0.0.0/8".into(),
+                "192.168.1.0/24".into(),
+            ])
+            .unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 200,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_orchestrator(Arc::clone(&orch) as Arc<dyn UiOrchestratorClient>)
+        .with_release_client(Arc::clone(&rel) as Arc<dyn UiReleaseClient>),
+    );
+
+    let remote_router = build_ui_router_with_console(
+        Arc::new(UiListenerState {
+            ui_allowed_cidrs: state.ui_allowed_cidrs.clone(),
+        }),
+        Some(Arc::clone(&state)),
+    );
+    let helper_sock = state_dir.join("run").join("console-local.sock");
+    let helper_lock = state_dir.join("run").join("console-local.lock");
+    let cap = Zeroizing::new(
+        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6".to_string(),
+    );
+    let (helper_tx, helper_rx) = oneshot::channel();
+    let helper_bound = spawn_console_helper_uds_server(
+        helper_sock.clone(),
+        helper_lock,
+        Arc::clone(&state),
+        cap.clone(),
+        helper_rx,
+    )
+    .unwrap();
+    let mut local_hdrs = BTreeMap::new();
+    local_hdrs.insert(LOCAL_CAPABILITY_HEADER.to_string(), cap.to_string());
+    local_hdrs.insert("content-type".to_string(), "application/json".to_string());
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // ── Finding 4: Cross-device idempotency_key cannot disclose local-only session ──
+    let mut local_hdrs_idemp = local_hdrs.clone();
+    local_hdrs_idemp.insert(
+        "idempotency-key".to_string(),
+        "secret-host-onboard-key".to_string(),
+    );
+    let (st_host, body_host) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/sessions",
+        &local_hdrs_idemp,
+        Some(br#"{"profile":"host_onboarding","title":"Secret Host Onboarding"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_host, 201);
+    let host_sid = serde_json::from_slice::<Value>(&body_host).unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let replay_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/sessions",
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+                ("idempotency-key", "secret-host-onboard-key"),
+            ],
+            br#"{"profile":"project_assist","project_id":"temporal-sdk-zig","title":"Probe"}"#
+                .to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::CONFLICT);
+    let replay_json = read_json_body(replay_resp).await;
+    assert_eq!(replay_json["code"], "idempotency_conflict");
+    assert!(!replay_json.to_string().contains(&host_sid));
+    assert!(!replay_json.to_string().contains("Secret Host Onboarding"));
+
+    // ── Finding 1: Approval execution binding & mandatory CAS ──
+    let executor = DefaultApprovalOperationExecutor;
+    let local_caller = AuthenticatedCaller::local_uds();
+    let remote_caller = AuthenticatedCaller {
+        device_id: remote_dev.device.device_id.clone(),
+        display_name: "iPhone".into(),
+        platform: ConsoleDevicePlatform::Ios,
+        authority: CallerAuthority::RemotePairedDevice,
+    };
+
+    // 1a. Remote caller attempting projects.settings.patch on a remote session fails 403 local_uds_required!
+    let remote_sess_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/sessions",
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            br#"{"profile":"project_assist","project_id":"temporal-sdk-zig","title":"Remote"}"#
+                .to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(remote_sess_resp.status(), StatusCode::CREATED);
+    let remote_sid = read_json_body(remote_sess_resp).await["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (_, crafted_remote_manifest) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: remote_sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: None,
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 44
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev0.clone()),
+                policy_revision: None,
+                summary: "Attempt remote patch".into(),
+                authorized_principal: remote_caller.principal(),
+                required_authority: RequiredAuthority::AnyPaired,
+                now_ms,
+            })
+            .unwrap()
+    };
+    let remote_apr_resp = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            &format!(
+                "/api/v1/sessions/{remote_sid}/approvals/{}",
+                crafted_remote_manifest.approval_id
+            ),
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            serde_json::to_vec(&json!({
+                "decision": "approve",
+                "expected_nonce": crafted_remote_manifest.nonce,
+                "expected_diff_sha256": crafted_remote_manifest.diff_sha256,
+                "expected_registry_revision": rev0,
+                "writer_revision": 1
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(remote_apr_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_json_body(remote_apr_resp).await["code"],
+        ERROR_CODE_LOCAL_UDS_REQUIRED
+    );
+
+    // 1b. Direct executor defense-in-depth checks:
+    // - payload_sha256 mismatch fails closed
+    let good_payload = json!({
+        "project_id": "temporal-sdk-zig",
+        "max_timeout_minutes": 45
+    })
+    .to_string();
+    let mut bad_sha_manifest = crafted_remote_manifest.clone();
+    bad_sha_manifest.payload_sha256 = "0000000000000000".into();
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_bad_sha",
+                manifest: &bad_sha_manifest,
+                canonical_payload: &good_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("payload_sha256")
+    ));
+
+    // - Remote caller directly into executor fails closed
+    let mut base_manifest = crafted_remote_manifest.clone();
+    base_manifest.payload_sha256 = sha256_hex(good_payload.as_bytes());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_remote_direct",
+                manifest: &base_manifest,
+                canonical_payload: &good_payload,
+                caller: &remote_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("Local Mac UDS")
+    ));
+
+    // - Missing manifest.registry_revision fails closed (even if payload supplies expected_registry_revision!)
+    let payload_with_rev = json!({
+        "project_id": "temporal-sdk-zig",
+        "max_timeout_minutes": 45,
+        "expected_registry_revision": rev0
+    })
+    .to_string();
+    let mut no_rev_manifest = base_manifest.clone();
+    no_rev_manifest.registry_revision = None;
+    no_rev_manifest.payload_sha256 = sha256_hex(payload_with_rev.as_bytes());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_no_rev",
+                manifest: &no_rev_manifest,
+                canonical_payload: &payload_with_rev,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("manifest.registry_revision is required")
+    ));
+
+    // - Mismatched payload expected_registry_revision vs manifest.registry_revision fails closed
+    let payload_wrong_rev = json!({
+        "project_id": "temporal-sdk-zig",
+        "max_timeout_minutes": 45,
+        "expected_registry_revision": "sha256:different"
+    })
+    .to_string();
+    let mut wrong_rev_manifest = base_manifest.clone();
+    wrong_rev_manifest.payload_sha256 = sha256_hex(payload_wrong_rev.as_bytes());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_wrong_payload_rev",
+                manifest: &wrong_rev_manifest,
+                canonical_payload: &payload_wrong_rev,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("expected_registry_revision")
+    ));
+
+    // - Target mismatch fails closed
+    let mut wrong_target_manifest = base_manifest.clone();
+    wrong_target_manifest.target = "project:other-project".into();
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_bad_target",
+                manifest: &wrong_target_manifest,
+                canonical_payload: &good_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("manifest target")
+    ));
+
+    // - base_sha mismatch fails closed
+    let payload_with_sha = json!({
+        "project_id": "temporal-sdk-zig",
+        "max_timeout_minutes": 45,
+        "base_sha": "deadbeef"
+    })
+    .to_string();
+    let mut bad_base_sha_manifest = base_manifest.clone();
+    bad_base_sha_manifest.base_sha = Some("cafebabe".into());
+    bad_base_sha_manifest.payload_sha256 = sha256_hex(payload_with_sha.as_bytes());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_bad_base_sha",
+                manifest: &bad_base_sha_manifest,
+                canonical_payload: &payload_with_sha,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("base_sha")
+    ));
+
+    // ── Finding 2: Startup crash-recovery reconciles uncertain_reconciling ONLY from strict durable evidence ──
+    // Case A: Claim approval -> crash without durable evidence -> startup transitions to
+    // `uncertain_reconciling` and NEVER falsely declares `Failed` merely because projects.toml
+    // matches `manifest.registry_revision` (an independent revert after a committed write +
+    // evidence-write failure produces that exact revision!).
+    let (_, apr_uncommitted) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: host_sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: None,
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 31
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev0.clone()),
+                policy_revision: None,
+                summary: "Crashed before write".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms,
+            })
+            .unwrap()
+    };
+    let _claimed_uncommitted = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .claim_approval_for_execution(&ClaimApprovalParams {
+                session_id: host_sid.clone(),
+                approval_id: apr_uncommitted.approval_id.clone(),
+                decision_idemp_key: "crash-uncommitted".into(),
+                caller_device_id: "dev_local_uds".into(),
+                caller_principal: "device:dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                request: ApprovalDecisionRequest {
+                    decision: ApprovalDecision::Approve,
+                    expected_nonce: apr_uncommitted.nonce.clone(),
+                    expected_diff_sha256: apr_uncommitted.diff_sha256.clone(),
+                    expected_base_sha: None,
+                    expected_validation_evidence_sha256: None,
+                    expected_registry_revision: Some(rev0.clone()),
+                    expected_policy_revision: None,
+                    writer_revision: 1,
+                },
+                now_ms,
+            })
+            .unwrap()
+    };
+    let rec_report_uncommitted = state.reconcile_interrupted_approvals().await;
+    assert_eq!(rec_report_uncommitted.recovered_to_uncertain, 1);
+    assert_eq!(rec_report_uncommitted.reconciled_executed, 0);
+    assert_eq!(rec_report_uncommitted.reconciled_failed, 0);
+    assert_eq!(rec_report_uncommitted.still_uncertain, 1);
+    let settled_uncertain = ledger
+        .lock()
+        .unwrap()
+        .get_approval(&apr_uncommitted.approval_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        settled_uncertain.manifest.status,
+        ApprovalStatus::UncertainReconciling,
+        "missing durable evidence MUST stay in uncertain_reconciling (zero false failures)"
+    );
+
+    // Case B: Claim approval -> execute projects.toml write + evidence -> crash BEFORE SQLite Phase-3 finalize!
+    let mut cfg_33 = ProjectsConfig::from_toml_str(initial_projects_toml).unwrap();
+    cfg_33.projects[0].max_timeout_minutes = 33;
+    let diff_33 = render_projects_toml_canonical_diff(
+        initial_projects_toml,
+        &cfg_33.to_toml_string().unwrap(),
+    );
+    let (_, apr_committed) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: host_sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: Some(diff_33),
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 33
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev0.clone()),
+                policy_revision: None,
+                summary: "Crashed after write".into(),
+                authorized_principal: "device:dev_local_uds".into(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 10,
+            })
+            .unwrap()
+    };
+    let (op_id_committed, payload_committed) = {
+        let guard = ledger.lock().unwrap();
+        match guard
+            .claim_approval_for_execution(&ClaimApprovalParams {
+                session_id: host_sid.clone(),
+                approval_id: apr_committed.approval_id.clone(),
+                decision_idemp_key: "crash-committed".into(),
+                caller_device_id: "dev_local_uds".into(),
+                caller_principal: "device:dev_local_uds".into(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                request: ApprovalDecisionRequest {
+                    decision: ApprovalDecision::Approve,
+                    expected_nonce: apr_committed.nonce.clone(),
+                    expected_diff_sha256: apr_committed.diff_sha256.clone(),
+                    expected_base_sha: None,
+                    expected_validation_evidence_sha256: None,
+                    expected_registry_revision: Some(rev0.clone()),
+                    expected_policy_revision: None,
+                    writer_revision: 1,
+                },
+                now_ms: now_ms + 10,
+            })
+            .unwrap()
+        {
+            ClaimedApproval::Executing {
+                operation_id,
+                canonical_payload,
+                ..
+            } => (operation_id, canonical_payload),
+            other => panic!("expected executing, got {other:?}"),
+        }
+    };
+    // Execute mutation (writes projects.toml + durable evidence file), simulating crash before Phase 3.
+    let exec_res = executor
+        .execute(ApprovalExecutionContext {
+            operation_id: &op_id_committed,
+            manifest: &apr_committed,
+            canonical_payload: &payload_committed,
+            caller: &local_caller,
+            state: &state,
+        })
+        .await;
+    assert!(matches!(exec_res, ApprovalExecutionOutcome::Executed { .. }));
+    assert!(
+        state_dir
+            .join("approval-evidence")
+            .join(format!("{op_id_committed}.json"))
+            .exists()
+    );
+
+    // Simulating restart: constructing fresh UiConsoleState::with_state_dir reconciles to Executed!
+    let _restarted = UiConsoleState::new(UiConsoleConfig {
+        ledger: Arc::clone(&ledger),
+        projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        ui_allowed_cidrs: state.ui_allowed_cidrs.clone(),
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 25,
+        default_long_poll_timeout_ms: 200,
+    })
+    .with_state_dir(state_dir.clone());
+    let settled_exec = ledger
+        .lock()
+        .unwrap()
+        .get_approval(&apr_committed.approval_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled_exec.manifest.status, ApprovalStatus::Executed);
+    assert!(
+        settled_exec
+            .execution_result
+            .as_deref()
+            .unwrap_or("")
+            .contains(&op_id_committed)
+    );
+
+    // ── Finding 8 & Fix 10: Local-UDS authorize-enroll resolves canonical workflow ID ──
+    let (st_auth_enroll, body_auth_enroll) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/inception/01JFG8K3N4P5Q6R7S8T9V0WXYZ/authorize-enroll",
+        &local_hdrs,
+        Some(br#"{"choice":"cool-new-repo"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_auth_enroll, 200);
+    let auth_enroll_json: Value = serde_json::from_slice(&body_auth_enroll).unwrap();
+    assert_eq!(auth_enroll_json["status"], "authorized");
+    assert_eq!(auth_enroll_json["inception_id"], "01JFG8K3N4P5Q6R7S8T9V0WXYZ");
+    assert_eq!(
+        auth_enroll_json["workflow_id"],
+        "workitem/inception/01JFG8K3N4P5Q6R7S8T9V0WXYZ"
+    );
+    assert_eq!(auth_enroll_json["selected_slug"], "cool-new-repo");
+    assert_eq!(
+        orch.picked.lock().unwrap().as_slice(),
+        &[(
+            "workitem/inception/01JFG8K3N4P5Q6R7S8T9V0WXYZ".to_string(),
+            "cool-new-repo".to_string()
+        )]
+    );
+
+    // Remote caller is blocked with 403 local_uds_required on publish-public.
+    let remote_pub = remote_router
+        .clone()
+        .oneshot(req_with_peer(
+            Method::POST,
+            "/api/v1/projects/temporal-sdk-zig/publish-public",
+            "192.168.1.42",
+            &[
+                ("host", "192.168.1.201:7334"),
+                ("authorization", &remote_auth),
+                ("content-type", "application/json"),
+            ],
+            br#"{"tag":"v1.2.0"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(remote_pub.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_json_body(remote_pub).await["code"],
+        ERROR_CODE_LOCAL_UDS_REQUIRED
+    );
+
+    // Local UDS missing tag gets 400; valid tag dispatches 202 Accepted!
+    let (st_pub_bad, _) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/projects/temporal-sdk-zig/publish-public",
+        &local_hdrs,
+        Some(b"{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_pub_bad, 400);
+
+    let (st_pub_ok, body_pub_ok) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/projects/temporal-sdk-zig/publish-public",
+        &local_hdrs,
+        Some(br#"{"tag":"v1.2.0"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_pub_ok, 202);
+    let pub_json: Value = serde_json::from_slice(&body_pub_ok).unwrap();
+    assert_eq!(pub_json["status"], "dispatched");
+    assert_eq!(pub_json["tag"], "v1.2.0");
+    assert_eq!(
+        rel.published.lock().unwrap().as_slice(),
+        &[("temporal-sdk-zig".to_string(), "v1.2.0".to_string())]
+    );
+
+    // Verify `tsf console helper` CLI accepts `--address` and `--namespace`.
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: tsf_bin::ui::cli::ConsoleHelperArgs,
+    }
+    let parsed_helper =
+        TestCli::parse_from(["helper", "--address", "127.0.0.1:7333", "--namespace", "factory"]);
+    assert_eq!(parsed_helper.args.address.as_deref(), Some("127.0.0.1:7333"));
+    assert_eq!(parsed_helper.args.namespace, "factory");
+
+    // ── Finding 3: Post-register revocation recheck on SSE/long-poll & fail-closed lease release ──
+    let revoked_res = revoke_device_and_teardown(
+        &state,
+        &remote_dev.device.device_id,
+        Some("compromised"),
+        now_ms + 100,
+    )
+    .await
+    .unwrap();
+    assert!(revoked_res.revoked);
+
+    // Directly invoke long-poll & SSE handlers with an already-authenticated caller extension
+    // simulating a revocation landing in the exact race window between auth middleware and register().
+    let mut race_ev_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/sessions/{remote_sid}/events?wait_ms=1000"))
+        .body(Body::empty())
+        .unwrap();
+    race_ev_req.extensions_mut().insert(remote_caller.clone());
+    let race_ev_router = axum::Router::new()
+        .route(
+            "/sessions/{id}/events",
+            axum::routing::get(tsf_bin::ui::console_routes::handle_get_session_events),
+        )
+        .route(
+            "/sessions/{id}/stream",
+            axum::routing::get(tsf_bin::ui::console_routes::handle_stream_session_events),
+        )
+        .with_state(Arc::clone(&state));
+    let race_ev_resp = race_ev_router.clone().oneshot(race_ev_req).await.unwrap();
+    assert_eq!(race_ev_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(read_json_body(race_ev_resp).await["code"], "device_revoked");
+    assert_eq!(
+        state.stream_registry.active_stream_count(&remote_dev.device.device_id),
+        0
+    );
+
+    let mut race_sse_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/sessions/{remote_sid}/stream"))
+        .body(Body::empty())
+        .unwrap();
+    race_sse_req.extensions_mut().insert(remote_caller.clone());
+    let race_sse_resp = race_ev_router.oneshot(race_sse_req).await.unwrap();
+    assert_eq!(race_sse_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(read_json_body(race_sse_resp).await["code"], "device_revoked");
+    assert_eq!(
+        state.stream_registry.active_stream_count(&remote_dev.device.device_id),
+        0
+    );
+
+    // Verify `revoke_device_and_teardown` ALWAYS tears down active streams BEFORE propagating
+    // lease-release failure (Fix 6).
+    let broken_tmp = TempDir::new().unwrap();
+    let broken_db = broken_tmp.path().join("broken.db");
+    let broken_ledger = Arc::new(Mutex::new(RunsLedger::open(&broken_db).unwrap()));
+    let broken_dev = broken_ledger
+        .lock()
+        .unwrap()
+        .provision_console_device(
+            "BrokenTest",
+            ConsoleDevicePlatform::Ios,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            now_ms,
+        )
+        .unwrap();
+    // Drop `interactive_sessions` on a raw connection so `release_device_writer_leases` fails with SQLite error.
+    {
+        let raw_conn = rusqlite::Connection::open(&broken_db).unwrap();
+        raw_conn
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE interactive_sessions;")
+            .unwrap();
+    }
+    let broken_state = Arc::new(UiConsoleState::new(UiConsoleConfig {
+        ledger: broken_ledger,
+        projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        ui_allowed_cidrs: state.ui_allowed_cidrs.clone(),
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 25,
+        default_long_poll_timeout_ms: 200,
+    }));
+    let active_stream = broken_state
+        .stream_registry
+        .register(&broken_dev.device.device_id);
+    let stream_task = tokio::spawn(async move {
+        let mut guard = active_stream;
+        let _ = (&mut guard.cancel_rx).await;
+        drop(guard);
+    });
+    assert_eq!(
+        broken_state
+            .stream_registry
+            .active_stream_count(&broken_dev.device.device_id),
+        1
+    );
+    let lease_err = revoke_device_and_teardown(
+        &broken_state,
+        &broken_dev.device.device_id,
+        Some("test"),
+        now_ms + 50,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(lease_err, ConsoleAuthError::LeaseRelease(_)),
+        "expected LeaseRelease error propagation, got: {lease_err:?}"
+    );
+    stream_task.await.unwrap();
+    assert_eq!(
+        broken_state
+            .stream_registry
+            .active_stream_count(&broken_dev.device.device_id),
+        0,
+        "active SSE streams MUST be torn down even when lease release fails"
+    );
+
+    // ── Finding 7 & Fix 9: Verify setup-ios-release-staging.sh cleanup_p12 probe & zero-overwrite gating ──
+    let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("scripts")
+        .join("setup-ios-release-staging.sh");
+    let script_src = fs::read_to_string(&script_path).unwrap();
+    assert!(
+        script_src.contains("if [ -e \"$1\" ]; then exit 0; else exit 2; fi"),
+        "cleanup_p12 must distinguish exit 2 (absent) from sudo/probe error"
+    );
+    assert!(
+        script_src.contains("if [[ \"$overwrite_ok\" -eq 1 ]]; then\n          if ! sudo rm -f \"$STAGED_P12\"; then"),
+        "cleanup_p12 must NEVER unlink .p12 after failed stat or dd zero-overwrite"
+    );
+    assert!(
+        script_src.contains("if [[ \"$CLEANUP_RC\" -eq 0 ]]; then\n    trap - EXIT INT TERM"),
+        "cleanup_p12 trap must only disarm when CLEANUP_RC == 0"
+    );
+
+    let _ = helper_tx.send(());
+    let _ = helper_bound.server_task.await;
+}
+
+#[tokio::test]
+async fn codex_p1_ten_fixes_enrollment_diff_flock_reconcile_and_post_commit_uncertain() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use tsf_activities::automerge::RulesetProtectionReconciler;
+    use tsf_adapters::crypto::sha256_hex;
+    use tsf_adapters::gh_rulesets::{
+        ImmutableReleasesOutcome, ReconcileRepoProtectionsRequest, RepoProtectionReport,
+        RulesetReconcileOutcome,
+    };
+    use tsf_adapters::github_inception::RegistryFlockGuard;
+    use tsf_adapters::ledger_sessions::{ClaimApprovalParams, ClaimedApproval};
+    use tsf_bin::ui::auth::AuthenticatedCaller;
+    use tsf_bin::ui::console_routes::{
+        ApprovalExecutionContext, ApprovalExecutionFlockGuard, ApprovalExecutionOutcome,
+        ApprovalOperationExecutor, DefaultApprovalOperationExecutor, OnboardingDryRunCheckReceipt,
+        OnboardingEnrollProposalRequest, OnboardingRepoHeadVerifier, VerifiedRepoHead,
+        build_onboarding_enroll_approval_params, compute_enrollment_policy_revision,
+        compute_enrollment_validation_evidence, dry_run_onboarding_registry_merge,
+        preview_onboarding_rulesets, validate_onboarding_configs,
+        write_onboarding_dry_run_check_receipt,
+    };
+    use tsf_policy::config::{
+        AutonomyMode, ProjectEntry, ProjectRepoEntry, RepoRole, ScheduledTicketPolicy,
+    };
+    use tsf_policy::console_contracts::{
+        ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus,
+    };
+
+    struct StubRepoHeadVerifier {
+        response: Mutex<Result<VerifiedRepoHead, String>>,
+    }
+    impl OnboardingRepoHeadVerifier for StubRepoHeadVerifier {
+        fn verify_live_head_and_tsf_toml<'a>(
+            &'a self,
+            _owner: &'a str,
+            _repo: &'a str,
+            _expected_base_sha: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+            let res = self.response.lock().unwrap().clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                res
+            })
+        }
+    }
+
+    struct HeadAdvanceOnLive {
+        verifier: Arc<StubRepoHeadVerifier>,
+        new_head: String,
+        raw_toml: String,
+        sha: String,
+    }
+    #[derive(Default)]
+    struct StubRulesetReconciler {
+        calls: Mutex<Vec<ReconcileRepoProtectionsRequest>>,
+        fail_with: Mutex<Option<String>>,
+        fail_live_with: Mutex<Option<String>>,
+        advance_head_on_live: Mutex<Option<HeadAdvanceOnLive>>,
+    }
+    impl RulesetProtectionReconciler for StubRulesetReconciler {
+        fn reconcile_protections(
+            &self,
+            req: &ReconcileRepoProtectionsRequest,
+        ) -> Result<RepoProtectionReport, String> {
+            self.calls.lock().unwrap().push(req.clone());
+            if let Some(err) = self.fail_with.lock().unwrap().clone() {
+                return Err(err);
+            }
+            if !req.dry_run {
+                if let Some(err) = self.fail_live_with.lock().unwrap().clone() {
+                    return Err(err);
+                }
+                if let Some(hook) = self.advance_head_on_live.lock().unwrap().as_ref() {
+                    *hook.verifier.response.lock().unwrap() = Ok(VerifiedRepoHead {
+                        default_branch: "main".into(),
+                        head_sha: hook.new_head.clone(),
+                        tsf_toml_raw: hook.raw_toml.clone(),
+                        tsf_toml_sha256: hook.sha.clone(),
+                    });
+                }
+            }
+            Ok(RepoProtectionReport {
+                repo: format!("{}/{}", req.owner, req.repo),
+                role: req.role,
+                dry_run: req.dry_run,
+                default_branch: RulesetReconcileOutcome {
+                    name: "tsf-default-branch".into(),
+                    ruleset_id: Some(11),
+                    action: "create".into(),
+                    applied: !req.dry_run,
+                },
+                immutable_tags: RulesetReconcileOutcome {
+                    name: "tsf-immutable-tags".into(),
+                    ruleset_id: Some(12),
+                    action: "create".into(),
+                    applied: !req.dry_run,
+                },
+                immutable_releases: ImmutableReleasesOutcome {
+                    action: "enabled".into(),
+                    applied: !req.dry_run,
+                },
+            })
+        }
+    }
+
+    const VALID_TSF_TOML: &str = "\
+version = 1
+
+[runner]
+pool = \"linux-standard\"
+timeout_minutes = 20
+
+[git]
+base_branch = \"main\"
+branch_prefix = \"tsf/\"
+
+[[checks]]
+name = \"unit\"
+tier = \"hermetic\"
+cmd = \"cargo test\"
+";
+    const OVER_TIMEOUT_TSF_TOML: &str = "\
+version = 1
+
+[runner]
+pool = \"linux-standard\"
+timeout_minutes = 35
+
+[git]
+base_branch = \"main\"
+branch_prefix = \"tsf/\"
+
+[[checks]]
+name = \"unit\"
+tier = \"hermetic\"
+cmd = \"cargo test\"
+";
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().to_path_buf();
+    let initial_toml = test_projects().to_toml_string().unwrap();
+    fs::write(state_dir.join("projects.toml"), &initial_toml).unwrap();
+    let rev0 = format!("sha256:{}", sha256_hex(initial_toml.as_bytes()));
+
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(state_dir.join("runs-ledger.db")).unwrap(),
+    ));
+    let head_sha = "1111111111111111111111111111111111111111";
+    let tsf_toml_sha = sha256_hex(VALID_TSF_TOML.as_bytes());
+    let stub_verifier = Arc::new(StubRepoHeadVerifier {
+        response: Mutex::new(Ok(VerifiedRepoHead {
+            default_branch: "main".to_string(),
+            head_sha: head_sha.to_string(),
+            tsf_toml_raw: VALID_TSF_TOML.to_string(),
+            tsf_toml_sha256: tsf_toml_sha.clone(),
+        })),
+    });
+    let stub_reconciler = Arc::new(StubRulesetReconciler::default());
+
+    let state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: CidrAllowlist::from_strings(&["127.0.0.0/8".into()]).unwrap(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 200,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_repo_head_verifier(Arc::clone(&stub_verifier) as Arc<dyn OnboardingRepoHeadVerifier>)
+        .with_ruleset_reconciler(
+            Arc::clone(&stub_reconciler) as Arc<dyn RulesetProtectionReconciler>
+        ),
+    );
+
+    let helper_sock = state_dir.join("run").join("console-local.sock");
+    let helper_lock = state_dir.join("run").join("console-local.lock");
+    let cap = Zeroizing::new("cap_ten_fixes_0123456789abcdef0123456789abcdef012345".to_string());
+    let (helper_tx, helper_rx) = oneshot::channel();
+    let helper_bound = spawn_console_helper_uds_server(
+        helper_sock.clone(),
+        helper_lock,
+        Arc::clone(&state),
+        cap.clone(),
+        helper_rx,
+    )
+    .unwrap();
+    let mut local_hdrs = BTreeMap::new();
+    local_hdrs.insert(LOCAL_CAPABILITY_HEADER.to_string(), cap.to_string());
+    local_hdrs.insert("content-type".to_string(), "application/json".to_string());
+
+    let (st_sess, body_sess) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/sessions",
+        &local_hdrs,
+        Some(br#"{"profile":"repo_onboarding","title":"Enroll Test"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_sess, 201);
+    let sid = serde_json::from_slice::<Value>(&body_sess).unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let executor = DefaultApprovalOperationExecutor;
+    let local_caller = AuthenticatedCaller::local_uds();
+
+    // ── Fix 1 + Fix 2: Cross-config validation, GitHub rulesets, and live HEAD under flock ──
+    let new_entry = ProjectEntry {
+        project_id: "new-factory-app".to_string(),
+        enabled: true,
+        autonomy_mode: AutonomyMode::HumanMerge,
+        max_timeout_minutes: 30,
+        max_concurrent_workitems: 2,
+        explore_auto_ready: false,
+        schedules_enabled: false,
+        max_scheduled_runs_per_day: 4,
+        scheduled_ticket_policy: ScheduledTicketPolicy::Intake,
+        repos: vec![ProjectRepoEntry {
+            owner: "mikeacjones".to_string(),
+            name: "new-factory-repo".to_string(),
+            role: RepoRole::Primary,
+        }],
+        public_sanitization: None,
+        testflight: None,
+        feature_planning: None,
+    };
+    let entry_toml = toml::to_string_pretty(&new_entry).unwrap();
+
+    // 1.0a: `/local/v1/onboarding/validate` fails cross-config when timeout_minutes > max_timeout_minutes.
+    let bad_validate_body = serde_json::to_vec(&json!({
+        "repo_toml": OVER_TIMEOUT_TSF_TOML,
+        "project_entry_toml": entry_toml,
+    }))
+    .unwrap();
+    let (st_bad_val, raw_bad_val) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/onboarding/validate",
+        &local_hdrs,
+        Some(&bad_validate_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_bad_val, 200);
+    let bad_val_json: Value = serde_json::from_slice(&raw_bad_val).unwrap();
+    assert_eq!(bad_val_json["valid"], false);
+    assert!(bad_val_json["validation_evidence_sha256"].is_null());
+    assert!(
+        bad_val_json["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("max_timeout_minutes")
+    );
+
+    // 1.0b: `/local/v1/onboarding/validate` succeeds and returns the exact canonical validation_evidence_sha256.
+    let ok_validate_body = serde_json::to_vec(&json!({
+        "repo_toml": VALID_TSF_TOML,
+        "project_entry_toml": entry_toml,
+    }))
+    .unwrap();
+    let (st_ok_val, raw_ok_val) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/onboarding/validate",
+        &local_hdrs,
+        Some(&ok_validate_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_ok_val, 200);
+    let ok_val_json: Value = serde_json::from_slice(&raw_ok_val).unwrap();
+    assert_eq!(ok_val_json["valid"], true);
+    let validation_evidence_sha = ok_val_json["validation_evidence_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected_preview = preview_onboarding_rulesets(
+        &new_entry,
+        stub_reconciler.as_ref(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let expected_dry_run_sha =
+        dry_run_onboarding_registry_merge(&state_dir, &new_entry).unwrap();
+    assert_eq!(
+        validation_evidence_sha,
+        validate_onboarding_configs(
+            VALID_TSF_TOML,
+            Some(&new_entry),
+            Some(&expected_preview),
+            Some(&expected_dry_run_sha),
+        )
+        .unwrap()
+    );
+    stub_reconciler.calls.lock().unwrap().clear();
+
+    let enroll_payload = serde_json::to_string(&new_entry).unwrap();
+    let mut after_enroll_cfg = ProjectsConfig::from_toml_str(&initial_toml).unwrap();
+    after_enroll_cfg.projects.push(new_entry.clone());
+    let enroll_diff = render_projects_toml_canonical_diff(
+        &initial_toml,
+        &after_enroll_cfg.to_toml_string().unwrap(),
+    );
+
+    // Before writing disposable Runner dry-run [preflight]+[[checks]] receipt, onboarding.enroll
+    // MUST fail closed WITHOUT invoking live GitHub ruleset reconciliation!
+    let expected_policy_rev = compute_enrollment_policy_revision(&new_entry, &BTreeMap::new());
+    let missing_checks_manifest = ApprovalManifest {
+        approval_id: "apr_enroll_missing_checks".into(),
+        nonce: "nce_enroll_missing".into(),
+        authorized_principal: local_caller.principal(),
+        session_id: sid.clone(),
+        proposal_id: "prp_enroll".into(),
+        operation: "onboarding.enroll".into(),
+        target: "new-factory-app:mikeacjones/new-factory-repo".into(),
+        base_sha: Some(head_sha.into()),
+        diff_sha256: sha256_hex(enroll_diff.as_bytes()),
+        payload_sha256: sha256_hex(enroll_payload.as_bytes()),
+        validation_evidence_sha256: Some(validation_evidence_sha.clone()),
+        registry_revision: Some(rev0.clone()),
+        policy_revision: Some(expected_policy_rev.clone()),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: now_ms + 60_000,
+        status: ApprovalStatus::ApprovedExecuting,
+    };
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_missing_dry_run_checks",
+                manifest: &missing_checks_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("disposable Runner dry-run")
+    ));
+    assert!(
+        stub_reconciler.calls.lock().unwrap().is_empty(),
+        "must not invoke GitHub reconciler when disposable Runner dry-run check receipt is missing"
+    );
+
+    // Persist verified disposable Runner dry-run [preflight]+[[checks]] receipt for pinned base_sha
+    // and bind it into `compute_enrollment_validation_evidence`.
+    let dry_run_checks_sha = write_onboarding_dry_run_check_receipt(
+        &state_dir,
+        &OnboardingDryRunCheckReceipt {
+            repo: "mikeacjones/new-factory-repo".into(),
+            base_sha: head_sha.into(),
+            repo_toml_sha256: tsf_toml_sha.clone(),
+            pool: "linux-standard".into(),
+            runner_isolation: "disposable_runner".into(),
+            preflight_passed: true,
+            checks_passed: true,
+            passed_checks: vec!["unit".into()],
+            completed_at_ms: now_ms,
+        },
+    )
+    .unwrap();
+    let enrollment_evidence_sha = compute_enrollment_validation_evidence(
+        VALID_TSF_TOML,
+        &new_entry,
+        &expected_preview,
+        &expected_dry_run_sha,
+        &dry_run_checks_sha,
+    )
+    .unwrap();
+
+    // Verify production `/local/v1/onboarding/validate` WITH `base_sha` returns the EXACT SAME
+    // receipt-bound enrollment digest, AND `build_onboarding_enroll_approval_params` builds a
+    // matching Approval Card #2 manifest!
+    let with_sha_validate_body = serde_json::to_vec(&json!({
+        "repo_toml": VALID_TSF_TOML,
+        "project_entry_toml": entry_toml,
+        "base_sha": head_sha,
+    }))
+    .unwrap();
+    let (st_sha_val, raw_sha_val) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        "/local/v1/onboarding/validate",
+        &local_hdrs,
+        Some(&with_sha_validate_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_sha_val, 200);
+    let sha_val_json: Value = serde_json::from_slice(&raw_sha_val).unwrap();
+    assert_eq!(sha_val_json["valid"], true);
+    assert_eq!(
+        sha_val_json["validation_evidence_sha256"].as_str(),
+        Some(enrollment_evidence_sha.as_str()),
+        "production /local/v1/onboarding/validate with base_sha must return the exact combined enrollment digest"
+    );
+    let card2_params = build_onboarding_enroll_approval_params(
+        &state,
+        OnboardingEnrollProposalRequest {
+            session_id: &sid,
+            turn_id: None,
+            origin: ProposalOrigin::DeterministicWizard,
+            entry: &new_entry,
+            expected_base_sha: head_sha,
+            authorized_principal: &local_caller.principal(),
+            now_ms,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        card2_params.validation_evidence_sha256.as_deref(),
+        Some(enrollment_evidence_sha.as_str())
+    );
+    assert_eq!(card2_params.registry_revision.as_deref(), Some(rev0.as_str()));
+    assert_eq!(
+        card2_params.policy_revision.as_deref(),
+        Some(expected_policy_rev.as_str())
+    );
+    assert_eq!(
+        card2_params.target,
+        "new-factory-app:mikeacjones/new-factory-repo"
+    );
+    stub_reconciler.calls.lock().unwrap().clear();
+
+    let valid_enroll_manifest = ApprovalManifest {
+        approval_id: "apr_enroll_valid".into(),
+        nonce: "nce_enroll".into(),
+        authorized_principal: local_caller.principal(),
+        session_id: sid.clone(),
+        proposal_id: "prp_enroll".into(),
+        operation: "onboarding.enroll".into(),
+        target: "new-factory-app:mikeacjones/new-factory-repo".into(),
+        base_sha: Some(head_sha.into()),
+        diff_sha256: sha256_hex(enroll_diff.as_bytes()),
+        payload_sha256: sha256_hex(enroll_payload.as_bytes()),
+        validation_evidence_sha256: Some(enrollment_evidence_sha),
+        registry_revision: Some(rev0.clone()),
+        policy_revision: Some(expected_policy_rev.clone()),
+        required_authority: RequiredAuthority::LocalUds,
+        expires_at_ms: now_ms + 60_000,
+        status: ApprovalStatus::ApprovedExecuting,
+    };
+
+    // Omitted or stale policy_revision (e.g. GitHub App ID changed between proposal & execution)
+    // MUST fail closed BEFORE touching GitHub or projects.toml!
+    let mut no_policy_rev = valid_enroll_manifest.clone();
+    no_policy_rev.policy_revision = None;
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_no_policy_rev",
+                manifest: &no_policy_rev,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("manifest.policy_revision")
+    ));
+    let mut stale_policy_rev = valid_enroll_manifest.clone();
+    stale_policy_rev.policy_revision = Some(compute_enrollment_policy_revision(
+        &new_entry,
+        &BTreeMap::from([("mikeacjones".to_string(), 999_u64)]),
+    ));
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_stale_policy_rev",
+                manifest: &stale_policy_rev,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("policy_revision mismatch")
+    ));
+    assert!(stub_reconciler.calls.lock().unwrap().is_empty());
+
+    // 1a. Missing base_sha fails closed
+    let mut no_sha = valid_enroll_manifest.clone();
+    no_sha.base_sha = None;
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_no_sha",
+                manifest: &no_sha,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("manifest.base_sha")
+    ));
+
+    // 1b. Short non-40-hex base_sha fails closed
+    let mut short_sha = valid_enroll_manifest.clone();
+    short_sha.base_sha = Some("deadbeef".into());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_short_sha",
+                manifest: &short_sha,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("40-hex")
+    ));
+
+    // 1c. Target missing repo or wrong repo fails closed
+    for bad_target in [
+        "project:new-factory-app",
+        "new-factory-app:mikeacjones/other-repo",
+        "other-app:mikeacjones/new-factory-repo",
+    ] {
+        let mut bad_t = valid_enroll_manifest.clone();
+        bad_t.target = bad_target.into();
+        assert!(matches!(
+            executor
+                .execute(ApprovalExecutionContext {
+                    operation_id: "op_bad_target",
+                    manifest: &bad_t,
+                    canonical_payload: &enroll_payload,
+                    caller: &local_caller,
+                    state: &state,
+                })
+                .await,
+            ApprovalExecutionOutcome::Failed { reason } if reason.contains("manifest target")
+        ));
+    }
+
+    // 1d. Live HEAD drift fails closed
+    *stub_verifier.response.lock().unwrap() = Ok(VerifiedRepoHead {
+        default_branch: "main".into(),
+        head_sha: "2222222222222222222222222222222222222222".into(),
+        tsf_toml_raw: VALID_TSF_TOML.to_string(),
+        tsf_toml_sha256: tsf_toml_sha.clone(),
+    });
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_head_drift",
+                manifest: &valid_enroll_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("does not match manifest.base_sha")
+    ));
+
+    // 1e. Live .tsf.toml cross-config violation (`timeout_minutes > max_timeout_minutes`) fails closed
+    *stub_verifier.response.lock().unwrap() = Ok(VerifiedRepoHead {
+        default_branch: "main".into(),
+        head_sha: head_sha.into(),
+        tsf_toml_raw: OVER_TIMEOUT_TSF_TOML.to_string(),
+        tsf_toml_sha256: sha256_hex(OVER_TIMEOUT_TSF_TOML.as_bytes()),
+    });
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_cross_config_fail",
+                manifest: &valid_enroll_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("max_timeout_minutes")
+    ));
+
+    // 1e2. Repo-only SHA (without cross-config project binding) fails closed against validation_evidence_sha256
+    *stub_verifier.response.lock().unwrap() = Ok(VerifiedRepoHead {
+        default_branch: "main".into(),
+        head_sha: head_sha.into(),
+        tsf_toml_raw: VALID_TSF_TOML.to_string(),
+        tsf_toml_sha256: tsf_toml_sha.clone(),
+    });
+    let mut repo_only_evidence = valid_enroll_manifest.clone();
+    repo_only_evidence.validation_evidence_sha256 = Some(tsf_toml_sha.clone());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_toml_drift",
+                manifest: &repo_only_evidence,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("validation_evidence_sha256")
+    ));
+
+    // 1e3. Missing `ruleset_reconciler` (`None`) fails closed WITHOUT mutating `projects.toml`!
+    let state_no_reconciler = UiConsoleState::new(UiConsoleConfig {
+        ledger: Arc::clone(&ledger),
+        projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        ui_allowed_cidrs: state.ui_allowed_cidrs.clone(),
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 25,
+        default_long_poll_timeout_ms: 200,
+    })
+    .with_state_dir(state_dir.clone())
+    .with_repo_head_verifier(Arc::clone(&stub_verifier) as Arc<dyn OnboardingRepoHeadVerifier>);
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_no_reconciler",
+                manifest: &valid_enroll_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state_no_reconciler,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("ruleset/branch-protection reconciler is not configured")
+    ));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_toml
+    );
+
+    // 1e4a. Failing dry-run preview fails closed as pre-commit `Failed` WITHOUT touching live GitHub or `projects.toml`.
+    *stub_reconciler.fail_with.lock().unwrap() = Some("GitHub API 403 preview denied".into());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_reconciler_preview_err",
+                manifest: &valid_enroll_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("GitHub API 403 preview denied")
+    ));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_toml
+    );
+    *stub_reconciler.fail_with.lock().unwrap() = None;
+    stub_reconciler.calls.lock().unwrap().clear();
+
+    // 1e4b. Failing LIVE (`dry_run: false`) GitHub rulesets reconciliation classifies as `Uncertain`
+    // (never terminal `Failed`) because external GitHub protections may have partially mutated!
+    *stub_reconciler.fail_live_with.lock().unwrap() =
+        Some("GitHub API 502 mid-apply".into());
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_reconciler_live_err",
+                manifest: &valid_enroll_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Uncertain { reason } if reason.contains("GitHub API 502 mid-apply")
+    ));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_toml
+    );
+    *stub_reconciler.fail_live_with.lock().unwrap() = None;
+    stub_reconciler.calls.lock().unwrap().clear();
+
+    // 1e4c. Default-branch HEAD advancing DURING live GitHub rulesets reconciliation is caught by
+    // the immediate post-reconciliation HEAD recheck under `RegistryFlockGuard` and classified as
+    // `Uncertain` WITHOUT mutating `projects.toml`!
+    *stub_reconciler.advance_head_on_live.lock().unwrap() = Some(HeadAdvanceOnLive {
+        verifier: Arc::clone(&stub_verifier),
+        new_head: "4444444444444444444444444444444444444444".into(),
+        raw_toml: VALID_TSF_TOML.to_string(),
+        sha: tsf_toml_sha.clone(),
+    });
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_head_drift_during_reconcile",
+                manifest: &valid_enroll_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Uncertain { reason } if reason.contains("advanced to '4444444444444444444444444444444444444444'")
+    ));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_toml
+    );
+    *stub_reconciler.advance_head_on_live.lock().unwrap() = None;
+    *stub_verifier.response.lock().unwrap() = Ok(VerifiedRepoHead {
+        default_branch: "main".into(),
+        head_sha: head_sha.into(),
+        tsf_toml_raw: VALID_TSF_TOML.to_string(),
+        tsf_toml_sha256: tsf_toml_sha.clone(),
+    });
+    stub_reconciler.calls.lock().unwrap().clear();
+
+    // 1e5. Default-branch HEAD advance DURING `RegistryFlockGuard` contention fails closed!
+    let held_reg_lock = RegistryFlockGuard::acquire(&state_dir).unwrap();
+    let state_for_race = Arc::clone(&state);
+    let manifest_for_race = valid_enroll_manifest.clone();
+    let payload_for_race = enroll_payload.clone();
+    let caller_for_race = local_caller.clone();
+    let enroll_race_task = tokio::spawn(async move {
+        DefaultApprovalOperationExecutor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_flock_race",
+                manifest: &manifest_for_race,
+                canonical_payload: &payload_for_race,
+                caller: &caller_for_race,
+                state: &state_for_race,
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Advance default-branch HEAD while `RegistryFlockGuard` is held, then release the flock!
+    *stub_verifier.response.lock().unwrap() = Ok(VerifiedRepoHead {
+        default_branch: "main".into(),
+        head_sha: "3333333333333333333333333333333333333333".into(),
+        tsf_toml_raw: VALID_TSF_TOML.to_string(),
+        tsf_toml_sha256: tsf_toml_sha.clone(),
+    });
+    drop(held_reg_lock);
+    let race_outcome = enroll_race_task.await.unwrap();
+    assert!(
+        matches!(
+            race_outcome,
+            ApprovalExecutionOutcome::Failed { ref reason } if reason.contains("does not match manifest.base_sha")
+        ),
+        "HEAD advance during RegistryFlockGuard contention must fail closed, got: {race_outcome:?}"
+    );
+    assert!(
+        stub_reconciler.calls.lock().unwrap().is_empty(),
+        "ruleset reconciler must not be invoked when live HEAD drifted under flock"
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_toml
+    );
+
+    // Restore matching live HEAD & .tsf.toml SHA
+    *stub_verifier.response.lock().unwrap() = Ok(VerifiedRepoHead {
+        default_branch: "main".into(),
+        head_sha: head_sha.into(),
+        tsf_toml_raw: VALID_TSF_TOML.to_string(),
+        tsf_toml_sha256: tsf_toml_sha.clone(),
+    });
+
+    // 2a. Mismatched / fake diff_sha256 fails closed WITHOUT mutating projects.toml!
+    let mut bad_diff = valid_enroll_manifest.clone();
+    bad_diff.diff_sha256 = sha256_hex(b"+fake unrelated diff\n");
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_bad_diff",
+                manifest: &bad_diff,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Failed { reason } if reason.contains("diff_sha256 mismatch")
+    ));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("projects.toml")).unwrap(),
+        initial_toml
+    );
+
+    // 1f + 2b. Fully bound enrollment previews (`dry_run: true`), reconciles live GitHub rulesets
+    // (`dry_run: false`), rechecks HEAD under flock, and commits projects.toml!
+    assert!(matches!(
+        executor
+            .execute(ApprovalExecutionContext {
+                operation_id: "op_enroll_ok",
+                manifest: &valid_enroll_manifest,
+                canonical_payload: &enroll_payload,
+                caller: &local_caller,
+                state: &state,
+            })
+            .await,
+        ApprovalExecutionOutcome::Executed { .. }
+    ));
+    {
+        let calls = stub_reconciler.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "expected dry_run preview + live reconcile");
+        assert!(calls[0].dry_run);
+        assert!(!calls[1].dry_run);
+        assert_eq!(calls[1].owner, "mikeacjones");
+        assert_eq!(calls[1].repo, "new-factory-repo");
+    }
+    let after_enroll_raw = fs::read_to_string(state_dir.join("projects.toml")).unwrap();
+    assert!(after_enroll_raw.contains("new-factory-app"));
+    let rev1 = format!("sha256:{}", sha256_hex(after_enroll_raw.as_bytes()));
+
+    // ── Fix 3: Per-approval OS flock fences active execution from concurrent startup recovery ──
+    let mut cfg_34 = ProjectsConfig::from_toml_str(&after_enroll_raw).unwrap();
+    cfg_34.projects[0].max_timeout_minutes = 34;
+    let diff_34 =
+        render_projects_toml_canonical_diff(&after_enroll_raw, &cfg_34.to_toml_string().unwrap());
+    let (_, apr_locked) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: Some(diff_34),
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 34
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev1.clone()),
+                policy_revision: None,
+                summary: "In-flight locked approval".into(),
+                authorized_principal: local_caller.principal(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 100,
+            })
+            .unwrap()
+    };
+    let _claimed_locked = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .claim_approval_for_execution(&ClaimApprovalParams {
+                session_id: sid.clone(),
+                approval_id: apr_locked.approval_id.clone(),
+                decision_idemp_key: "locked-in-flight".into(),
+                caller_device_id: "dev_local_uds".into(),
+                caller_principal: local_caller.principal(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                request: ApprovalDecisionRequest {
+                    decision: ApprovalDecision::Approve,
+                    expected_nonce: apr_locked.nonce.clone(),
+                    expected_diff_sha256: apr_locked.diff_sha256.clone(),
+                    expected_base_sha: None,
+                    expected_validation_evidence_sha256: None,
+                    expected_registry_revision: Some(rev1.clone()),
+                    expected_policy_revision: None,
+                    writer_revision: 1,
+                },
+                now_ms: now_ms + 100,
+            })
+            .unwrap()
+    };
+
+    // Simulate another live process holding the per-approval OS flock right now!
+    let live_flock =
+        ApprovalExecutionFlockGuard::try_acquire(&state_dir, &apr_locked.approval_id)
+            .unwrap()
+            .expect("must acquire per-approval flock");
+
+    // Startup recovery in a peer process (both blocking `with_state_dir` and async `reconcile_interrupted_approvals`)
+    // MUST skip this approval without transitioning it out of `approved_executing`!
+    let peer_state = UiConsoleState::new(UiConsoleConfig {
+        ledger: Arc::clone(&ledger),
+        projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        ui_allowed_cidrs: state.ui_allowed_cidrs.clone(),
+        quota_reserves: QuotaReserves::default(),
+        poll_interval_ms: 25,
+        default_long_poll_timeout_ms: 200,
+    })
+    .with_state_dir(state_dir.clone());
+    let async_rec = peer_state.reconcile_interrupted_approvals().await;
+    assert_eq!(async_rec.skipped_locked, 1);
+    assert_eq!(async_rec.recovered_to_uncertain, 0);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_approval(&apr_locked.approval_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .status,
+        ApprovalStatus::ApprovedExecuting,
+        "live locked approval MUST NOT be transitioned by concurrent startup recovery"
+    );
+
+    // Concurrent HTTP resolve while lock is held returns 409 `approval_in_progress`.
+    let lock_conflict_body = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "expected_nonce": apr_locked.nonce,
+        "expected_diff_sha256": apr_locked.diff_sha256,
+        "expected_registry_revision": rev1,
+        "writer_revision": 1
+    }))
+    .unwrap();
+    let (st_locked_http, body_locked_http) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        &format!("/local/v1/sessions/{sid}/approvals/{}", apr_locked.approval_id),
+        &local_hdrs,
+        Some(&lock_conflict_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_locked_http, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body_locked_http).unwrap()["code"],
+        "approval_in_progress"
+    );
+
+    let locked_op_id = match _claimed_locked {
+        ClaimedApproval::Executing { operation_id, .. } => operation_id,
+        other => panic!("expected executing, got {other:?}"),
+    };
+
+    // Release live lock -> startup recovery transitions `approved_executing -> uncertain_reconciling`
+    // and keeps it safely in `UncertainReconciling` (NEVER declares `Failed` without explicit
+    // failure evidence, even when `projects.toml` is still at `rev1`!).
+    drop(live_flock);
+    let after_unlock_rec = peer_state.reconcile_interrupted_approvals().await;
+    assert_eq!(after_unlock_rec.recovered_to_uncertain, 1);
+    assert_eq!(after_unlock_rec.reconciled_executed, 0);
+    assert_eq!(after_unlock_rec.reconciled_failed, 0);
+    assert_eq!(after_unlock_rec.still_uncertain, 1);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_approval(&apr_locked.approval_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .status,
+        ApprovalStatus::UncertainReconciling,
+        "missing durable evidence MUST stay in uncertain_reconciling (zero false failures)"
+    );
+    // Operator explicitly reconciles `apr_locked` so subsequent counts test `apr_ambig` cleanly.
+    ledger
+        .lock()
+        .unwrap()
+        .complete_approval_execution(
+            &apr_locked.approval_id,
+            &locked_op_id,
+            false,
+            "operator reconciled: verified not applied",
+            now_ms + 150,
+        )
+        .unwrap();
+
+    // ── Fix 4: Strict operation-specific reconciliation (zero false positives) ──
+    let mut cfg_36 = ProjectsConfig::from_toml_str(&after_enroll_raw).unwrap();
+    cfg_36.projects[0].max_timeout_minutes = 36;
+    let toml_36 = cfg_36.to_toml_string().unwrap();
+    let diff_36 = render_projects_toml_canonical_diff(&after_enroll_raw, &toml_36);
+    let (_, apr_ambig) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: Some(diff_36),
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 36
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev1.clone()),
+                policy_revision: None,
+                summary: "Ambiguous independent write test".into(),
+                authorized_principal: local_caller.principal(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 200,
+            })
+            .unwrap()
+    };
+    let ambig_op_id = {
+        let guard = ledger.lock().unwrap();
+        match guard
+            .claim_approval_for_execution(&ClaimApprovalParams {
+                session_id: sid.clone(),
+                approval_id: apr_ambig.approval_id.clone(),
+                decision_idemp_key: "ambig-no-evidence".into(),
+                caller_device_id: "dev_local_uds".into(),
+                caller_principal: local_caller.principal(),
+                caller_authority: CallerAuthority::LocalMacUds,
+                request: ApprovalDecisionRequest {
+                    decision: ApprovalDecision::Approve,
+                    expected_nonce: apr_ambig.nonce.clone(),
+                    expected_diff_sha256: apr_ambig.diff_sha256.clone(),
+                    expected_base_sha: None,
+                    expected_validation_evidence_sha256: None,
+                    expected_registry_revision: Some(rev1.clone()),
+                    expected_policy_revision: None,
+                    writer_revision: 1,
+                },
+                now_ms: now_ms + 200,
+            })
+            .unwrap()
+        {
+            ClaimedApproval::Executing { operation_id, .. } => operation_id,
+            other => panic!("expected executing, got {other:?}"),
+        }
+    };
+    // Independently mutate projects.toml to max_timeout_minutes = 36 WITHOUT writing `<ambig_op_id>.json`.
+    fs::write(state_dir.join("projects.toml"), &toml_36).unwrap();
+    let ambig_report = state.reconcile_interrupted_approvals().await;
+    assert_eq!(ambig_report.reconciled_executed, 0);
+    assert_eq!(ambig_report.still_uncertain, 1);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_approval(&apr_ambig.approval_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .status,
+        ApprovalStatus::UncertainReconciling,
+        "independent projects.toml write matching field values MUST NOT false-positive reconcile to Executed"
+    );
+
+    // Even writing an evidence file with mismatched payload_sha256 MUST stay UncertainReconciling!
+    fs::create_dir_all(state_dir.join("approval-evidence")).unwrap();
+    fs::write(
+        state_dir
+            .join("approval-evidence")
+            .join(format!("{ambig_op_id}.json")),
+        serde_json::to_vec_pretty(&json!({
+            "operation_id": ambig_op_id,
+            "approval_id": apr_ambig.approval_id,
+            "operation": "projects.settings.patch",
+            "target": "project:temporal-sdk-zig",
+            "payload_sha256": "wrong_payload_sha",
+            "diff_sha256": apr_ambig.diff_sha256,
+            "project_id": "temporal-sdk-zig",
+            "previous_registry_revision": rev1,
+            "resulting_registry_revision": "sha256:new",
+            "recorded_at_ms": now_ms + 250
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mismatch_ev_report = state.reconcile_interrupted_approvals().await;
+    assert_eq!(mismatch_ev_report.reconciled_executed, 0);
+    assert_eq!(mismatch_ev_report.still_uncertain, 1);
+
+    // ── Fix 5: Post-commit evidence failure records `uncertain_reconciling` (202), NEVER terminal `Failed` ──
+    let rev2 = format!("sha256:{}", sha256_hex(toml_36.as_bytes()));
+    let mut cfg_38 = ProjectsConfig::from_toml_str(&toml_36).unwrap();
+    cfg_38.projects[0].max_timeout_minutes = 38;
+    let toml_38 = cfg_38.to_toml_string().unwrap();
+    let diff_38 = render_projects_toml_canonical_diff(&toml_36, &toml_38);
+    let (_, apr_post_err) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: Some(diff_38),
+                canonical_payload: json!({
+                    "project_id": "temporal-sdk-zig",
+                    "max_timeout_minutes": 38
+                })
+                .to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev2.clone()),
+                policy_revision: None,
+                summary: "Post-commit evidence write failure".into(),
+                authorized_principal: local_caller.principal(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 300,
+            })
+            .unwrap()
+    };
+    // Replace `approval-evidence` directory with a regular file so `write_projects_toml_rendered_unlocked`
+    // succeeds atomically, then `write_approval_evidence_unlocked` fails post-commit!
+    fs::remove_dir_all(state_dir.join("approval-evidence")).unwrap();
+    fs::write(state_dir.join("approval-evidence"), b"blocker-file").unwrap();
+
+    let post_err_body = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "expected_nonce": apr_post_err.nonce,
+        "expected_diff_sha256": apr_post_err.diff_sha256,
+        "expected_registry_revision": rev2,
+        "writer_revision": 1
+    }))
+    .unwrap();
+    let (st_post_err, raw_post_err) = send_http1_over_uds(
+        &helper_sock,
+        "POST",
+        &format!("/local/v1/sessions/{sid}/approvals/{}", apr_post_err.approval_id),
+        &local_hdrs,
+        Some(&post_err_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_post_err, 202,
+        "post-commit error must return 202 Accepted (uncertain_reconciling), got {st_post_err}: {}",
+        String::from_utf8_lossy(&raw_post_err)
+    );
+    let post_err_json: Value = serde_json::from_slice(&raw_post_err).unwrap();
+    assert_eq!(post_err_json["status"], "uncertain_reconciling");
+    assert!(
+        fs::read_to_string(state_dir.join("projects.toml"))
+            .unwrap()
+            .contains("max_timeout_minutes = 38"),
+        "projects.toml mutation already committed before evidence write failed"
+    );
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_approval(&apr_post_err.approval_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .status,
+        ApprovalStatus::UncertainReconciling,
+        "post-commit error MUST NEVER be recorded as terminal Failed"
+    );
+
+    // ── Fix 3 (Cancellation Safety): Dropping HTTP future mid-execution keeps flock held & finishes Phase-3 ──
+    struct GatedApprovalExecutor {
+        entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+        release_rx: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    }
+    impl ApprovalOperationExecutor for GatedApprovalExecutor {
+        fn execute<'a>(
+            &'a self,
+            ctx: ApprovalExecutionContext<'a>,
+        ) -> Pin<Box<dyn Future<Output = ApprovalExecutionOutcome> + Send + 'a>> {
+            let op_id = ctx.operation_id.to_string();
+            Box::pin(async move {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx_opt = self.release_rx.lock().await.take();
+                if let Some(rx) = rx_opt {
+                    let _ = rx.await;
+                }
+                ApprovalExecutionOutcome::Executed {
+                    summary: format!("op={op_id} completed after client disconnect"),
+                }
+            })
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let gated_exec = Arc::new(GatedApprovalExecutor {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+    let gated_state = Arc::new(
+        UiConsoleState::new(UiConsoleConfig {
+            ledger: Arc::clone(&ledger),
+            projects: Arc::new(StaticProjectsProvider::new(test_projects())),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            ui_allowed_cidrs: state.ui_allowed_cidrs.clone(),
+            quota_reserves: QuotaReserves::default(),
+            poll_interval_ms: 25,
+            default_long_poll_timeout_ms: 200,
+        })
+        .with_state_dir(state_dir.clone())
+        .with_approval_executor(gated_exec),
+    );
+
+    let (_, apr_cancel) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "test.cancel_safe".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: Some("+cancel-safe\n".into()),
+                canonical_payload: json!({ "k": "v" }).to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: None,
+                policy_revision: None,
+                summary: "Cancellation safety test".into(),
+                authorized_principal: local_caller.principal(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: now_ms + 400,
+            })
+            .unwrap()
+    };
+
+    let cancel_router = tsf_bin::ui::helper_uds::build_local_helper_router(
+        Arc::clone(&gated_state),
+        cap.clone(),
+    );
+    let cancel_req_body = serde_json::to_vec(&json!({
+        "decision": "approve",
+        "expected_nonce": apr_cancel.nonce,
+        "expected_diff_sha256": apr_cancel.diff_sha256,
+        "writer_revision": 1
+    }))
+    .unwrap();
+    let cancel_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/local/v1/sessions/{sid}/approvals/{}", apr_cancel.approval_id))
+        .header(LOCAL_CAPABILITY_HEADER, cap.as_str())
+        .header("content-type", "application/json")
+        .body(Body::from(cancel_req_body))
+        .unwrap();
+
+    // Poll the HTTP handler future until Phase-2 executor has entered, then DROP the HTTP future!
+    let mut req_fut = Box::pin(cancel_router.oneshot(cancel_req));
+    let mut entered_rx = entered_rx;
+    tokio::select! {
+        _ = &mut req_fut => panic!("request finished before executor gate released"),
+        _ = &mut entered_rx => {}
+    }
+    drop(req_fut);
+    tokio::task::yield_now().await;
+
+    // Detached task MUST STILL hold the per-approval OS flock even after HTTP request cancellation!
+    assert!(
+        ApprovalExecutionFlockGuard::try_acquire(&state_dir, &apr_cancel.approval_id)
+            .unwrap()
+            .is_none(),
+        "detached approval task MUST continue holding OS flock after HTTP request cancellation"
+    );
+    // Concurrent startup recovery MUST skip it without transitioning out of `approved_executing`.
+    let mid_cancel_rec = gated_state.reconcile_interrupted_approvals().await;
+    assert_eq!(mid_cancel_rec.skipped_locked, 1);
+
+    // Release the executor gate -> detached task completes Phase-3 finalize & releases flock!
+    let _ = release_tx.send(());
+    let mut finalized = false;
+    for _ in 0..40 {
+        if ledger
+            .lock()
+            .unwrap()
+            .get_approval(&apr_cancel.approval_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .status
+            == ApprovalStatus::Executed
+        {
+            finalized = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        finalized,
+        "detached approval task MUST finish Phase-3 finalize after HTTP disconnect"
+    );
+    assert!(
+        ApprovalExecutionFlockGuard::try_acquire(&state_dir, &apr_cancel.approval_id)
+            .unwrap()
+            .is_some(),
+        "per-approval flock MUST be released once detached task completes Phase-3 finalize"
+    );
+
+    // ── Fix 11: SQLite `BEGIN IMMEDIATE` contention cannot bypass approval expiry ──
+    // Create an approval expiring ~200ms from now, block SQLite with a concurrent `BEGIN IMMEDIATE`
+    // writer past expiry, and verify `claim_approval_for_execution_live` samples the wall clock
+    // AFTER acquiring SQLite's write lock and rejects it as Expired.
+    let live_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let (_, apr_sql_contend) = {
+        let guard = ledger.lock().unwrap();
+        guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sid.clone(),
+                turn_id: None,
+                origin: ProposalOrigin::DeterministicWizard,
+                proposal_kind: ProposalKind::ConfigChange,
+                operation: "projects.settings.patch".into(),
+                target: "project:temporal-sdk-zig".into(),
+                base_sha: None,
+                diff_text: Some("-x\n+y\n".into()),
+                canonical_payload: json!({ "project_id": "temporal-sdk-zig" }).to_string(),
+                validation_evidence_sha256: None,
+                registry_revision: Some(rev1.clone()),
+                policy_revision: None,
+                summary: "SQLite contention expiry test".into(),
+                authorized_principal: local_caller.principal(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms: live_now - 900_000 + 200,
+            })
+            .unwrap()
+    };
+    let db_path = state_dir.join("runs-ledger.db");
+    let (writer_locked_tx, writer_locked_rx) = oneshot::channel::<()>();
+    let (release_writer_tx, release_writer_rx) = oneshot::channel::<()>();
+    let writer_thread = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let _ = writer_locked_tx.send(());
+        let _ = release_writer_rx.blocking_recv();
+        conn.execute_batch("COMMIT;").unwrap();
+    });
+    writer_locked_rx.await.unwrap();
+
+    let ledger_for_claim = Arc::clone(&ledger);
+    let sid_for_claim = sid.clone();
+    let apr_for_claim = apr_sql_contend.clone();
+    let caller_for_claim = local_caller.clone();
+    let claim_task = tokio::task::spawn_blocking(move || {
+        let guard = ledger_for_claim.lock().unwrap();
+        guard.claim_approval_for_execution_live(&ClaimApprovalParams {
+            session_id: sid_for_claim,
+            approval_id: apr_for_claim.approval_id.clone(),
+            decision_idemp_key: "idemp-sql-contend".into(),
+            caller_device_id: caller_for_claim.device_id.clone(),
+            caller_principal: caller_for_claim.principal(),
+            caller_authority: caller_for_claim.authority,
+            request: ApprovalDecisionRequest {
+                decision: ApprovalDecision::Approve,
+                expected_nonce: apr_for_claim.nonce.clone(),
+                expected_diff_sha256: apr_for_claim.diff_sha256.clone(),
+                expected_base_sha: apr_for_claim.base_sha.clone(),
+                expected_registry_revision: apr_for_claim.registry_revision.clone(),
+                expected_policy_revision: apr_for_claim.policy_revision.clone(),
+                expected_validation_evidence_sha256: apr_for_claim
+                    .validation_evidence_sha256
+                    .clone(),
+                writer_revision: 1,
+            },
+            now_ms: 0,
+        })
+    });
+    // Wait past `expires_at_ms` while SQLite writer lock is held, then release!
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let _ = release_writer_tx.send(());
+    writer_thread.join().unwrap();
+    let contend_res = claim_task.await.unwrap();
+    assert!(
+        contend_res.is_err(),
+        "claim_approval_for_execution_live MUST reject approval that expired during SQLite contention: {contend_res:?}"
+    );
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .get_approval(&apr_sql_contend.approval_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .status,
+        ApprovalStatus::Expired,
+        "expired approval under SQLite contention must transition to Expired"
     );
 
     let _ = helper_tx.send(());

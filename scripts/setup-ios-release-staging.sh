@@ -302,23 +302,39 @@ if confirm "Run '$TSF_SIGNING_USER'-owned isolated signing keychain creation & .
   STAGED_P12=""
   cleanup_p12() {
     local rc=0
-    if [[ -n "${STAGED_P12:-}" ]] && sudo test -e "$STAGED_P12"; then
-      local p12_size
-      if ! p12_size=$(sudo stat -f%z "$STAGED_P12"); then
-        warn "Failed to stat temporary .p12 '$STAGED_P12' for zero-overwrite cleanup"
-        rc=1
-      elif [[ "$p12_size" -gt 0 ]]; then
-        if ! sudo dd if=/dev/zero of="$STAGED_P12" bs=1 count="$p12_size" conv=notrunc status=none; then
-          warn "Failed to zero-overwrite temporary .p12 '$STAGED_P12'"
+    if [[ -n "${STAGED_P12:-}" ]]; then
+      local probe_rc=0
+      sudo sh -c 'if [ -e "$1" ]; then exit 0; else exit 2; fi' _ "$STAGED_P12" || probe_rc=$?
+      if [[ "$probe_rc" -eq 0 ]]; then
+        local p12_size
+        local overwrite_ok=1
+        if ! p12_size=$(sudo stat -f%z "$STAGED_P12") || ! [[ "$p12_size" =~ ^[0-9]+$ ]]; then
+          warn "Failed to stat temporary .p12 '$STAGED_P12' for zero-overwrite cleanup; leaving file in place for retry"
           rc=1
+          overwrite_ok=0
+        elif [[ "$p12_size" -gt 0 ]]; then
+          if ! sudo dd if=/dev/zero of="$STAGED_P12" bs=1 count="$p12_size" conv=notrunc status=none; then
+            warn "Failed to zero-overwrite temporary .p12 '$STAGED_P12'; leaving file in place for retry"
+            rc=1
+            overwrite_ok=0
+          fi
         fi
-      fi
-      if ! sudo rm -f "$STAGED_P12"; then
-        warn "Failed to remove temporary .p12 '$STAGED_P12'"
+        if [[ "$overwrite_ok" -eq 1 ]]; then
+          if ! sudo rm -f "$STAGED_P12"; then
+            warn "Failed to remove temporary .p12 '$STAGED_P12'"
+            rc=1
+          fi
+        fi
+      elif [[ "$probe_rc" -eq 2 ]]; then
+        : # Confirmed absent; nothing to clean up.
+      else
+        warn "Failed to probe temporary .p12 '$STAGED_P12' (sudo/probe exit $probe_rc)"
         rc=1
       fi
     fi
-    STAGED_P12=""
+    if [[ "$rc" -eq 0 ]]; then
+      STAGED_P12=""
+    fi
     return "$rc"
   }
 
@@ -335,8 +351,9 @@ if confirm "Run '$TSF_SIGNING_USER'-owned isolated signing keychain creation & .
   # Require zero-overwrite and unlink to succeed (never swallow dd/rm errors) before reporting success.
   CLEANUP_RC=0
   cleanup_p12 || CLEANUP_RC=$?
-  trap - EXIT INT TERM
-  if [[ "$CLEANUP_RC" -ne 0 ]]; then
+  if [[ "$CLEANUP_RC" -eq 0 ]]; then
+    trap - EXIT INT TERM
+  else
     warn "Refusing to continue: temporary .p12 zero-overwrite/cleanup failed."
     exit "$CLEANUP_RC"
   fi

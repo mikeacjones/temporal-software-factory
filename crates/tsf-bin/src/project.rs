@@ -425,9 +425,35 @@ pub async fn publish_public_project(
         }
     };
 
-    let semver = SemverReleaseTag::parse(&raw_tag).ok_or_else(|| {
+    let _ = validate_publish_public_inputs(state_dir, &args.project_id, &raw_tag)?;
+
+    let client = connect_temporal_client(
+        args.address.as_deref(),
+        args.namespace.as_deref(),
+        &args.profile,
+    )
+    .await
+    .map_err(|e| ProjectCliError::Temporal(e.to_string()))?;
+
+    dispatch_publish_public_with_client(&client, state_dir, &args.project_id, &raw_tag).await
+}
+
+struct ValidatedPublishPublic {
+    semver: SemverReleaseTag,
+    project: ProjectEntry,
+    primary: ProjectRepoEntry,
+    public_release: ProjectRepoEntry,
+}
+
+fn validate_publish_public_inputs(
+    state_dir: &Path,
+    project_id: &str,
+    raw_tag: &str,
+) -> Result<ValidatedPublishPublic, ProjectCliError> {
+    let trimmed_tag = raw_tag.trim();
+    let semver = SemverReleaseTag::parse(trimmed_tag).ok_or_else(|| {
         ConfigError::Validation(format!(
-            "invalid SemVer release tag '{raw_tag}': expected strict `vMAJOR.MINOR.PATCH` (e.g. `v1.2.0`)"
+            "invalid SemVer release tag '{trimmed_tag}': expected strict `vMAJOR.MINOR.PATCH` (e.g. `v1.2.0`)"
         ))
     })?;
 
@@ -435,13 +461,13 @@ pub async fn publish_public_project(
     let project = cfg
         .projects
         .iter()
-        .find(|p| p.project_id == args.project_id)
+        .find(|p| p.project_id == project_id)
         .ok_or_else(|| {
             ConfigError::Validation(format!(
-                "project '{}' is not enrolled in projects.toml",
-                args.project_id
+                "project '{project_id}' is not enrolled in projects.toml"
             ))
-        })?;
+        })?
+        .clone();
 
     if !project.enabled {
         return Err(ConfigError::Validation(format!(
@@ -451,18 +477,24 @@ pub async fn publish_public_project(
         .into());
     }
 
-    let primary = project.primary_repo().ok_or_else(|| {
-        ConfigError::Validation(format!(
-            "project '{}' has no primary repository configured",
-            project.project_id
-        ))
-    })?;
-    let public_release = project.public_release_repo().ok_or_else(|| {
-        ConfigError::Validation(format!(
-            "project '{}' has no `public_release` repository configured in projects.toml",
-            project.project_id
-        ))
-    })?;
+    let primary = project
+        .primary_repo()
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "project '{}' has no primary repository configured",
+                project.project_id
+            ))
+        })?
+        .clone();
+    let public_release = project
+        .public_release_repo()
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "project '{}' has no `public_release` repository configured in projects.toml",
+                project.project_id
+            ))
+        })?
+        .clone();
     if project.public_sanitization.is_none() {
         return Err(ConfigError::Validation(format!(
             "project '{}' is missing `[projects.public_sanitization]` configuration",
@@ -471,13 +503,28 @@ pub async fn publish_public_project(
         .into());
     }
 
-    let client = connect_temporal_client(
-        args.address.as_deref(),
-        args.namespace.as_deref(),
-        &args.profile,
-    )
-    .await
-    .map_err(|e| ProjectCliError::Temporal(e.to_string()))?;
+    Ok(ValidatedPublishPublic {
+        semver,
+        project,
+        primary,
+        public_release,
+    })
+}
+
+/// Validate enrolled paired `primary` ↔ `public_release` configuration + SemVer `<vX.Y.Z>` tag and
+/// dispatch `workitem/<owner>/<primary>/release/<vX.Y.Z>` using an existing connected Temporal client.
+pub async fn dispatch_publish_public_with_client(
+    client: &temporalio_client::Client,
+    state_dir: &Path,
+    project_id: &str,
+    raw_tag: &str,
+) -> Result<PublishPublicReport, ProjectCliError> {
+    let ValidatedPublishPublic {
+        semver,
+        project,
+        primary,
+        public_release,
+    } = validate_publish_public_inputs(state_dir, project_id, raw_tag)?;
 
     let workflow_id = workitem_release_workflow_id(&primary.owner, &primary.name, &semver);
     let payload_summary = serde_json::to_string(&RoutedWebhookDetail::PublicReleaseTag {

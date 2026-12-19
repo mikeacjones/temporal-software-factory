@@ -1665,6 +1665,12 @@ pub struct CloseSessionResponse {
 pub struct OnboardingValidateRequest {
     pub repo_toml: String,
     pub project_entry_toml: Option<String>,
+    /// Optional post-merge pinned commit SHA; when supplied alongside `project_entry_toml`,
+    /// `/local/v1/onboarding/validate` also verifies the isolated disposable Runner
+    /// `[preflight]`+`[[checks]]` receipt and returns the exact combined `onboarding.enroll`
+    /// `validation_evidence_sha256` digest required by Approval Card #2 (Spec §6.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
 }
 
 /// `POST /local/v1/onboarding/validate` response (Spec §6.2, §7.3).

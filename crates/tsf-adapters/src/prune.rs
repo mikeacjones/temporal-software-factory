@@ -27,6 +27,7 @@ use crate::git_mirror::BareMirrorStore;
 use crate::github::HumanSurface;
 use crate::github_rework::parse_artifact_branch_pr_number;
 use crate::ledger::{LedgerError, RunArchivePruneCandidate, RunsLedger};
+use crate::ledger_sessions::SessionLedgerError;
 use crate::runner::RunArchiveManifest;
 
 pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
@@ -35,6 +36,9 @@ pub const DEFAULT_RUN_ARCHIVE_CEILING_BYTES: u64 = 10 * GIB_BYTES;
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const STAGE1_LANDED_TTL_MS: i64 = 7 * DAY_MS;
 pub const STAGE2_ARCHIVE_TTL_MS: i64 = 30 * DAY_MS;
+pub const SESSION_DELTA_COMPACT_TTL_MS: i64 = 14 * DAY_MS;
+pub const SESSION_CLOSED_PRUNE_TTL_MS: i64 = 30 * DAY_MS;
+pub const APPROVAL_AUDIT_RETENTION_TTL_MS: i64 = 365 * DAY_MS;
 
 #[derive(Debug, Error)]
 pub enum PruneError {
@@ -43,6 +47,9 @@ pub enum PruneError {
 
     #[error("RunsLedger error during archive pruning: {0}")]
     Ledger(#[from] LedgerError),
+
+    #[error("interactive session retention error during pruning: {0}")]
+    SessionLedger(#[from] SessionLedgerError),
 
     #[error("cache backend error: {0}")]
     CacheBackend(String),
@@ -228,6 +235,10 @@ pub struct PruneCachesReport {
     pub stage2_pruned_runs: u64,
     pub ceiling_evicted_runs: u64,
     pub deleted_artifact_branches: Vec<String>,
+    pub compacted_session_deltas: u64,
+    pub pruned_closed_sessions: u64,
+    pub pruned_unreferenced_proposals: u64,
+    pub pruned_expired_approvals: u64,
 }
 
 /// Execute the daily P4 maintenance prune across Runner package caches, tiered Run archives,
@@ -459,6 +470,21 @@ pub async fn prune_caches_and_archives(
                 }
             }
         }
+    }
+
+    // ── 4. Interactive session retention (14d delta compaction, 30d closed sessions, 365d approvals) ─
+    {
+        let guard = ledger.lock().expect("poisoned RunsLedger mutex");
+        let delta_cutoff_ms = cfg.now_ms.saturating_sub(SESSION_DELTA_COMPACT_TTL_MS);
+        let session_cutoff_ms = cfg.now_ms.saturating_sub(SESSION_CLOSED_PRUNE_TTL_MS);
+        let approval_cutoff_ms = cfg.now_ms.saturating_sub(APPROVAL_AUDIT_RETENTION_TTL_MS);
+
+        report.compacted_session_deltas =
+            guard.compact_closed_session_deltas(delta_cutoff_ms)? as u64;
+        let session_report = guard.prune_closed_sessions(session_cutoff_ms, approval_cutoff_ms)?;
+        report.pruned_closed_sessions = session_report.pruned_sessions as u64;
+        report.pruned_unreferenced_proposals = session_report.pruned_unreferenced_proposals as u64;
+        report.pruned_expired_approvals = session_report.pruned_expired_approvals as u64;
     }
 
     Ok(report)

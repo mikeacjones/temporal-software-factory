@@ -8,10 +8,14 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::io::Write as _;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Json;
@@ -20,20 +24,21 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::oneshot;
 use tsf_adapters::console_auth::ConsoleAuthError;
 use tsf_adapters::crypto::sha256_hex;
-use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_unlocked};
+use tsf_adapters::gh_rulesets::{ReconcileRepoProtectionsRequest, RepoProtectionReport};
+use tsf_adapters::github_inception::{RegistryFlockGuard, write_projects_toml_rendered_unlocked};
 use tsf_adapters::host_checks::{CheckStatus, DEFAULT_SWAG_WEBHOOK_URL};
 use tsf_adapters::ledger_sessions::{
     AttachSessionParams, ClaimApprovalParams, ClaimedApproval, CreateFeatureRequestParams,
-    SessionLedgerError, SessionListFilter, SubmitTurnParams,
+    CreateProposalAndApprovalParams, SessionLedgerError, SessionListFilter, SubmitTurnParams,
 };
 use tsf_adapters::skills_pack::{embedded_skills_pack, load_override_skills_from_dir};
 use tsf_policy::config::{
-    AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, ScheduledTicketPolicy,
+    AutonomyMode, ProjectEntry, ProjectsConfig, RepoConfig, RepoRole, ScheduledTicketPolicy,
 };
 use tsf_policy::console_contracts::{
     ACTIVE_ROUTING_POLICY_VERSION, ApprovalDecisionRequest, ApprovalDecisionResponse,
@@ -60,13 +65,17 @@ use tsf_policy::feature::{
     DEFAULT_MAX_DECISION_ROUNDS, FeatureInvolvement, FeaturePlanningLimits,
     VerificationRequirement,
 };
+use tsf_policy::inception::{resolve_inception_slug_choice, workitem_inception_workflow_id};
+use tsf_policy::mcp::SlugOption;
 use tsf_policy::skills::{
     SkillBundle, SkillSourceLayer, SkillTier, validate_skill_bundle, validate_skill_frontmatter,
 };
+use tsf_policy::ui::INCEPTION_OPTIONS_BLOCK_SCHEMA;
 
 use crate::build_id::current_build_id;
 use crate::ctl_release::{ReleaseCliError, ReleaseRestageArgs, ReleaseStageArgs};
 use crate::doctor_host::{HostDoctorOptions, collect_host_checks};
+use crate::project::ProjectCliError;
 use crate::ui::UiConsoleState;
 use crate::ui::auth::{AuthenticatedCaller, current_unix_ms};
 use crate::ui::cli::{is_loopback_host, resolve_reachable_console_lan_host_and_port};
@@ -146,6 +155,13 @@ fn map_session_ledger_err(err: SessionLedgerError) -> Response {
             "operation requires Local Mac UDS (console-local.sock) authority",
             ERROR_CODE_LOCAL_UDS_REQUIRED,
         ),
+        SessionLedgerError::DeviceRevoked(_) => json_no_store(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "device revoked", "code": "device_revoked" }),
+        ),
+        SessionLedgerError::Conflict(msg) => {
+            conflict_response(msg, "idempotency_conflict", None, None, None)
+        }
         SessionLedgerError::WriterConflict {
             current_writer_device_id,
             writer_revision,
@@ -1498,50 +1514,916 @@ pub async fn handle_pair_local(
 // Local-UDS Privileged Routes (Onboarding Validate, Inception Enroll, Settings, Publish-Public)
 // ---------------------------------------------------------------------------
 
+fn parse_project_entry_toml(raw: &str) -> Result<ProjectEntry, String> {
+    if let Ok(entry) = toml::from_str::<ProjectEntry>(raw) {
+        let wrapper = ProjectsConfig {
+            version: 1,
+            projects: vec![entry.clone()],
+        };
+        wrapper
+            .validate()
+            .map_err(|e| format!("project_entry_toml validation error: {e}"))?;
+        return Ok(entry);
+    }
+    match ProjectsConfig::from_toml_str(raw) {
+        Ok(cfg) if cfg.projects.len() == 1 => Ok(cfg
+            .projects
+            .into_iter()
+            .next()
+            .expect("single project entry")),
+        Ok(cfg) => Err(format!(
+            "project_entry_toml must define exactly one project entry (found {})",
+            cfg.projects.len()
+        )),
+        Err(err) => Err(format!("project_entry_toml validation error: {err}")),
+    }
+}
+
+/// Durable receipt written by an isolated disposable Runner dry-run of `[preflight]` + `[[checks]]`
+/// against a pinned candidate commit before `onboarding.enroll` authorizes GitHub Rulesets mutation
+/// and `projects.toml` enrollment (Spec §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingDryRunCheckReceipt {
+    pub repo: String,
+    pub base_sha: String,
+    pub repo_toml_sha256: String,
+    pub pool: String,
+    /// Must equal `"disposable_runner"` to prove checks ran in an isolated disposable Runner.
+    pub runner_isolation: String,
+    pub preflight_passed: bool,
+    pub checks_passed: bool,
+    pub passed_checks: Vec<String>,
+    pub completed_at_ms: i64,
+}
+
+impl OnboardingDryRunCheckReceipt {
+    /// Deterministic canonical SHA-256 digest of this disposable Runner check receipt.
+    pub fn canonical_sha256(&self) -> Result<String, String> {
+        let mut normalized = self.clone();
+        normalized.repo = normalized.repo.trim().to_ascii_lowercase();
+        normalized.base_sha = normalized.base_sha.trim().to_ascii_lowercase();
+        normalized.repo_toml_sha256 = normalized.repo_toml_sha256.trim().to_ascii_lowercase();
+        normalized.passed_checks.sort();
+        normalized.passed_checks.dedup();
+        let bytes = serde_json::to_vec(&normalized)
+            .map_err(|e| format!("failed to serialize dry-run check receipt: {e}"))?;
+        Ok(sha256_hex(&bytes))
+    }
+}
+
+fn onboarding_dry_run_receipt_path(
+    state_dir: &Path,
+    owner: &str,
+    repo: &str,
+    base_sha: &str,
+) -> Result<PathBuf, String> {
+    let o = owner.trim();
+    let r = repo.trim();
+    let sha = base_sha.trim().to_ascii_lowercase();
+    if o.is_empty()
+        || r.is_empty()
+        || !is_valid_40_hex_sha(&sha)
+        || o.contains('/')
+        || o.contains('\\')
+        || o.contains("..")
+        || r.contains('/')
+        || r.contains('\\')
+        || r.contains("..")
+    {
+        return Err(format!(
+            "unsafe onboarding dry-run receipt key '{owner}/{repo}@{base_sha}'"
+        ));
+    }
+    Ok(state_dir
+        .join("onboarding-dry-run")
+        .join(format!("{o}__{r}__{sha}.json")))
+}
+
+/// Atomically persist a disposable Runner dry-run check receipt (`0600`) in `<state_dir>/onboarding-dry-run/`
+/// and return its canonical SHA-256 digest (Spec §6.2).
+pub fn write_onboarding_dry_run_check_receipt(
+    state_dir: &Path,
+    receipt: &OnboardingDryRunCheckReceipt,
+) -> Result<String, String> {
+    let (owner, repo) = receipt
+        .repo
+        .split_once('/')
+        .ok_or_else(|| format!("invalid repo '{}' in dry-run check receipt", receipt.repo))?;
+    let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, &receipt.base_sha)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "invalid onboarding dry-run receipt path".to_string())?;
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let digest = receipt.canonical_sha256()?;
+    let body = serde_json::to_vec_pretty(receipt)
+        .map_err(|e| format!("failed to serialize onboarding dry-run receipt: {e}"))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+        f.write_all(&body)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, &path)
+        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    Ok(digest)
+}
+
+/// Injectable verifier confirming isolated disposable Runner `[preflight]` + `[[checks]]` passed
+/// on the exact pinned commit SHA and `.tsf.toml` before `onboarding.enroll` touches GitHub or
+/// `projects.toml` (Spec §6.2).
+pub trait OnboardingDryRunCheckVerifier: Send + Sync {
+    fn verify_dry_run_checks(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+    ) -> Result<String, String>;
+}
+
+/// Production fail-closed verifier reading `<state_dir>/onboarding-dry-run/<owner>__<repo>__<sha>.json`
+/// and verifying every field against the pinned commit and `.tsf.toml` (Spec §6.2).
+#[derive(Debug, Default)]
+pub struct HostOnboardingDryRunCheckVerifier;
+
+impl OnboardingDryRunCheckVerifier for HostOnboardingDryRunCheckVerifier {
+    fn verify_dry_run_checks(
+        &self,
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        expected_base_sha: &str,
+        expected_repo_toml_sha256: &str,
+        repo_cfg: &RepoConfig,
+    ) -> Result<String, String> {
+        let path = onboarding_dry_run_receipt_path(state_dir, owner, repo, expected_base_sha)?;
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "missing disposable Runner dry-run [preflight]+[[checks]] receipt at {} for '{owner}/{repo}@{expected_base_sha}': {e}",
+                path.display()
+            )
+        })?;
+        let receipt: OnboardingDryRunCheckReceipt = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "corrupt disposable Runner dry-run receipt at {}: {e}",
+                path.display()
+            )
+        })?;
+        let expected_repo = format!("{owner}/{repo}");
+        if !receipt.repo.eq_ignore_ascii_case(&expected_repo) {
+            return Err(format!(
+                "disposable Runner receipt repo '{}' does not match '{expected_repo}'",
+                receipt.repo
+            ));
+        }
+        if !receipt.base_sha.eq_ignore_ascii_case(expected_base_sha) {
+            return Err(format!(
+                "disposable Runner receipt base_sha '{}' does not match '{expected_base_sha}'",
+                receipt.base_sha
+            ));
+        }
+        if !receipt
+            .repo_toml_sha256
+            .eq_ignore_ascii_case(expected_repo_toml_sha256)
+        {
+            return Err(format!(
+                "disposable Runner receipt .tsf.toml sha256 '{}' does not match pinned '{expected_repo_toml_sha256}'",
+                receipt.repo_toml_sha256
+            ));
+        }
+        if receipt.runner_isolation != "disposable_runner" {
+            return Err(format!(
+                "disposable Runner receipt isolation '{}' must be 'disposable_runner'",
+                receipt.runner_isolation
+            ));
+        }
+        if receipt.pool != repo_cfg.runner.pool.as_str() {
+            return Err(format!(
+                "disposable Runner receipt pool '{}' does not match .tsf.toml runner.pool '{}'",
+                receipt.pool,
+                repo_cfg.runner.pool.as_str()
+            ));
+        }
+        if !receipt.preflight_passed {
+            return Err(format!(
+                "disposable Runner dry-run [preflight] did not pass for '{expected_repo}@{expected_base_sha}'"
+            ));
+        }
+        if !receipt.checks_passed {
+            return Err(format!(
+                "disposable Runner dry-run [[checks]] did not pass for '{expected_repo}@{expected_base_sha}'"
+            ));
+        }
+        for check in &repo_cfg.checks {
+            if !receipt.passed_checks.iter().any(|name| name == &check.name) {
+                return Err(format!(
+                    "disposable Runner dry-run receipt is missing passing check '{}' required by .tsf.toml",
+                    check.name
+                ));
+            }
+        }
+        receipt.canonical_sha256()
+    }
+}
+
+/// Compute the final `onboarding.enroll` `validation_evidence_sha256` binding:
+/// 1. `.tsf.toml` + `ProjectEntry` cross-config validation (`RepoConfig::validate_against_project`)
+/// 2. Disposable dry-run `projects.toml` merge validation
+/// 3. Live `dry_run: true` GitHub Rulesets & Immutable Releases preview
+/// 4. Verified isolated disposable Runner `[preflight]` + `[[checks]]` pass receipt at pinned `base_sha`
+pub fn compute_enrollment_validation_evidence(
+    repo_toml: &str,
+    project_entry: &ProjectEntry,
+    rulesets_preview: &[RepoProtectionReport],
+    dry_run_registry_sha256: &str,
+    dry_run_checks_sha256: &str,
+) -> Result<String, Vec<String>> {
+    let base_evidence = validate_onboarding_configs(
+        repo_toml,
+        Some(project_entry),
+        Some(rulesets_preview),
+        Some(dry_run_registry_sha256),
+    )?;
+    let checks_sha = dry_run_checks_sha256.trim();
+    if checks_sha.is_empty() {
+        return Err(vec![
+            "onboarding enrollment requires verified disposable Runner [preflight]+[[checks]] evidence"
+                .into(),
+        ]);
+    }
+    let material = format!(
+        "tsf-enrollment-evidence-v2\nconfig_and_rulesets_sha256={base_evidence}\ndry_run_checks_sha256={checks_sha}\n"
+    );
+    Ok(sha256_hex(material.as_bytes()))
+}
+
+/// Load authoritative `app_ids_by_owner` live from `<state_dir>/host.toml` when present
+/// (failing closed if `host.toml` exists on disk but cannot be read/parsed), otherwise falling
+/// back to `cached`. Prevents stale in-memory App IDs from bypassing `policy_revision` drift checks
+/// after `host.toml` rotation in a long-running `tsf ingress` or `tsf console helper` process.
+fn resolve_live_app_ids_by_owner(
+    state_dir: Option<&Path>,
+    cached: &BTreeMap<String, u64>,
+) -> Result<BTreeMap<String, u64>, String> {
+    if let Some(dir) = state_dir {
+        let host_path = dir.join("host.toml");
+        match fs::symlink_metadata(&host_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to stat {}: {e}",
+                    host_path.display()
+                ));
+            }
+            Ok(_) => {
+                let raw = fs::read_to_string(&host_path).map_err(|e| {
+                    format!("failed to read {}: {e}", host_path.display())
+                })?;
+                let host_cfg = tsf_policy::config::HostConfig::from_toml_str(&raw).map_err(|e| {
+                    format!("failed to parse {}: {e}", host_path.display())
+                })?;
+                return Ok(host_cfg.github.app_ids_by_owner());
+            }
+        }
+    }
+    Ok(cached.clone())
+}
+
+/// Deterministic effective protection policy revision for `onboarding.enroll` (Spec §6.2):
+/// binds `autonomy_mode` and each repository's `(full_name, role, app_integration_id)` so any
+/// host policy or GitHub App ID change between Approval Card #2 creation and execution is rejected
+/// fail-closed before mutating GitHub Rulesets or `projects.toml`.
+pub fn compute_enrollment_policy_revision(
+    entry: &ProjectEntry,
+    app_ids_by_owner: &BTreeMap<String, u64>,
+) -> String {
+    let mut repo_bindings: Vec<serde_json::Value> = entry
+        .repos
+        .iter()
+        .map(|r| {
+            let app_id = app_ids_by_owner
+                .get(&r.owner.to_ascii_lowercase())
+                .copied();
+            json!({
+                "repo": r.full_name().to_ascii_lowercase(),
+                "role": r.role,
+                "app_integration_id": app_id,
+            })
+        })
+        .collect();
+    repo_bindings.sort_by(|a, b| a["repo"].as_str().cmp(&b["repo"].as_str()));
+    let material = json!({
+        "version": "tsf-enrollment-policy-v1",
+        "autonomy_mode": entry.autonomy_mode,
+        "repos": repo_bindings,
+    });
+    let bytes = serde_json::to_vec(&material).expect("policy revision JSON");
+    format!("sha256:{}", sha256_hex(&bytes))
+}
+
+/// Parameters for constructing canonical Approval Card #2 (`onboarding.enroll`, Spec §6.2).
+pub struct OnboardingEnrollProposalRequest<'a> {
+    pub session_id: &'a str,
+    pub turn_id: Option<String>,
+    pub origin: tsf_policy::console_contracts::ProposalOrigin,
+    pub entry: &'a ProjectEntry,
+    pub expected_base_sha: &'a str,
+    pub authorized_principal: &'a str,
+    pub now_ms: i64,
+}
+
+/// Construct canonical Approval Card #2 (`onboarding.enroll`) proposal + manifest parameters
+/// from verified live HEAD, pinned `.tsf.toml`, disposable Runner `[preflight]`+`[[checks]]`
+/// receipt, live `dry_run: true` GitHub Rulesets preview, and live `projects.toml` CAS diff
+/// (Spec §6.2).
+pub async fn build_onboarding_enroll_approval_params(
+    state: &UiConsoleState,
+    req: OnboardingEnrollProposalRequest<'_>,
+) -> Result<CreateProposalAndApprovalParams, String> {
+    let OnboardingEnrollProposalRequest {
+        session_id,
+        turn_id,
+        origin,
+        entry,
+        expected_base_sha,
+        authorized_principal,
+        now_ms,
+    } = req;
+        let base_sha = expected_base_sha.trim();
+        if !is_valid_40_hex_sha(base_sha) {
+            return Err(format!(
+                "onboarding.enroll requires a valid 40-hex base_sha (got '{base_sha}')"
+            ));
+        }
+        let Some(state_dir) = state.state_dir.clone() else {
+            return Err("host state_dir not configured".into());
+        };
+        let Some(ruleset_reconciler) = state.ruleset_reconciler.clone() else {
+            return Err(
+                "GitHub ruleset/branch-protection reconciler is not configured".into(),
+            );
+        };
+        let Some(primary_repo) = entry.repos.iter().find(|r| r.role == RepoRole::Primary) else {
+            return Err("onboarding.enroll requires a primary repository".into());
+        };
+        if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
+            return Err("graduation into autonomous_squash is CLI-only".into());
+        }
+
+        let verified_head = state
+            .repo_head_verifier
+            .verify_live_head_and_tsf_toml(&primary_repo.owner, &primary_repo.name, base_sha)
+            .await?;
+        if !verified_head.head_sha.eq_ignore_ascii_case(base_sha) {
+            return Err(format!(
+                "live default-branch '{}' HEAD '{}' does not match base_sha '{base_sha}'",
+                verified_head.default_branch, verified_head.head_sha
+            ));
+        }
+        let parsed_repo_cfg = RepoConfig::from_toml_str(&verified_head.tsf_toml_raw)
+            .map_err(|e| format!("pinned .tsf.toml parse/validation failed: {e}"))?;
+        parsed_repo_cfg
+            .validate_against_project(entry)
+            .map_err(|e| format!("cross-config validation failed: {e}"))?;
+
+        let dry_run_check_verifier = Arc::clone(&state.dry_run_check_verifier);
+        let app_ids_by_owner =
+            resolve_live_app_ids_by_owner(Some(&state_dir), &state.app_ids_by_owner)?;
+        let app_ids_for_policy = app_ids_by_owner.clone();
+        let entry_clone = entry.clone();
+        let owner_clone = primary_repo.owner.clone();
+        let repo_clone = primary_repo.name.clone();
+        let base_sha_owned = base_sha.to_string();
+        let tsf_toml_raw = verified_head.tsf_toml_raw.clone();
+        let tsf_toml_sha = verified_head.tsf_toml_sha256.clone();
+
+        let (current_rev, canonical_diff, validation_evidence_sha) = tokio::task::spawn_blocking(
+            move || -> Result<(String, String, String), String> {
+                let dry_run_checks_sha = dry_run_check_verifier.verify_dry_run_checks(
+                    &state_dir,
+                    &owner_clone,
+                    &repo_clone,
+                    &base_sha_owned,
+                    &tsf_toml_sha,
+                    &parsed_repo_cfg,
+                )?;
+                let preview_reports = preview_onboarding_rulesets(
+                    &entry_clone,
+                    ruleset_reconciler.as_ref(),
+                    &app_ids_by_owner,
+                )
+                .map_err(|errs| errs.join("; "))?;
+
+                let projects_path = state_dir.join("projects.toml");
+                let (mut cfg, current_raw, current_rev) = if projects_path.exists() {
+                    read_projects_toml_raw_and_rev(&state_dir).map_err(|(_, m)| m)?
+                } else {
+                    (
+                        ProjectsConfig {
+                            version: 1,
+                            projects: Vec::new(),
+                        },
+                        String::new(),
+                        format!("sha256:{}", sha256_hex(b"")),
+                    )
+                };
+                if cfg
+                    .projects
+                    .iter()
+                    .any(|p| p.project_id == entry_clone.project_id)
+                {
+                    return Err(format!(
+                        "project '{}' is already enrolled in projects.toml",
+                        entry_clone.project_id
+                    ));
+                }
+                cfg.projects.push(entry_clone.clone());
+                let after_toml = cfg
+                    .to_toml_string()
+                    .map_err(|e| format!("invalid projects.toml: {e}"))?;
+                let canonical_diff =
+                    render_projects_toml_canonical_diff(&current_raw, &after_toml);
+                if canonical_diff.is_empty() {
+                    return Err("onboarding.enroll produced an empty canonical diff".into());
+                }
+                let dry_run_registry_sha = sha256_hex(after_toml.as_bytes());
+                let evidence = compute_enrollment_validation_evidence(
+                    &tsf_toml_raw,
+                    &entry_clone,
+                    &preview_reports,
+                    &dry_run_registry_sha,
+                    &dry_run_checks_sha,
+                )
+                .map_err(|errs| errs.join("; "))?;
+                Ok((current_rev, canonical_diff, evidence))
+            },
+        )
+        .await
+        .map_err(|e| format!("failed to build onboarding enrollment proposal: {e}"))??;
+
+        let canonical_payload = serde_json::to_string(entry)
+            .map_err(|e| format!("failed to serialize ProjectEntry payload: {e}"))?;
+        let target = format!("{}:{}/{}", entry.project_id, primary_repo.owner, primary_repo.name);
+        let policy_revision = compute_enrollment_policy_revision(entry, &app_ids_for_policy);
+        Ok(CreateProposalAndApprovalParams {
+            session_id: session_id.into(),
+            turn_id,
+            origin,
+            proposal_kind: tsf_policy::console_contracts::ProposalKind::ConfigChange,
+            operation: "onboarding.enroll".into(),
+            target,
+            base_sha: Some(base_sha.to_string()),
+            diff_text: Some(canonical_diff),
+            canonical_payload,
+            validation_evidence_sha256: Some(validation_evidence_sha),
+            registry_revision: Some(current_rev),
+            policy_revision: Some(policy_revision),
+            summary: format!(
+                "Enroll project '{}' ({}/{}) at pinned commit {}",
+                entry.project_id, primary_repo.owner, primary_repo.name, base_sha
+            ),
+            authorized_principal: authorized_principal.into(),
+            required_authority: tsf_policy::console_contracts::RequiredAuthority::LocalUds,
+            now_ms,
+        })
+    }
+
+/// Run live `dry_run: true` GitHub Rulesets & Immutable Releases previews for every repository in
+/// `entry.repos`, returning reports in deterministic canonical order (Spec §6.2).
+pub fn preview_onboarding_rulesets(
+    entry: &ProjectEntry,
+    reconciler: &dyn tsf_activities::automerge::RulesetProtectionReconciler,
+    app_ids_by_owner: &BTreeMap<String, u64>,
+) -> Result<Vec<RepoProtectionReport>, Vec<String>> {
+    let mut reports = Vec::with_capacity(entry.repos.len());
+    let mut errors = Vec::new();
+    for repo_entry in &entry.repos {
+        let app_integration_id = app_ids_by_owner
+            .get(&repo_entry.owner.to_ascii_lowercase())
+            .copied();
+        match reconciler.reconcile_protections(&ReconcileRepoProtectionsRequest {
+            owner: repo_entry.owner.clone(),
+            repo: repo_entry.name.clone(),
+            role: repo_entry.role,
+            autonomy_mode: entry.autonomy_mode,
+            app_integration_id,
+            dry_run: true,
+        }) {
+            Ok(report) => reports.push(report),
+            Err(err) => errors.push(format!(
+                "dry-run GitHub rulesets/immutable-releases preview failed for '{}': {err}",
+                repo_entry.full_name()
+            )),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    reports.sort_by(|a, b| a.repo.cmp(&b.repo));
+    Ok(reports)
+}
+
+/// Disposable dry-run merge validation of `entry` against the current `projects.toml` in
+/// `state_dir` (without mutating disk), returning the SHA-256 of the candidate `projects.toml`.
+pub fn dry_run_onboarding_registry_merge(
+    state_dir: &Path,
+    entry: &ProjectEntry,
+) -> Result<String, Vec<String>> {
+    let projects_path = state_dir.join("projects.toml");
+    let mut cfg = if projects_path.exists() {
+        match read_projects_toml_raw_and_rev(state_dir) {
+            Ok((cfg, _, _)) => cfg,
+            Err((_, msg)) => return Err(vec![msg]),
+        }
+    } else {
+        ProjectsConfig {
+            version: 1,
+            projects: Vec::new(),
+        }
+    };
+    if cfg.projects.iter().any(|p| p.project_id == entry.project_id) {
+        return Err(vec![format!(
+            "dry-run registry check failed: project '{}' is already enrolled in projects.toml",
+            entry.project_id
+        )]);
+    }
+    cfg.projects.push(entry.clone());
+    let rendered = cfg
+        .to_toml_string()
+        .map_err(|e| vec![format!("dry-run projects.toml merge validation error: {e}")])?;
+    Ok(sha256_hex(rendered.as_bytes()))
+}
+
+/// Shared onboarding validation helper used by BOTH `POST /local/v1/onboarding/validate` and
+/// `onboarding.enroll` / `projects.enroll` (Spec §6.2):
+/// - Parses and validates `.tsf.toml` (`RepoConfig::from_toml_str`).
+/// - When `project_entry` is supplied (ALWAYS required for `onboarding.enroll`), validates the
+///   `ProjectEntry` via `ProjectsConfig::to_toml_string()`, runs
+///   `RepoConfig::validate_against_project(entry)`, binds disposable dry-run registry merge
+///   evidence (`dry_run_registry_sha256`), and binds the live `dry_run: true` GitHub Rulesets &
+///   Immutable Releases preview (`rulesets_preview`).
+/// - Computes a canonical SHA-256 evidence digest binding all four artifacts fail-closed.
+pub fn validate_onboarding_configs(
+    repo_toml: &str,
+    project_entry: Option<&ProjectEntry>,
+    rulesets_preview: Option<&[RepoProtectionReport]>,
+    dry_run_registry_sha256: Option<&str>,
+) -> Result<String, Vec<String>> {
+    let mut errors = Vec::new();
+    let parsed_repo = match RepoConfig::from_toml_str(repo_toml) {
+        Ok(cfg) => Some(cfg),
+        Err(err) => {
+            errors.push(format!(".tsf.toml validation error: {err}"));
+            None
+        }
+    };
+
+    let canonical_project_toml = if let Some(entry) = project_entry {
+        let wrapper = ProjectsConfig {
+            version: 1,
+            projects: vec![entry.clone()],
+        };
+        match wrapper.to_toml_string() {
+            Ok(rendered) => {
+                if let Some(ref repo_cfg) = parsed_repo
+                    && let Err(err) = repo_cfg.validate_against_project(entry)
+                {
+                    errors.push(format!(
+                        "cross-config validation error (.tsf.toml vs project '{}'): {err}",
+                        entry.project_id
+                    ));
+                }
+                Some(rendered)
+            }
+            Err(err) => {
+                errors.push(format!("project entry validation error: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if project_entry.is_some() {
+        match rulesets_preview {
+            Some(reports) if !reports.is_empty() && reports.iter().all(|r| r.dry_run) => {}
+            Some(_) => errors.push(
+                "onboarding validation requires non-empty dry_run GitHub rulesets preview".into(),
+            ),
+            None => errors.push(
+                "onboarding validation requires live dry_run GitHub rulesets preview".into(),
+            ),
+        }
+        if dry_run_registry_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            errors.push(
+                "onboarding validation requires disposable dry-run projects.toml merge evidence"
+                    .into(),
+            );
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let digest = match canonical_project_toml {
+        Some(project_toml) => {
+            let mut sorted_preview = rulesets_preview.unwrap_or(&[]).to_vec();
+            sorted_preview.sort_by(|a, b| a.repo.cmp(&b.repo));
+            let preview_json = serde_json::to_string(&sorted_preview).map_err(|e| {
+                vec![format!("failed to serialize rulesets preview evidence: {e}")]
+            })?;
+            let material = format!(
+                "tsf-onboarding-evidence-v2\nrepo_toml_sha256={}\nproject_entry_sha256={}\ndry_run_registry_sha256={}\nrulesets_preview_sha256={}\n",
+                sha256_hex(repo_toml.as_bytes()),
+                sha256_hex(project_toml.as_bytes()),
+                dry_run_registry_sha256.unwrap_or_default().trim(),
+                sha256_hex(preview_json.as_bytes()),
+            );
+            sha256_hex(material.as_bytes())
+        }
+        None => sha256_hex(repo_toml.as_bytes()),
+    };
+    Ok(digest)
+}
+
 pub async fn handle_onboarding_validate(
+    State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     Json(req): Json<OnboardingValidateRequest>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::RepoOnboardingPreEnrollment) {
         return resp;
     }
-    let mut errors = Vec::new();
-    match RepoConfig::from_toml_str(&req.repo_toml) {
-        Ok(_) => {}
-        Err(err) => errors.push(format!(".tsf.toml validation error: {err}")),
-    }
-    if errors.is_empty() {
-        let evidence = sha256_hex(req.repo_toml.as_bytes());
-        json_no_store(
+
+    let parsed_entry = match req
+        .project_entry_toml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_entry) => match parse_project_entry_toml(raw_entry) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(err) => Err(err),
+        },
+        None => Ok(None),
+    };
+
+    let res = match parsed_entry {
+        Ok(None) => validate_onboarding_configs(&req.repo_toml, None, None, None),
+        Ok(Some(entry)) => {
+            let mut errors = Vec::new();
+            let preview_reports = match state.ruleset_reconciler.clone() {
+                Some(reconciler) => {
+                    let cached_app_ids = state.app_ids_by_owner.clone();
+                    let state_dir_for_ids = state.state_dir.clone();
+                    let entry_clone = entry.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        let live_ids = resolve_live_app_ids_by_owner(
+                            state_dir_for_ids.as_deref(),
+                            &cached_app_ids,
+                        )
+                        .map_err(|e| vec![e])?;
+                        preview_onboarding_rulesets(&entry_clone, reconciler.as_ref(), &live_ids)
+                    })
+                    .await
+                    {
+                        Ok(Ok(reports)) => Some(reports),
+                        Ok(Err(errs)) => {
+                            errors.extend(errs);
+                            None
+                        }
+                        Err(err) => {
+                            errors.push(format!("rulesets preview task failed: {err}"));
+                            None
+                        }
+                    }
+                }
+                None => {
+                    errors.push(
+                        "GitHub ruleset/branch-protection reconciler is not configured for onboarding validation"
+                            .into(),
+                    );
+                    None
+                }
+            };
+            let dry_run_sha = match state.state_dir.clone() {
+                Some(state_dir) => {
+                    let entry_clone = entry.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        dry_run_onboarding_registry_merge(&state_dir, &entry_clone)
+                    })
+                    .await
+                    {
+                        Ok(Ok(sha)) => Some(sha),
+                        Ok(Err(errs)) => {
+                            errors.extend(errs);
+                            None
+                        }
+                        Err(err) => {
+                            errors.push(format!("dry-run registry validation task failed: {err}"));
+                            None
+                        }
+                    }
+                }
+                None => {
+                    errors.push(
+                        "host state_dir is not configured for disposable dry-run projects.toml validation"
+                            .into(),
+                    );
+                    None
+                }
+            };
+            let base_sha_opt = req
+                .base_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let dry_run_checks_sha = if let Some(ref base_sha) = base_sha_opt {
+                if !is_valid_40_hex_sha(base_sha) {
+                    errors.push(format!(
+                        "base_sha must be a 40-hex commit SHA (got '{base_sha}')"
+                    ));
+                    None
+                } else {
+                    match (
+                        state.state_dir.clone(),
+                        entry.repos.iter().find(|r| r.role == RepoRole::Primary),
+                        RepoConfig::from_toml_str(&req.repo_toml),
+                    ) {
+                        (Some(state_dir), Some(primary), Ok(repo_cfg)) => {
+                            let verifier = Arc::clone(&state.dry_run_check_verifier);
+                            let owner = primary.owner.clone();
+                            let repo = primary.name.clone();
+                            let sha_owned = base_sha.clone();
+                            let repo_toml_sha = sha256_hex(req.repo_toml.as_bytes());
+                            match tokio::task::spawn_blocking(move || {
+                                verifier.verify_dry_run_checks(
+                                    &state_dir,
+                                    &owner,
+                                    &repo,
+                                    &sha_owned,
+                                    &repo_toml_sha,
+                                    &repo_cfg,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(digest)) => Some(digest),
+                                Ok(Err(reason)) => {
+                                    errors.push(reason);
+                                    None
+                                }
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "disposable Runner dry-run receipt check failed: {err}"
+                                    ));
+                                    None
+                                }
+                            }
+                        }
+                        (None, _, _) => {
+                            errors.push(
+                                "host state_dir is not configured for disposable Runner receipt verification"
+                                    .into(),
+                            );
+                            None
+                        }
+                        (_, None, _) => {
+                            errors.push(
+                                "project_entry_toml must include a primary repository".into(),
+                            );
+                            None
+                        }
+                        (_, _, Err(_)) => None,
+                    }
+                }
+            } else {
+                None
+            };
+
+            let combined = if base_sha_opt.is_some() {
+                match (
+                    preview_reports.as_deref(),
+                    dry_run_sha.as_deref(),
+                    dry_run_checks_sha.as_deref(),
+                ) {
+                    (Some(previews), Some(reg_sha), Some(checks_sha)) => {
+                        compute_enrollment_validation_evidence(
+                            &req.repo_toml,
+                            &entry,
+                            previews,
+                            reg_sha,
+                            checks_sha,
+                        )
+                    }
+                    _ => match validate_onboarding_configs(
+                        &req.repo_toml,
+                        Some(&entry),
+                        preview_reports.as_deref(),
+                        dry_run_sha.as_deref(),
+                    ) {
+                        Ok(_) => Err(Vec::new()),
+                        Err(errs) => Err(errs),
+                    },
+                }
+            } else {
+                validate_onboarding_configs(
+                    &req.repo_toml,
+                    Some(&entry),
+                    preview_reports.as_deref(),
+                    dry_run_sha.as_deref(),
+                )
+            };
+            match combined {
+                Ok(digest) if errors.is_empty() => Ok(digest),
+                Ok(_) => Err(errors),
+                Err(mut cfg_errs) => {
+                    cfg_errs.extend(errors);
+                    Err(cfg_errs)
+                }
+            }
+        }
+        Err(entry_err) => {
+            let mut errors = match validate_onboarding_configs(&req.repo_toml, None, None, None) {
+                Ok(_) => Vec::new(),
+                Err(repo_errs) => repo_errs,
+            };
+            errors.push(entry_err);
+            Err(errors)
+        }
+    };
+
+    match res {
+        Ok(evidence) => json_no_store(
             StatusCode::OK,
             &OnboardingValidateResponse {
                 valid: true,
                 validation_evidence_sha256: Some(evidence),
-                errors,
+                errors: Vec::new(),
             },
-        )
-    } else {
-        json_no_store(
+        ),
+        Err(errors) => json_no_store(
             StatusCode::OK,
             &OnboardingValidateResponse {
                 valid: false,
                 validation_evidence_sha256: None,
                 errors,
             },
-        )
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AuthorizeInceptionEnrollRequest {
+    /// Selected repository slug or 1-based choice (`"1"`, `"2"`, `"3"`, or exact slug).
+    pub choice: Option<String>,
+    /// Optional alias for `choice`.
+    pub slug: Option<String>,
+    /// Optional inbox thread ID (defaults to the path `inception_id`).
+    pub thread_id: Option<String>,
+    /// Optional cursor ID to record in `ui_inbox_state`.
+    pub cursor_id: Option<i64>,
+}
+
+fn canonical_inception_workflow_id(raw_id: &str) -> String {
+    let trimmed = raw_id.trim();
+    if trimmed.starts_with("workitem/inception/") {
+        trimmed.to_string()
+    } else {
+        workitem_inception_workflow_id(trimmed)
     }
 }
 
 /// `POST /local/v1/inception/{id}/authorize-enroll` — Local Mac UDS only (Spec §3.1, §3.4).
+/// Authorizes greenfield inception slug selection & `projects.toml` enrollment by validating
+/// against recorded `inception-options@1` candidates and signaling `WorkItemWorkflow::pick_inception_slug`.
 pub async fn handle_authorize_inception_enroll(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath(inception_id): AxumPath<String>,
+    body: Option<Json<AuthorizeInceptionEnrollRequest>>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::InceptionEnrollProjectsToml) {
         return resp;
     }
-    if state.orchestrator.is_none() {
+    let Some(orchestrator) = state.orchestrator.clone() else {
         return json_no_store(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({
@@ -1549,14 +2431,110 @@ pub async fn handle_authorize_inception_enroll(
                 "code": "orchestrator_unavailable",
             }),
         );
+    };
+
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let raw_id = inception_id.trim().to_string();
+    let raw_choice = req
+        .choice
+        .as_deref()
+        .or(req.slug.as_deref())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if raw_id.is_empty() || raw_choice.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "inception id and non-empty 'choice' (or 'slug') are required" }),
+        );
     }
+    let workflow_id = canonical_inception_workflow_id(&raw_id);
+
+    let thread_id = req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| workflow_id.clone());
+
+    let (candidates_opt, already_answered) = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        let events = match guard.list_ui_thread_events(&thread_id, 50) {
+            Ok(evts) => evts,
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("ledger error: {err}") }),
+                );
+            }
+        };
+        let inbox_st = match guard.get_ui_inbox_state(&thread_id) {
+            Ok(st) => st,
+            Err(err) => {
+                return json_no_store(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": format!("ledger error: {err}") }),
+                );
+            }
+        };
+        let latest_opts = events
+            .iter()
+            .rev()
+            .find(|e| e.block_schema == INCEPTION_OPTIONS_BLOCK_SCHEMA);
+        let already = match (latest_opts, inbox_st.and_then(|s| s.last_reply_cursor)) {
+            (Some(evt), Some(replied_cur)) => replied_cur >= evt.cursor_id,
+            _ => false,
+        };
+        let cands = latest_opts
+            .and_then(|e| e.payload.get("candidates"))
+            .and_then(|v| serde_json::from_value::<Vec<SlugOption>>(v.clone()).ok());
+        (cands, already)
+    };
+
+    if already_answered {
+        return conflict_response(
+            format!("inception slug already selected for '{workflow_id}'"),
+            "inception_already_selected",
+            None,
+            None,
+            None,
+        );
+    }
+
+    let selected_slug = if let Some(candidates) = candidates_opt {
+        match resolve_inception_slug_choice(&raw_choice, &candidates) {
+            Ok(picked) => picked.slug,
+            Err(msg) => return json_no_store(StatusCode::BAD_REQUEST, &json!({ "error": msg })),
+        }
+    } else {
+        raw_choice
+    };
+
+    if let Err(err) = orchestrator
+        .pick_inception_slug(workflow_id.clone(), selected_slug.clone())
+        .await
+    {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": format!("failed to signal inception enrollment authorization: {err}") }),
+        );
+    }
+
+    let now_ms = current_unix_ms();
+    {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        let _ = guard.record_ui_inbox_thread_reply(&thread_id, req.cursor_id, now_ms);
+    }
+
     json_no_store(
-        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::OK,
         &json!({
-            "error": format!(
-                "direct inception authorize-enroll endpoint for '{inception_id}' is not implemented; use /local/v1/actions/inception/pick or an interactive approval card"
-            ),
-            "code": "not_implemented",
+            "status": "authorized",
+            "inception_id": raw_id,
+            "workflow_id": workflow_id,
+            "selected_slug": selected_slug,
+            "authorized_by": caller.principal(),
         }),
     )
 }
@@ -1574,7 +2552,288 @@ pub struct PatchProjectSettingsRequest {
     pub expected_registry_revision: Option<String>,
 }
 
-fn read_projects_toml_with_rev(state_dir: &Path) -> Result<(ProjectsConfig, String), (StatusCode, String)> {
+/// Render a deterministic, line-based canonical unified diff between `before_toml` and `after_toml`.
+///
+/// Used both when creating `projects.toml` approval proposals (`diff_text` / `diff_sha256`) and
+/// inside `RegistryFlockGuard` immediately prior to committing `projects.toml` so the reviewed
+/// diff is cryptographically bound to the exact executed mutation (Spec §1.6).
+pub fn render_projects_toml_canonical_diff(before_toml: &str, after_toml: &str) -> String {
+    if before_toml == after_toml {
+        return String::new();
+    }
+    let a: Vec<&str> = before_toml.lines().collect();
+    let b: Vec<&str> = after_toml.lines().collect();
+    let n = a.len();
+    let m = b.len();
+
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            if a[i] == b[j] {
+                dp[i][j] = dp[i + 1][j + 1] + 1;
+            } else {
+                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+            }
+        }
+    }
+
+    let mut out = String::from("--- a/projects.toml\n+++ b/projects.toml\n");
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(' ');
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push('-');
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+        } else {
+            out.push('+');
+            out.push_str(b[j]);
+            out.push('\n');
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push('-');
+        out.push_str(a[i]);
+        out.push('\n');
+        i += 1;
+    }
+    while j < m {
+        out.push('+');
+        out.push_str(b[j]);
+        out.push('\n');
+        j += 1;
+    }
+    out
+}
+
+/// Exclusive per-approval OS `flock` guard (`<state_dir>/approval-locks/<approval_id>.lock`, `0600`)
+/// fencing live approval execution (Phase-1 claim → execute → Phase-3 finalize) against concurrent
+/// startup crash recovery in another process (e.g., `tsf ingress` vs `tsf console helper`).
+pub struct ApprovalExecutionFlockGuard {
+    file: fs::File,
+}
+
+impl ApprovalExecutionFlockGuard {
+    pub fn lock_path(state_dir: &Path, approval_id: &str) -> Result<PathBuf, String> {
+        let trimmed = approval_id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.contains('\0')
+        {
+            return Err(format!("unsafe approval_id '{approval_id}'"));
+        }
+        Ok(state_dir
+            .join("approval-locks")
+            .join(format!("{trimmed}.lock")))
+    }
+
+    /// Attempt non-blocking exclusive OS `flock(LOCK_EX | LOCK_NB)`.
+    ///
+    /// Returns:
+    /// - `Ok(Some(guard))` when the lock was acquired exclusively,
+    /// - `Ok(None)` when another live process currently holds the lock (`EWOULDBLOCK`),
+    /// - `Err(msg)` on invalid `approval_id` or OS/filesystem I/O error.
+    pub fn try_acquire(state_dir: &Path, approval_id: &str) -> Result<Option<Self>, String> {
+        let lock_path = Self::lock_path(state_dir, approval_id)?;
+        let dir = lock_path
+            .parent()
+            .ok_or_else(|| "missing approval-locks parent directory".to_string())?;
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create approval-locks dir {}: {e}", dir.display()))?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open approval lock {}: {e}", lock_path.display()))?;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+
+        // SAFETY: `file` owns a valid open file descriptor for the lifetime of the guard.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(format!(
+                "flock(LOCK_EX|LOCK_NB) failed on {}: {err}",
+                lock_path.display()
+            ));
+        }
+        Ok(Some(Self { file }))
+    }
+}
+
+impl Drop for ApprovalExecutionFlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` is a valid open file descriptor locked by `try_acquire`.
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Verified live default-branch HEAD commit and pinned `.tsf.toml` contents/SHA-256 for `onboarding.enroll`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRepoHead {
+    pub default_branch: String,
+    pub head_sha: String,
+    pub tsf_toml_raw: String,
+    pub tsf_toml_sha256: String,
+}
+
+/// Live GitHub/git verifier enforced fail-closed before committing `onboarding.enroll` into `projects.toml`.
+pub trait OnboardingRepoHeadVerifier: Send + Sync {
+    fn verify_live_head_and_tsf_toml<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        expected_base_sha: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>>;
+}
+
+/// Production [`OnboardingRepoHeadVerifier`] backed by the authenticated host `gh` CLI.
+#[derive(Debug, Clone)]
+pub struct LiveGhOnboardingRepoHeadVerifier {
+    gh_bin: PathBuf,
+}
+
+impl Default for LiveGhOnboardingRepoHeadVerifier {
+    fn default() -> Self {
+        let homebrew = PathBuf::from("/opt/homebrew/bin/gh");
+        let gh_bin = if homebrew.exists() {
+            homebrew
+        } else {
+            PathBuf::from("gh")
+        };
+        Self { gh_bin }
+    }
+}
+
+impl LiveGhOnboardingRepoHeadVerifier {
+    pub fn new(gh_bin: impl Into<PathBuf>) -> Self {
+        Self {
+            gh_bin: gh_bin.into(),
+        }
+    }
+
+    fn run_gh_api(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(&self.gh_bin)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to invoke '{}' for live repo verification: {e}", self.gh_bin.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "gh {:?} failed (exit {:?}): {stderr}",
+                args,
+                out.status.code()
+            ));
+        }
+        String::from_utf8(out.stdout)
+            .map_err(|e| format!("non-UTF-8 output from gh {:?}: {e}", args))
+    }
+}
+
+impl OnboardingRepoHeadVerifier for LiveGhOnboardingRepoHeadVerifier {
+    fn verify_live_head_and_tsf_toml<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+        expected_base_sha: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedRepoHead, String>> + Send + 'a>> {
+        let verifier = self.clone();
+        let owner = owner.to_string();
+        let repo = repo.to_string();
+        let expected_sha = expected_base_sha.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || -> Result<VerifiedRepoHead, String> {
+                let repo_endpoint = format!("repos/{owner}/{repo}");
+                let repo_json_raw = verifier.run_gh_api(&["api", &repo_endpoint])?;
+                let repo_json: serde_json::Value = serde_json::from_str(&repo_json_raw)
+                    .map_err(|e| format!("invalid GitHub repo JSON for '{owner}/{repo}': {e}"))?;
+                let default_branch = repo_json
+                    .get("default_branch")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("GitHub repo '{owner}/{repo}' response missing default_branch")
+                    })?
+                    .to_string();
+
+                let head_endpoint = format!("repos/{owner}/{repo}/commits/{default_branch}");
+                let head_json_raw = verifier.run_gh_api(&["api", &head_endpoint])?;
+                let head_json: serde_json::Value = serde_json::from_str(&head_json_raw)
+                    .map_err(|e| {
+                        format!(
+                            "invalid GitHub commit JSON for '{owner}/{repo}@{default_branch}': {e}"
+                        )
+                    })?;
+                let live_head_sha = head_json
+                    .get("sha")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_valid_40_hex_sha(s))
+                    .ok_or_else(|| {
+                        format!(
+                            "GitHub default branch '{owner}/{repo}@{default_branch}' missing valid 40-hex HEAD sha"
+                        )
+                    })?
+                    .to_string();
+
+                if !live_head_sha.eq_ignore_ascii_case(&expected_sha) {
+                    return Err(format!(
+                        "default branch '{default_branch}' HEAD for '{owner}/{repo}' moved: expected base_sha '{expected_sha}', live HEAD '{live_head_sha}'"
+                    ));
+                }
+
+                let tsf_toml_endpoint =
+                    format!("repos/{owner}/{repo}/contents/.tsf.toml?ref={expected_sha}");
+                let raw_tsf_toml = verifier.run_gh_api(&[
+                    "api",
+                    "-H",
+                    "Accept: application/vnd.github.raw+json",
+                    &tsf_toml_endpoint,
+                ])?;
+                RepoConfig::from_toml_str(&raw_tsf_toml).map_err(|e| {
+                    format!(
+                        "pinned .tsf.toml at '{owner}/{repo}@{expected_sha}' failed validation: {e}"
+                    )
+                })?;
+                let tsf_toml_sha256 = sha256_hex(raw_tsf_toml.as_bytes());
+                Ok(VerifiedRepoHead {
+                    default_branch,
+                    head_sha: live_head_sha,
+                    tsf_toml_raw: raw_tsf_toml,
+                    tsf_toml_sha256,
+                })
+            })
+            .await
+            .map_err(|e| format!("live repo verification task failed: {e}"))?
+        })
+    }
+}
+
+fn is_valid_40_hex_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_projects_toml_raw_and_rev(
+    state_dir: &Path,
+) -> Result<(ProjectsConfig, String, String), (StatusCode, String)> {
     let path = state_dir.join("projects.toml");
     let raw = fs::read_to_string(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -1596,37 +2855,144 @@ fn read_projects_toml_with_rev(state_dir: &Path) -> Result<(ProjectsConfig, Stri
             format!("invalid projects.toml: {e}"),
         )
     })?;
-    Ok((cfg, rev))
+    Ok((cfg, raw, rev))
+}
+
+/// Durable operation-specific evidence marker written inside `RegistryFlockGuard` alongside
+/// `projects.toml` mutations so crash recovery deterministically reconciles `uncertain_reconciling`
+/// approvals ONLY when exact `(operation_id, approval_id, operation, target, payload_sha256, diff_sha256)` match.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ApprovalExecutionEvidence {
+    operation_id: String,
+    approval_id: String,
+    operation: String,
+    target: String,
+    payload_sha256: String,
+    diff_sha256: String,
+    project_id: String,
+    previous_registry_revision: String,
+    resulting_registry_revision: String,
+    #[serde(default)]
+    reconciled_repos: Vec<String>,
+    recorded_at_ms: i64,
+}
+
+fn approval_evidence_path(state_dir: &Path, operation_id: &str) -> Result<PathBuf, String> {
+    let trimmed = operation_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(format!("unsafe operation_id '{operation_id}'"));
+    }
+    Ok(state_dir
+        .join("approval-evidence")
+        .join(format!("{trimmed}.json")))
+}
+
+fn write_approval_evidence_unlocked(
+    state_dir: &Path,
+    evidence: &ApprovalExecutionEvidence,
+    _lock: &RegistryFlockGuard,
+) -> Result<(), String> {
+    static NEXT_EVIDENCE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let path = approval_evidence_path(state_dir, &evidence.operation_id)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "missing approval-evidence parent directory".to_string())?;
+    fs::create_dir_all(dir).map_err(|e| format!("create approval-evidence dir: {e}"))?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+
+    let seq = NEXT_EVIDENCE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".{}.tmp.{}.{seq}",
+        evidence.operation_id,
+        std::process::id()
+    ));
+    let rendered = serde_json::to_vec_pretty(evidence)
+        .map_err(|e| format!("serialize approval evidence: {e}"))?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("open temp approval evidence: {e}"))?;
+    f.write_all(&rendered)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("write temp approval evidence: {e}"))?;
+    drop(f);
+    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp_path, &path).map_err(|e| format!("rename approval evidence: {e}"))?;
+    Ok(())
+}
+
+fn read_approval_evidence(
+    state_dir: &Path,
+    operation_id: &str,
+) -> Option<ApprovalExecutionEvidence> {
+    let path = approval_evidence_path(state_dir, operation_id).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let ev: ApprovalExecutionEvidence = serde_json::from_str(&raw).ok()?;
+    (ev.operation_id == operation_id).then_some(ev)
+}
+
+/// Cryptographic approval binding passed into atomic `projects.toml` mutations so reviewed
+/// `diff_sha256` is verified under `RegistryFlockGuard` before write and durable evidence is recorded after.
+struct ProjectsApprovalBinding<'a> {
+    operation_id: &'a str,
+    approval_id: &'a str,
+    operation: &'a str,
+    target: &'a str,
+    payload_sha256: &'a str,
+    diff_sha256: &'a str,
+}
+
+enum ProjectsMutationError {
+    /// Failed cleanly BEFORE mutating `projects.toml` (safe to record terminal `Failed`).
+    PreCommit { status: StatusCode, message: String },
+    /// `projects.toml` ALREADY committed atomically; a post-commit step errored (MUST record `Uncertain`).
+    PostCommitUncertain { message: String },
 }
 
 fn apply_project_settings_patch(
     state_dir: &Path,
     project_id: &str,
     req: &PatchProjectSettingsRequest,
-) -> Result<(ProjectEntry, String), (StatusCode, String)> {
+    approval_binding: Option<&ProjectsApprovalBinding<'_>>,
+) -> Result<(ProjectEntry, String), ProjectsMutationError> {
     if let Some(ref mode_str) = req.autonomy_mode {
         if mode_str.eq_ignore_ascii_case("autonomous_squash") {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "graduation into autonomous_squash is strictly CLI-only (tsf ctl project autonomy)"
-                    .into(),
-            ));
+            return Err(ProjectsMutationError::PreCommit {
+                status: StatusCode::FORBIDDEN,
+                message: "graduation into autonomous_squash is strictly CLI-only (tsf ctl project autonomy)".into(),
+            });
         }
         if !mode_str.eq_ignore_ascii_case("human_merge") {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("unsupported autonomy_mode '{mode_str}'; only 'human_merge' is permitted via Console API"),
-            ));
+            return Err(ProjectsMutationError::PreCommit {
+                status: StatusCode::BAD_REQUEST,
+                message: format!("unsupported autonomy_mode '{mode_str}'; only 'human_merge' is permitted via Console API"),
+            });
         }
     }
     if let Some(ref fp) = req.feature_planning {
-        fp.validate()
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid feature_planning: {e}")))?;
+        fp.validate().map_err(|e| ProjectsMutationError::PreCommit {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("invalid feature_planning: {e}"),
+        })?;
     }
 
-    let lock = RegistryFlockGuard::acquire(state_dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let (mut cfg, current_rev) = read_projects_toml_with_rev(state_dir)?;
+    let lock = RegistryFlockGuard::acquire(state_dir).map_err(|e| {
+        ProjectsMutationError::PreCommit {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e,
+        }
+    })?;
+    let (mut cfg, current_raw, current_rev) = read_projects_toml_raw_and_rev(state_dir)
+        .map_err(|(status, message)| ProjectsMutationError::PreCommit { status, message })?;
     if let Some(expected_rev) = req
         .expected_registry_revision
         .as_deref()
@@ -1634,10 +3000,12 @@ fn apply_project_settings_patch(
         .filter(|s| !s.is_empty())
         && expected_rev != current_rev
     {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("projects.toml registry_revision mismatch: expected '{expected_rev}', current '{current_rev}'"),
-        ));
+        return Err(ProjectsMutationError::PreCommit {
+            status: StatusCode::CONFLICT,
+            message: format!(
+                "projects.toml registry_revision mismatch: expected '{expected_rev}', current '{current_rev}'"
+            ),
+        });
     }
 
     let Some(project) = cfg
@@ -1645,10 +3013,10 @@ fn apply_project_settings_patch(
         .iter_mut()
         .find(|p| p.project_id == project_id)
     else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("project '{project_id}' is not enrolled in projects.toml"),
-        ));
+        return Err(ProjectsMutationError::PreCommit {
+            status: StatusCode::NOT_FOUND,
+            message: format!("project '{project_id}' is not enrolled in projects.toml"),
+        });
     };
 
     if req.autonomy_mode.is_some() {
@@ -1677,14 +3045,64 @@ fn apply_project_settings_patch(
     }
 
     let updated_entry = project.clone();
-    cfg.validate()
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid project settings: {e}")))?;
-    write_projects_toml_unlocked(state_dir, &cfg, &lock)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let after_toml = cfg.to_toml_string().map_err(|e| ProjectsMutationError::PreCommit {
+        status: StatusCode::BAD_REQUEST,
+        message: format!("invalid project settings: {e}"),
+    })?;
 
-    let new_raw = fs::read_to_string(state_dir.join("projects.toml"))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let new_rev = format!("sha256:{}", sha256_hex(new_raw.as_bytes()));
+    if let Some(binding) = approval_binding {
+        let canonical_diff = render_projects_toml_canonical_diff(&current_raw, &after_toml);
+        if canonical_diff.is_empty() {
+            return Err(ProjectsMutationError::PreCommit {
+                status: StatusCode::CONFLICT,
+                message: "projects.settings.patch produced an empty canonical diff; refusing to execute no-op approval".into(),
+            });
+        }
+        let actual_diff_sha256 = sha256_hex(canonical_diff.as_bytes());
+        if actual_diff_sha256 != binding.diff_sha256 {
+            return Err(ProjectsMutationError::PreCommit {
+                status: StatusCode::CONFLICT,
+                message: format!(
+                    "reviewed diff_sha256 mismatch: manifest expects '{}', computed canonical diff is '{actual_diff_sha256}'",
+                    binding.diff_sha256
+                ),
+            });
+        }
+    }
+
+    let new_rev = format!("sha256:{}", sha256_hex(after_toml.as_bytes()));
+    write_projects_toml_rendered_unlocked(state_dir, &after_toml, &lock).map_err(|e| {
+        ProjectsMutationError::PreCommit {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e,
+        }
+    })?;
+
+    // POST-COMMIT BOUNDARY: `projects.toml` is now durably updated on disk. Any error from here
+    // onward MUST be classified as `PostCommitUncertain` (never terminal `Failed`).
+    if let Some(binding) = approval_binding {
+        let evidence = ApprovalExecutionEvidence {
+            operation_id: binding.operation_id.to_string(),
+            approval_id: binding.approval_id.to_string(),
+            operation: binding.operation.to_string(),
+            target: binding.target.to_string(),
+            payload_sha256: binding.payload_sha256.to_string(),
+            diff_sha256: binding.diff_sha256.to_string(),
+            project_id: updated_entry.project_id.clone(),
+            previous_registry_revision: current_rev,
+            resulting_registry_revision: new_rev.clone(),
+            reconciled_repos: Vec::new(),
+            recorded_at_ms: current_unix_ms(),
+        };
+        if let Err(err) = write_approval_evidence_unlocked(state_dir, &evidence, &lock) {
+            return Err(ProjectsMutationError::PostCommitUncertain {
+                message: format!(
+                    "projects.toml committed ({new_rev}) for '{}' but failed to persist durable approval evidence: {err}",
+                    updated_entry.project_id
+                ),
+            });
+        }
+    }
     Ok((updated_entry, new_rev))
 }
 
@@ -1719,7 +3137,7 @@ pub async fn handle_patch_project_settings(
 
     let project_id_owned = project_id.trim().to_string();
     let res = tokio::task::spawn_blocking(move || {
-        apply_project_settings_patch(&state_dir, &project_id_owned, &req)
+        apply_project_settings_patch(&state_dir, &project_id_owned, &req, None)
     })
     .await;
 
@@ -1742,7 +3160,13 @@ pub async fn handle_patch_project_settings(
                 }),
             )
         }
-        Ok(Err((status, msg))) => json_no_store(status, &json!({ "error": msg })),
+        Ok(Err(ProjectsMutationError::PreCommit { status, message })) => {
+            json_no_store(status, &json!({ "error": message }))
+        }
+        Ok(Err(ProjectsMutationError::PostCommitUncertain { message })) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": message }),
+        ),
         Err(err) => json_no_store(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": format!("project settings task failed: {err}") }),
@@ -1750,16 +3174,24 @@ pub async fn handle_patch_project_settings(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PublishPublicRequest {
+    /// Strict SemVer tag (`vMAJOR.MINOR.PATCH`) to publish to the paired `public_release` repo.
+    pub tag: Option<String>,
+}
+
 /// `POST /local/v1/projects/{id}/publish-public` — Local Mac UDS only (Spec §3.1, §3.4).
+/// Dispatches `workitem/<owner>/<primary>/release/<vX.Y.Z>` via `UiReleaseClient::publish_public`.
 pub async fn handle_publish_public(
     State(state): State<Arc<UiConsoleState>>,
     Extension(caller): Extension<AuthenticatedCaller>,
     AxumPath(project_id): AxumPath<String>,
+    body: Option<Json<PublishPublicRequest>>,
 ) -> Response {
     if let Err(resp) = require_authority(&caller, ConsoleOperation::ReleasePublishPublic) {
         return resp;
     }
-    if state.release_client.is_none() {
+    let Some(release_client) = state.release_client.clone() else {
         return json_no_store(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({
@@ -1767,20 +3199,52 @@ pub async fn handle_publish_public(
                 "code": "release_dispatcher_unavailable",
             }),
         );
+    };
+    let tag = body
+        .and_then(|Json(r)| r.tag)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if tag.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": "missing required SemVer 'tag' (e.g. {\"tag\":\"v1.2.0\"})",
+            }),
+        );
     }
-    json_no_store(
-        StatusCode::NOT_IMPLEMENTED,
-        &json!({
-            "error": format!(
-                "direct publish-public endpoint for '{project_id}' is not yet wired to a post-tag publisher"
-            ),
-            "code": "not_implemented",
-        }),
-    )
+
+    match release_client
+        .publish_public(project_id.trim().to_string(), tag)
+        .await
+    {
+        Ok(report) => json_no_store(
+            StatusCode::ACCEPTED,
+            &json!({
+                "status": "dispatched",
+                "project_id": report.project_id,
+                "primary_repo": report.primary_repo,
+                "public_release_repo": report.public_release_repo,
+                "tag": report.tag,
+                "workflow_id": report.workflow_id,
+                "authorized_by": caller.principal(),
+            }),
+        ),
+        Err(ProjectCliError::Config(err)) => {
+            json_no_store(StatusCode::BAD_REQUEST, &json!({ "error": err.to_string() }))
+        }
+        Err(ProjectCliError::Temporal(msg)) => json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": format!("Temporal dispatch failed: {msg}") }),
+        ),
+        Err(err) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// ApprovalOperationExecutor (Spec §1.6: real execution keyed by operation_id)
+// ApprovalOperationExecutor (Spec §1.6: real execution & crash reconciliation keyed by operation_id)
 // ---------------------------------------------------------------------------
 
 /// Context supplied to [`ApprovalOperationExecutor`] after durable Phase-1 claim (`approved_executing`).
@@ -1797,22 +3261,268 @@ pub struct ApprovalExecutionContext<'a> {
 pub enum ApprovalExecutionOutcome {
     Executed { summary: String },
     Failed { reason: String },
+    /// Mutation may have committed (or committed before a post-commit step failed); MUST NOT be
+    /// recorded as terminal `Failed` — transitions to `uncertain_reconciling` (`202 Accepted`).
+    Uncertain { reason: String },
     Unsupported { operation: String },
 }
 
-/// Explicit approval execution dispatcher keyed by `operation_id` and `manifest.operation`.
+/// Context supplied to [`ApprovalOperationExecutor::reconcile_uncertain`] during startup crash recovery.
+pub struct ApprovalReconciliationContext<'a> {
+    pub operation_id: &'a str,
+    pub manifest: &'a ApprovalManifest,
+    pub canonical_payload: &'a str,
+    pub state_dir: Option<&'a Path>,
+}
+
+/// Outcome of probing durable evidence / live host state for an `uncertain_reconciling` approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalReconciliationOutcome {
+    Executed { summary: String },
+    Failed { reason: String },
+    StillUncertain { diagnostic: String },
+}
+
+/// Explicit approval execution and crash-recovery reconciliation dispatcher keyed by `operation_id`.
 pub trait ApprovalOperationExecutor: Send + Sync {
     fn execute<'a>(
         &'a self,
         ctx: ApprovalExecutionContext<'a>,
     ) -> Pin<Box<dyn Future<Output = ApprovalExecutionOutcome> + Send + 'a>>;
+
+    fn reconcile_uncertain<'a>(
+        &'a self,
+        ctx: ApprovalReconciliationContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = ApprovalReconciliationOutcome> + Send + 'a>> {
+        let op = ctx.manifest.operation.clone();
+        Box::pin(async move {
+            ApprovalReconciliationOutcome::StillUncertain {
+                diagnostic: format!("no reconciler registered for operation '{op}'"),
+            }
+        })
+    }
+}
+
+fn required_console_operation_for_approval(operation: &str) -> Option<ConsoleOperation> {
+    match operation {
+        "projects.settings.patch" | "project.settings.patch" => {
+            Some(ConsoleOperation::ProjectSettingsPatch)
+        }
+        "onboarding.enroll" | "projects.enroll" => {
+            Some(ConsoleOperation::RepoOnboardingPreEnrollment)
+        }
+        _ => None,
+    }
+}
+
+fn manifest_target_matches_project(target: &str, project_id: &str) -> bool {
+    let t = target.trim();
+    let p = project_id.trim();
+    !p.is_empty()
+        && (t == p
+            || t == format!("project:{p}")
+            || t == format!("host:projects.toml:{p}"))
+}
+
+fn manifest_target_matches_enrollment(
+    target: &str,
+    project_id: &str,
+    primary_owner: &str,
+    primary_repo: &str,
+) -> bool {
+    let t = target.trim();
+    let p = project_id.trim();
+    let o = primary_owner.trim();
+    let r = primary_repo.trim();
+    if p.is_empty() || o.is_empty() || r.is_empty() {
+        return false;
+    }
+    let full_repo = format!("{o}/{r}");
+    t == format!("{p}:{full_repo}")
+        || t == format!("project:{p}:{full_repo}")
+        || t == format!("host:projects.toml:{p}:{full_repo}")
+        || (p == r && (t == full_repo || t == format!("host:projects.toml:{full_repo}")))
+}
+
+fn require_enrollment_base_sha(manifest: &ApprovalManifest) -> Result<&str, String> {
+    let sha = manifest
+        .base_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "manifest.base_sha (40-hex commit SHA) is required for onboarding.enroll".to_string()
+        })?;
+    if !is_valid_40_hex_sha(sha) {
+        return Err(format!(
+            "manifest.base_sha '{sha}' is not a valid 40-hex Git commit SHA"
+        ));
+    }
+    Ok(sha)
+}
+
+fn require_enrollment_validation_evidence_sha256(
+    manifest: &ApprovalManifest,
+) -> Result<&str, String> {
+    manifest
+        .validation_evidence_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "manifest.validation_evidence_sha256 (pinned .tsf.toml SHA-256) is required for onboarding.enroll"
+                .to_string()
+        })
+}
+
+fn verify_approval_payload_sha256(
+    manifest: &ApprovalManifest,
+    canonical_payload: &str,
+) -> Result<(), String> {
+    let actual_sha = sha256_hex(canonical_payload.as_bytes());
+    if actual_sha != manifest.payload_sha256 {
+        return Err(format!(
+            "approval payload_sha256 mismatch: expected '{}', computed '{actual_sha}'",
+            manifest.payload_sha256
+        ));
+    }
+    Ok(())
+}
+
+fn require_manifest_registry_revision(manifest: &ApprovalManifest) -> Result<&str, String> {
+    manifest
+        .registry_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "manifest.registry_revision is required for projects.toml CAS mutations".to_string()
+        })
+}
+
+fn verify_payload_sha_and_rev_bindings(
+    manifest: &ApprovalManifest,
+    raw_json: &serde_json::Value,
+    manifest_rev: &str,
+) -> Result<(), String> {
+    if let Some(obj) = raw_json.as_object() {
+        for rev_key in ["expected_registry_revision", "registry_revision"] {
+            if let Some(val) = obj.get(rev_key).and_then(|v| v.as_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && trimmed != manifest_rev {
+                    return Err(format!(
+                        "payload '{rev_key}' ('{trimmed}') does not match manifest.registry_revision ('{manifest_rev}')"
+                    ));
+                }
+            }
+        }
+
+        let manifest_base_sha = manifest
+            .base_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        for sha_key in ["base_sha", "pinned_sha"] {
+            if let Some(val) = obj.get(sha_key).and_then(|v| v.as_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    match manifest_base_sha {
+                        Some(expected) if expected == trimmed => {}
+                        Some(expected) => {
+                            return Err(format!(
+                                "payload '{sha_key}' ('{trimmed}') does not match manifest.base_sha ('{expected}')"
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "payload specifies '{sha_key}' ('{trimmed}') without manifest.base_sha binding"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ApprovedSettingsPayload {
+    project_id: String,
+    #[serde(flatten)]
+    patch: PatchProjectSettingsRequest,
 }
 
 /// Default production approval executor supporting real host-side `projects.toml` CAS mutations
-/// and returning [`ApprovalExecutionOutcome::Unsupported`] (`501 Not Implemented`) for operations
-/// whose executor is not wired yet rather than fabricating `executed`.
+/// with cryptographic payload/diff/target/base_sha/CAS binding verification, durable `operation_id`
+/// evidence, strict operation-specific startup reconciliation, and honest `501 Not Implemented`
+/// for unwired operations.
 #[derive(Debug, Default)]
 pub struct DefaultApprovalOperationExecutor;
+
+impl DefaultApprovalOperationExecutor {
+    /// Synchronously probe durable `approval-evidence/<operation_id>.json` to reconcile an
+    /// interrupted `uncertain_reconciling` approval with zero false positives and zero false failures:
+    /// - Reconciles `-> Executed` ONLY when durable operation-specific evidence exists AND matches
+    ///   `(operation_id, approval_id, operation, target, payload_sha256, diff_sha256)`.
+    /// - Otherwise ALWAYS returns `StillUncertain` (NEVER declares `Failed` merely because live
+    ///   `projects.toml` revision equals `manifest.registry_revision`, since a committed write
+    ///   followed by evidence-write failure and an independent revert produces that exact revision).
+    pub fn reconcile_uncertain_blocking(
+        operation_id: &str,
+        manifest: &ApprovalManifest,
+        _canonical_payload: &str,
+        state_dir: Option<&Path>,
+    ) -> ApprovalReconciliationOutcome {
+        if !matches!(
+            manifest.operation.as_str(),
+            "projects.settings.patch"
+                | "project.settings.patch"
+                | "onboarding.enroll"
+                | "projects.enroll"
+        ) {
+            return ApprovalReconciliationOutcome::StillUncertain {
+                diagnostic: format!(
+                    "operation '{}' cannot be conclusively probed on startup",
+                    manifest.operation
+                ),
+            };
+        }
+        let Some(state_dir) = state_dir else {
+            return ApprovalReconciliationOutcome::StillUncertain {
+                diagnostic: "host state_dir not configured; cannot probe approval evidence".into(),
+            };
+        };
+
+        if let Some(ev) = read_approval_evidence(state_dir, operation_id) {
+            if ev.operation_id == operation_id
+                && ev.approval_id == manifest.approval_id
+                && ev.operation == manifest.operation
+                && ev.target == manifest.target
+                && ev.payload_sha256 == manifest.payload_sha256
+                && ev.diff_sha256 == manifest.diff_sha256
+            {
+                return ApprovalReconciliationOutcome::Executed {
+                    summary: format!(
+                        "reconciled on startup from durable evidence: op={} updated projects.toml for '{}' ({})",
+                        ev.operation_id, ev.project_id, ev.resulting_registry_revision
+                    ),
+                };
+            }
+            return ApprovalReconciliationOutcome::StillUncertain {
+                diagnostic: format!(
+                    "durable evidence for op={operation_id} failed strict manifest binding check"
+                ),
+            };
+        }
+
+        ApprovalReconciliationOutcome::StillUncertain {
+            diagnostic: format!(
+                "no durable operation evidence found for op={operation_id}; keeping approval in uncertain_reconciling until operator reconciliation"
+            ),
+        }
+    }
+}
 
 impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
     fn execute<'a>(
@@ -1820,6 +3530,23 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
         ctx: ApprovalExecutionContext<'a>,
     ) -> Pin<Box<dyn Future<Output = ApprovalExecutionOutcome> + Send + 'a>> {
         Box::pin(async move {
+            if let Err(reason) =
+                verify_approval_payload_sha256(ctx.manifest, ctx.canonical_payload)
+            {
+                return ApprovalExecutionOutcome::Failed {
+                    reason: format!("op={}: {reason}", ctx.operation_id),
+                };
+            }
+
+            if let Some(required_op) =
+                required_console_operation_for_approval(&ctx.manifest.operation)
+                && let Err(err) = check_operation_authority(ctx.caller.authority, required_op)
+            {
+                return ApprovalExecutionOutcome::Failed {
+                    reason: format!("op={}: {err}", ctx.operation_id),
+                };
+            }
+
             match ctx.manifest.operation.as_str() {
                 "projects.settings.patch" | "project.settings.patch" => {
                     let Some(state_dir) = ctx.state.state_dir.clone() else {
@@ -1830,14 +3557,35 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         };
                     };
-                    #[derive(Deserialize)]
-                    struct ApprovedSettingsPayload {
-                        project_id: String,
-                        #[serde(flatten)]
-                        patch: PatchProjectSettingsRequest,
+                    let manifest_rev = match require_manifest_registry_revision(ctx.manifest) {
+                        Ok(r) => r.to_string(),
+                        Err(reason) => {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: {reason}", ctx.operation_id),
+                            };
+                        }
+                    };
+                    let raw_json: serde_json::Value =
+                        match serde_json::from_str(ctx.canonical_payload) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: invalid projects.settings.patch JSON: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        };
+                    if let Err(reason) =
+                        verify_payload_sha_and_rev_bindings(ctx.manifest, &raw_json, &manifest_rev)
+                    {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!("op={}: {reason}", ctx.operation_id),
+                        };
                     }
                     let mut parsed: ApprovedSettingsPayload =
-                        match serde_json::from_str(ctx.canonical_payload) {
+                        match serde_json::from_value(raw_json) {
                             Ok(p) => p,
                             Err(err) => {
                                 return ApprovalExecutionOutcome::Failed {
@@ -1848,27 +3596,61 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                                 };
                             }
                         };
-                    if parsed.patch.expected_registry_revision.is_none() {
-                        parsed.patch.expected_registry_revision =
-                            ctx.manifest.registry_revision.clone();
+                    if !manifest_target_matches_project(&ctx.manifest.target, &parsed.project_id) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: manifest target '{}' does not match payload project_id '{}'",
+                                ctx.operation_id, ctx.manifest.target, parsed.project_id
+                            ),
+                        };
                     }
+                    // Mandatory CAS strictly bound to manifest.registry_revision (never payload fallback).
+                    parsed.patch.expected_registry_revision = Some(manifest_rev);
                     let op_id = ctx.operation_id.to_string();
+                    let approval_id = ctx.manifest.approval_id.clone();
+                    let op_name = ctx.manifest.operation.clone();
+                    let target = ctx.manifest.target.clone();
+                    let payload_sha256 = ctx.manifest.payload_sha256.clone();
+                    let diff_sha256 = ctx.manifest.diff_sha256.clone();
                     let run = tokio::task::spawn_blocking(move || {
-                        apply_project_settings_patch(&state_dir, &parsed.project_id, &parsed.patch)
+                        let binding = ProjectsApprovalBinding {
+                            operation_id: &op_id,
+                            approval_id: &approval_id,
+                            operation: &op_name,
+                            target: &target,
+                            payload_sha256: &payload_sha256,
+                            diff_sha256: &diff_sha256,
+                        };
+                        apply_project_settings_patch(
+                            &state_dir,
+                            &parsed.project_id,
+                            &parsed.patch,
+                            Some(&binding),
+                        )
                     })
                     .await;
                     match run {
                         Ok(Ok((updated, new_rev))) => ApprovalExecutionOutcome::Executed {
                             summary: format!(
-                                "op={op_id} updated projects.toml for '{}' ({new_rev})",
-                                updated.project_id
+                                "op={} updated projects.toml for '{}' ({new_rev})",
+                                ctx.operation_id, updated.project_id
                             ),
                         },
-                        Ok(Err((_status, reason))) => ApprovalExecutionOutcome::Failed {
-                            reason: format!("op={op_id}: {reason}"),
-                        },
-                        Err(err) => ApprovalExecutionOutcome::Failed {
-                            reason: format!("op={op_id}: executor task failed: {err}"),
+                        Ok(Err(ProjectsMutationError::PreCommit { message, .. })) => {
+                            ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: {message}", ctx.operation_id),
+                            }
+                        }
+                        Ok(Err(ProjectsMutationError::PostCommitUncertain { message })) => {
+                            ApprovalExecutionOutcome::Uncertain {
+                                reason: format!("op={}: {message}", ctx.operation_id),
+                            }
+                        }
+                        Err(err) => ApprovalExecutionOutcome::Uncertain {
+                            reason: format!(
+                                "op={}: executor task join failed (commit state uncertain): {err}",
+                                ctx.operation_id
+                            ),
                         },
                     }
                 }
@@ -1881,7 +3663,51 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         };
                     };
-                    let entry: ProjectEntry = match serde_json::from_str(ctx.canonical_payload) {
+                    let manifest_rev = match require_manifest_registry_revision(ctx.manifest) {
+                        Ok(r) => r.to_string(),
+                        Err(reason) => {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: {reason}", ctx.operation_id),
+                            };
+                        }
+                    };
+                    let expected_base_sha = match require_enrollment_base_sha(ctx.manifest) {
+                        Ok(sha) => sha.to_string(),
+                        Err(reason) => {
+                            return ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: {reason}", ctx.operation_id),
+                            };
+                        }
+                    };
+                    let expected_validation_sha =
+                        match require_enrollment_validation_evidence_sha256(ctx.manifest) {
+                            Ok(sha) => sha.to_string(),
+                            Err(reason) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!("op={}: {reason}", ctx.operation_id),
+                                };
+                            }
+                        };
+                    let raw_json: serde_json::Value =
+                        match serde_json::from_str(ctx.canonical_payload) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                return ApprovalExecutionOutcome::Failed {
+                                    reason: format!(
+                                        "op={}: invalid onboarding.enroll JSON: {err}",
+                                        ctx.operation_id
+                                    ),
+                                };
+                            }
+                        };
+                    if let Err(reason) =
+                        verify_payload_sha_and_rev_bindings(ctx.manifest, &raw_json, &manifest_rev)
+                    {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!("op={}: {reason}", ctx.operation_id),
+                        };
+                    }
+                    let entry: ProjectEntry = match serde_json::from_value(raw_json) {
                         Ok(e) => e,
                         Err(err) => {
                             return ApprovalExecutionOutcome::Failed {
@@ -1892,6 +3718,33 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             };
                         }
                     };
+                    let Some(primary_repo) =
+                        entry.repos.iter().find(|r| r.role == RepoRole::Primary)
+                    else {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: onboarding.enroll payload must include a primary repository",
+                                ctx.operation_id
+                            ),
+                        };
+                    };
+                    if !manifest_target_matches_enrollment(
+                        &ctx.manifest.target,
+                        &entry.project_id,
+                        &primary_repo.owner,
+                        &primary_repo.name,
+                    ) {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: manifest target '{}' must bind both project_id '{}' and primary repo '{}/{}'",
+                                ctx.operation_id,
+                                ctx.manifest.target,
+                                entry.project_id,
+                                primary_repo.owner,
+                                primary_repo.name
+                            ),
+                        };
+                    }
                     if entry.autonomy_mode == AutonomyMode::AutonomousSquash {
                         return ApprovalExecutionOutcome::Failed {
                             reason: format!(
@@ -1900,61 +3753,380 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                             ),
                         };
                     }
-                    let expected_rev = ctx.manifest.registry_revision.clone();
-                    let op_id = ctx.operation_id.to_string();
-                    let run = tokio::task::spawn_blocking(move || -> Result<String, String> {
-                        let lock = RegistryFlockGuard::acquire(&state_dir)?;
-                        let projects_path = state_dir.join("projects.toml");
-                        let (mut cfg, current_rev) = if projects_path.exists() {
-                            read_projects_toml_with_rev(&state_dir).map_err(|(_, m)| m)?
-                        } else {
-                            (
-                                ProjectsConfig {
-                                    version: 1,
-                                    projects: Vec::new(),
-                                },
-                                format!("sha256:{}", sha256_hex(b"")),
-                            )
+
+                    let Some(expected_policy_revision) = ctx
+                        .manifest
+                        .policy_revision
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: onboarding.enroll requires non-empty manifest.policy_revision binding effective protection policy",
+                                ctx.operation_id
+                            ),
                         };
-                        if let Some(exp) = expected_rev
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            && exp != current_rev
-                        {
-                            return Err(format!(
-                                "projects.toml registry_revision mismatch: expected '{exp}', current '{current_rev}'"
-                            ));
-                        }
-                        if cfg
-                            .projects
-                            .iter()
-                            .any(|p| p.project_id == entry.project_id)
-                        {
-                            return Err(format!(
-                                "project '{}' is already enrolled in projects.toml",
-                                entry.project_id
-                            ));
-                        }
-                        let enrolled_id = entry.project_id.clone();
-                        cfg.projects.push(entry);
-                        cfg.validate().map_err(|e| format!("invalid projects.toml: {e}"))?;
-                        write_projects_toml_unlocked(&state_dir, &cfg, &lock)?;
-                        let new_raw = fs::read_to_string(&projects_path)
-                            .map_err(|e| format!("read back projects.toml: {e}"))?;
-                        let new_rev = format!("sha256:{}", sha256_hex(new_raw.as_bytes()));
-                        Ok(format!(
-                            "op={op_id} enrolled '{enrolled_id}' into projects.toml ({new_rev})"
-                        ))
-                    })
+                    };
+
+                    let Some(ruleset_reconciler) = ctx.state.ruleset_reconciler.clone() else {
+                        return ApprovalExecutionOutcome::Failed {
+                            reason: format!(
+                                "op={}: GitHub ruleset/branch-protection reconciler is not configured (fail closed for onboarding.enroll)",
+                                ctx.operation_id
+                            ),
+                        };
+                    };
+
+                    let runtime_handle = tokio::runtime::Handle::current();
+                    let repo_head_verifier = Arc::clone(&ctx.state.repo_head_verifier);
+                    let dry_run_check_verifier = Arc::clone(&ctx.state.dry_run_check_verifier);
+                    let cached_app_ids_by_owner = ctx.state.app_ids_by_owner.clone();
+                    let primary_owner = primary_repo.owner.clone();
+                    let primary_name = primary_repo.name.clone();
+
+                    let op_id = ctx.operation_id.to_string();
+                    let approval_id = ctx.manifest.approval_id.clone();
+                    let op_name = ctx.manifest.operation.clone();
+                    let target = ctx.manifest.target.clone();
+                    let payload_sha256 = ctx.manifest.payload_sha256.clone();
+                    let diff_sha256 = ctx.manifest.diff_sha256.clone();
+                    let run = tokio::task::spawn_blocking(
+                        move || -> Result<String, ProjectsMutationError> {
+                            // Acquire `RegistryFlockGuard` BEFORE live HEAD/.tsf.toml verification,
+                            // cross-config validation, GitHub ruleset reconciliation, and write so a
+                            // default-branch advance during lock contention cannot slip past commit.
+                            let lock = RegistryFlockGuard::acquire(&state_dir).map_err(|e| {
+                                ProjectsMutationError::PreCommit {
+                                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                                    message: e,
+                                }
+                            })?;
+                            let projects_path = state_dir.join("projects.toml");
+                            let (mut cfg, current_raw, current_rev) = if projects_path.exists() {
+                                read_projects_toml_raw_and_rev(&state_dir).map_err(
+                                    |(status, message)| ProjectsMutationError::PreCommit {
+                                        status,
+                                        message,
+                                    },
+                                )?
+                            } else {
+                                (
+                                    ProjectsConfig {
+                                        version: 1,
+                                        projects: Vec::new(),
+                                    },
+                                    String::new(),
+                                    format!("sha256:{}", sha256_hex(b"")),
+                                )
+                            };
+                            if manifest_rev != current_rev {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "projects.toml registry_revision mismatch: expected '{manifest_rev}', current '{current_rev}'"
+                                    ),
+                                });
+                            }
+                            if cfg
+                                .projects
+                                .iter()
+                                .any(|p| p.project_id == entry.project_id)
+                            {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "project '{}' is already enrolled in projects.toml",
+                                        entry.project_id
+                                    ),
+                                });
+                            }
+                            let enrolled_id = entry.project_id.clone();
+                            cfg.projects.push(entry.clone());
+                            let after_toml = cfg.to_toml_string().map_err(|e| {
+                                ProjectsMutationError::PreCommit {
+                                    status: StatusCode::BAD_REQUEST,
+                                    message: format!("invalid projects.toml: {e}"),
+                                }
+                            })?;
+                            let canonical_diff =
+                                render_projects_toml_canonical_diff(&current_raw, &after_toml);
+                            if canonical_diff.is_empty() {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: "onboarding.enroll produced an empty canonical diff"
+                                        .into(),
+                                });
+                            }
+                            let actual_diff_sha256 = sha256_hex(canonical_diff.as_bytes());
+                            if actual_diff_sha256 != diff_sha256 {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "reviewed diff_sha256 mismatch: manifest expects '{diff_sha256}', computed canonical diff is '{actual_diff_sha256}'"
+                                    ),
+                                });
+                            }
+
+                            // Fail-closed live default-branch HEAD, pinned `.tsf.toml` cross-config
+                            // validation (`RepoConfig::validate_against_project`), and canonical
+                            // `validation_evidence_sha256` verification UNDER `RegistryFlockGuard`.
+                            let verified_head = runtime_handle
+                                .block_on(repo_head_verifier.verify_live_head_and_tsf_toml(
+                                    &primary_owner,
+                                    &primary_name,
+                                    &expected_base_sha,
+                                ))
+                                .map_err(|reason| ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "live repo HEAD / .tsf.toml verification failed: {reason}"
+                                    ),
+                                })?;
+                            if !verified_head
+                                .head_sha
+                                .eq_ignore_ascii_case(&expected_base_sha)
+                            {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "live default-branch '{}' HEAD '{}' does not match manifest.base_sha '{expected_base_sha}'",
+                                        verified_head.default_branch, verified_head.head_sha
+                                    ),
+                                });
+                            }
+                            let raw_tsf_sha = sha256_hex(verified_head.tsf_toml_raw.as_bytes());
+                            if raw_tsf_sha != verified_head.tsf_toml_sha256 {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "pinned .tsf.toml content digest '{raw_tsf_sha}' does not match verifier sha256 '{}'",
+                                        verified_head.tsf_toml_sha256
+                                    ),
+                                });
+                            }
+                            // Verify isolated disposable Runner dry-run `[preflight]` + `[[checks]]`
+                            // receipt at exact pinned `(owner/repo, base_sha, tsf_toml_sha256)`
+                            // AND bind it with live `dry_run: true` GitHub Rulesets preview +
+                            // disposable `projects.toml` merge digest into `validation_evidence_sha256`
+                            // BEFORE authorizing ANY live GitHub mutation (Spec §6.2).
+                            let parsed_repo_cfg = RepoConfig::from_toml_str(&verified_head.tsf_toml_raw)
+                                .map_err(|err| ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "pinned .tsf.toml parse/validation failed for '{}': {err}",
+                                        entry.project_id
+                                    ),
+                                })?;
+                            parsed_repo_cfg
+                                .validate_against_project(&entry)
+                                .map_err(|err| ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "pinned .tsf.toml cross-config validation failed for '{}': {err}",
+                                        entry.project_id
+                                    ),
+                                })?;
+                            let dry_run_checks_sha = dry_run_check_verifier
+                                .verify_dry_run_checks(
+                                    &state_dir,
+                                    &primary_owner,
+                                    &primary_name,
+                                    &expected_base_sha,
+                                    &verified_head.tsf_toml_sha256,
+                                    &parsed_repo_cfg,
+                                )
+                                .map_err(|reason| ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "disposable Runner dry-run check evidence verification failed for '{}': {reason}",
+                                        entry.project_id
+                                    ),
+                                })?;
+                            // Reload authoritative `app_ids_by_owner` from live `<state_dir>/host.toml`
+                            // under `RegistryFlockGuard` and enforce `policy_revision` before any
+                            // preview or live GitHub mutation so App ID rotation in a running
+                            // helper/ingress cannot bypass policy drift detection (Spec §6.2).
+                            let app_ids_by_owner = resolve_live_app_ids_by_owner(
+                                Some(&state_dir),
+                                &cached_app_ids_by_owner,
+                            )
+                            .map_err(|reason| ProjectsMutationError::PreCommit {
+                                status: StatusCode::INTERNAL_SERVER_ERROR,
+                                message: format!(
+                                    "failed to reload live host.toml policy for '{}': {reason}",
+                                    entry.project_id
+                                ),
+                            })?;
+                            let actual_policy_revision =
+                                compute_enrollment_policy_revision(&entry, &app_ids_by_owner);
+                            if actual_policy_revision != expected_policy_revision {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "effective protection policy_revision mismatch: computed '{actual_policy_revision}', manifest expects '{expected_policy_revision}'"
+                                    ),
+                                });
+                            }
+
+                            let preview_reports = preview_onboarding_rulesets(
+                                &entry,
+                                ruleset_reconciler.as_ref(),
+                                &app_ids_by_owner,
+                            )
+                            .map_err(|errs| ProjectsMutationError::PreCommit {
+                                status: StatusCode::BAD_GATEWAY,
+                                message: format!(
+                                    "live dry-run GitHub rulesets preview failed before enrollment for '{}': {}",
+                                    entry.project_id,
+                                    errs.join("; ")
+                                ),
+                            })?;
+                            let dry_run_registry_sha = sha256_hex(after_toml.as_bytes());
+                            let actual_validation_sha = compute_enrollment_validation_evidence(
+                                &verified_head.tsf_toml_raw,
+                                &entry,
+                                &preview_reports,
+                                &dry_run_registry_sha,
+                                &dry_run_checks_sha,
+                            )
+                            .map_err(|errs| ProjectsMutationError::PreCommit {
+                                status: StatusCode::CONFLICT,
+                                message: format!(
+                                    "pinned .tsf.toml cross-config validation failed for '{}': {}",
+                                    entry.project_id,
+                                    errs.join("; ")
+                                ),
+                            })?;
+                            if actual_validation_sha != expected_validation_sha {
+                                return Err(ProjectsMutationError::PreCommit {
+                                    status: StatusCode::CONFLICT,
+                                    message: format!(
+                                        "validation_evidence_sha256 mismatch at '{expected_base_sha}': computed '{actual_validation_sha}', manifest expects '{expected_validation_sha}'"
+                                    ),
+                                });
+                            }
+
+                            // EXTERNAL MUTATION BOUNDARY: Reconcile GitHub Rulesets & Immutable
+                            // Releases (Spec §6.2). Once the first live `dry_run: false` call is
+                            // attempted, ANY failure (reconciliation error, HEAD drift during
+                            // reconciliation, or registry write error) MUST classify as
+                            // `PostCommitUncertain` (never terminal `Failed`) because external
+                            // GitHub protections may already have been mutated.
+                            let mut reconciled_repos = Vec::with_capacity(entry.repos.len());
+                            for repo_entry in &entry.repos {
+                                let app_integration_id = app_ids_by_owner
+                                    .get(&repo_entry.owner.to_ascii_lowercase())
+                                    .copied();
+                                let full_repo = repo_entry.full_name();
+                                ruleset_reconciler
+                                    .reconcile_protections(&ReconcileRepoProtectionsRequest {
+                                        owner: repo_entry.owner.clone(),
+                                        repo: repo_entry.name.clone(),
+                                        role: repo_entry.role,
+                                        autonomy_mode: entry.autonomy_mode,
+                                        app_integration_id,
+                                        dry_run: false,
+                                    })
+                                    .map_err(|err| ProjectsMutationError::PostCommitUncertain {
+                                        message: format!(
+                                            "failed while reconciling live GitHub rulesets/protections for '{}' (previously reconciled: {:?}; external GitHub state may be partially mutated): {err}",
+                                            full_repo, reconciled_repos
+                                        ),
+                                    })?;
+                                reconciled_repos.push(full_repo);
+                            }
+
+                            // Recheck live default-branch HEAD & pinned `.tsf.toml` IMMEDIATELY
+                            // before committing `projects.toml` under `RegistryFlockGuard` so a
+                            // default-branch advance during GitHub Rulesets reconciliation cannot
+                            // enroll a stale commit. Because live GitHub protections were already
+                            // reconciled, classify drift/probe failure as `PostCommitUncertain`.
+                            let rechecked_head = runtime_handle
+                                .block_on(repo_head_verifier.verify_live_head_and_tsf_toml(
+                                    &primary_owner,
+                                    &primary_name,
+                                    &expected_base_sha,
+                                ))
+                                .map_err(|reason| ProjectsMutationError::PostCommitUncertain {
+                                    message: format!(
+                                        "post-reconciliation live repo HEAD recheck failed after reconciling {:?}: {reason}",
+                                        reconciled_repos
+                                    ),
+                                })?;
+                            if !rechecked_head
+                                .head_sha
+                                .eq_ignore_ascii_case(&expected_base_sha)
+                                || sha256_hex(rechecked_head.tsf_toml_raw.as_bytes())
+                                    != verified_head.tsf_toml_sha256
+                            {
+                                return Err(ProjectsMutationError::PostCommitUncertain {
+                                    message: format!(
+                                        "default-branch '{}' HEAD advanced to '{}' during GitHub rulesets reconciliation (expected '{expected_base_sha}'; reconciled {:?}, projects.toml not modified)",
+                                        rechecked_head.default_branch,
+                                        rechecked_head.head_sha,
+                                        reconciled_repos
+                                    ),
+                                });
+                            }
+
+                            let new_rev = format!("sha256:{dry_run_registry_sha}");
+                            write_projects_toml_rendered_unlocked(&state_dir, &after_toml, &lock)
+                                .map_err(|e| ProjectsMutationError::PostCommitUncertain {
+                                    message: format!(
+                                        "failed to write projects.toml after reconciling GitHub protections for {:?}: {e}",
+                                        reconciled_repos
+                                    ),
+                                })?;
+
+                            // POST-COMMIT BOUNDARY: `projects.toml` is committed; any subsequent
+                            // error MUST be classified as Uncertain (never terminal Failed).
+                            let evidence = ApprovalExecutionEvidence {
+                                operation_id: op_id.clone(),
+                                approval_id,
+                                operation: op_name,
+                                target,
+                                payload_sha256,
+                                diff_sha256,
+                                project_id: enrolled_id.clone(),
+                                previous_registry_revision: current_rev,
+                                resulting_registry_revision: new_rev.clone(),
+                                reconciled_repos,
+                                recorded_at_ms: current_unix_ms(),
+                            };
+                            if let Err(err) =
+                                write_approval_evidence_unlocked(&state_dir, &evidence, &lock)
+                            {
+                                return Err(ProjectsMutationError::PostCommitUncertain {
+                                    message: format!(
+                                        "projects.toml committed ({new_rev}) for '{enrolled_id}' but failed to persist durable approval evidence: {err}"
+                                    ),
+                                });
+                            }
+                            Ok(format!(
+                                "op={op_id} enrolled '{enrolled_id}' into projects.toml ({new_rev})"
+                            ))
+                        },
+                    )
                     .await;
                     match run {
                         Ok(Ok(summary)) => ApprovalExecutionOutcome::Executed { summary },
-                        Ok(Err(reason)) => ApprovalExecutionOutcome::Failed {
-                            reason: format!("op={}: {reason}", ctx.operation_id),
-                        },
-                        Err(err) => ApprovalExecutionOutcome::Failed {
-                            reason: format!("op={}: executor task failed: {err}", ctx.operation_id),
+                        Ok(Err(ProjectsMutationError::PreCommit { message, .. })) => {
+                            ApprovalExecutionOutcome::Failed {
+                                reason: format!("op={}: {message}", ctx.operation_id),
+                            }
+                        }
+                        Ok(Err(ProjectsMutationError::PostCommitUncertain { message })) => {
+                            ApprovalExecutionOutcome::Uncertain {
+                                reason: format!("op={}: {message}", ctx.operation_id),
+                            }
+                        }
+                        Err(err) => ApprovalExecutionOutcome::Uncertain {
+                            reason: format!(
+                                "op={}: executor task join failed (commit state uncertain): {err}",
+                                ctx.operation_id
+                            ),
                         },
                     }
                 }
@@ -1962,6 +4134,30 @@ impl ApprovalOperationExecutor for DefaultApprovalOperationExecutor {
                     operation: other.to_string(),
                 },
             }
+        })
+    }
+
+    fn reconcile_uncertain<'a>(
+        &'a self,
+        ctx: ApprovalReconciliationContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = ApprovalReconciliationOutcome> + Send + 'a>> {
+        let op_id = ctx.operation_id.to_string();
+        let manifest = ctx.manifest.clone();
+        let payload = ctx.canonical_payload.to_string();
+        let state_dir = ctx.state_dir.map(Path::to_path_buf);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                Self::reconcile_uncertain_blocking(
+                    &op_id,
+                    &manifest,
+                    &payload,
+                    state_dir.as_deref(),
+                )
+            })
+            .await
+            .unwrap_or_else(|err| ApprovalReconciliationOutcome::StillUncertain {
+                diagnostic: format!("reconcile task join failed: {err}"),
+            })
         })
     }
 }
@@ -2085,6 +4281,7 @@ pub async fn handle_create_session(
             execution_mode,
             title,
             created_by_device: caller.device_id.clone(),
+            caller_authority: caller.authority,
             idempotency_key: extract_idempotency_key(&headers),
             now_ms,
         })
@@ -2165,6 +4362,21 @@ pub async fn handle_get_session_events(
         guard.session_event_notifier()
     };
     let mut stream_guard = state.stream_registry.register(&caller.device_id);
+    if caller.authority == CallerAuthority::RemotePairedDevice {
+        let is_active = {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            guard
+                .is_console_device_active(&caller.device_id)
+                .unwrap_or(false)
+        };
+        if !is_active || stream_guard.revoked.load(Ordering::Acquire) {
+            drop(stream_guard);
+            return json_no_store(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "device revoked", "code": "device_revoked" }),
+            );
+        }
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
 
     loop {
@@ -2238,6 +4450,21 @@ pub async fn handle_stream_session_events(
         guard.session_event_notifier()
     };
     let stream_guard = state.stream_registry.register(&caller.device_id);
+    if caller.authority == CallerAuthority::RemotePairedDevice {
+        let is_active = {
+            let guard = state.ledger.lock().expect("runs-ledger mutex");
+            guard
+                .is_console_device_active(&caller.device_id)
+                .unwrap_or(false)
+        };
+        if !is_active || stream_guard.revoked.load(Ordering::Acquire) {
+            drop(stream_guard);
+            return json_no_store(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "device revoked", "code": "device_revoked" }),
+            );
+        }
+    }
 
     // Step 2: Immediate `410 Gone` (`resync_required`) / `404` pre-flight check before SSE headers.
     let initial_page = {
@@ -2592,107 +4819,203 @@ pub async fn handle_resolve_approval(
     if let Err(resp) = require_session_profile_access(&state, &caller, &session_id) {
         return resp;
     }
+    // Enforce Local Mac UDS authority for host `projects.toml` approval operations BEFORE Phase-1
+    // claim so a remote caller can never execute or burn a host settings/enrollment approval card.
+    let preflight_op = {
+        let guard = state.ledger.lock().expect("runs-ledger mutex");
+        guard.get_approval(&approval_id).ok().flatten()
+    };
+    if let Some(rec) = preflight_op
+        && rec.manifest.session_id == session_id
+        && let Some(required_op) = required_console_operation_for_approval(&rec.manifest.operation)
+        && let Err(resp) = require_authority(&caller, required_op)
+    {
+        return resp;
+    }
+
     let idemp = extract_idempotency_key(&headers)
         .unwrap_or_else(|| format!("apr-{approval_id}-{}", current_unix_ms()));
-    let now_ms = current_unix_ms();
 
-    let claim_res = {
-        let guard = state.ledger.lock().expect("runs-ledger mutex");
-        guard.claim_approval_for_execution(&ClaimApprovalParams {
-            session_id: session_id.clone(),
-            approval_id: approval_id.clone(),
-            decision_idemp_key: idemp,
-            caller_device_id: caller.device_id.clone(),
-            caller_principal: caller.principal(),
-            caller_authority: caller.authority,
-            request: req,
-            now_ms,
-        })
-    };
-
-    match claim_res {
-        Err(err) => map_session_ledger_err(err),
-        Ok(ClaimedApproval::Denied { record }) => json_no_store(
-            StatusCode::OK,
-            &ApprovalDecisionResponse {
-                approval_id: record.manifest.approval_id,
-                operation_id: record.operation_id,
-                status: record.manifest.status,
-                execution_result: record.execution_result,
-                resolved_at_ms: record.resolved_at_ms,
-            },
-        ),
-        Ok(ClaimedApproval::Executing {
-            record,
-            operation_id,
-            canonical_payload,
-            already_claimed,
-        }) => {
-            if already_claimed {
-                return json_no_store(
-                    StatusCode::OK,
-                    &ApprovalDecisionResponse {
-                        approval_id: record.manifest.approval_id,
-                        operation_id: record.operation_id,
-                        status: record.manifest.status,
-                        execution_result: record.execution_result,
-                        resolved_at_ms: record.resolved_at_ms,
-                    },
+    // Hold per-approval OS `flock` (`<state_dir>/approval-locks/<approval_id>.lock`, `0600`)
+    // inside a detached `tokio::spawn` task that OWNS the guard across the entire
+    // Phase-1 claim -> Phase-2 execute -> Phase-3 finalize lifecycle. If the HTTP client
+    // disconnects or cancels the Axum request future mid-execution, the detached task runs to
+    // completion while holding the flock so concurrent startup recovery can never race with an
+    // in-flight mutation (Spec §1.6).
+    let approval_flock = if let Some(ref state_dir) = state.state_dir {
+        match ApprovalExecutionFlockGuard::try_acquire(state_dir, &approval_id) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                return conflict_response(
+                    format!("approval '{approval_id}' is currently being executed by another process"),
+                    "approval_in_progress",
+                    None,
+                    None,
+                    None,
                 );
             }
-
-            // Phase 2: Dispatch real execution keyed by `operation_id` and `manifest.operation`.
-            let outcome = state
-                .approval_executor
-                .execute(ApprovalExecutionContext {
-                    operation_id: &operation_id,
-                    manifest: &record.manifest,
-                    canonical_payload: &canonical_payload,
-                    caller: &caller,
-                    state: &state,
-                })
-                .await;
-
-            // Phase 3: Finalize `approved_executing -> executed | failed` truthfully.
-            let (succeeded, result_text, http_status) = match outcome {
-                ApprovalExecutionOutcome::Executed { summary } => {
-                    (true, summary, StatusCode::OK)
-                }
-                ApprovalExecutionOutcome::Failed { reason } => {
-                    (false, reason, StatusCode::CONFLICT)
-                }
-                ApprovalExecutionOutcome::Unsupported { operation } => (
-                    false,
-                    format!(
-                        "approval operation '{operation}' has no wired executor (refusing to fabricate executed)"
-                    ),
-                    StatusCode::NOT_IMPLEMENTED,
-                ),
-            };
-            let done = {
-                let guard = state.ledger.lock().expect("runs-ledger mutex");
-                guard.complete_approval_execution(
-                    &approval_id,
-                    &operation_id,
-                    succeeded,
-                    &result_text,
-                    current_unix_ms(),
-                )
-            };
-            match done {
-                Ok(final_rec) => json_no_store(
-                    http_status,
-                    &ApprovalDecisionResponse {
-                        approval_id: final_rec.manifest.approval_id,
-                        operation_id: final_rec.operation_id,
-                        status: final_rec.manifest.status,
-                        execution_result: final_rec.execution_result,
-                        resolved_at_ms: final_rec.resolved_at_ms,
-                    },
-                ),
-                Err(err) => map_session_ledger_err(err),
+            Err(err) => {
+                let status = if err.contains("unsafe approval_id") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return json_no_store(status, &json!({ "error": err }));
             }
         }
+    } else {
+        None
+    };
+
+    let state_task = Arc::clone(&state);
+    let caller_task = caller.clone();
+    let session_id_task = session_id.clone();
+    let approval_id_task = approval_id.clone();
+
+    let handle = tokio::spawn(async move {
+        let _approval_flock = approval_flock;
+
+        let claim_res = {
+            let guard = state_task.ledger.lock().expect("runs-ledger mutex");
+            guard.claim_approval_for_execution_live(&ClaimApprovalParams {
+                session_id: session_id_task,
+                approval_id: approval_id_task.clone(),
+                decision_idemp_key: idemp,
+                caller_device_id: caller_task.device_id.clone(),
+                caller_principal: caller_task.principal(),
+                caller_authority: caller_task.authority,
+                request: req,
+                // Overridden inside SQLite `BEGIN IMMEDIATE` by `claim_approval_for_execution_live`.
+                now_ms: 0,
+            })
+        };
+
+        match claim_res {
+            Err(err) => map_session_ledger_err(err),
+            Ok(ClaimedApproval::Denied { record }) => json_no_store(
+                StatusCode::OK,
+                &ApprovalDecisionResponse {
+                    approval_id: record.manifest.approval_id,
+                    operation_id: record.operation_id,
+                    status: record.manifest.status,
+                    execution_result: record.execution_result,
+                    resolved_at_ms: record.resolved_at_ms,
+                },
+            ),
+            Ok(ClaimedApproval::Executing {
+                record,
+                operation_id,
+                canonical_payload,
+                already_claimed,
+            }) => {
+                if already_claimed {
+                    return json_no_store(
+                        StatusCode::OK,
+                        &ApprovalDecisionResponse {
+                            approval_id: record.manifest.approval_id,
+                            operation_id: record.operation_id,
+                            status: record.manifest.status,
+                            execution_result: record.execution_result,
+                            resolved_at_ms: record.resolved_at_ms,
+                        },
+                    );
+                }
+
+                // Phase 2: Verify payload_sha256 before dispatching real execution keyed by `operation_id`.
+                let outcome = if let Err(reason) =
+                    verify_approval_payload_sha256(&record.manifest, &canonical_payload)
+                {
+                    ApprovalExecutionOutcome::Failed {
+                        reason: format!("op={operation_id}: {reason}"),
+                    }
+                } else {
+                    state_task
+                        .approval_executor
+                        .execute(ApprovalExecutionContext {
+                            operation_id: &operation_id,
+                            manifest: &record.manifest,
+                            canonical_payload: &canonical_payload,
+                            caller: &caller_task,
+                            state: &state_task,
+                        })
+                        .await
+                };
+
+                // Phase 3: Finalize `approved_executing -> executed | failed | uncertain_reconciling` truthfully.
+                if let ApprovalExecutionOutcome::Uncertain { reason } = outcome {
+                    let marked = {
+                        let guard = state_task.ledger.lock().expect("runs-ledger mutex");
+                        guard.mark_approval_uncertain(
+                            &approval_id_task,
+                            &operation_id,
+                            &reason,
+                            current_unix_ms(),
+                        )
+                    };
+                    return match marked {
+                        Ok(uncertain_rec) => json_no_store(
+                            StatusCode::ACCEPTED,
+                            &ApprovalDecisionResponse {
+                                approval_id: uncertain_rec.manifest.approval_id,
+                                operation_id: uncertain_rec.operation_id,
+                                status: uncertain_rec.manifest.status,
+                                execution_result: uncertain_rec.execution_result,
+                                resolved_at_ms: uncertain_rec.resolved_at_ms,
+                            },
+                        ),
+                        Err(err) => map_session_ledger_err(err),
+                    };
+                }
+
+                let (succeeded, result_text, http_status) = match outcome {
+                    ApprovalExecutionOutcome::Executed { summary } => {
+                        (true, summary, StatusCode::OK)
+                    }
+                    ApprovalExecutionOutcome::Failed { reason } => {
+                        (false, reason, StatusCode::CONFLICT)
+                    }
+                    ApprovalExecutionOutcome::Unsupported { operation } => (
+                        false,
+                        format!(
+                            "approval operation '{operation}' has no wired executor (refusing to fabricate executed)"
+                        ),
+                        StatusCode::NOT_IMPLEMENTED,
+                    ),
+                    ApprovalExecutionOutcome::Uncertain { .. } => unreachable!("handled above"),
+                };
+                let done = {
+                    let guard = state_task.ledger.lock().expect("runs-ledger mutex");
+                    guard.complete_approval_execution(
+                        &approval_id_task,
+                        &operation_id,
+                        succeeded,
+                        &result_text,
+                        current_unix_ms(),
+                    )
+                };
+                match done {
+                    Ok(final_rec) => json_no_store(
+                        http_status,
+                        &ApprovalDecisionResponse {
+                            approval_id: final_rec.manifest.approval_id,
+                            operation_id: final_rec.operation_id,
+                            status: final_rec.manifest.status,
+                            execution_result: final_rec.execution_result,
+                            resolved_at_ms: final_rec.resolved_at_ms,
+                        },
+                    ),
+                    Err(err) => map_session_ledger_err(err),
+                }
+            }
+        }
+    });
+
+    match handle.await {
+        Ok(resp) => resp,
+        Err(err) => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": format!("approval execution task failed: {err}") }),
+        ),
     }
 }
 

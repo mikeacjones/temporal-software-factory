@@ -46,6 +46,12 @@ pub enum SessionLedgerError {
     #[error("local_uds authority required for this operation")]
     LocalUdsRequired,
 
+    #[error("console device '{0}' has been revoked or is not active")]
+    DeviceRevoked(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("writer lease conflict (current_writer={current_writer_device_id:?}, writer_revision={writer_revision})")]
     WriterConflict {
         current_writer_device_id: Option<String>,
@@ -85,6 +91,7 @@ pub struct CreateSessionParams {
     pub execution_mode: SessionExecutionMode,
     pub title: String,
     pub created_by_device: String,
+    pub caller_authority: CallerAuthority,
     pub idempotency_key: Option<String>,
     pub now_ms: i64,
 }
@@ -465,11 +472,29 @@ impl RunsLedger {
     ) -> Result<(SessionSummaryDto, SessionAttachmentDto), SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
 
-        if let Some(idemp) = params_in
+        if params_in.caller_authority == CallerAuthority::RemotePairedDevice {
+            let revoked_at: Option<Option<i64>> = self
+                .conn
+                .query_row(
+                    "SELECT revoked_at_ms FROM console_devices WHERE device_id = ?1",
+                    params![params_in.created_by_device],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(revoked_at, Some(None)) {
+                return Err(SessionLedgerError::DeviceRevoked(
+                    params_in.created_by_device.clone(),
+                ));
+            }
+        }
+
+        let normalized_idemp = params_in
             .idempotency_key
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+
+        if let Some(idemp) = normalized_idemp
             && let Some(existing_id) = self
                 .conn
                 .query_row(
@@ -481,6 +506,17 @@ impl RunsLedger {
         {
             let summary = load_session_summary_conn(&self.conn, &existing_id)?
                 .ok_or_else(|| SessionLedgerError::NotFound(existing_id.clone()))?;
+            if summary.created_by_device != params_in.created_by_device
+                || summary.profile != params_in.profile
+                || summary.project_id != params_in.project_id
+                || summary.repo != params_in.repo
+                || summary.workitem_id != params_in.workitem_id
+            {
+                return Err(SessionLedgerError::Conflict(
+                    "idempotency_key already used by another principal or session parameters"
+                        .into(),
+                ));
+            }
             let attachment = load_latest_writer_attachment_conn(&self.conn, &existing_id)?
                 .unwrap_or(SessionAttachmentDto {
                     attachment_id: format!("att_existing_{existing_id}"),
@@ -528,7 +564,7 @@ impl RunsLedger {
                 params_in.created_by_device,
                 writer_revision,
                 lease_exp,
-                params_in.idempotency_key,
+                normalized_idemp,
                 params_in.now_ms,
             ],
         )?;
@@ -638,6 +674,19 @@ impl RunsLedger {
         req: &AttachSessionParams,
     ) -> Result<SessionAttachmentDto, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
+        if req.caller_authority == CallerAuthority::RemotePairedDevice {
+            let revoked_at: Option<Option<i64>> = self
+                .conn
+                .query_row(
+                    "SELECT revoked_at_ms FROM console_devices WHERE device_id = ?1",
+                    params![req.device_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(revoked_at, Some(None)) {
+                return Err(SessionLedgerError::DeviceRevoked(req.device_id.clone()));
+            }
+        }
         let session = load_session_summary_conn(&self.conn, &req.session_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(req.session_id.clone()))?;
         if !session
@@ -1215,7 +1264,16 @@ impl RunsLedger {
     }
 
     /// Compact `assistant.delta` rows for closed sessions older than `cutoff_ms` (14d, Spec §2.4),
-    /// advancing `earliest_retained_seq` so stale cursors deterministically receive `410 Gone`.
+    /// walking each turn's `assistant.delta` and `assistant.completed` events in `seq ASC` order
+    /// to split deltas into per-message segments:
+    /// - Segments immediately followed by a non-empty `assistant.completed` event in the same turn
+    ///   are covered and deleted safely.
+    /// - Any uncovered segment (including trailing deltas AFTER the last `assistant.completed` in
+    ///   a multi-message turn, or deltas preceding an empty `assistant.completed`) has a compacted
+    ///   `assistant.completed` event materialized in the same transaction BEFORE deleting those
+    ///   deltas (or is skipped intact if any delta in the segment is opaque/non-extractable).
+    /// - Advances `earliest_retained_seq` past the highest removed delta `seq` so stale cursors
+    ///   deterministically receive `410 Gone`.
     pub fn compact_closed_session_deltas(&self, cutoff_ms: i64) -> Result<usize, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
         let mut stmt = self.conn.prepare(
@@ -1229,29 +1287,157 @@ impl RunsLedger {
 
         let mut deleted_total = 0_usize;
         for (sid, _last_seq) in sessions {
-            let max_removed_seq: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT MAX(seq) FROM interactive_events
-                     WHERE session_id = ?1 AND kind = 'assistant.delta'",
-                    params![sid],
-                    |r| r.get(0),
-                )?;
-            let deleted = self.conn.execute(
-                "DELETE FROM interactive_events WHERE session_id = ?1 AND kind = 'assistant.delta'",
-                params![sid],
+            let mut evt_stmt = self.conn.prepare(
+                "SELECT seq, turn_id, kind, payload_json, created_at_ms
+                 FROM interactive_events
+                 WHERE session_id = ?1 AND kind IN ('assistant.delta', 'assistant.completed')
+                 ORDER BY seq ASC",
             )?;
-            if deleted > 0 {
-                deleted_total += deleted;
-                if let Some(max_removed) = max_removed_seq {
-                    let next_earliest = max_removed.saturating_add(1);
-                    self.conn.execute(
-                        "UPDATE interactive_sessions
-                         SET earliest_retained_seq = MAX(earliest_retained_seq, ?2)
-                         WHERE session_id = ?1",
-                        params![sid, next_earliest],
-                    )?;
+            let assistant_rows: Vec<(i64, Option<String>, String, String, i64)> = evt_stmt
+                .query_map(params![sid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(evt_stmt);
+
+            if !assistant_rows.iter().any(|(_, _, kind, _, _)| kind == "assistant.delta") {
+                continue;
+            }
+
+            struct AssistantEventRow {
+                seq: i64,
+                kind: String,
+                payload_json: String,
+                created_at_ms: i64,
+            }
+            struct DeltaChunk {
+                seq: i64,
+                payload_json: String,
+                created_at_ms: i64,
+            }
+            struct DeltaSegment {
+                chunks: Vec<DeltaChunk>,
+                covered: bool,
+            }
+
+            // Group ordered assistant events by turn_id (preserving first-seen turn order & seq ASC within each turn).
+            let mut group_order: Vec<Option<String>> = Vec::new();
+            let mut groups: std::collections::BTreeMap<Option<String>, Vec<AssistantEventRow>> =
+                std::collections::BTreeMap::new();
+            for (seq, turn_id, kind, payload_json, created_at_ms) in assistant_rows {
+                if !groups.contains_key(&turn_id) {
+                    group_order.push(turn_id.clone());
                 }
+                groups
+                    .entry(turn_id)
+                    .or_default()
+                    .push(AssistantEventRow {
+                        seq,
+                        kind,
+                        payload_json,
+                        created_at_ms,
+                    });
+            }
+
+            let mut max_removed_seq: Option<i64> = None;
+            for turn_id_opt in group_order {
+                let Some(events) = groups.remove(&turn_id_opt) else {
+                    continue;
+                };
+
+                // Split deltas into per-message segments separated by `assistant.completed` events.
+                let mut segments: Vec<DeltaSegment> = Vec::new();
+                let mut current_segment: Vec<DeltaChunk> = Vec::new();
+
+                for evt in events {
+                    if evt.kind == "assistant.delta" {
+                        current_segment.push(DeltaChunk {
+                            seq: evt.seq,
+                            payload_json: evt.payload_json,
+                            created_at_ms: evt.created_at_ms,
+                        });
+                    } else if evt.kind == "assistant.completed"
+                        && !is_compacted_assistant_completion(&evt.payload_json)
+                        && !current_segment.is_empty()
+                    {
+                        let covered = extract_assistant_completed_text(&evt.payload_json).is_some();
+                        segments.push(DeltaSegment {
+                            chunks: std::mem::take(&mut current_segment),
+                            covered,
+                        });
+                    }
+                }
+                if !current_segment.is_empty() {
+                    segments.push(DeltaSegment {
+                        chunks: current_segment,
+                        covered: false,
+                    });
+                }
+
+                for segment in segments {
+                    if !segment.covered {
+                        let mut combined = String::new();
+                        let mut extracted_any = false;
+                        let mut all_chunks_extractable = true;
+                        let mut last_ts = cutoff_ms;
+                        for chunk in &segment.chunks {
+                            last_ts = chunk.created_at_ms;
+                            if let Some(piece) = extract_assistant_delta_text(&chunk.payload_json) {
+                                combined.push_str(&piece);
+                                extracted_any = true;
+                            } else {
+                                all_chunks_extractable = false;
+                            }
+                        }
+                        // Never destroy uncovered deltas if we cannot losslessly materialize a
+                        // compacted `assistant.completed` record from this segment.
+                        if !extracted_any || !all_chunks_extractable || combined.is_empty() {
+                            continue;
+                        }
+                        let seq_start = segment.chunks.first().map(|c| c.seq).unwrap_or(0);
+                        let seq_end = segment.chunks.last().map(|c| c.seq).unwrap_or(seq_start);
+                        let materialized_payload = json!({
+                            "message_redacted": combined,
+                            "content": combined,
+                            "compacted_from_deltas": true,
+                            "compacted_delta_count": segment.chunks.len(),
+                            "compacted_seq_start": seq_start,
+                            "compacted_seq_end": seq_end,
+                        });
+                        append_event_in_tx(
+                            &self.conn,
+                            &sid,
+                            turn_id_opt.as_deref(),
+                            SessionEventKind::AssistantCompleted,
+                            &materialized_payload,
+                            last_ts,
+                        )?;
+                    }
+
+                    for chunk in &segment.chunks {
+                        let deleted = self.conn.execute(
+                            "DELETE FROM interactive_events
+                             WHERE session_id = ?1 AND seq = ?2 AND kind = 'assistant.delta'",
+                            params![sid, chunk.seq],
+                        )?;
+                        if deleted > 0 {
+                            deleted_total += deleted;
+                            max_removed_seq = Some(
+                                max_removed_seq.map_or(chunk.seq, |prev| prev.max(chunk.seq)),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(max_removed) = max_removed_seq {
+                let next_earliest = max_removed.saturating_add(1);
+                self.conn.execute(
+                    "UPDATE interactive_sessions
+                     SET earliest_retained_seq = MAX(earliest_retained_seq, ?2)
+                     WHERE session_id = ?1",
+                    params![sid, next_earliest],
+                )?;
             }
         }
         tx.commit()?;
@@ -1453,7 +1639,30 @@ impl RunsLedger {
         &self,
         req: &ClaimApprovalParams,
     ) -> Result<ClaimedApproval, SessionLedgerError> {
+        self.claim_approval_for_execution_inner(req, false)
+    }
+
+    /// Production Phase-1 approval claim that samples the live wall clock **AFTER** acquiring
+    /// SQLite's `BEGIN IMMEDIATE` write transaction so SQLite writer contention cannot bypass the
+    /// strict 15-minute expiry boundary (`expires_at_ms > now_ms`, Spec §1.6).
+    pub fn claim_approval_for_execution_live(
+        &self,
+        req: &ClaimApprovalParams,
+    ) -> Result<ClaimedApproval, SessionLedgerError> {
+        self.claim_approval_for_execution_inner(req, true)
+    }
+
+    fn claim_approval_for_execution_inner(
+        &self,
+        req: &ClaimApprovalParams,
+        sample_live_clock_after_begin: bool,
+    ) -> Result<ClaimedApproval, SessionLedgerError> {
         let tx = ImmediateTx::begin(&self.conn)?;
+        let effective_now_ms = if sample_live_clock_after_begin {
+            crate::time::current_unix_ms()
+        } else {
+            req.now_ms
+        };
 
         let session = load_session_summary_conn(&self.conn, &req.session_id)?
             .ok_or_else(|| SessionLedgerError::NotFound(req.session_id.clone()))?;
@@ -1461,7 +1670,7 @@ impl RunsLedger {
             &session,
             &req.caller_device_id,
             req.request.writer_revision,
-            req.now_ms,
+            effective_now_ms,
         )?;
 
         let mut record = load_approval_record_conn(&self.conn, &req.approval_id)?
@@ -1519,7 +1728,7 @@ impl RunsLedger {
             &req.request,
             &req.caller_principal,
             req.caller_authority,
-            req.now_ms,
+            effective_now_ms,
         ) {
             if matches!(err, ApprovalVerificationError::Expired { .. })
                 && record.manifest.status == ApprovalStatus::Pending
@@ -1528,7 +1737,7 @@ impl RunsLedger {
                     "UPDATE interactive_approvals
                      SET status = 'expired', resolved_at_ms = ?2
                      WHERE approval_id = ?1 AND status = 'pending'",
-                    params![req.approval_id, req.now_ms],
+                    params![req.approval_id, effective_now_ms],
                 )?;
                 let exp_evt = json!({
                     "approval_id": req.approval_id,
@@ -1541,7 +1750,7 @@ impl RunsLedger {
                     None,
                     SessionEventKind::ApprovalResolved,
                     &exp_evt,
-                    req.now_ms,
+                    effective_now_ms,
                 );
                 tx.commit()?;
                 self.notify_session_change();
@@ -1568,12 +1777,12 @@ impl RunsLedger {
                         req.approval_id,
                         req.caller_device_id,
                         req.decision_idemp_key,
-                        req.now_ms,
+                        effective_now_ms,
                     ],
                 )?;
                 self.conn.execute(
                     "UPDATE interactive_sessions SET state = 'idle', updated_at_ms = ?2 WHERE session_id = ?1",
-                    params![req.session_id, req.now_ms],
+                    params![req.session_id, effective_now_ms],
                 )?;
                 let resolved_evt = json!({
                     "approval_id": req.approval_id,
@@ -1587,12 +1796,12 @@ impl RunsLedger {
                     None,
                     SessionEventKind::ApprovalResolved,
                     &resolved_evt,
-                    req.now_ms,
+                    effective_now_ms,
                 )?;
                 record.manifest.status = ApprovalStatus::Denied;
                 record.decided_by_device = Some(req.caller_device_id.clone());
                 record.decision_idemp_key = Some(req.decision_idemp_key.clone());
-                record.resolved_at_ms = Some(req.now_ms);
+                record.resolved_at_ms = Some(effective_now_ms);
                 tx.commit()?;
                 self.notify_session_change();
                 Ok(ClaimedApproval::Denied { record })
@@ -1611,7 +1820,7 @@ impl RunsLedger {
                         operation_id,
                         req.caller_device_id,
                         req.decision_idemp_key,
-                        req.now_ms,
+                        effective_now_ms,
                     ],
                 )?;
                 if updated == 0 {
@@ -1755,6 +1964,56 @@ impl RunsLedger {
         Ok(record)
     }
 
+    /// Startup crash recovery for a single flock-fenced approval (Spec §1.6): transition
+    /// `approved_executing -> uncertain_reconciling` ONLY for `approval_id` after the caller
+    /// has acquired the exclusive per-approval OS `flock` proving no live process is executing it.
+    pub fn recover_interrupted_approval_by_id(
+        &self,
+        approval_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<ApprovalRecord>, SessionLedgerError> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let changed = self.conn.execute(
+            "UPDATE interactive_approvals
+             SET status = 'uncertain_reconciling',
+                 execution_result = COALESCE(
+                     execution_result,
+                     'startup recovery: process exited while approved_executing; marked uncertain_reconciling'
+                 )
+             WHERE approval_id = ?1 AND status = 'approved_executing'",
+            params![approval_id],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let rec = load_approval_record_conn(&self.conn, approval_id)?;
+        if let Some(ref r) = rec
+            && load_session_summary_conn(&self.conn, &r.manifest.session_id)?.is_some()
+        {
+            let evt_payload = json!({
+                "approval_id": approval_id,
+                "operation_id": r.operation_id,
+                "decision": "approved",
+                "decided_by_device_id": r.decided_by_device,
+                "status": "uncertain_reconciling",
+            });
+            let _ = append_event_in_tx(
+                &self.conn,
+                &r.manifest.session_id,
+                None,
+                SessionEventKind::ApprovalResolved,
+                &evt_payload,
+                now_ms,
+            );
+        }
+        tx.commit()?;
+        if rec.is_some() {
+            self.notify_session_change();
+        }
+        Ok(rec)
+    }
+
     /// Startup crash recovery (Spec §1.6): transition any interrupted `approved_executing`
     /// approvals into `uncertain_reconciling` so callers/operators reconcile by `operation_id`
     /// instead of assuming execution succeeded or double-executing.
@@ -1821,6 +2080,21 @@ impl RunsLedger {
     /// Fetch an approval record by ID.
     pub fn get_approval(&self, approval_id: &str) -> Result<Option<ApprovalRecord>, SessionLedgerError> {
         load_approval_record_conn(&self.conn, approval_id)
+    }
+
+    /// Fetch the stored `canonical_payload` for a proposal by ID (used during crash-recovery reconciliation).
+    pub fn get_proposal_canonical_payload(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<String>, SessionLedgerError> {
+        self.conn
+            .query_row(
+                "SELECT canonical_payload FROM interactive_proposals WHERE proposal_id = ?1",
+                params![proposal_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(SessionLedgerError::from)
     }
 
     /// List approvals in `approved_executing` or `uncertain_reconciling` for crash-recovery reconciliation.
@@ -2676,6 +2950,37 @@ impl RunsLedger {
 // ---------------------------------------------------------------------------
 // Internal SQL helpers
 // ---------------------------------------------------------------------------
+
+fn extract_assistant_delta_text(payload_raw: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(payload_raw).ok()?;
+    let obj = val.as_object()?;
+    for key in ["text", "delta", "content", "message_redacted"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn is_compacted_assistant_completion(payload_raw: &str) -> bool {
+    serde_json::from_str::<Value>(payload_raw)
+        .ok()
+        .and_then(|val| val.get("compacted_from_deltas").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn extract_assistant_completed_text(payload_raw: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(payload_raw).ok()?;
+    let obj = val.as_object()?;
+    for key in ["message_redacted", "content", "text"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str())
+            && !s.trim().is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
 
 fn verify_active_writer_lease(
     session: &SessionSummaryDto,

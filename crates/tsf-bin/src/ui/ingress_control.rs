@@ -291,18 +291,21 @@ pub async fn revoke_device_and_teardown(
     reason: Option<&str>,
     now_ms: i64,
 ) -> Result<RevokeDeviceResponse, ConsoleAuthError> {
-    let (revoked_dto, released_leases) = {
+    let (revoked_dto, lease_res) = {
         let guard = state.ledger.lock().expect("runs-ledger mutex");
         let dto = guard.revoke_console_device(device_id, reason, now_ms)?;
-        let released = guard
+        let lease_res = guard
             .release_device_writer_leases(device_id, now_ms)
-            .unwrap_or(0);
-        (dto, released)
+            .map_err(|err| ConsoleAuthError::LeaseRelease(err.to_string()));
+        (dto, lease_res)
     };
+    // Always terminate active SSE / long-poll streams for the revoked device BEFORE propagating
+    // any lease-release error so live connections are never left open on partial failure (Spec §3.2).
     let (closed_streams, all_confirmed) = state
         .stream_registry
         .terminate_device_streams_and_wait(device_id, REVOCATION_TEARDOWN_TIMEOUT)
         .await;
+    let released_leases = lease_res?;
     if !all_confirmed {
         return Err(ConsoleAuthError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,

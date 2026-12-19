@@ -163,6 +163,7 @@ fn two_phase_approvals_crash_recovery_deterministic_proposals_and_365d_retention
             execution_mode: SessionExecutionMode::DeterministicLocal,
             title: "Bootstrap Mac Studio".into(),
             created_by_device: "dev_local_01".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
             idempotency_key: Some("idem-sess-1".into()),
             now_ms: t0,
         })
@@ -474,6 +475,15 @@ fn two_phase_approvals_crash_recovery_deterministic_proposals_and_365d_retention
 fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
     let ledger = RunsLedger::open_in_memory().unwrap();
     let t0 = 1_797_695_000_000_i64;
+    let iphone = ledger
+        .provision_console_device(
+            "iPhone",
+            ConsoleDevicePlatform::Ios,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            t0,
+        )
+        .unwrap();
 
     let (session, lease1) = ledger
         .create_interactive_session(&CreateSessionParams {
@@ -487,6 +497,7 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
             execution_mode: SessionExecutionMode::DisposableRunner,
             title: "Debug build".into(),
             created_by_device: "dev_mac_lan".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
             idempotency_key: None,
             now_ms: t0,
         })
@@ -498,7 +509,7 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
     let conflict = ledger
         .attach_session(&AttachSessionParams {
             session_id: session.session_id.clone(),
-            device_id: "dev_iphone".into(),
+            device_id: iphone.device.device_id.clone(),
             mode: AttachmentMode::Writer,
             takeover: false,
             expected_writer_revision: None,
@@ -518,7 +529,7 @@ fn writer_lease_fencing_compaction_resync_410_and_secret_scrubbing() {
     let remote_takeover = ledger
         .attach_session(&AttachSessionParams {
             session_id: session.session_id.clone(),
-            device_id: "dev_iphone".into(),
+            device_id: iphone.device.device_id.clone(),
             mode: AttachmentMode::Writer,
             takeover: true,
             expected_writer_revision: None,
@@ -909,4 +920,529 @@ fn feature_requests_all_11_blockers_bootstrap_steps_devices_and_tls_spki() {
     // Idempotent reload produces identical SPKI pin.
     let tls2 = ensure_console_tls_identity(tls_tmp.path(), &["127.0.0.1".into()], &[]).unwrap();
     assert_eq!(tls1.spki_pin_sha256, tls2.spki_pin_sha256);
+}
+
+#[test]
+fn revoked_remote_device_cannot_attach_and_idempotency_key_cannot_disclose_other_sessions() {
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let t0 = 1_797_695_000_000_i64;
+
+    let remote_dev = ledger
+        .provision_console_device(
+            "Remote Mac",
+            ConsoleDevicePlatform::MacosLan,
+            CallerAuthority::RemotePairedDevice,
+            None,
+            t0,
+        )
+        .unwrap();
+
+    // Local UDS creates a local-only host_onboarding session with an idempotency key.
+    let (local_sess, _) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::HostOnboarding,
+            project_id: None,
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            title: "Secret Host Bootstrap".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: Some("shared-idemp-key-1".into()),
+            now_ms: t0,
+        })
+        .unwrap();
+
+    // Same device + same parameters replays cleanly.
+    let (replayed, _) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::HostOnboarding,
+            project_id: None,
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            title: "Secret Host Bootstrap".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: Some("shared-idemp-key-1".into()),
+            now_ms: t0 + 100,
+        })
+        .unwrap();
+    assert_eq!(replayed.session_id, local_sess.session_id);
+
+    // Different device supplying the same idempotency_key MUST fail with Conflict (never disclose!).
+    let cross_device_err = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Probe".into(),
+            created_by_device: remote_dev.device.device_id.clone(),
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            idempotency_key: Some("shared-idemp-key-1".into()),
+            now_ms: t0 + 200,
+        })
+        .unwrap_err();
+    assert!(matches!(cross_device_err, SessionLedgerError::Conflict(_)));
+
+    // Same device with mismatched profile/project_id also fails with Conflict.
+    let mismatch_profile_err = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::RepoOnboarding,
+            project_id: Some("other".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Mismatch".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: Some("shared-idemp-key-1".into()),
+            now_ms: t0 + 300,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        mismatch_profile_err,
+        SessionLedgerError::Conflict(_)
+    ));
+
+    // Create a remote-accessible session, revoke remote_dev, and verify attach_session fails closed
+    // inside the IMMEDIATE transaction with SessionLedgerError::DeviceRevoked.
+    let (assist_sess, _) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Assist".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: None,
+            now_ms: t0 + 400,
+        })
+        .unwrap();
+
+    ledger
+        .revoke_console_device(&remote_dev.device.device_id, Some("revoked"), t0 + 500)
+        .unwrap();
+    assert!(
+        !ledger
+            .is_console_device_active(&remote_dev.device.device_id)
+            .unwrap()
+    );
+
+    let attach_err = ledger
+        .attach_session(&AttachSessionParams {
+            session_id: assist_sess.session_id.clone(),
+            device_id: remote_dev.device.device_id.clone(),
+            mode: AttachmentMode::Writer,
+            takeover: false,
+            expected_writer_revision: None,
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            now_ms: t0 + 70_000,
+        })
+        .unwrap_err();
+    assert!(matches!(attach_err, SessionLedgerError::DeviceRevoked(_)));
+
+    // Fix 7: Revoked (or unknown) remote device MUST ALSO fail closed inside create_interactive_session's
+    // IMMEDIATE transaction with SessionLedgerError::DeviceRevoked without creating session/lease rows!
+    let create_revoked_err = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Revoked Race Create".into(),
+            created_by_device: remote_dev.device.device_id.clone(),
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            idempotency_key: Some("revoked-create-key".into()),
+            now_ms: t0 + 71_000,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        create_revoked_err,
+        SessionLedgerError::DeviceRevoked(_)
+    ));
+
+    let create_unknown_err = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Unknown Remote Create".into(),
+            created_by_device: "dev_does_not_exist".into(),
+            caller_authority: CallerAuthority::RemotePairedDevice,
+            idempotency_key: None,
+            now_ms: t0 + 72_000,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        create_unknown_err,
+        SessionLedgerError::DeviceRevoked(_)
+    ));
+}
+
+#[test]
+fn delta_compaction_preserves_transcript_by_materializing_or_skipping_opaque_deltas() {
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let t0 = 1_797_695_000_000_i64;
+
+    // Session 1: Closed session with two text deltas and NO assistant.completed row.
+    // Compaction MUST materialize a single assistant.completed event with concatenated text BEFORE
+    // deleting the deltas so the transcript is never lost!
+    let (s_mat, _) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Delta Only Transcript".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: None,
+            now_ms: t0,
+        })
+        .unwrap();
+    let turn = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: s_mat.session_id.clone(),
+            caller_device_id: "dev_local_uds".into(),
+            idempotency_key: "trn-compact-1".into(),
+            prompt: "Explain durability".into(),
+            harness: "agy".into(),
+            model: None,
+            writer_revision: 1,
+            now_ms: t0 + 100,
+        })
+        .unwrap();
+    ledger
+        .append_session_event(
+            &s_mat.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "text": "Hello, " }),
+            t0 + 200,
+        )
+        .unwrap();
+    let d2 = ledger
+        .append_session_event(
+            &s_mat.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "delta": "durable world!" }),
+            t0 + 300,
+        )
+        .unwrap();
+    ledger
+        .close_interactive_session(&s_mat.session_id, "dev_local_uds", 1, "done", t0 + 400)
+        .unwrap();
+
+    // Session 2: Closed session with opaque non-text delta and NO assistant.completed row.
+    // Compaction MUST skip deleting it so it never destroys the only copy!
+    let (s_opaque, _) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Opaque Delta".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: None,
+            now_ms: t0,
+        })
+        .unwrap();
+    let d_opaque = ledger
+        .append_session_event(
+            &s_opaque.session_id,
+            None,
+            SessionEventKind::AssistantDelta,
+            &json!({ "binary_chunk_id": 42 }),
+            t0 + 250,
+        )
+        .unwrap();
+    ledger
+        .close_interactive_session(&s_opaque.session_id, "dev_local_uds", 1, "done", t0 + 400)
+        .unwrap();
+
+    let deleted = ledger.compact_closed_session_deltas(t0 + 10_000).unwrap();
+    assert_eq!(deleted, 2, "only the 2 materializable deltas should be compacted");
+
+    // Verify s_mat has materialized assistant.completed with concatenated text and earliest_retained_seq = d2.seq + 1.
+    let s_mat_after = ledger
+        .get_interactive_session(&s_mat.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s_mat_after.earliest_retained_seq, d2.seq + 1);
+    let mat_events = ledger
+        .list_session_events_after(&s_mat.session_id, 0, 50)
+        .unwrap();
+    assert!(
+        mat_events
+            .events
+            .iter()
+            .all(|e| e.kind != SessionEventKind::AssistantDelta)
+    );
+    assert!(
+        mat_events.events.iter().any(|e| {
+            e.kind == SessionEventKind::AssistantCompleted
+                && e.turn_id.as_deref() == Some(turn.turn_id.as_str())
+                && e.payload["message_redacted"] == "Hello, durable world!"
+                && e.payload["compacted_from_deltas"] == true
+        }),
+        "materialized assistant.completed must retain full concatenated transcript: {:?}",
+        mat_events.events
+    );
+
+    // Verify s_opaque STILL retains its opaque delta untouched!
+    let opaque_events = ledger
+        .list_session_events_after(&s_opaque.session_id, 0, 50)
+        .unwrap();
+    assert!(
+        opaque_events
+            .events
+            .iter()
+            .any(|e| e.seq == d_opaque.seq && e.kind == SessionEventKind::AssistantDelta),
+        "opaque delta without assistant.completed must NOT be deleted"
+    );
+}
+
+#[test]
+fn delta_compaction_splits_per_message_segments_and_preserves_trailing_uncovered_message() {
+    let ledger = RunsLedger::open_in_memory().unwrap();
+    let t0 = 1_797_695_100_000_i64;
+
+    let (session, _) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Multi-message Turn Compaction".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: None,
+            now_ms: t0,
+        })
+        .unwrap();
+    let turn = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: session.session_id.clone(),
+            caller_device_id: "dev_local_uds".into(),
+            idempotency_key: "trn-multi-msg-1".into(),
+            prompt: "Run checks and summarize".into(),
+            harness: "agy".into(),
+            model: None,
+            writer_revision: 1,
+            now_ms: t0 + 100,
+        })
+        .unwrap();
+
+    // Message 1: covered by an immediately following non-empty `assistant.completed`.
+    let d1 = ledger
+        .append_session_event(
+            &session.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "text": "msg1-a" }),
+            t0 + 200,
+        )
+        .unwrap();
+    let c1 = ledger
+        .append_session_event(
+            &session.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantCompleted,
+            &json!({ "content": "msg1-a", "message_redacted": "msg1-a" }),
+            t0 + 250,
+        )
+        .unwrap();
+
+    // Message 2 in the SAME turn: interrupted BEFORE emitting `assistant.completed`!
+    let _d2_1 = ledger
+        .append_session_event(
+            &session.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "text": "msg2-part1" }),
+            t0 + 300,
+        )
+        .unwrap();
+    let d2_2 = ledger
+        .append_session_event(
+            &session.session_id,
+            Some(&turn.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "delta": "msg2-part2" }),
+            t0 + 350,
+        )
+        .unwrap();
+
+    ledger
+        .close_interactive_session(&session.session_id, "dev_local_uds", 1, "interrupted", t0 + 400)
+        .unwrap();
+
+    let deleted = ledger.compact_closed_session_deltas(t0 + 10_000).unwrap();
+    assert_eq!(
+        deleted, 3,
+        "all 3 deltas (1 covered + 2 materialized trailing) should be deleted"
+    );
+
+    let after_session = ledger
+        .get_interactive_session(&session.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_session.earliest_retained_seq, d2_2.seq + 1);
+    assert!(d1.seq < c1.seq && c1.seq < d2_2.seq);
+
+    let events = ledger
+        .list_session_events_after(&session.session_id, 0, 50)
+        .unwrap()
+        .events;
+    assert!(
+        events
+            .iter()
+            .all(|e| e.kind != SessionEventKind::AssistantDelta),
+        "no assistant.delta rows should remain after compaction: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == SessionEventKind::AssistantCompleted
+                && e.seq == c1.seq
+                && e.payload["content"] == "msg1-a"
+        }),
+        "original msg1 assistant.completed must be preserved: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == SessionEventKind::AssistantCompleted
+                && e.turn_id.as_deref() == Some(turn.turn_id.as_str())
+                && e.payload["compacted_from_deltas"] == true
+                && e.payload["content"] == "msg2-part1msg2-part2"
+                && e.payload["message_redacted"] == "msg2-part1msg2-part2"
+                && e.payload["compacted_delta_count"] == 2
+        }),
+        "trailing uncovered deltas MUST be preserved via a materialized assistant.completed row: {events:?}"
+    );
+
+    // Second session: message 1 has extractable deltas (materialized on pass 1), followed by
+    // an empty completion and an opaque delta (skipped on pass 1). A SECOND compaction pass MUST
+    // NOT treat pass 1's synthesized `assistant.completed` as covering the earlier opaque delta!
+    let (s2, _) = ledger
+        .create_interactive_session(&CreateSessionParams {
+            profile: SessionProfile::ProjectAssist,
+            project_id: Some("temporal-sdk-zig".into()),
+            repo: None,
+            workitem_id: None,
+            pinned_sha: None,
+            harness: Some("agy".into()),
+            adapter_mode: "app_server".into(),
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            title: "Two-Pass Opaque Delta Compaction".into(),
+            created_by_device: "dev_local_uds".into(),
+            caller_authority: CallerAuthority::LocalMacUds,
+            idempotency_key: None,
+            now_ms: t0 + 500,
+        })
+        .unwrap();
+    let t2 = ledger
+        .submit_interactive_turn(&SubmitTurnParams {
+            session_id: s2.session_id.clone(),
+            caller_device_id: "dev_local_uds".into(),
+            idempotency_key: "trn-two-pass-opaque".into(),
+            prompt: "Stream text and opaque frame".into(),
+            harness: "agy".into(),
+            model: None,
+            writer_revision: 1,
+            now_ms: t0 + 550,
+        })
+        .unwrap();
+    ledger
+        .append_session_event(
+            &s2.session_id,
+            Some(&t2.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "text": "extractable-part" }),
+            t0 + 600,
+        )
+        .unwrap();
+    // Empty completion delimits segment 1 (uncovered -> materialized on pass 1).
+    ledger
+        .append_session_event(
+            &s2.session_id,
+            Some(&t2.turn_id),
+            SessionEventKind::AssistantCompleted,
+            &json!({ "content": "" }),
+            t0 + 650,
+        )
+        .unwrap();
+    // Segment 2: opaque delta without text -> must survive BOTH pass 1 and pass 2!
+    let opaque = ledger
+        .append_session_event(
+            &s2.session_id,
+            Some(&t2.turn_id),
+            SessionEventKind::AssistantDelta,
+            &json!({ "binary_chunk_id": 42 }),
+            t0 + 700,
+        )
+        .unwrap();
+    ledger
+        .close_interactive_session(&s2.session_id, "dev_local_uds", 1, "done", t0 + 750)
+        .unwrap();
+
+    let pass1 = ledger.compact_closed_session_deltas(t0 + 20_000).unwrap();
+    assert_eq!(pass1, 1, "pass 1 should compact only the extractable segment");
+    let pass2 = ledger.compact_closed_session_deltas(t0 + 20_000).unwrap();
+    assert_eq!(
+        pass2, 0,
+        "pass 2 must NOT delete skipped opaque deltas using pass 1's synthesized completion"
+    );
+    let s2_events = ledger
+        .list_session_events_after(&s2.session_id, 0, 50)
+        .unwrap()
+        .events;
+    assert!(
+        s2_events
+            .iter()
+            .any(|e| e.seq == opaque.seq && e.payload["binary_chunk_id"] == 42),
+        "opaque delta must survive repeated compaction passes: {s2_events:?}"
+    );
 }

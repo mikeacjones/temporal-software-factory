@@ -61,6 +61,9 @@ pub enum ConsoleAuthError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("failed to release writer leases during revocation: {0}")]
+    LeaseRelease(String),
 }
 
 /// Newly provisioned per-device Bearer credential (returned once to the pairing caller).
@@ -313,6 +316,19 @@ impl RunsLedger {
                 row_to_device_dto,
             )
             .map_err(ConsoleAuthError::from)
+    }
+
+    /// Return `true` iff `device_id` exists in `console_devices` and `revoked_at_ms IS NULL`.
+    pub fn is_console_device_active(&self, device_id: &str) -> Result<bool, ConsoleAuthError> {
+        let revoked_at: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT revoked_at_ms FROM console_devices WHERE device_id = ?1",
+                params![device_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(revoked_at, Some(None)))
     }
 }
 

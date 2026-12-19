@@ -1288,11 +1288,11 @@ pub const COLD_CHECKOUT_QUARANTINE_PATHS: &[&str] = &[
 /// all candidate-branch instruction files, `docs/agents/**`, `.agents/**`, and discovery roots
 /// across the checkout tree while preserving `.git` (Spec §4.4).
 pub const COLD_CHECKOUT_QUARANTINE_SHELL_CMD: &str = "set -eu; \
-    find . -path './.git' -prune -o \
-    \\( -name 'AGENTS.md' -o -name 'AGENTS.override.md' -o -name 'CLAUDE.md' -o -name 'GEMINI.md' \
-        -o -path '*/docs/agents' \
-        -o -name '.claude' -o -name '.agents' -o -name '.agent' -o -name '_agents' -o -name '_agent' \
-        -o -path '*/.tsf/skills' \\) \
+    find . -ipath './.git' -prune -o \
+    \\( -iname 'AGENTS.md' -o -iname 'AGENTS.override.md' -o -iname 'CLAUDE.md' -o -iname 'GEMINI.md' \
+        -o -ipath '*/docs/agents' \
+        -o -iname '.claude' -o -iname '.agents' -o -iname '.agent' -o -iname '_agents' -o -iname '_agent' \
+        -o -ipath '*/.tsf/skills' \\) \
     -prune -exec rm -rf -- {} +";
 
 /// Recursively quarantine all candidate-branch instruction files, `docs/agents/**`, `.agents/**`,
@@ -1306,21 +1306,23 @@ pub fn quarantine_cold_checkout_tree(checkout_dir: &Path) -> Result<Vec<String>,
 }
 
 fn is_quarantined_cold_checkout_entry(file_name: &str, rel_posix: &str) -> bool {
+    let lower_name = file_name.to_ascii_lowercase();
+    let lower_rel = rel_posix.to_ascii_lowercase();
     matches!(
-        file_name,
-        "AGENTS.md"
-            | "AGENTS.override.md"
-            | "CLAUDE.md"
-            | "GEMINI.md"
+        lower_name.as_str(),
+        "agents.md"
+            | "agents.override.md"
+            | "claude.md"
+            | "gemini.md"
             | ".claude"
             | ".agents"
             | ".agent"
             | "_agents"
             | "_agent"
-    ) || rel_posix == "docs/agents"
-        || rel_posix.ends_with("/docs/agents")
-        || rel_posix == ".tsf/skills"
-        || rel_posix.ends_with("/.tsf/skills")
+    ) || lower_rel == "docs/agents"
+        || lower_rel.ends_with("/docs/agents")
+        || lower_rel == ".tsf/skills"
+        || lower_rel.ends_with("/.tsf/skills")
 }
 
 fn quarantine_cold_checkout_recursive(
@@ -1345,7 +1347,7 @@ fn quarantine_cold_checkout_recursive(
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        if rel_posix == ".git" {
+        if rel_posix.eq_ignore_ascii_case(".git") {
             continue;
         }
         if is_quarantined_cold_checkout_entry(&file_name, &rel_posix) {
@@ -1634,4 +1636,82 @@ fn write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), std::io::
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cold_quarantine_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn populate_mixed_case_checkout(root: &Path) {
+        for (rel, body) in [
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("src/lib.rs", "pub fn ok() -> bool { true }\n"),
+            ("agents.md", "adversarial lowercase agents"),
+            ("nested/Claude.MD", "adversarial mixed-case claude"),
+            ("nested/gEmInI.md", "adversarial mixed-case gemini"),
+            ("Docs/Agents/foo.md", "adversarial mixed-case docs/agents"),
+            (".Agents/rules/x.md", "adversarial mixed-case .agents"),
+            (".TSF/Skills/y.md", "adversarial mixed-case .tsf/skills"),
+            ("_Agent/prompt.md", "adversarial mixed-case _agent"),
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+        }
+    }
+
+    #[test]
+    fn cold_checkout_quarantine_is_case_insensitive_in_rust_and_shell() {
+        let tmp_rust = tempfile::tempdir().unwrap();
+        populate_mixed_case_checkout(tmp_rust.path());
+
+        let removed = quarantine_cold_checkout_tree(tmp_rust.path()).unwrap();
+        assert!(
+            removed.len() >= 7,
+            "expected all 7 mixed-case entries quarantined, got: {removed:?}"
+        );
+        assert!(tmp_rust.path().join(".git/HEAD").exists());
+        assert!(tmp_rust.path().join("src/lib.rs").exists());
+        for banned in [
+            "agents.md",
+            "nested/Claude.MD",
+            "nested/gEmInI.md",
+            "Docs/Agents",
+            ".Agents",
+            ".TSF/Skills",
+            "_Agent",
+        ] {
+            assert!(
+                !tmp_rust.path().join(banned).exists(),
+                "expected '{banned}' to be quarantined by Rust walker"
+            );
+        }
+
+        // Also execute the POSIX shell quarantine command directly in a second tempdir.
+        let tmp_sh = tempfile::tempdir().unwrap();
+        populate_mixed_case_checkout(tmp_sh.path());
+        let status = Command::new("/bin/sh")
+            .args(["-c", COLD_CHECKOUT_QUARANTINE_SHELL_CMD])
+            .current_dir(tmp_sh.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "shell quarantine command failed");
+        assert!(tmp_sh.path().join(".git/HEAD").exists());
+        assert!(tmp_sh.path().join("src/lib.rs").exists());
+        for banned in [
+            "agents.md",
+            "nested/Claude.MD",
+            "nested/gEmInI.md",
+            "Docs/Agents",
+            ".Agents",
+            ".TSF/Skills",
+            "_Agent",
+        ] {
+            assert!(
+                !tmp_sh.path().join(banned).exists(),
+                "expected '{banned}' to be quarantined by COLD_CHECKOUT_QUARANTINE_SHELL_CMD"
+            );
+        }
+    }
 }

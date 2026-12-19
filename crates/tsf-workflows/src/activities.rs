@@ -784,6 +784,14 @@ pub struct PruneCachesAndArchivesOutput {
     pub stage2_pruned_runs: u64,
     pub ceiling_evicted_runs: u64,
     pub deleted_artifact_branches: Vec<String>,
+    #[serde(default)]
+    pub compacted_session_deltas: u64,
+    #[serde(default)]
+    pub pruned_closed_sessions: u64,
+    #[serde(default)]
+    pub pruned_unreferenced_proposals: u64,
+    #[serde(default)]
+    pub pruned_expired_approvals: u64,
 }
 
 // --- #33: Epoch-bounded `Rework` context packet contract ---

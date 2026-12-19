@@ -518,11 +518,11 @@ pub fn reserve_inception_slug_atomic(
     Ok(record)
 }
 
-/// Atomically validate and persist `<state_dir>/projects.toml` (`0600`) while the caller already
-/// holds an active [`RegistryFlockGuard`] on `<state_dir>/.projects.toml.lock`.
-pub fn write_projects_toml_unlocked(
+/// Atomically persist pre-validated, pre-serialized `projects.toml` bytes (`0600`) while the caller
+/// already holds an active [`RegistryFlockGuard`] on `<state_dir>/.projects.toml.lock`.
+pub fn write_projects_toml_rendered_unlocked(
     state_dir: &Path,
-    cfg: &ProjectsConfig,
+    rendered: &str,
     _lock: &RegistryFlockGuard,
 ) -> Result<PathBuf, String> {
     use std::io::Write as _;
@@ -531,15 +531,10 @@ pub fn write_projects_toml_unlocked(
 
     static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    cfg.validate()
-        .map_err(|e| format!("projects.toml validation failed: {e}"))?;
     fs::create_dir_all(state_dir)
         .map_err(|e| format!("failed to create state_dir {}: {e}", state_dir.display()))?;
     let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
 
-    let rendered = cfg
-        .to_toml_string()
-        .map_err(|e| format!("projects.toml serialization failed: {e}"))?;
     let projects_path = state_dir.join("projects.toml");
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = state_dir.join(format!(".projects.toml.tmp.{}.{seq}", std::process::id()));
@@ -558,6 +553,21 @@ pub fn write_projects_toml_unlocked(
         .map_err(|e| format!("failed to rename {}: {e}", projects_path.display()))?;
 
     Ok(projects_path)
+}
+
+/// Atomically validate and persist `<state_dir>/projects.toml` (`0600`) while the caller already
+/// holds an active [`RegistryFlockGuard`] on `<state_dir>/.projects.toml.lock`.
+pub fn write_projects_toml_unlocked(
+    state_dir: &Path,
+    cfg: &ProjectsConfig,
+    lock: &RegistryFlockGuard,
+) -> Result<PathBuf, String> {
+    cfg.validate()
+        .map_err(|e| format!("projects.toml validation failed: {e}"))?;
+    let rendered = cfg
+        .to_toml_string()
+        .map_err(|e| format!("projects.toml serialization failed: {e}"))?;
+    write_projects_toml_rendered_unlocked(state_dir, &rendered, lock)
 }
 
 /// Atomically validate and write `<state_dir>/projects.toml` (`0600`) under the exclusive

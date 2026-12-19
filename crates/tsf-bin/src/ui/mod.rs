@@ -38,18 +38,24 @@ use crate::ctl_release::{
     ReleaseCliError, ReleaseDispatchReport, ReleaseRestageArgs, ReleaseStageArgs,
     dispatch_release_restage, dispatch_release_stage,
 };
+use crate::project::{
+    ProjectCliError, PublishPublicReport, dispatch_publish_public_with_client,
+};
 use crate::schedule::{ScheduleCliError, ScheduleReconcileReport, reconcile_project_schedules};
 pub use actions::{TemporalUiOrchestratorClient, UiOrchestratorClient};
 pub use auth::{AuthenticatedCaller, DeviceStreamRegistry};
 pub use console_routes::{
-    ApprovalExecutionContext, ApprovalExecutionOutcome, ApprovalOperationExecutor,
-    DefaultApprovalOperationExecutor,
+    ApprovalExecutionContext, ApprovalExecutionFlockGuard, ApprovalExecutionOutcome,
+    ApprovalOperationExecutor, ApprovalReconciliationContext, ApprovalReconciliationOutcome,
+    DefaultApprovalOperationExecutor, HostOnboardingDryRunCheckVerifier,
+    LiveGhOnboardingRepoHeadVerifier, OnboardingDryRunCheckVerifier, OnboardingRepoHeadVerifier,
+    VerifiedRepoHead, render_projects_toml_canonical_diff,
 };
 pub use ops_routes::{TemporalUiScheduleClient, UiScheduleClient};
 
 type BoxUiFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Dispatcher for pre-tag release staging & restaging (`POST /api/v1/releases/...`).
+/// Dispatcher for pre-tag release staging/restaging and post-tag public release publication.
 pub trait UiReleaseClient: Send + Sync {
     fn stage_release<'a>(
         &'a self,
@@ -60,9 +66,15 @@ pub trait UiReleaseClient: Send + Sync {
         &'a self,
         args: ReleaseRestageArgs,
     ) -> BoxUiFuture<'a, Result<ReleaseDispatchReport, ReleaseCliError>>;
+
+    fn publish_public<'a>(
+        &'a self,
+        project_id: String,
+        tag: String,
+    ) -> BoxUiFuture<'a, Result<PublishPublicReport, ProjectCliError>>;
 }
 
-/// Live Temporal implementation of [`UiReleaseClient`] delegating to `ctl_release`.
+/// Live Temporal implementation of [`UiReleaseClient`] delegating to `ctl_release` and `project`.
 #[derive(Clone)]
 pub struct TemporalUiReleaseClient {
     client: Client,
@@ -89,6 +101,27 @@ impl UiReleaseClient for TemporalUiReleaseClient {
     ) -> BoxUiFuture<'a, Result<ReleaseDispatchReport, ReleaseCliError>> {
         Box::pin(async move { dispatch_release_restage(&self.client, &self.state_dir, &args).await })
     }
+
+    fn publish_public<'a>(
+        &'a self,
+        project_id: String,
+        tag: String,
+    ) -> BoxUiFuture<'a, Result<PublishPublicReport, ProjectCliError>> {
+        Box::pin(async move {
+            dispatch_publish_public_with_client(&self.client, &self.state_dir, &project_id, &tag)
+                .await
+        })
+    }
+}
+
+/// Summary returned by [`UiConsoleState::reconcile_interrupted_approvals`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalReconciliationReport {
+    pub recovered_to_uncertain: usize,
+    pub reconciled_executed: usize,
+    pub reconciled_failed: usize,
+    pub still_uncertain: usize,
+    pub skipped_locked: usize,
 }
 
 /// Dispatcher for on-demand Temporal schedule reconciliation (`POST /local/v1/schedules/reconcile`).
@@ -158,6 +191,10 @@ pub struct UiConsoleState {
     pub schedule_reconciler: Option<Arc<dyn UiScheduleReconciler>>,
     /// Explicit approval execution dispatcher keyed by `operation_id` and `manifest.operation`.
     pub approval_executor: Arc<dyn ApprovalOperationExecutor>,
+    /// Live default-branch HEAD & pinned `.tsf.toml` verifier enforced fail-closed for `onboarding.enroll`.
+    pub repo_head_verifier: Arc<dyn OnboardingRepoHeadVerifier>,
+    /// Isolated disposable Runner `[preflight]` + `[[checks]]` receipt verifier enforced fail-closed for `onboarding.enroll`.
+    pub dry_run_check_verifier: Arc<dyn OnboardingDryRunCheckVerifier>,
     /// Ingress-owned in-memory 120s single-use pairing challenges (never written to disk, Spec §3.2).
     pub pairing_challenges: Arc<PairingChallengeStore>,
     /// Ingress-owned active SSE / long-poll stream registry for immediate revocation teardown.
@@ -172,17 +209,10 @@ pub struct UiConsoleState {
 
 impl UiConsoleState {
     pub fn new(cfg: UiConsoleConfig) -> Self {
-        // Startup crash-recovery: transition any interrupted `approved_executing` approvals
-        // into `uncertain_reconciling` so callers reconcile by `operation_id` (Spec §1.6).
-        if let Ok(guard) = cfg.ledger.lock()
-            && let Ok(recovered) = guard.recover_interrupted_approvals(auth::current_unix_ms())
-            && !recovered.is_empty()
-        {
-            tracing::warn!(
-                count = recovered.len(),
-                "recovered interrupted approved_executing approvals into uncertain_reconciling"
-            );
-        }
+        // NOTE: Do NOT run un-fenced crash recovery here before `state_dir` is attached;
+        // startup recovery MUST acquire per-approval OS `flock` (`approval-locks/<id>.lock`)
+        // via `with_state_dir` / `reconcile_interrupted_approvals` so a concurrent process
+        // actively executing an approval is never clobbered (Spec §1.6).
         Self {
             ledger: cfg.ledger,
             projects: cfg.projects,
@@ -202,6 +232,8 @@ impl UiConsoleState {
             release_client: None,
             schedule_reconciler: None,
             approval_executor: Arc::new(DefaultApprovalOperationExecutor),
+            repo_head_verifier: Arc::new(LiveGhOnboardingRepoHeadVerifier::default()),
+            dry_run_check_verifier: Arc::new(HostOnboardingDryRunCheckVerifier),
             pairing_challenges: Arc::new(PairingChallengeStore::new()),
             stream_registry: Arc::new(DeviceStreamRegistry::new()),
             tls_spki_pin: None,
@@ -230,10 +262,244 @@ impl UiConsoleState {
     }
 
     /// Attach host `state_dir` for Run archive inspection, `BareMirrorStore` diffs/artifacts,
-    /// atomic `projects.toml` mutations, and schedule Rung-1 checks.
+    /// atomic `projects.toml` mutations, and schedule Rung-1 checks, and immediately reconcile
+    /// any interrupted `approved_executing` / `uncertain_reconciling` `projects.toml` approvals.
     pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
         self.state_dir = Some(state_dir);
+        let report = self.reconcile_interrupted_approvals_blocking();
+        if report.reconciled_executed > 0 || report.reconciled_failed > 0 {
+            tracing::info!(
+                executed = report.reconciled_executed,
+                failed = report.reconciled_failed,
+                still_uncertain = report.still_uncertain,
+                "reconciled interrupted approvals against host state_dir on startup"
+            );
+        }
         self
+    }
+
+    /// Startup crash-recovery pass (Spec §1.6): for each `approved_executing` /
+    /// `uncertain_reconciling` approval, first acquires its exclusive per-approval OS `flock`
+    /// (`<state_dir>/approval-locks/<approval_id>.lock`, `LOCK_EX | LOCK_NB`).
+    ///
+    /// Approvals currently locked by another live process (`EWOULDBLOCK`) are strictly skipped
+    /// (neither transitioned nor finalized). Only while holding the exclusive per-approval flock
+    /// does recovery transition `approved_executing -> uncertain_reconciling`, probe durable
+    /// `operation_id` evidence via `self.approval_executor.reconcile_uncertain(...)`, and finalize.
+    pub async fn reconcile_interrupted_approvals(&self) -> ApprovalReconciliationReport {
+        let mut report = ApprovalReconciliationReport::default();
+        let now_ms = auth::current_unix_ms();
+
+        let candidates = {
+            let Ok(guard) = self.ledger.lock() else {
+                return report;
+            };
+            let Ok(rows) = guard.list_uncertain_or_executing_approvals() else {
+                return report;
+            };
+            rows
+        };
+
+        for candidate in candidates {
+            let approval_id = candidate.manifest.approval_id.clone();
+            let _flock_guard = if let Some(state_dir) = self.state_dir.as_deref() {
+                match ApprovalExecutionFlockGuard::try_acquire(state_dir, &approval_id) {
+                    Ok(Some(lock)) => Some(lock),
+                    Ok(None) => {
+                        report.skipped_locked += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            approval_id = %approval_id,
+                            error = %err,
+                            "skipping approval recovery because per-approval flock probe failed"
+                        );
+                        report.skipped_locked += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let prepared = {
+                let Ok(guard) = self.ledger.lock() else {
+                    continue;
+                };
+                let Ok(Some(mut current)) = guard.get_approval(&approval_id) else {
+                    continue;
+                };
+                if current.manifest.status
+                    == tsf_policy::console_contracts::ApprovalStatus::ApprovedExecuting
+                {
+                    match guard.recover_interrupted_approval_by_id(&approval_id, now_ms) {
+                        Ok(Some(rec)) => {
+                            report.recovered_to_uncertain += 1;
+                            current = rec;
+                        }
+                        Ok(None) => continue,
+                        Err(_) => continue,
+                    }
+                } else if current.manifest.status
+                    != tsf_policy::console_contracts::ApprovalStatus::UncertainReconciling
+                {
+                    continue;
+                }
+                let Some(op_id) = current.operation_id.clone() else {
+                    continue;
+                };
+                let payload = guard
+                    .get_proposal_canonical_payload(&current.manifest.proposal_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Some((current, op_id, payload))
+            };
+
+            if let Some((rec, op_id, canonical_payload)) = prepared {
+                let outcome = self
+                    .approval_executor
+                    .reconcile_uncertain(ApprovalReconciliationContext {
+                        operation_id: &op_id,
+                        manifest: &rec.manifest,
+                        canonical_payload: &canonical_payload,
+                        state_dir: self.state_dir.as_deref(),
+                    })
+                    .await;
+                self.apply_reconciliation_outcome(
+                    &rec.manifest.approval_id,
+                    &op_id,
+                    outcome,
+                    &mut report,
+                );
+            }
+        }
+        report
+    }
+
+    /// Synchronous flock-fenced startup reconciliation pass used by [`Self::with_state_dir`] for
+    /// local `projects.toml` operations without requiring an active Tokio runtime.
+    pub fn reconcile_interrupted_approvals_blocking(&self) -> ApprovalReconciliationReport {
+        let mut report = ApprovalReconciliationReport::default();
+        let now_ms = auth::current_unix_ms();
+
+        let candidates = {
+            let Ok(guard) = self.ledger.lock() else {
+                return report;
+            };
+            let Ok(rows) = guard.list_uncertain_or_executing_approvals() else {
+                return report;
+            };
+            rows
+        };
+
+        for candidate in candidates {
+            let approval_id = candidate.manifest.approval_id.clone();
+            let _flock_guard = if let Some(state_dir) = self.state_dir.as_deref() {
+                match ApprovalExecutionFlockGuard::try_acquire(state_dir, &approval_id) {
+                    Ok(Some(lock)) => Some(lock),
+                    Ok(None) => {
+                        report.skipped_locked += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            approval_id = %approval_id,
+                            error = %err,
+                            "skipping approval recovery because per-approval flock probe failed"
+                        );
+                        report.skipped_locked += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let prepared = {
+                let Ok(guard) = self.ledger.lock() else {
+                    continue;
+                };
+                let Ok(Some(mut current)) = guard.get_approval(&approval_id) else {
+                    continue;
+                };
+                if current.manifest.status
+                    == tsf_policy::console_contracts::ApprovalStatus::ApprovedExecuting
+                {
+                    match guard.recover_interrupted_approval_by_id(&approval_id, now_ms) {
+                        Ok(Some(rec)) => {
+                            report.recovered_to_uncertain += 1;
+                            current = rec;
+                        }
+                        Ok(None) => continue,
+                        Err(_) => continue,
+                    }
+                } else if current.manifest.status
+                    != tsf_policy::console_contracts::ApprovalStatus::UncertainReconciling
+                {
+                    continue;
+                }
+                let Some(op_id) = current.operation_id.clone() else {
+                    continue;
+                };
+                let payload = guard
+                    .get_proposal_canonical_payload(&current.manifest.proposal_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Some((current, op_id, payload))
+            };
+
+            if let Some((rec, op_id, canonical_payload)) = prepared {
+                let outcome = DefaultApprovalOperationExecutor::reconcile_uncertain_blocking(
+                    &op_id,
+                    &rec.manifest,
+                    &canonical_payload,
+                    self.state_dir.as_deref(),
+                );
+                self.apply_reconciliation_outcome(
+                    &rec.manifest.approval_id,
+                    &op_id,
+                    outcome,
+                    &mut report,
+                );
+            }
+        }
+        report
+    }
+
+    fn apply_reconciliation_outcome(
+        &self,
+        approval_id: &str,
+        op_id: &str,
+        outcome: ApprovalReconciliationOutcome,
+        report: &mut ApprovalReconciliationReport,
+    ) {
+        let now_ms = auth::current_unix_ms();
+        match outcome {
+            ApprovalReconciliationOutcome::Executed { summary } => {
+                if let Ok(guard) = self.ledger.lock()
+                    && guard
+                        .complete_approval_execution(approval_id, op_id, true, &summary, now_ms)
+                        .is_ok()
+                {
+                    report.reconciled_executed += 1;
+                }
+            }
+            ApprovalReconciliationOutcome::Failed { reason } => {
+                if let Ok(guard) = self.ledger.lock()
+                    && guard
+                        .complete_approval_execution(approval_id, op_id, false, &reason, now_ms)
+                        .is_ok()
+                {
+                    report.reconciled_failed += 1;
+                }
+            }
+            ApprovalReconciliationOutcome::StillUncertain { .. } => {
+                report.still_uncertain += 1;
+            }
+        }
     }
 
     /// Attach the GitHub App read-only PR & artifact inspection source.
@@ -296,6 +562,26 @@ impl UiConsoleState {
         approval_executor: Arc<dyn ApprovalOperationExecutor>,
     ) -> Self {
         self.approval_executor = approval_executor;
+        self
+    }
+
+    /// Override the live repo HEAD & `.tsf.toml` verifier for `onboarding.enroll`
+    /// (defaults to [`LiveGhOnboardingRepoHeadVerifier`]).
+    pub fn with_repo_head_verifier(
+        mut self,
+        repo_head_verifier: Arc<dyn OnboardingRepoHeadVerifier>,
+    ) -> Self {
+        self.repo_head_verifier = repo_head_verifier;
+        self
+    }
+
+    /// Override the disposable Runner dry-run `[preflight]`+`[[checks]]` receipt verifier for
+    /// `onboarding.enroll` (defaults to [`HostOnboardingDryRunCheckVerifier`]).
+    pub fn with_dry_run_check_verifier(
+        mut self,
+        dry_run_check_verifier: Arc<dyn OnboardingDryRunCheckVerifier>,
+    ) -> Self {
+        self.dry_run_check_verifier = dry_run_check_verifier;
         self
     }
 

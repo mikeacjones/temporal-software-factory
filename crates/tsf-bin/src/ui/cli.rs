@@ -16,6 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use thiserror::Error;
@@ -23,14 +24,17 @@ use tsf_activities::webhook::FileProjectsProvider;
 use tsf_adapters::console_auth::{
     ConsoleAuthError, build_pair_v2_uri, ensure_console_tls_identity,
 };
+use tsf_adapters::gh_operator::GhCliOperatorClient;
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::ledger::{LedgerError, RunsLedger};
 use tsf_policy::config::HostConfig;
 use tsf_policy::console_contracts::ConsoleDevicePlatform;
 use tsf_policy::harness::QuotaReserves;
 use tsf_policy::webhook::{CidrAllowlist, CidrRange};
+use tsf_workflows::COORDINATOR_WORKFLOW_ID;
 use zeroize::Zeroizing;
 
+use crate::temporal::connect_temporal_client;
 use crate::ui::helper_uds::{
     HelperUdsError, default_console_local_lock_path, default_console_local_socket_path,
     read_capability_from_fd, run_helper_stdio_loop, spawn_console_helper_uds_server,
@@ -40,7 +44,10 @@ use crate::ui::ingress_control::{
     default_ingress_control_socket_path, send_ingress_control_request,
 };
 use crate::ui::qr::{QrError, encode_qr_matrix, render_qr_unicode};
-use crate::ui::{UiConsoleConfig, UiConsoleState};
+use crate::ui::{
+    TemporalUiOrchestratorClient, TemporalUiReleaseClient, TemporalUiScheduleClient,
+    TemporalUiScheduleReconciler, UiConsoleConfig, UiConsoleState,
+};
 use crate::worker::spawn_unix_shutdown_listener;
 
 /// Default macOS LaunchServices opener binary (`/usr/bin/open`).
@@ -149,6 +156,18 @@ pub struct ConsoleHelperArgs {
     /// Override `ingress-control.sock` path (defaults to `<state_dir>/run/ingress-control.sock`).
     #[arg(long)]
     pub control_socket: Option<PathBuf>,
+
+    /// Temporal gRPC address (defaults to envconfig profile or `127.0.0.1:7333` when reachable).
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Temporal namespace (defaults to `factory`).
+    #[arg(long, default_value = "factory")]
+    pub namespace: String,
+
+    /// Temporal envconfig profile name (defaults to `factory`).
+    #[arg(long, default_value = "factory")]
+    pub profile: String,
 }
 
 #[derive(Debug, Args)]
@@ -294,11 +313,51 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         default_long_poll_timeout_ms: 25_000,
     })
     .with_state_dir(state_dir.clone())
-    .with_ingress_control_socket(control_socket);
+    .with_ingress_control_socket(control_socket)
+    .with_gh_operator(Arc::new(GhCliOperatorClient::resolve_default()))
+    .with_ruleset_reconciler(Arc::new(
+        tsf_activities::automerge::LiveGhRulesetProtectionReconciler::default(),
+    ));
+    if let Ok(raw_host) = fs::read_to_string(state_dir.join("host.toml"))
+        && let Ok(host_cfg) = HostConfig::from_toml_str(&raw_host)
+    {
+        state_builder = state_builder.with_app_ids_by_owner(host_cfg.github.app_ids_by_owner());
+    }
+
+    // Best-effort connect live Temporal client so `/local/v1/schedules/reconcile`,
+    // `/local/v1/releases/*`, `/local/v1/projects/*/publish-public`, and inception actions
+    // work when Temporal is reachable while still starting cleanly during pre-Temporal bootstrap B0-B4.
+    let temporal_client = connect_helper_temporal_best_effort(
+        args.address.as_deref(),
+        Some(args.namespace.as_str()),
+        &args.profile,
+    )
+    .await;
+    if let Some(client) = temporal_client {
+        state_builder = state_builder
+            .with_orchestrator(Arc::new(
+                TemporalUiOrchestratorClient::new(client.clone())
+                    .with_coordinator(COORDINATOR_WORKFLOW_ID),
+            ))
+            .with_schedules(Arc::new(TemporalUiScheduleClient::new(
+                client.clone(),
+                state_dir.clone(),
+            )))
+            .with_release_client(Arc::new(TemporalUiReleaseClient::new(
+                client.clone(),
+                state_dir.clone(),
+            )))
+            .with_schedule_reconciler(Arc::new(TemporalUiScheduleReconciler::new(
+                client,
+                state_dir.clone(),
+            )));
+    }
+
     if let Some(pin) = tls_pin {
         state_builder = state_builder.with_tls_spki_pin(pin);
     }
     let state = Arc::new(state_builder);
+    let _ = state.reconcile_interrupted_approvals().await;
 
     if args.stdio {
         let cap = match args.capability_fd {
@@ -337,6 +396,59 @@ async fn run_console_helper(args: ConsoleHelperArgs) -> Result<(), ConsoleCliErr
         .await
         .map_err(|e| HelperUdsError::Serve(format!("helper task join failed: {e}")))??;
     Ok(())
+}
+
+/// Best-effort bounded Temporal connection for `tsf console helper` so production local ops
+/// have live Temporal clients when `:7333` is up without blocking pre-Temporal bootstrap B0–B4.
+async fn connect_helper_temporal_best_effort(
+    address: Option<&str>,
+    namespace: Option<&str>,
+    profile: &str,
+) -> Option<temporalio_client::Client> {
+    const HELPER_TEMPORAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+    if let Some(addr) = address {
+        return match tokio::time::timeout(
+            HELPER_TEMPORAL_CONNECT_TIMEOUT,
+            connect_temporal_client(Some(addr), namespace, profile),
+        )
+        .await
+        {
+            Ok(Ok(client)) => Some(client),
+            Ok(Err(err)) => {
+                tracing::debug!(address = %addr, error = %err, "tsf console helper Temporal connection unavailable; continuing in bootstrap-compatible mode");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(address = %addr, "tsf console helper Temporal connection timed out; continuing in bootstrap-compatible mode");
+                None
+            }
+        };
+    }
+
+    if let Ok(Ok(client)) = tokio::time::timeout(
+        HELPER_TEMPORAL_CONNECT_TIMEOUT,
+        connect_temporal_client(None, namespace, profile),
+    )
+    .await
+    {
+        return Some(client);
+    }
+
+    match tokio::time::timeout(
+        HELPER_TEMPORAL_CONNECT_TIMEOUT,
+        connect_temporal_client(Some("127.0.0.1:7333"), namespace, profile),
+    )
+    .await
+    {
+        Ok(Ok(client)) => Some(client),
+        _ => {
+            tracing::debug!(
+                "tsf console helper Temporal server not yet reachable at 127.0.0.1:7333; starting in bootstrap-compatible mode"
+            );
+            None
+        }
+    }
 }
 
 async fn run_console_devices(args: ConsoleDevicesArgs) -> Result<(), ConsoleCliError> {
@@ -425,7 +537,7 @@ async fn run_console_devices(args: ConsoleDevicesArgs) -> Result<(), ConsoleCliE
                 let dto = ledger.revoke_console_device(&device_id, reason.as_deref(), now_ms)?;
                 let released_leases = ledger
                     .release_device_writer_leases(&device_id, now_ms)
-                    .unwrap_or(0);
+                    .map_err(|e| ConsoleCliError::Auth(ConsoleAuthError::LeaseRelease(e.to_string())))?;
                 tsf_policy::console_contracts::RevokeDeviceResponse {
                     device_id: dto.device_id,
                     revoked: true,

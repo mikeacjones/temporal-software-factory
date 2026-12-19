@@ -700,6 +700,7 @@ pub async fn run_ingress_daemon(
         );
     }
     let ui_console = Arc::new(ui_console_builder);
+    let _ = ui_console.reconcile_interrupted_approvals().await;
 
     let startup_replayer = match (!args.skip_startup_replay, gh_client) {
         (true, Some(gh_client)) => {
