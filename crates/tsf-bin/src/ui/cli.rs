@@ -469,16 +469,10 @@ pub(crate) fn build_helper_session_docker_config(
         .with_state_dir(state_dir.to_path_buf())
         .with_ledger(ledger)
         .with_turn_timeout(tsf_adapters::session_runtime::DEFAULT_SESSION_TURN_TIMEOUT);
-    // Spec #13: Wire Stage B1 verified pinned `@sha256:` image from durable
-    // `<state_dir>/bootstrap-checkpoint.json` when `TSF_BOOTSTRAP_CONTAINER_IMAGE` is unset.
-    // (Dynamic resolution in `build_session_container_run_args` also reads the checkpoint if
-    // B1 completes after helper startup.)
-    if cfg.bootstrap_image.trim().is_empty()
-        && let Some(pinned) =
-            tsf_adapters::session_runtime::read_verified_b1_bootstrap_image(state_dir)
-    {
-        cfg = cfg.with_bootstrap_image(pinned);
-    }
+    // Spec #16: NEVER snapshot `<state_dir>/bootstrap-checkpoint.json` into `bootstrap_image` at
+    // helper startup! Only explicit `TSF_BOOTSTRAP_CONTAINER_IMAGE` (read by `Default`) populates
+    // `cfg.bootstrap_image`; `state_dir` is always wired so `resolve_bootstrap_container_image`
+    // reads `<state_dir>/bootstrap-checkpoint.json` fresh on EVERY Stage B3 turn launch.
     if let Ok(container_tsf_bin) = std::env::var("TSF_CONTAINER_TSF_BIN") {
         let trimmed = container_tsf_bin.trim();
         if !trimmed.is_empty() {
@@ -1032,26 +1026,61 @@ mod helper_runtime_wiring_tests {
             assert_eq!(cfg.tsf_bin_host_mount.as_deref(), Some(staged_bin.as_path()));
         }
 
-        // Spec #13: Verify B1 checkpointed `@sha256:` image is wired into helper docker config.
-        let pinned = "ghcr.io/example/tsf-bootstrap@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-        let cp = tsf_adapters::session_runtime::BootstrapCheckpointFile {
-            version: 1,
-            verified_bootstrap_image: Some(pinned.to_string()),
-            verified_bootstrap_image_digest: Some(
-                "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".into(),
-            ),
-            operations: std::collections::BTreeMap::new(),
-            updated_at_ms: 1_765_400_000_000,
-        };
-        tsf_adapters::session_runtime::write_bootstrap_checkpoint_file_atomic_0600(state_dir, &cp)
+        // Spec #16: Helper config MUST NOT freeze `<state_dir>/bootstrap-checkpoint.json` into
+        // `bootstrap_image` at startup; re-verifying Stage B1 to a new `@sha256:` digest MUST take
+        // effect immediately on the next B3 turn resolution without recreating the helper config!
+        let pinned_v1 = "ghcr.io/example/tsf-bootstrap@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let pinned_v2 = "ghcr.io/example/tsf-bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let write_cp = |img: &str, digest: &str| {
+            let cp = tsf_adapters::session_runtime::BootstrapCheckpointFile {
+                version: 1,
+                verified_bootstrap_image: Some(img.to_string()),
+                verified_bootstrap_image_digest: Some(digest.to_string()),
+                operations: std::collections::BTreeMap::new(),
+                updated_at_ms: 1_765_400_000_000,
+            };
+            tsf_adapters::session_runtime::write_bootstrap_checkpoint_file_atomic_0600(
+                state_dir, &cp,
+            )
             .unwrap();
+        };
+        write_cp(
+            pinned_v1,
+            "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        );
         let cfg_with_b1 = build_helper_session_docker_config(state_dir, ledger);
         if std::env::var(tsf_adapters::session_runtime::BOOTSTRAP_CONTAINER_IMAGE_ENV)
             .ok()
             .map(|s| s.trim().is_empty())
             .unwrap_or(true)
         {
-            assert_eq!(cfg_with_b1.bootstrap_image, pinned);
+            assert!(
+                cfg_with_b1.bootstrap_image.is_empty(),
+                "helper startup MUST leave bootstrap_image empty when TSF_BOOTSTRAP_CONTAINER_IMAGE is unset"
+            );
+            let explicit_opt = Some(cfg_with_b1.bootstrap_image.as_str())
+                .filter(|s| !s.trim().is_empty());
+            assert_eq!(
+                tsf_adapters::session_runtime::resolve_bootstrap_container_image(
+                    explicit_opt,
+                    cfg_with_b1.state_dir.as_deref(),
+                )
+                .unwrap(),
+                pinned_v1
+            );
+            // Re-verify B1 to a new digest -> SAME helper config immediately resolves pinned_v2!
+            write_cp(
+                pinned_v2,
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            );
+            assert_eq!(
+                tsf_adapters::session_runtime::resolve_bootstrap_container_image(
+                    explicit_opt,
+                    cfg_with_b1.state_dir.as_deref(),
+                )
+                .unwrap(),
+                pinned_v2
+            );
         }
     }
 }

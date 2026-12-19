@@ -39,10 +39,10 @@ use tsf_bin::ui::bootstrap_ops::{
     BootstrapProbeSnapshot, BootstrapStatusResponse, BootstrapStepSkipRequest, BoxBootstrapFuture,
     ConfigureCliAuthPayload, CreateBootstrapProposalRequest, CreateBootstrapProposalResponse,
     DetectedCliDto, GitHubAppKeychainImportResult, HostOpVerifyResult,
-    InitKeychainAndSigningPayload, InstallAndStartServicesPayload, SetupSigningKeychainPayload,
-    VerifyBootstrapSubstratePayload, VerifyGitHubSshSigningKeyPayload,
-    VerifySoftnetAndTemporalPinPayload, handle_bootstrap_probe, handle_bootstrap_status,
-    handle_bootstrap_step_skip, handle_create_bootstrap_proposal,
+    InitKeychainAndSigningPayload, InstallAndStartServicesPayload, KeychainImportError,
+    SetupSigningKeychainPayload, VerifyBootstrapSubstratePayload,
+    VerifyGitHubSshSigningKeyPayload, VerifySoftnetAndTemporalPinPayload, handle_bootstrap_probe,
+    handle_bootstrap_status, handle_bootstrap_step_skip, handle_create_bootstrap_proposal,
     handle_resolve_bootstrap_approval,
 };
 use tsf_bin::ui::helper_uds::{send_http1_over_uds, spawn_console_helper_uds_server};
@@ -73,6 +73,7 @@ struct MockHostState {
     imported_asc_keys: Vec<(String, String, usize)>,
     configured_cli_providers: Vec<String>,
     inject_secret_in_verify_details: bool,
+    fail_github_app_second_write: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -298,12 +299,17 @@ impl BootstrapHostOpBackend for MockBootstrapBackend {
         owner: &'a str,
         pem_bytes: &'a [u8],
         webhook_secret: &'a [u8],
-    ) -> BoxBootstrapFuture<'a, Result<GitHubAppKeychainImportResult, String>> {
+    ) -> BoxBootstrapFuture<'a, Result<GitHubAppKeychainImportResult, KeychainImportError>> {
         Box::pin(async move {
             let mut st = self.inner.lock().unwrap();
             let norm = owner.trim().to_ascii_lowercase();
             st.imported_github_apps
                 .push((norm.clone(), pem_bytes.len(), webhook_secret.len()));
+            if st.fail_github_app_second_write {
+                return Err(KeychainImportError::PostMutationUncertain(
+                    "stored GitHub App PEM in Keychain, but simulated failure on 2nd Keychain write (webhook secret)".into(),
+                ));
+            }
             Ok(GitHubAppKeychainImportResult {
                 private_key_account: format!("github-app-pem-{norm}"),
                 webhook_secret_account: format!("github-webhook-secret-{norm}"),
@@ -454,11 +460,19 @@ role = "primary"
     .to_string()
 }
 
-fn build_test_state(
+fn build_test_state<B: BootstrapHostOpBackend + 'static>(
     state_dir: &Path,
-    backend: MockBootstrapBackend,
+    backend: B,
 ) -> (Arc<UiConsoleState>, Arc<Mutex<RunsLedger>>) {
     let ledger = Arc::new(Mutex::new(RunsLedger::open_in_memory().unwrap()));
+    build_test_state_with_ledger(state_dir, backend, ledger)
+}
+
+fn build_test_state_with_ledger<B: BootstrapHostOpBackend + 'static>(
+    state_dir: &Path,
+    backend: B,
+    ledger: Arc<Mutex<RunsLedger>>,
+) -> (Arc<UiConsoleState>, Arc<Mutex<RunsLedger>>) {
     let projects_cfg = ProjectsConfig::from_toml_str(&sample_projects_toml()).unwrap();
     let cidrs = vec!["127.0.0.0/8".to_string()];
     let allowlist = CidrAllowlist::from_strings(&cidrs).unwrap();
@@ -1745,9 +1759,14 @@ async fn p3g_finding_6_live_temporal_grpc_endpoint_enables_infrastructure_ready_
     assert_eq!(live_temporal_check.name, "temporal_grpc_endpoint");
     assert_eq!(live_temporal_check.status, CheckStatus::Pass);
 
-    // 0-CLI host: codex/agy credentials fail, but temporal_grpc_endpoint passes!
+    // 0-CLI host: codex/agy credentials fail, but temporal_grpc_endpoint + keychain_read pass!
     let checks = vec![
         live_temporal_check,
+        HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Pass,
+            detail: "headlessly unlocked mock keychain".into(),
+        },
         HostCheckResult {
             name: "codex_credentials".into(),
             status: CheckStatus::Fail,
@@ -2938,4 +2957,880 @@ async fn p3g_finding_18_ingress_persists_lan_ip_and_webhook_url_with_zero_hardco
         !host_checks_src.contains("tsf-hooks.example.com"),
         "host_checks.rs MUST contain zero occurrences of hardcoded personal webhook domain"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 18 (#4): Exact SHRED_TARGET Binding & Pinned File Identity (Inode + SHA-256)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_4_shred_rejects_prefix_match_and_swapped_file_identity() {
+    use tsf_adapters::session_runtime::{compute_pinned_shred_target, format_shred_target_line};
+
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBootstrapBackend::new(MockHostState {
+        release_signing_ready: true,
+        ..Default::default()
+    });
+    let (state, ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+    let now_ms = tsf_adapters::time::current_unix_ms();
+
+    // (a) A longer path in `diff_text` (`SHRED_TARGET: .../secret.p12.extra.p12 ...`) MUST NOT
+    //     authorize shredding the shorter prefix path `.../secret.p12`!
+    let short_p12 = tmp.path().join("secret.p12");
+    let long_p12 = tmp.path().join("secret.p12.extra.p12");
+    fs::write(&short_p12, b"SHORT_PREFIX_MUST_SURVIVE").unwrap();
+    fs::write(&long_p12, b"LONG_PATH_CONTENT").unwrap();
+    let long_pinned =
+        compute_pinned_shred_target("temp_p12_path", &long_p12.display().to_string(), ".p12")
+            .unwrap();
+    let misleading_diff = format!("{}\n", format_shred_target_line(&long_pinned));
+
+    let (sid, writer_rev, manifest) = {
+        let guard = ledger.lock().unwrap();
+        let (sess, att) = guard
+            .create_interactive_session(&CreateSessionParams {
+                profile: SessionProfile::HostOnboarding,
+                project_id: None,
+                repo: None,
+                workitem_id: None,
+                pinned_sha: None,
+                harness: Some("codex".into()),
+                adapter_mode: "app_server".into(),
+                execution_mode: SessionExecutionMode::BootstrapContainer,
+                title: "Prefix shred test".into(),
+                created_by_device: caller.device_id.clone(),
+                caller_authority: caller.authority,
+                idempotency_key: Some("sess-prefix-shred".into()),
+                now_ms,
+            })
+            .unwrap();
+        let turn = guard
+            .submit_interactive_turn(&SubmitTurnParams {
+                session_id: sess.session_id.clone(),
+                caller_device_id: caller.device_id.clone(),
+                idempotency_key: "turn-prefix-shred".into(),
+                prompt: "verify".into(),
+                harness: "codex".into(),
+                model: None,
+                writer_revision: att.writer_revision,
+                now_ms,
+            })
+            .unwrap();
+        let payload = serde_json::to_string(&json!({
+            "project_id": "acme-ios-app",
+            "signing_user": "tsf-signer",
+            "signing_keychain_path": "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db",
+            "signing_identity": "Apple Distribution",
+            "team_id": "TEAM123456",
+            "temp_p12_path": short_p12.display().to_string()
+        }))
+        .unwrap();
+        let (_prop, manifest) = guard
+            .create_proposal_with_approval(&CreateProposalAndApprovalParams {
+                session_id: sess.session_id.clone(),
+                turn_id: Some(turn.turn_id),
+                origin: ProposalOrigin::AgentTurn,
+                proposal_kind: ProposalKind::HostOperation,
+                operation: "release.setup_signing_keychain".into(),
+                target: "host:signing".into(),
+                base_sha: None,
+                diff_text: Some(misleading_diff),
+                canonical_payload: payload,
+                validation_evidence_sha256: None,
+                registry_revision: None,
+                policy_revision: None,
+                summary: "Prefix trick".into(),
+                authorized_principal: caller.principal(),
+                required_authority: RequiredAuthority::LocalUds,
+                now_ms,
+            })
+            .unwrap();
+        (sess.session_id, att.writer_revision, manifest)
+    };
+    let mut h1 = HeaderMap::new();
+    h1.insert("idempotency-key", HeaderValue::from_static("idemp-prefix-shred"));
+    let resp1 = tsf_bin::ui::console_routes::handle_resolve_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h1,
+        AxumPath((sid, manifest.approval_id.clone())),
+        axum::Json(decision_from_manifest(&manifest, writer_rev, ApprovalDecision::Approve)),
+    )
+    .await;
+    let body1 = read_body_json(resp1).await;
+    assert_eq!(
+        body1["status"], "failed",
+        "longer path in diff MUST NOT authorize shredding shorter prefix path: {body1}"
+    );
+    assert_eq!(
+        fs::read(&short_p12).unwrap(),
+        b"SHORT_PREFIX_MUST_SURVIVE",
+        "short prefix .p12 MUST NOT be shredded"
+    );
+
+    // (b) Replacing the file with a different inode/content between proposal creation and
+    //     execution MUST abort shredding and preserve the replacement file!
+    let swapped_p12 = tmp.path().join("swapped.p12");
+    fs::write(&swapped_p12, b"ORIGINAL_P12_CONTENT").unwrap();
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db",
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": swapped_p12.display().to_string()
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+
+    // Swap file with a brand-new inode and content after proposal creation!
+    fs::remove_file(&swapped_p12).unwrap();
+    fs::write(&swapped_p12, b"SWAPPED_VICTIM_CONTENT_MUST_NOT_BE_SHREDDED").unwrap();
+
+    let mut h2 = HeaderMap::new();
+    h2.insert("idempotency-key", HeaderValue::from_static("idemp-swap-shred"));
+    let resp2 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        h2,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body2 = read_body_json(resp2).await;
+    assert_eq!(
+        body2["status"], "uncertain_reconciling",
+        "swapped .p12 after verification MUST abort shred and return uncertain_reconciling: {body2}"
+    );
+    assert_eq!(
+        fs::read(&swapped_p12).unwrap(),
+        b"SWAPPED_VICTIM_CONTENT_MUST_NOT_BE_SHREDDED",
+        "swapped replacement file MUST remain completely untouched!"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 19 (#5): AGY Credential Capture Rejects Arbitrary Host Paths & Symlinks
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_5_agy_capture_rejects_arbitrary_host_paths_and_symlinks() {
+    use std::os::unix::fs::symlink;
+    use tsf_adapters::session_runtime::validate_agy_credential_source_path;
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBootstrapBackend::new(MockHostState::default());
+    let (state, _ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+
+    // 1. Arbitrary host file `/etc/hosts` MUST be rejected at proposal creation (400)!
+    let bad_hosts = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.configure_cli_auth".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "providers": ["agy"],
+                "agy_token_src": "/etc/hosts",
+                "agy_scope_src": "/etc/hosts"
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_hosts.status(),
+        StatusCode::BAD_REQUEST,
+        "arbitrary /etc/hosts AGY capture MUST be rejected with 400"
+    );
+    assert!(!tmp.path().join("auth/agy-runner/antigravity-oauth-token").exists());
+
+    // 2. LiveHostOpBackend MUST also reject `/etc/hosts` directly!
+    let live = LiveHostOpBackend;
+    let live_err = live
+        .configure_cli_auth(
+            tmp.path(),
+            &ConfigureCliAuthPayload {
+                skip: false,
+                providers: vec!["agy".into()],
+                stage: Some("B2".into()),
+                codex_device_auth: false,
+                agy_token_src: Some("/etc/hosts".into()),
+                agy_scope_src: Some("/etc/hosts".into()),
+                skip_probe: true,
+            },
+        )
+        .await
+        .expect_err("LiveHostOpBackend MUST reject /etc/hosts for AGY capture");
+    assert!(live_err.contains("allowlisted"));
+    assert!(!tmp.path().join("auth/agy-runner/antigravity-oauth-token").exists());
+
+    // 3. Symlink inside allowlisted AGY directory pointing to an external host file MUST be
+    //    rejected by `validate_agy_credential_source_path` and never copied!
+    let fake_home = tmp.path().join("home");
+    let agy_cli = fake_home.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&agy_cli).unwrap();
+    let victim = tmp.path().join("etc-hosts-like");
+    fs::write(&victim, b"127.0.0.1 localhost").unwrap();
+    let sym_tok = agy_cli.join("antigravity-oauth-token");
+    symlink(&victim, &sym_tok).unwrap();
+    let sym_err = validate_agy_credential_source_path(
+        &fake_home,
+        "agy_token_src",
+        &sym_tok.display().to_string(),
+    )
+    .expect_err("symlink inside AGY directory MUST be rejected");
+    assert!(sym_err.contains("symlink"), "got: {sym_err}");
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 20 (#6): Softnet Rejects Arbitrary Paths Like `/tmp/evil`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_6_softnet_rejects_arbitrary_paths_outside_allowlist() {
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBootstrapBackend::new(MockHostState::default());
+    let (state, _ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+
+    let evil_prop = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.verify_softnet_and_temporal_pin".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "softnet_path": "/tmp/evil",
+                "pin_temporal": true
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        evil_prop.status(),
+        StatusCode::BAD_REQUEST,
+        "arbitrary softnet_path /tmp/evil MUST be rejected with 400"
+    );
+
+    let live = LiveHostOpBackend;
+    let err = live
+        .verify_softnet_and_temporal_pin(&VerifySoftnetAndTemporalPinPayload {
+            softnet_path: Some("/tmp/evil".into()),
+            pin_temporal: false,
+        })
+        .await
+        .expect_err("LiveHostOpBackend MUST reject /tmp/evil softnet_path");
+    assert!(err.contains("allowlisted"), "got: {err}");
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 21 (#9): SSH Public-Key Verification Never Leaks Tokens or Accepts Caller Bypass
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_9_ssh_pub_key_forbids_caller_bypass_and_never_leaks_first_token() {
+    use tsf_bin::ui::bootstrap_ops::{LiveHostOpBackend, parse_and_validate_openssh_public_key};
+
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBootstrapBackend::new(MockHostState::default());
+    let (state, ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+
+    // 1. Malformed `.pub` containing `"SECRET_TOKEN_XYZ bar"` MUST NOT leak `SECRET_TOKEN_XYZ`!
+    let err_parse = parse_and_validate_openssh_public_key("SECRET_TOKEN_XYZ bar")
+        .expect_err("malformed key must fail");
+    assert_eq!(err_parse, "unsupported or malformed OpenSSH public key format");
+    assert!(!err_parse.contains("SECRET_TOKEN_XYZ"));
+
+    let malformed_pub = tmp.path().join("ssh-signing.pub");
+    fs::write(&malformed_pub, "SECRET_TOKEN_XYZ bar\n").unwrap();
+    let live = LiveHostOpBackend;
+    let err_live = live
+        .verify_github_ssh_signing_key(
+            tmp.path(),
+            &VerifyGitHubSshSigningKeyPayload {
+                public_key_path: None,
+                expected_public_key: None,
+            },
+        )
+        .await
+        .expect_err("malformed ssh-signing.pub MUST fail");
+    assert!(
+        !err_live.contains("SECRET_TOKEN_XYZ"),
+        "error diagnostic MUST NOT leak token: {err_live}"
+    );
+
+    // 2. Caller-supplied `expected_public_key` bypass MUST be rejected at proposal AND backend!
+    let generated = tsf_adapters::signing::generate_ed25519_signing_key("bypass-test").unwrap();
+    let r_bypass = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.verify_github_ssh_signing_key".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "expected_public_key": generated.public_key_openssh
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        r_bypass.status(),
+        StatusCode::BAD_REQUEST,
+        "caller-supplied expected_public_key MUST be rejected with 400"
+    );
+
+    let err_bypass = live
+        .verify_github_ssh_signing_key(
+            tmp.path(),
+            &VerifyGitHubSshSigningKeyPayload {
+                public_key_path: None,
+                expected_public_key: Some(generated.public_key_openssh),
+            },
+        )
+        .await
+        .expect_err("LiveHostOpBackend MUST reject caller-supplied expected_public_key");
+    assert!(err_bypass.contains("forbidden"), "got: {err_bypass}");
+
+    let ledger_steps =
+        serde_json::to_string(&ledger.lock().unwrap().list_bootstrap_steps().unwrap()).unwrap();
+    assert!(!ledger_steps.contains("SECRET_TOKEN_XYZ"));
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 22 (#10): Partial Keychain Write Returns `Uncertain` & Never Reconciles From `host.toml` Alone
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_10_keychain_partial_write_is_uncertain_and_never_reconciles_from_host_toml_alone() {
+    use tsf_bin::ui::bootstrap_ops::reconcile_bootstrap_operation_blocking;
+    use tsf_bin::ui::console_routes::ApprovalReconciliationOutcome;
+
+    let tmp = TempDir::new().unwrap();
+    let pem_path = tmp.path().join("acme-app.pem");
+    fs::write(
+        &pem_path,
+        b"-----BEGIN RSA PRIVATE KEY-----\nMOCK_KEY_DATA\n-----END RSA PRIVATE KEY-----\n",
+    )
+    .unwrap();
+
+    // (a) Simulate failure on the 2nd Keychain write (webhook secret) after 1st write (PEM)!
+    let backend = MockBootstrapBackend::new(MockHostState {
+        fail_github_app_second_write: true,
+        ..Default::default()
+    });
+    let (state, ledger) = build_test_state(tmp.path(), backend);
+    let caller = local_uds_caller();
+
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.import_github_app".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "owner": "acme-org",
+                "app_slug": "acme-bot",
+                "app_id": 424242,
+                "installation_id": 999888,
+                "pem_path": pem_path.display().to_string(),
+                "delete_pem": true
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+    let canonical_payload = ledger
+        .lock()
+        .unwrap()
+        .get_proposal_canonical_payload(&prop.proposal.proposal_id)
+        .unwrap()
+        .unwrap();
+
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", HeaderValue::from_static("idemp-kc-2nd-fail"));
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        headers,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body = read_body_json(exec_resp).await;
+    assert_eq!(
+        body["status"], "uncertain_reconciling",
+        "failure on 2nd Keychain write MUST enter uncertain_reconciling (NEVER terminal failed): {body}"
+    );
+    let op_id = body["operation_id"].as_str().unwrap().to_string();
+
+    // (b) Even if `host.toml` has matching GitHub App identifiers and the PEM is removed,
+    //     WITHOUT durable `approval-evidence/<op_id>.json` / `bootstrap-checkpoint.json`,
+    //     reconciliation MUST stay `StillUncertain` (NEVER falsely reconcile to `Executed`)!
+    let matching_host_toml = r#"
+[ingress]
+ui_bind = "127.0.0.1:7334"
+webhook_bind = "127.0.0.1:7335"
+ui_allowed_cidrs = ["127.0.0.0/8"]
+
+[github.apps.acme-org]
+app_slug = "acme-bot"
+app_id = 424242
+installation_id = 999888
+private_key_keychain_account = "github-app-pem-acme-org"
+webhook_secret_keychain_account = "github-webhook-secret-acme-org"
+"#;
+    fs::write(tmp.path().join("host.toml"), matching_host_toml).unwrap();
+    fs::remove_file(&pem_path).unwrap();
+
+    let rec = reconcile_bootstrap_operation_blocking(
+        &op_id,
+        &prop.approval_manifest,
+        &canonical_payload,
+        tmp.path(),
+    );
+    assert!(
+        matches!(rec, ApprovalReconciliationOutcome::StillUncertain { .. }),
+        "matching host.toml alone without durable evidence MUST stay StillUncertain, got: {rec:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 23 (#11): Isolated Signer Verification Completes Without `sudo` via Receipt & Shreds `.p12`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_11_isolated_signing_completes_via_receipt_without_sudo_and_shreds_p12() {
+    use tsf_adapters::host_checks::{
+        SigningKeychainVerificationReceipt, signing_keychain_receipt_path,
+    };
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let p12_path = tmp.path().join("dist-cert.p12");
+    fs::write(&p12_path, b"SECRET_PKCS12_BYTES_TO_SHRED").unwrap();
+
+    let (state, ledger) = build_test_state(tmp.path(), LiveHostOpBackend);
+    let caller = local_uds_caller();
+    let kc_path = "/Users/tsf-signer/Library/Keychains/tsf-release.keychain-db";
+
+    // Attempt 1: Before receipt exists, isolated signer Keychain enters `waiting_human` with ZERO sudo!
+    let p1_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": kc_path,
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": p12_path.display().to_string(),
+                "profiles": {
+                    "org.acme.DemoApp": "Acme DemoApp AppStore"
+                }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(p1_resp.status(), StatusCode::CREATED);
+    let prop1: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p1_resp).await).unwrap();
+
+    let mut h1 = HeaderMap::new();
+    h1.insert("idempotency-key", HeaderValue::from_static("idemp-sign-1"));
+    let r1 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        h1,
+        AxumPath(prop1.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop1.approval_manifest,
+            prop1.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    let body1 = read_body_json(r1).await;
+    let op_id_1 = body1["operation_id"].as_str().unwrap().to_string();
+    let steps1 = ledger.lock().unwrap().list_bootstrap_steps().unwrap();
+    let sign_step1 = steps1
+        .iter()
+        .find(|s| s.op_kind == "release.setup_signing_keychain")
+        .unwrap();
+    assert_eq!(
+        sign_step1.status, "waiting_human",
+        "attempt 1 without receipt MUST enter waiting_human: {sign_step1:?}"
+    );
+    assert!(
+        p12_path.exists(),
+        ".p12 MUST NOT be shredded while still waiting_human"
+    );
+
+    // Operator runs the guided Terminal command which writes the deterministic 0644 receipt JSON!
+    let receipt_path = signing_keychain_receipt_path(tmp.path(), "acme-ios-app", kc_path);
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    let receipt = SigningKeychainVerificationReceipt {
+        project_id: "acme-ios-app".into(),
+        keychain_path: kc_path.into(),
+        signer_user: "tsf-signer".into(),
+        signing_identity: Some("Apple Distribution".into()),
+        team_id: Some("TEAM123456".into()),
+        identity_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+        operation_id: op_id_1,
+        verified_at_ms: tsf_adapters::time::current_unix_ms(),
+    };
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Attempt 2: Re-verify succeeds cleanly to `executed` with ZERO sudo AND zero-shreds `.p12`!
+    let p2_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "release.setup_signing_keychain".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({
+                "project_id": "acme-ios-app",
+                "signing_user": "tsf-signer",
+                "signing_keychain_path": kc_path,
+                "signing_identity": "Apple Distribution",
+                "team_id": "TEAM123456",
+                "temp_p12_path": p12_path.display().to_string(),
+                "profiles": {
+                    "org.acme.DemoApp": "Acme DemoApp AppStore"
+                }
+            }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(p2_resp.status(), StatusCode::CREATED);
+    let prop2: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(p2_resp).await).unwrap();
+
+    let mut h2 = HeaderMap::new();
+    h2.insert("idempotency-key", HeaderValue::from_static("idemp-sign-2"));
+    let r2 = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        h2,
+        AxumPath(prop2.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop2.approval_manifest,
+            prop2.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let body2 = read_body_json(r2).await;
+    assert_eq!(
+        body2["status"], "executed",
+        "re-verify with matching receipt MUST transition cleanly to executed without sudo: {body2}"
+    );
+    assert!(
+        !p12_path.exists(),
+        "bound temporary .p12 MUST be zero-shredded once receipt verification succeeds!"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 24 (#14): Expired 60s Writer Lease Renewal Forwards Renewed `writer_revision`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_14_expired_writer_lease_renewal_forwards_new_writer_revision() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs-ledger.db");
+    let ledger = Arc::new(Mutex::new(RunsLedger::open(&db_path).unwrap()));
+    let backend = MockBootstrapBackend::new(MockHostState::default());
+    let (state, _ledger) = build_test_state_with_ledger(tmp.path(), backend, ledger);
+    let caller = local_uds_caller();
+
+    let prop_resp = handle_create_bootstrap_proposal(
+        State(Arc::clone(&state)),
+        Extension(caller.clone()),
+        axum::Json(CreateBootstrapProposalRequest {
+            operation: "host.probe_prerequisites".into(),
+            target: None,
+            summary: None,
+            canonical_payload: json!({ "ssd_floor_gib": 40 }),
+            session_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp.status(), StatusCode::CREATED);
+    let prop: CreateBootstrapProposalResponse =
+        serde_json::from_value(read_body_json(prop_resp).await).unwrap();
+
+    // Expire the 60s writer lease in SQLite (while the 15-minute manifest TTL is still valid!).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let expired_ms = tsf_adapters::time::current_unix_ms() - 120_000;
+        conn.execute(
+            "UPDATE interactive_sessions SET writer_lease_exp_ms = ?1 WHERE session_id = ?2",
+            rusqlite::params![expired_ms, &prop.session_id],
+        )
+        .unwrap();
+    }
+
+    // Resolving with the original `prop.writer_revision` MUST auto-renew and forward the bumped
+    // `writer_revision` to `resolve_approval_core`, succeeding cleanly with 200 Executed!
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", HeaderValue::from_static("idemp-lease-renew"));
+    let exec_resp = handle_resolve_bootstrap_approval(
+        State(Arc::clone(&state)),
+        Extension(caller),
+        headers,
+        AxumPath(prop.approval_manifest.approval_id.clone()),
+        axum::Json(decision_from_manifest(
+            &prop.approval_manifest,
+            prop.writer_revision,
+            ApprovalDecision::Approve,
+        )),
+    )
+    .await;
+    assert_eq!(exec_resp.status(), StatusCode::OK);
+    let body = read_body_json(exec_resp).await;
+    assert_eq!(
+        body["status"], "executed",
+        "expired 60s writer lease renewal MUST forward renewed writer_revision and succeed: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 25 (#15): Unified Readiness Summary Across `bootstrap_ops` & `doctor_host`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_15_unified_readiness_requires_keychain_pass_and_agrees_with_doctor() {
+    use tsf_adapters::host_checks::evaluate_host_readiness_summary;
+    use tsf_bin::doctor_host::{HostDoctorOptions, build_host_doctor_report, collect_host_checks};
+    use tsf_bin::ui::bootstrap_ops::evaluate_infrastructure_ready;
+
+    // 1. Inaccessible Keychain file (`keychain_read = Fail`) MUST yield `keychain_ok = false` and
+    //    `infrastructure_ready = false` EVEN if `tsf.keychain-db` exists on disk!
+    let bad_kc_checks = vec![
+        HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Pass,
+            detail: "ok".into(),
+        },
+        HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Fail,
+            detail: "headless read failed (locked or bad permissions)".into(),
+        },
+        HostCheckResult {
+            name: "agy_credentials".into(),
+            status: CheckStatus::Warn,
+            detail: "optional 0-CLI".into(),
+        },
+        HostCheckResult {
+            name: "codex_credentials".into(),
+            status: CheckStatus::Warn,
+            detail: "optional 0-CLI".into(),
+        },
+    ];
+    let bad_summary = evaluate_host_readiness_summary(&bad_kc_checks);
+    assert!(!bad_summary.keychain_ok);
+    assert!(!bad_summary.infrastructure_ready);
+    assert!(!bad_summary.agent_providers_ready);
+    let bad_doctor = build_host_doctor_report(bad_kc_checks.clone());
+    assert!(!bad_doctor.keychain_ok);
+    assert!(!bad_doctor.infrastructure_ready);
+    assert!(!bad_doctor.agent_providers_ready);
+    assert!(!evaluate_infrastructure_ready(
+        true,
+        true, // file exists on disk, MUST NOT override keychain_read == Fail!
+        &bad_kc_checks,
+        true,
+        true,
+        true,
+        true,
+    ));
+
+    // 2. Healthy 0-CLI host: `keychain_read = Pass`, `temporal_grpc_endpoint = Pass`, optional
+    //    providers Warn -> BOTH `bootstrap_ops` and `doctor_host` agree identically:
+    //    `infrastructure_ready = true`, `agent_providers_ready = false`!
+    let healthy_0cli = vec![
+        HostCheckResult {
+            name: "temporal_grpc_endpoint".into(),
+            status: CheckStatus::Pass,
+            detail: "ok".into(),
+        },
+        HostCheckResult {
+            name: "keychain_read".into(),
+            status: CheckStatus::Pass,
+            detail: "unlocked".into(),
+        },
+        HostCheckResult {
+            name: "agy_credentials".into(),
+            status: CheckStatus::Warn,
+            detail: "optional 0-CLI".into(),
+        },
+        HostCheckResult {
+            name: "codex_credentials".into(),
+            status: CheckStatus::Warn,
+            detail: "optional 0-CLI".into(),
+        },
+    ];
+    let doc_report = build_host_doctor_report(healthy_0cli.clone());
+    let boot_infra = evaluate_infrastructure_ready(true, true, &healthy_0cli, true, true, true, true);
+    assert!(doc_report.keychain_ok);
+    assert!(doc_report.infrastructure_ready);
+    assert!(!doc_report.agent_providers_ready);
+    assert_eq!(boot_infra, doc_report.infrastructure_ready);
+
+    // 3. Live `collect_host_checks` on an unconfigured 0-CLI state_dir emits `Warn` (not `Fail`)
+    //    for unconfigured providers, and `Fail` once a provider dir exists with broken creds!
+    let tmp = TempDir::new().unwrap();
+    let opts = HostDoctorOptions {
+        state_dir: Some(tmp.path().to_path_buf()),
+        softnet_path: Some(tmp.path().join("missing-softnet")),
+        gh_bin: Some(tmp.path().join("missing-gh")),
+        tart_bin: Some(tmp.path().join("missing-tart")),
+        tart_base_image: Some("tsf-macos-base".into()),
+        ssd_floor_gib: Some(1),
+        temporal_address: Some("127.0.0.1:1".into()),
+        temporal_config_path: Some(tmp.path().join("missing-temporal.toml")),
+        verify_live: false,
+        github_api_base_url: None,
+        swag_webhook_url: String::new(),
+        json: true,
+    };
+    let checks_0cli = collect_host_checks(&opts).await.unwrap();
+    let agy_0cli = checks_0cli.iter().find(|c| c.name == "agy_credentials").unwrap();
+    let codex_0cli = checks_0cli.iter().find(|c| c.name == "codex_credentials").unwrap();
+    assert_eq!(agy_0cli.status, CheckStatus::Warn);
+    assert_eq!(codex_0cli.status, CheckStatus::Warn);
+
+    // Create a broken codex auth file (mode 0644) -> MUST fail!
+    let codex_dir = tmp.path().join("auth").join("codex-runner");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_auth = codex_dir.join("auth.json");
+    fs::write(&codex_auth, b"{}").unwrap();
+    fs::set_permissions(&codex_auth, fs::Permissions::from_mode(0o644)).unwrap();
+    let checks_broken = collect_host_checks(&opts).await.unwrap();
+    let codex_broken = checks_broken.iter().find(|c| c.name == "codex_credentials").unwrap();
+    assert_eq!(codex_broken.status, CheckStatus::Fail);
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 Test 26 (#17): Guided Terminal Flow for `codex_device_auth`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p3g_round2_finding_17_codex_device_auth_returns_guided_terminal_instructions() {
+    use tsf_bin::ui::bootstrap_ops::LiveHostOpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let live = LiveHostOpBackend;
+
+    // 1. When Codex tokens are not present yet, `codex_device_auth = true` MUST NOT spawn hidden
+    //    `codex login --device-auth`; it returns `waiting_human = true` with guided Terminal instructions!
+    let waiting = live
+        .configure_cli_auth(
+            tmp.path(),
+            &ConfigureCliAuthPayload {
+                skip: false,
+                providers: vec!["codex".into()],
+                stage: Some("B2".into()),
+                codex_device_auth: true,
+                agy_token_src: None,
+                agy_scope_src: None,
+                skip_probe: true,
+            },
+        )
+        .await
+        .expect("codex_device_auth without tokens should return Ok(waiting_human)");
+    assert!(!waiting.verified);
+    assert!(waiting.waiting_human);
+    assert_eq!(
+        waiting.manual_instructions.as_deref(),
+        Some("tsf auth bootstrap --login-codex --codex-device-auth")
+    );
+
+    // 2. Once operator completes Terminal sign-in and valid access_token + refresh_token exist,
+    //    re-running `codex_device_auth = true` succeeds cleanly (`verified = true`)!
+    let auth_dir = tmp.path().join("auth").join("codex-runner");
+    fs::create_dir_all(&auth_dir).unwrap();
+    let auth_path = auth_dir.join("auth.json");
+    fs::write(
+        &auth_path,
+        serde_json::to_string_pretty(&json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "acc_device_ok",
+                "refresh_token": "rt_device_ok",
+                "id_token": "id_device_ok",
+                "account_id": "acct_device_ok"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let verified = live
+        .configure_cli_auth(
+            tmp.path(),
+            &ConfigureCliAuthPayload {
+                skip: false,
+                providers: vec!["codex".into()],
+                stage: Some("B2".into()),
+                codex_device_auth: true,
+                agy_token_src: None,
+                agy_scope_src: None,
+                skip_probe: true,
+            },
+        )
+        .await
+        .expect("codex_device_auth with valid tokens MUST verify cleanly");
+    assert!(verified.verified);
+    assert!(!verified.waiting_human);
+    assert_eq!(verified.details["codex_ready"], json!(true));
+    assert_eq!(verified.details["codex_device_auth"], json!(true));
 }

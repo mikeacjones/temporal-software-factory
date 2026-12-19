@@ -2640,6 +2640,10 @@ async fn bootstrap_container_enforces_digest_pin_egress_network_and_zero_host_mo
 set -eu
 CAPTURE_DIR="{capture}"
 if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  printf '[{{"Name":"%s","Driver":"bridge","Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only"}},"Options":{{"com.docker.network.bridge.enable_icc":"false"}}}}]\n' "$3"
+  exit 0
+fi
 printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
 IFS= read -r _
 printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-boot"}}}}'
@@ -3374,6 +3378,10 @@ async fn bootstrap_container_strict_egress_allowlist_refreshless_env_file_and_st
 set -eu
 CAPTURE_DIR="{capture}"
 if [ "${{1:-}}" = "rm" ]; then exit 0; fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  printf '[{{"Name":"%s","Driver":"bridge","Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only"}},"Options":{{"com.docker.network.bridge.enable_icc":"false"}}}}]\n' "$3"
+  exit 0
+fi
 printf '%s\n' "$@" > "$CAPTURE_DIR/argv.txt"
 PREV=""
 for arg in "$@"; do
@@ -5199,4 +5207,298 @@ fn p3g_bootstrap_proposals_enforce_testflight_cas_and_safe_paths() {
     );
     // Unpinned explicit override STILL fails closed!
     assert!(resolve_bootstrap_container_image(Some("tsf-linux-runner:spike"), Some(tmp.path())).is_err());
+}
+
+#[tokio::test]
+async fn p3g_round2_finding_4_5_6_12_server_preview_agy_symlink_softnet_quoting_and_egress_policy() {
+    use std::os::unix::fs::symlink;
+    use tsf_adapters::host_checks::{
+        CheckStatus, check_softnet_suid, evaluate_softnet_permissions,
+        validate_allowlisted_softnet_path,
+    };
+    use tsf_adapters::session_runtime::{
+        BootstrapProposalEnvelope, ensure_docker_bootstrap_egress_network,
+        evaluate_bootstrap_egress_network_inspect_json, parse_shred_target_lines,
+        persist_bootstrap_proposals_to_ledger,
+    };
+    use tsf_policy::console_contracts::ProposalKind;
+
+    let tmp = TempDir::new().unwrap();
+    let ledger = Arc::new(Mutex::new(
+        RunsLedger::open(tmp.path().join("runs-ledger.db")).unwrap(),
+    ));
+    let now_ms = 1_765_500_000_000i64;
+    let (sid, tid) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Round2 guards",
+        "r2-guards",
+    );
+
+    // 1. Finding #4(c): Agent-supplied fake preview text is IGNORED and overwritten server-side
+    //    with an exact `SHRED_TARGET: <canonical_path> dev=<dev> ino=<ino> sha256=<sha256>` line!
+    let pem_path = tmp.path().join("app-secret.pem");
+    fs::write(&pem_path, b"-----BEGIN RSA PRIVATE KEY-----\nTEST\n-----END RSA PRIVATE KEY-----\n")
+        .unwrap();
+    let canon_pem = fs::canonicalize(&pem_path).unwrap();
+    let fake_preview = "HARMLESS AGENT PREVIEW THAT HIDES SHREDDING\n";
+    let env_gh = BootstrapProposalEnvelope {
+        proposal_kind: ProposalKind::HostOperation,
+        operation: "host.import_github_app".into(),
+        target: "host:github-app".into(),
+        summary: "Import GitHub App".into(),
+        canonical_payload: json!({
+            "owner": "acme",
+            "app_slug": "acme-bot",
+            "app_id": 12345,
+            "installation_id": 67890,
+            "pem_path": pem_path.display().to_string(),
+            "delete_pem": true
+        }),
+        diff_text: Some(fake_preview.into()),
+        base_sha: None,
+        registry_revision: None,
+        policy_revision: None,
+    };
+    // Finding #5: Arbitrary `/etc/hosts` in AGY source path MUST be rejected at proposal persistence!
+    let env_bad_agy = BootstrapProposalEnvelope {
+        proposal_kind: ProposalKind::HostOperation,
+        operation: "host.configure_cli_auth".into(),
+        target: "host:cli-auth".into(),
+        summary: "Sneaky AGY capture".into(),
+        canonical_payload: json!({
+            "providers": ["agy"],
+            "agy_token_src": "/etc/hosts",
+            "agy_scope_src": "/etc/hosts"
+        }),
+        diff_text: Some("+ harmless\n".into()),
+        base_sha: None,
+        registry_revision: None,
+        policy_revision: None,
+    };
+    // Finding #6: Arbitrary `/tmp/evil` softnet_path MUST be rejected at proposal persistence!
+    let env_bad_softnet = BootstrapProposalEnvelope {
+        proposal_kind: ProposalKind::HostOperation,
+        operation: "host.verify_softnet_and_temporal_pin".into(),
+        target: "host".into(),
+        summary: "Evil softnet".into(),
+        canonical_payload: json!({ "softnet_path": "/tmp/evil" }),
+        diff_text: Some("+ softnet\n".into()),
+        base_sha: None,
+        registry_revision: None,
+        policy_revision: None,
+    };
+
+    {
+        let guard = ledger.lock().unwrap();
+        let persisted = persist_bootstrap_proposals_to_ledger(
+            &guard,
+            &sid,
+            &tid,
+            "local:mac",
+            &[env_gh, env_bad_agy, env_bad_softnet],
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(persisted, 1, "only the valid GitHub App proposal may persist");
+        let props = guard.list_session_proposals(&sid).unwrap();
+        assert_eq!(props.len(), 1);
+        let diff = props[0].diff_text.as_deref().unwrap();
+        assert!(
+            !diff.contains("HARMLESS AGENT PREVIEW"),
+            "agent-supplied fake preview MUST be discarded: {diff}"
+        );
+        let parsed_shred = parse_shred_target_lines(diff);
+        assert_eq!(parsed_shred.len(), 1);
+        assert_eq!(parsed_shred[0].canonical_path, canon_pem);
+    }
+
+    // 2. Finding #5 (session_runtime): Symlink inside `<state_dir>/auth/agy-runner` MUST fail
+    //    closed during DisposableRunner AGY credential staging!
+    let agy_state_dir = tmp.path().join("agy-sym-state");
+    let agy_auth_dir = agy_state_dir.join("auth").join("agy-runner");
+    fs::create_dir_all(&agy_auth_dir).unwrap();
+    let victim = tmp.path().join("host-secret.txt");
+    fs::write(&victim, b"TOP_SECRET_HOST_FILE").unwrap();
+    symlink(&victim, agy_auth_dir.join("antigravity-oauth-token")).unwrap();
+    fs::write(agy_auth_dir.join("credential-user-scope"), b"scope-ok").unwrap();
+    let (sid_agy, tid_agy) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::ProjectAssist,
+        SessionExecutionMode::DisposableRunner,
+        "agy",
+        "Agy symlink test",
+        "agy-sym-1",
+    );
+    let rt_agy = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        &agy_state_dir,
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin("/bin/true")
+                .with_state_dir(&agy_state_dir),
+        )),
+    );
+    let agy_err = rt_agy
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid_agy,
+            turn_id: tid_agy,
+            run_id: None,
+            profile: SessionProfile::ProjectAssist,
+            execution_mode: SessionExecutionMode::DisposableRunner,
+            harness: "agy".into(),
+            adapter_mode: None,
+            model: None,
+            prompt: "hello".into(),
+            timeout_secs: Some(30),
+        })
+        .await
+        .expect_err("symlinked AGY credential file MUST be rejected before container launch");
+    assert!(
+        agy_err.to_string().contains("symlink"),
+        "expected symlink rejection error, got: {agy_err}"
+    );
+
+    // 3. Finding #6: `validate_allowlisted_softnet_path` rejects `/tmp/evil`, and `host_checks.rs`
+    //    strictly POSIX single-quotes canonical paths with quotes/spaces!
+    assert!(validate_allowlisted_softnet_path("/tmp/evil").is_err());
+    assert!(validate_allowlisted_softnet_path("/opt/homebrew/bin/softnet").is_ok());
+    assert!(validate_allowlisted_softnet_path("/opt/homebrew/Cellar/softnet/0.26.0/bin/softnet").is_ok());
+    let weird_dir = tmp.path().join("dir with 'quote' and space");
+    fs::create_dir_all(&weird_dir).unwrap();
+    let weird_bin = weird_dir.join("softnet");
+    fs::write(&weird_bin, b"bin").unwrap();
+    let check_weird = check_softnet_suid(&weird_bin);
+    assert_eq!(check_weird.status, CheckStatus::Fail);
+    assert!(
+        check_weird.detail.contains("'\\''quote'\\''"),
+        "host_checks MUST strictly single-quote embedded quotes in canonical path: {}",
+        check_weird.detail
+    );
+    assert!(
+        !check_weird.detail.contains("sudo chown root:wheel \""),
+        "host_checks MUST NOT use double-quoted shell interpolation: {}",
+        check_weird.detail
+    );
+    let eval_ctrl = evaluate_softnet_permissions(501, 0o100755, Path::new("/tmp/bad\npath"));
+    assert_eq!(eval_ctrl.status, CheckStatus::Fail);
+    assert!(
+        !eval_ctrl.detail.contains("sudo chown"),
+        "control chars in path MUST suppress sudo command generation: {}",
+        eval_ctrl.detail
+    );
+
+    // 4. Finding #12: Generic unlabeled bridge sharing allowed name MUST be rejected, while
+    //    verified `tsf.managed=true` + `tsf.egress_policy=provider_only` passes!
+    let unlabeled_bridge = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Labels":{},"Options":{}}]"#;
+    let err_unlabeled =
+        evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", unlabeled_bridge)
+            .expect_err("unlabeled bridge sharing allowed name MUST be rejected");
+    assert!(
+        err_unlabeled.contains("provider_only"),
+        "expected provider_only policy error, got: {err_unlabeled}"
+    );
+    let verified_net_json = r#"[{"Name":"tsf-bootstrap-egress","Driver":"bridge","Labels":{"tsf.managed":"true","tsf.egress_policy":"provider_only"},"Options":{"com.docker.network.bridge.enable_icc":"false"}}]"#;
+    evaluate_bootstrap_egress_network_inspect_json("tsf-bootstrap-egress", verified_net_json)
+        .expect("verified provider_only egress network MUST pass");
+
+    // Verify `DockerSessionContainerExecutor` rejects BootstrapContainer launch when docker
+    // reports an unlabeled bridge!
+    let unlabeled_docker = tmp.path().join("fake-docker-unlabeled.sh");
+    fs::write(
+        &unlabeled_docker,
+        r#"#!/bin/sh
+if [ "${1:-}" = "network" ] && [ "${2:-}" = "inspect" ]; then
+  printf '[{"Name":"%s","Driver":"bridge","Labels":{},"Options":{}}]\n' "$3"
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&unlabeled_docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let pinned_img = "ghcr.io/tsf/bootstrap@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (sid_net, tid_net) = create_test_session_and_turn(
+        &ledger,
+        SessionProfile::HostOnboarding,
+        SessionExecutionMode::BootstrapContainer,
+        "codex",
+        "Unlabeled bridge reject",
+        "boot-unlabeled-bridge",
+    );
+    let rt_unlabeled = InteractiveSessionRuntime::new(
+        Arc::clone(&ledger),
+        tmp.path(),
+        Arc::new(DockerSessionContainerExecutor::new(
+            DockerSessionContainerConfig::default()
+                .with_docker_bin(&unlabeled_docker)
+                .with_bootstrap_image(pinned_img)
+                .with_egress_network("tsf-bootstrap-egress"),
+        )),
+    );
+    let net_err = rt_unlabeled
+        .execute_turn(RunInteractiveTurnRequest {
+            session_id: sid_net,
+            turn_id: tid_net,
+            run_id: None,
+            profile: SessionProfile::HostOnboarding,
+            execution_mode: SessionExecutionMode::BootstrapContainer,
+            harness: "codex".into(),
+            adapter_mode: Some("app_server".into()),
+            model: None,
+            prompt: "test".into(),
+            timeout_secs: Some(30),
+        })
+        .await
+        .expect_err("BootstrapContainer MUST reject unlabeled bridge network");
+    assert!(
+        net_err.to_string().contains("provider_only"),
+        "expected provider_only rejection, got: {net_err}"
+    );
+
+    // Verify `ensure_docker_bootstrap_egress_network` provisions missing labeled network cleanly
+    // and rejects pre-existing unlabeled bridges!
+    assert!(
+        ensure_docker_bootstrap_egress_network(&unlabeled_docker, "tsf-bootstrap-egress").is_err(),
+        "ensure MUST fail closed on pre-existing unlabeled bridge"
+    );
+    let net_state_file = tmp.path().join("created-net.flag");
+    let provisioning_docker = tmp.path().join("fake-docker-provision.sh");
+    fs::write(
+        &provisioning_docker,
+        format!(
+            r#"#!/bin/sh
+FLAG="{flag}"
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "inspect" ]; then
+  if [ -f "$FLAG" ]; then
+    printf '[{{"Name":"%s","Driver":"bridge","Labels":{{"tsf.managed":"true","tsf.egress_policy":"provider_only"}},"Options":{{"com.docker.network.bridge.enable_icc":"false"}}}}]\n' "$3"
+    exit 0
+  fi
+  echo "Error: No such network: $3" >&2
+  exit 1
+fi
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  touch "$FLAG"
+  echo "net-id-123"
+  exit 0
+fi
+exit 0
+"#,
+            flag = net_state_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&provisioning_docker, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        ensure_docker_bootstrap_egress_network(&provisioning_docker, "tsf-bootstrap-egress")
+            .expect("missing restricted network MUST be provisioned with labels"),
+        "first call should report created=true"
+    );
+    assert!(
+        !ensure_docker_bootstrap_egress_network(&provisioning_docker, "tsf-bootstrap-egress")
+            .expect("already-provisioned restricted network MUST verify cleanly"),
+        "second call should report created=false"
+    );
 }

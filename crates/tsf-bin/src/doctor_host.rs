@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tsf_adapters::github::GitHubAppClient;
 use tsf_adapters::host_checks::{
     CheckStatus, DEFAULT_GH_BIN, DEFAULT_SECURITY_BIN, DEFAULT_SOFTNET_PATH, DEFAULT_SSD_FLOOR_GIB,
-    DEFAULT_TART_BIN, DEFAULT_TEMPORAL_ADDR, HostCheckResult, check_agy_credentials,
-    check_codex_credentials, check_codex_quota_live, check_free_ssd_floor, check_gh_auth_status,
-    check_github_app_health, check_keychain_read, check_release_staging_asc_live,
-    check_release_staging_readiness_with_policy, check_softnet_suid,
-    check_swag_webhook_reachability, check_tart_base_image, check_temporal_endpoint,
-    check_temporal_sqlite_wal,
+    DEFAULT_TART_BIN, DEFAULT_TEMPORAL_ADDR, HostCheckResult, HostReadinessSummary,
+    check_agy_credentials, check_codex_credentials, check_codex_quota_live, check_free_ssd_floor,
+    check_gh_auth_status, check_github_app_health, check_keychain_read,
+    check_release_staging_asc_live, check_release_staging_readiness_with_state_dir,
+    check_softnet_suid, check_swag_webhook_reachability, check_tart_base_image,
+    check_temporal_endpoint, check_temporal_sqlite_wal, evaluate_host_readiness_summary,
 };
 use tsf_adapters::keychain::{FactoryKeychain, KeychainError, SecretStore, default_state_dir};
 use tsf_adapters::tart_runner::DEFAULT_TART_BASE_IMAGE;
@@ -56,18 +57,45 @@ pub struct HostDoctorOptions {
     pub json: bool,
 }
 
+/// Structured summary emitted by `tsf doctor`, separating `infrastructure_ready` from
+/// `agent_providers_ready` via the single shared [`evaluate_host_readiness_summary`] helper (#15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDoctorReport {
+    pub infrastructure_ready: bool,
+    pub agent_providers_ready: bool,
+    pub temporal_ok: bool,
+    pub keychain_ok: bool,
+    pub active_providers: Vec<String>,
+    pub checks: Vec<HostCheckResult>,
+}
+
+/// Build a [`HostDoctorReport`] from collected host checks using the single shared
+/// [`evaluate_host_readiness_summary`] predicate consumed identically by `bootstrap_ops` (#15).
+pub fn build_host_doctor_report(checks: Vec<HostCheckResult>) -> HostDoctorReport {
+    let summary: HostReadinessSummary = evaluate_host_readiness_summary(&checks);
+    HostDoctorReport {
+        infrastructure_ready: summary.infrastructure_ready,
+        agent_providers_ready: summary.agent_providers_ready,
+        temporal_ok: summary.temporal_ok,
+        keychain_ok: summary.keychain_ok,
+        active_providers: summary.active_providers,
+        checks,
+    }
+}
+
 /// Run host readiness checks and print either JSON or a human-readable summary.
 ///
 /// CLI `tsf doctor` permits isolated `sudo -n -u <signing_user>` signing-Keychain probes.
 pub async fn run_host_doctor(args: HostDoctorOptions) -> Result<(), DoctorHostError> {
     let checks = collect_host_checks_with_sudo_policy(&args, true).await?;
+    let report = build_host_doctor_report(checks);
 
     if args.json {
-        let rendered = serde_json::to_string_pretty(&checks)
-            .expect("HostCheckResult JSON serialization cannot fail");
+        let rendered = serde_json::to_string_pretty(&report)
+            .expect("HostDoctorReport JSON serialization cannot fail");
         println!("{rendered}");
     } else {
-        for check in &checks {
+        for check in &report.checks {
             let badge = match check.status {
                 CheckStatus::Pass => "PASS",
                 CheckStatus::Fail => "FAIL",
@@ -76,9 +104,14 @@ pub async fn run_host_doctor(args: HostDoctorOptions) -> Result<(), DoctorHostEr
             };
             println!("[{badge}] {:<24} {}", check.name, check.detail);
         }
+        println!(
+            "Summary: infrastructure_ready={} agent_providers_ready={} active_providers={:?}",
+            report.infrastructure_ready, report.agent_providers_ready, report.active_providers
+        );
     }
 
-    let failed = checks
+    let failed = report
+        .checks
         .iter()
         .filter(|c| c.status == CheckStatus::Fail)
         .count();
@@ -180,24 +213,60 @@ pub async fn collect_host_checks_with_sudo_policy(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SECURITY_BIN));
 
+    let agy_check = {
+        let res = check_agy_credentials(&state_dir);
+        let agy_configured = state_dir.join("auth").join("agy-runner").exists();
+        if res.status == CheckStatus::Fail && !agy_configured {
+            HostCheckResult {
+                name: res.name,
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "optional CLI provider agy not configured yet (0-CLI host): {}",
+                    res.detail
+                ),
+            }
+        } else {
+            res
+        }
+    };
+    let codex_check = {
+        let res = check_codex_credentials(&state_dir);
+        let codex_configured = tsf_adapters::codex_auth::codex_runner_auth_path(&state_dir)
+            .exists()
+            || tsf_adapters::codex_auth::codex_runner_auth_dir(&state_dir).exists();
+        if res.status == CheckStatus::Fail && !codex_configured {
+            HostCheckResult {
+                name: res.name,
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "optional CLI provider codex not configured yet (0-CLI host): {}",
+                    res.detail
+                ),
+            }
+        } else {
+            res
+        }
+    };
+
     let mut results = vec![
         check_keychain_read(&kc, ssh_account),
         check_softnet_suid(&softnet_path),
         check_tart_base_image(&tart_bin, tart_base_image),
         check_free_ssd_floor(ssd_probe_path, ssd_floor_gib),
-        check_agy_credentials(&state_dir),
-        check_codex_credentials(&state_dir),
+        agy_check,
+        codex_check,
         check_gh_auth_status(&gh_bin),
         check_temporal_sqlite_wal(&state_dir.join("temporal.db")),
         check_temporal_endpoint(&temporal_addr, Duration::from_secs(5)).await,
     ];
 
-    results.extend(check_release_staging_readiness_with_policy(
+    results.extend(check_release_staging_readiness_with_state_dir(
         &kc,
         projects_cfg.as_ref(),
         &security_bin,
         now_secs,
         allow_sudo_probes,
+        Some(&state_dir),
     ));
 
     if args.verify_live {

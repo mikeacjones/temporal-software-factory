@@ -3,10 +3,11 @@
 //! and factory `agy` credentials).
 
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use crate::app_store_connect::{
     ASC_JWT_DEFAULT_TTL_SECS, AppStoreConnectClient, asc_keychain_account,
     load_asc_key_from_store, mint_asc_jwt,
 };
+use crate::crypto::sha256_hex;
 use crate::github::GitHubAppClient;
 use crate::keychain::{FactoryKeychain, SecretStore};
 
@@ -50,6 +52,208 @@ pub struct HostCheckResult {
     pub detail: String,
 }
 
+/// Unified host readiness summary consumed identically by `tsf doctor` (`doctor_host.rs`)
+/// and Clean-Host Bootstrap (`bootstrap_ops.rs`) (#15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostReadinessSummary {
+    pub temporal_ok: bool,
+    pub keychain_ok: bool,
+    pub infrastructure_ready: bool,
+    pub agent_providers_ready: bool,
+    pub active_providers: Vec<String>,
+}
+
+/// Return `true` iff `check_name` belongs to an optional/active CLI agent provider rather than
+/// core factory infrastructure.
+pub fn is_agent_provider_check_name(check_name: &str) -> bool {
+    let lower = check_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "agy_credentials" | "codex_credentials" | "codex_quota_live"
+    ) || lower.starts_with("agy_")
+        || lower.starts_with("codex_")
+        || lower.contains("claude")
+}
+
+/// Single shared readiness predicate consumed by BOTH `bootstrap_ops.rs` and `doctor_host.rs` (#15).
+///
+/// - `temporal_ok`: `temporal_grpc_endpoint` (or legacy `temporal_endpoint`) == `CheckStatus::Pass`.
+/// - `keychain_ok`: `keychain_read` == `CheckStatus::Pass` (requires real headless unlock/read,
+///   NEVER satisfied by mere `tsf.keychain-db` file existence!).
+/// - `active_providers`: active routing providers (`agy`, `codex`) whose credential check passed.
+/// - `agent_providers_ready`: `!active_providers.is_empty()`.
+/// - `infrastructure_ready`: `temporal_ok && keychain_ok` and zero `CheckStatus::Fail` outcomes
+///   across all non-provider infrastructure checks (100% independent of `agent_providers_ready`).
+pub fn evaluate_host_readiness_summary(checks: &[HostCheckResult]) -> HostReadinessSummary {
+    let temporal_ok = checks.iter().any(|c| {
+        matches!(
+            c.name.as_str(),
+            "temporal_grpc_endpoint" | "temporal_endpoint"
+        ) && c.status == CheckStatus::Pass
+    });
+    let keychain_ok = checks
+        .iter()
+        .any(|c| c.name == "keychain_read" && c.status == CheckStatus::Pass);
+
+    let mut active_providers = Vec::new();
+    if checks
+        .iter()
+        .any(|c| c.name == "agy_credentials" && c.status == CheckStatus::Pass)
+    {
+        active_providers.push("agy".to_string());
+    }
+    if checks
+        .iter()
+        .any(|c| c.name == "codex_credentials" && c.status == CheckStatus::Pass)
+    {
+        active_providers.push("codex".to_string());
+    }
+    let agent_providers_ready = !active_providers.is_empty();
+
+    let no_infra_failures = checks
+        .iter()
+        .filter(|c| !is_agent_provider_check_name(&c.name))
+        .all(|c| c.status != CheckStatus::Fail);
+    let infrastructure_ready = temporal_ok && keychain_ok && no_infra_failures;
+
+    HostReadinessSummary {
+        temporal_ok,
+        keychain_ok,
+        infrastructure_ready,
+        agent_providers_ready,
+        active_providers,
+    }
+}
+
+/// Strictly quote a single POSIX shell argument (`'...'`, escaping embedded `'` as `'\''`)
+/// while failing closed on any control characters (NUL, newlines, CR, etc.) (#6).
+pub fn shell_single_quote(arg: &str) -> Result<String, String> {
+    if arg.chars().any(char::is_control) {
+        return Err("shell argument contains forbidden control characters".into());
+    }
+    let escaped = arg.replace('\'', "'\\''");
+    Ok(format!("'{escaped}'"))
+}
+
+/// Return `true` iff `path` matches an allowlisted Homebrew/system `softnet` installation path (#6).
+///
+/// Allowed forms:
+/// - `/opt/homebrew/bin/softnet`
+/// - `/opt/homebrew/opt/softnet/bin/softnet`
+/// - `/usr/local/bin/softnet`
+/// - `/usr/local/opt/softnet/bin/softnet`
+/// - `/opt/homebrew/Cellar/softnet/<version>/bin/softnet`
+/// - `/usr/local/Cellar/softnet/<version>/bin/softnet`
+pub fn is_allowlisted_softnet_path(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if matches!(
+        raw,
+        "/opt/homebrew/bin/softnet"
+            | "/opt/homebrew/opt/softnet/bin/softnet"
+            | "/usr/local/bin/softnet"
+            | "/usr/local/opt/softnet/bin/softnet"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "/opt/homebrew/Cellar/softnet/",
+        "/usr/local/Cellar/softnet/",
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix)
+            && let Some((version, tail)) = rest.split_once('/')
+            && tail == "bin/softnet"
+            && !version.is_empty()
+            && version != "."
+            && version != ".."
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate that a proposed `softnet` binary path is strictly within the allowlisted Homebrew/system
+/// `softnet` locations, and if present on disk, verify its canonical target ALSO resides inside the
+/// allowlist with no world-writable parent directories (#6).
+pub fn validate_allowlisted_softnet_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!(
+            "softnet_path '{raw}' must be a clean absolute path without '..' or control characters"
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !is_allowlisted_softnet_path(&path) {
+        return Err(format!(
+            "softnet_path '{trimmed}' is outside the allowlisted Homebrew softnet locations \
+             (/opt/homebrew/bin/softnet, /opt/homebrew/opt/softnet/bin/softnet, /usr/local/bin/softnet, \
+             /usr/local/opt/softnet/bin/softnet, or /opt/homebrew|usr/local/Cellar/softnet/<ver>/bin/softnet)"
+        ));
+    }
+    if path.exists() || fs::symlink_metadata(&path).is_ok() {
+        let resolved = fs::canonicalize(&path).map_err(|e| {
+            format!(
+                "softnet_path '{}' could not be canonicalized: {e}",
+                path.display()
+            )
+        })?;
+        if !is_allowlisted_softnet_path(&resolved) {
+            return Err(format!(
+                "softnet_path '{}' resolves to '{}' outside the allowlisted Homebrew softnet locations",
+                path.display(),
+                resolved.display()
+            ));
+        }
+        let meta = fs::metadata(&resolved).map_err(|e| {
+            format!(
+                "failed to stat canonical softnet binary '{}': {e}",
+                resolved.display()
+            )
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "canonical softnet target '{}' is not a regular file",
+                resolved.display()
+            ));
+        }
+        // Reject world-writable ancestor directories from the Homebrew prefix down to parent.
+        let mut cur = resolved.parent();
+        while let Some(dir) = cur {
+            if dir == Path::new("/") {
+                break;
+            }
+            let dir_meta = fs::metadata(dir).map_err(|e| {
+                format!(
+                    "failed to stat softnet parent directory '{}': {e}",
+                    dir.display()
+                )
+            })?;
+            if (dir_meta.permissions().mode() & 0o002) != 0 {
+                return Err(format!(
+                    "refusing softnet target '{}': parent directory '{}' is world-writable",
+                    resolved.display(),
+                    dir.display()
+                ));
+            }
+            if dir == Path::new("/opt/homebrew") || dir == Path::new("/usr/local") {
+                break;
+            }
+            cur = dir.parent();
+        }
+        return Ok(resolved);
+    }
+    Ok(path)
+}
+
 /// Pure evaluation of `softnet` ownership & SUID bits (`st_uid == 0 && (st_mode & 0o4000) != 0`).
 pub fn evaluate_softnet_permissions(uid: u32, mode: u32, resolved_path: &Path) -> HostCheckResult {
     let has_suid = (mode & 0o4000) != 0;
@@ -65,16 +269,24 @@ pub fn evaluate_softnet_permissions(uid: u32, mode: u32, resolved_path: &Path) -
             ),
         }
     } else {
+        let resolved_str = resolved_path.to_string_lossy();
+        let remediation = match shell_single_quote(&resolved_str) {
+            Ok(quoted) => format!(
+                "Run: sudo chown root:wheel {quoted} && sudo chmod 4755 {quoted}"
+            ),
+            Err(_) => {
+                "refusing to render sudo command: canonical path contains forbidden control characters"
+                    .to_string()
+            }
+        };
         HostCheckResult {
             name: "softnet_suid".into(),
             status: CheckStatus::Fail,
             detail: format!(
-                "{} has uid={} mode={:04o}; expected uid=0 and SUID bit (04755). Run: sudo chown root:wheel \"{}\" && sudo chmod 4755 \"{}\"",
+                "{} has uid={} mode={:04o}; expected uid=0 and SUID bit (04755). {remediation}",
                 resolved_path.display(),
                 uid,
                 mode_octal,
-                resolved_path.display(),
-                resolved_path.display(),
             ),
         }
     }
@@ -867,12 +1079,196 @@ pub fn check_release_staging_signing(
 /// discovery/verification flows per Spec §5.3–§5.4), `/usr/bin/sudo` is NEVER executed.
 /// If the Keychain file is readable by the current unprivileged user, `security_bin` is
 /// invoked directly without `sudo`; otherwise an explicit `unprivileged_check_required`
+/// Deterministic read-only verification receipt written by the operator's guided
+/// `sudo -u <signing_user>` Terminal flow so the unprivileged helper can verify an isolated
+/// signer-owned Keychain without EVER invoking `sudo` (#11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningKeychainVerificationReceipt {
+    pub project_id: String,
+    pub keychain_path: String,
+    pub signer_user: String,
+    #[serde(default)]
+    pub signing_identity: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    pub identity_fingerprint: String,
+    pub operation_id: String,
+    pub verified_at_ms: i64,
+}
+
+/// Compute the deterministic receipt path inside `<state_dir>/signing-keychain-receipts/<sha>.json`
+/// for `(project_id, keychain_path)` (#11).
+pub fn signing_keychain_receipt_path(
+    state_dir: &Path,
+    project_id: &str,
+    keychain_path: &str,
+) -> PathBuf {
+    let digest = sha256_hex(
+        format!("{}\n{}", project_id.trim(), keychain_path.trim()).as_bytes(),
+    );
+    state_dir
+        .join("signing-keychain-receipts")
+        .join(format!("{digest}.json"))
+}
+
+/// Read and strictly validate an operator-produced [`SigningKeychainVerificationReceipt`]
+/// without following symlinks (`O_NOFOLLOW` + regular-file check) (#11).
+pub fn load_and_verify_signing_keychain_receipt(
+    state_dir: &Path,
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    allowed_operation_ids: Option<&[String]>,
+) -> Result<Option<SigningKeychainVerificationReceipt>, String> {
+    let Some(kc_path) = tf
+        .signing_keychain_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let receipts_dir = state_dir.join("signing-keychain-receipts");
+    match fs::symlink_metadata(&receipts_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "signing-keychain-receipts path '{}' is not a real directory",
+                    receipts_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("inspect signing-keychain-receipts dir: {e}")),
+    }
+
+    let receipt_path = signing_keychain_receipt_path(state_dir, project_id, kc_path);
+    let lstat = match fs::symlink_metadata(&receipt_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("lstat signing receipt: {e}")),
+    };
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(format!(
+            "signing verification receipt '{}' must be a regular non-symlink file",
+            receipt_path.display()
+        ));
+    }
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&receipt_path)
+        .map_err(|e| format!("open signing verification receipt: {e}"))?;
+    let fstat = f
+        .metadata()
+        .map_err(|e| format!("fstat signing verification receipt: {e}"))?;
+    if !fstat.file_type().is_file()
+        || fstat.dev() != lstat.dev()
+        || fstat.ino() != lstat.ino()
+    {
+        return Err("signing verification receipt changed identity or is not a regular file".into());
+    }
+    let mut raw = Vec::new();
+    let mut limited = Read::take(&mut f, 16_385);
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read signing verification receipt: {e}"))?;
+    if raw.len() > 16_384 {
+        return Err("signing verification receipt exceeds 16 KiB limit".into());
+    }
+    let receipt: SigningKeychainVerificationReceipt = serde_json::from_slice(&raw)
+        .map_err(|e| format!("parse signing verification receipt JSON: {e}"))?;
+
+    if receipt.project_id.trim() != project_id.trim() {
+        return Err(format!(
+            "signing receipt project_id '{}' does not match expected '{}'",
+            receipt.project_id, project_id
+        ));
+    }
+    if receipt.keychain_path.trim() != kc_path {
+        return Err(format!(
+            "signing receipt keychain_path '{}' does not match expected '{kc_path}'",
+            receipt.keychain_path
+        ));
+    }
+    if receipt.signer_user.trim() != tf.signing_user.trim() {
+        return Err(format!(
+            "signing receipt signer_user '{}' does not match expected '{}'",
+            receipt.signer_user, tf.signing_user
+        ));
+    }
+    if let Some(ref ident) = receipt.signing_identity
+        && !ident.trim().is_empty()
+        && ident.trim() != tf.signing_identity.trim()
+    {
+        return Err(format!(
+            "signing receipt signing_identity '{}' does not match expected '{}'",
+            ident, tf.signing_identity
+        ));
+    }
+    if let Some(ref tid) = receipt.team_id
+        && !tid.trim().is_empty()
+        && tid.trim() != tf.team_id.trim()
+    {
+        return Err(format!(
+            "signing receipt team_id '{}' does not match expected '{}'",
+            tid, tf.team_id
+        ));
+    }
+    let fp = receipt.identity_fingerprint.trim();
+    if fp.len() < 16 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("signing receipt identity_fingerprint must be a non-empty hex digest".into());
+    }
+    let op_id = receipt.operation_id.trim();
+    if op_id.is_empty() {
+        return Err("signing receipt operation_id must not be empty".into());
+    }
+    if receipt.verified_at_ms <= 0 {
+        return Err("signing receipt verified_at_ms must be > 0".into());
+    }
+    if let Some(allowed) = allowed_operation_ids
+        && !allowed.iter().any(|a| a.trim() == op_id)
+    {
+        return Err(format!(
+            "signing receipt operation_id '{op_id}' does not match any approved operation for this step"
+        ));
+    }
+    Ok(Some(receipt))
+}
+
 /// warning (or missing-file failure) is returned.
 pub fn check_release_staging_signing_with_policy(
     project_id: &str,
     tf: &ProjectTestFlightConfig,
     security_bin: &Path,
     allow_sudo_probes: bool,
+) -> HostCheckResult {
+    check_release_staging_signing_with_receipt(
+        project_id,
+        tf,
+        security_bin,
+        allow_sudo_probes,
+        None,
+        None,
+    )
+}
+
+/// Unprivileged-capable release signing Keychain verifier supporting operator-generated
+/// verification receipts in `<state_dir>/signing-keychain-receipts/<sha>.json` (#11).
+///
+/// When `allow_sudo_probes == false`:
+/// - NEVER invokes `sudo`.
+/// - Verifies reverse-DNS profile configuration (`tf.profiles` non-empty & valid).
+/// - Verifies the Keychain file (when metadata is visible) is a regular non-symlink file without
+///   world-writable permissions.
+/// - Succeeds iff EITHER unprivileged `security_bin` verifies the Keychain directly (same-user
+///   readable keychain) OR a valid matching [`SigningKeychainVerificationReceipt`] exists!
+pub fn check_release_staging_signing_with_receipt(
+    project_id: &str,
+    tf: &ProjectTestFlightConfig,
+    security_bin: &Path,
+    allow_sudo_probes: bool,
+    state_dir: Option<&Path>,
+    allowed_operation_ids: Option<&[String]>,
 ) -> HostCheckResult {
     let name = format!("release_staging_signing:{project_id}");
 
@@ -916,34 +1312,117 @@ pub fn check_release_staging_signing_with_policy(
         if is_signer_owned_path && allow_sudo_probes {
             use_signer_sudo = true;
         } else if !allow_sudo_probes {
+            // Check safe Keychain file metadata when visible without sudo.
+            let kc_meta_note: Option<Result<(), String>> = match fs::symlink_metadata(kc_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return HostCheckResult {
+                            name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "isolated signing Keychain '{kc_path}' must be a regular non-symlink file"
+                            ),
+                        };
+                    }
+                    let mode = meta.permissions().mode() & 0o777;
+                    if (mode & 0o002) != 0 {
+                        return HostCheckResult {
+                            name,
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "isolated signing Keychain '{kc_path}' has unsafe world-writable permissions ({mode:04o})"
+                            ),
+                        };
+                    }
+                    Some(Ok(()))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Some(Err(format!("NotFound: {err}")))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Parent directory owned by isolated signer user (e.g. /Users/tsf-signer/Library 0700).
+                    None
+                }
+                Err(err) => Some(Err(err.to_string())),
+            };
+
             match fs::File::open(kc_path) {
                 Ok(_) => {
                     // Readable by the current unprivileged user; invoke `security_bin` directly without sudo.
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        || (err.kind() == std::io::ErrorKind::NotFound && is_signer_owned_path) =>
+                {
+                    // Check for a valid operator-written verification receipt before falling back to Warn!
+                    if let Some(sd) = state_dir {
+                        // Ensure reverse-DNS profile bundle IDs are valid before accepting receipt.
+                        let profile_warnings = tf.profile_bundle_id_warnings(project_id);
+                        if !profile_warnings.is_empty() {
+                            return HostCheckResult {
+                                name,
+                                status: CheckStatus::Fail,
+                                detail: format!(
+                                    "signing profile bundle ID validation failed: {}",
+                                    profile_warnings.join("; ")
+                                ),
+                            };
+                        }
+                        // If the keychain path was visible on disk and definitively missing outside
+                        // an unreadable signer home, fail closed rather than trusting a stale receipt.
+                        if matches!(kc_meta_note, Some(Err(_))) && !is_signer_owned_path {
+                            return HostCheckResult {
+                                name,
+                                status: CheckStatus::Fail,
+                                detail: format!(
+                                    "isolated signing Keychain '{kc_path}' does not exist"
+                                ),
+                            };
+                        }
+                        match load_and_verify_signing_keychain_receipt(
+                            sd,
+                            project_id,
+                            tf,
+                            allowed_operation_ids,
+                        ) {
+                            Ok(Some(receipt)) => {
+                                return HostCheckResult {
+                                    name,
+                                    status: CheckStatus::Pass,
+                                    detail: format!(
+                                        "verified isolated signing Keychain '{kc_path}' for signer '{}' via operator verification receipt (identity_fingerprint={}, operation_id={}, profiles={})",
+                                        receipt.signer_user,
+                                        receipt.identity_fingerprint,
+                                        receipt.operation_id,
+                                        tf.profiles.len()
+                                    ),
+                                };
+                            }
+                            Ok(None) => {}
+                            Err(receipt_err) => {
+                                return HostCheckResult {
+                                    name,
+                                    status: CheckStatus::Warn,
+                                    detail: format!(
+                                        "unprivileged_check_required: signing verification receipt invalid ({receipt_err}); re-run the guided sudo -u '{}' Terminal command",
+                                        tf.signing_user
+                                    ),
+                                };
+                            }
+                        }
+                    }
+
                     return HostCheckResult {
                         name,
                         status: CheckStatus::Warn,
                         detail: format!(
-                            "unprivileged_check_required: signing Keychain '{kc_path}' (signing_user='{}', profiles={}) is not readable by the current unprivileged user without sudo; verify via Terminal or CLI `tsf doctor`",
+                            "unprivileged_check_required: isolated signer Keychain '{kc_path}' (signing_user='{}', profiles={}) is not readable unprivileged without sudo ({err}); run the guided Terminal verification command to write a verification receipt or run CLI `tsf doctor`",
                             tf.signing_user,
                             tf.profiles.len()
                         ),
                     };
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if is_signer_owned_path {
-                        // A signer home directory that is missing or unreadable cannot be verified without sudo.
-                        return HostCheckResult {
-                            name,
-                            status: CheckStatus::Warn,
-                            detail: format!(
-                                "unprivileged_check_required: isolated signer Keychain '{kc_path}' (signing_user='{}', profiles={}) not accessible unprivileged ({err}); run manual verification in Terminal or CLI `tsf doctor`",
-                                tf.signing_user,
-                                tf.profiles.len()
-                            ),
-                        };
-                    }
                     return HostCheckResult {
                         name,
                         status: CheckStatus::Fail,
@@ -1118,6 +1597,26 @@ pub fn check_release_staging_readiness_with_policy(
     now_secs: u64,
     allow_sudo_probes: bool,
 ) -> Vec<HostCheckResult> {
+    check_release_staging_readiness_with_state_dir(
+        store,
+        projects,
+        security_bin,
+        now_secs,
+        allow_sudo_probes,
+        None,
+    )
+}
+
+/// Variant of [`check_release_staging_readiness_with_policy`] that also checks operator-written
+/// signing verification receipts inside `state_dir` when `allow_sudo_probes == false` (#11).
+pub fn check_release_staging_readiness_with_state_dir(
+    store: &dyn SecretStore,
+    projects: Option<&ProjectsConfig>,
+    security_bin: &Path,
+    now_secs: u64,
+    allow_sudo_probes: bool,
+    state_dir: Option<&Path>,
+) -> Vec<HostCheckResult> {
     let enabled_projects: Vec<_> = projects
         .map(|cfg| {
             cfg.projects
@@ -1144,11 +1643,13 @@ pub fn check_release_staging_readiness_with_policy(
                 tf,
                 now_secs,
             ));
-            out.push(check_release_staging_signing_with_policy(
+            out.push(check_release_staging_signing_with_receipt(
                 &project.project_id,
                 tf,
                 security_bin,
                 allow_sudo_probes,
+                state_dir,
+                None,
             ));
         }
     }

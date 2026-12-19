@@ -22,8 +22,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -46,6 +48,9 @@ use tsf_policy::id::RunId;
 
 use crate::crypto::sha256_hex;
 use crate::git_mirror::BareMirrorStore;
+use crate::host_checks::{
+    DEFAULT_SOFTNET_PATH, shell_single_quote, validate_allowlisted_softnet_path,
+};
 use crate::ledger::{ImmediateTx, RunsLedger};
 use crate::ledger_sessions::{
     CreateProposalAndApprovalParams, SessionLedgerError, scrub_json_value, scrub_secrets,
@@ -370,8 +375,8 @@ pub fn persist_bootstrap_proposals_to_ledger(
                 continue;
             }
         }
-        // Spec #10: Reject agent-originated host path proposals containing traversal, quotes,
-        // control characters, or shell metacharacters before they can enter approval manifests.
+        // Spec #4/#5/#6/#10: Strictly validate structured host paths and compute canonical
+        // server-side preview `diff_text` (NEVER trusting agent-supplied `env.diff_text`!).
         if let Err(reason) = validate_bootstrap_proposal_paths(operation, &env.canonical_payload) {
             tracing::warn!(
                 session_id,
@@ -382,6 +387,20 @@ pub fn persist_bootstrap_proposals_to_ledger(
             );
             continue;
         }
+        let server_diff_text =
+            match render_canonical_bootstrap_proposal_preview(operation, &env.canonical_payload) {
+                Ok(diff) => diff,
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id,
+                        turn_id,
+                        operation,
+                        reason,
+                        "rejecting bootstrap proposal during server-side preview generation"
+                    );
+                    continue;
+                }
+            };
         let canonical_payload =
             serde_json::to_string(&scrub_json_value(&env.canonical_payload))
                 .unwrap_or_else(|_| "{}".to_string());
@@ -398,7 +417,7 @@ pub fn persist_bootstrap_proposals_to_ledger(
             operation: operation.to_string(),
             target: target.to_string(),
             base_sha: env.base_sha.clone(),
-            diff_text: env.diff_text.clone(),
+            diff_text: Some(server_diff_text),
             canonical_payload,
             validation_evidence_sha256: None,
             registry_revision: env.registry_revision.clone(),
@@ -586,6 +605,337 @@ pub fn resolve_bootstrap_container_image(
     )))
 }
 
+/// Pinned file identity bound into server-computed destructive shred previews (#4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedShredTarget {
+    pub canonical_path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub sha256: String,
+}
+
+/// Format an unambiguous single-line shred authorization directive bound into `diff_text`
+/// and covered by `manifest.diff_sha256` (#4).
+pub fn format_shred_target_line(target: &PinnedShredTarget) -> String {
+    format!(
+        "SHRED_TARGET: {} dev={} ino={} sha256={}",
+        target.canonical_path.display(),
+        target.dev,
+        target.ino,
+        target.sha256
+    )
+}
+
+/// Parse exact `SHRED_TARGET: <canonical_path> dev=<dev> ino=<ino> sha256=<sha256>` lines from
+/// an approved preview diff (line-exact match — NEVER substring `.contains()`!) (#4).
+pub fn parse_shred_target_lines(diff_text: &str) -> Vec<PinnedShredTarget> {
+    let mut out = Vec::new();
+    for line in diff_text.lines() {
+        let Some(rest) = line.strip_prefix("SHRED_TARGET: ") else {
+            continue;
+        };
+        let Some((before_sha, sha)) = rest.rsplit_once(" sha256=") else {
+            continue;
+        };
+        let Some((before_ino, ino_str)) = before_sha.rsplit_once(" ino=") else {
+            continue;
+        };
+        let Some((path_str, dev_str)) = before_ino.rsplit_once(" dev=") else {
+            continue;
+        };
+        if path_str.is_empty()
+            || sha.len() != 64
+            || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            continue;
+        }
+        let Ok(dev) = dev_str.parse::<u64>() else {
+            continue;
+        };
+        let Ok(ino) = ino_str.parse::<u64>() else {
+            continue;
+        };
+        out.push(PinnedShredTarget {
+            canonical_path: PathBuf::from(path_str),
+            dev,
+            ino,
+            sha256: sha.to_string(),
+        });
+    }
+    out
+}
+
+/// Validate a shreddable secret file (`.pem`, `.p8`, `.p12`) and pin its exact canonical path,
+/// `(dev, ino)` identity, and content SHA-256 via `O_NOFOLLOW` + regular-file + `nlink == 1` (#4).
+pub fn compute_pinned_shred_target(
+    field: &str,
+    raw_path: &str,
+    expected_ext: &str,
+) -> Result<PinnedShredTarget, String> {
+    let trimmed = raw_path.trim();
+    if !is_safe_bootstrap_abs_path(trimmed) {
+        return Err(format!(
+            "{field} '{raw_path}' must be a safe absolute path without '..', quotes, shell metacharacters, or control characters"
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{field} '{raw_path}' must include a valid file name"))?;
+    if !file_name
+        .to_ascii_lowercase()
+        .ends_with(&expected_ext.to_ascii_lowercase())
+    {
+        return Err(format!(
+            "{field} '{raw_path}' must have the expected '{expected_ext}' file extension"
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{field} '{raw_path}' must have a parent directory"))?;
+    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "{field} parent directory '{}' cannot be resolved: {e}",
+            parent.display()
+        )
+    })?;
+    let canonical_path = canon_parent.join(file_name);
+    let lstat = fs::symlink_metadata(&canonical_path)
+        .map_err(|e| format!("{field} '{}' cannot be inspected via lstat: {e}", canonical_path.display()))?;
+    if lstat.file_type().is_symlink() {
+        return Err(format!(
+            "{field} '{raw_path}' must not be a symlink (refusing symlink secret target)"
+        ));
+    }
+    if !lstat.file_type().is_file() {
+        return Err(format!(
+            "{field} '{raw_path}' must be a regular file (refusing special file/directory)"
+        ));
+    }
+    if lstat.nlink() != 1 {
+        return Err(format!(
+            "{field} '{raw_path}' must not be a hardlinked file (nlink={})",
+            lstat.nlink()
+        ));
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&canonical_path)
+        .map_err(|e| format!("open '{}' (O_NOFOLLOW): {e}", canonical_path.display()))?;
+    let fstat = file
+        .metadata()
+        .map_err(|e| format!("fstat '{}': {e}", canonical_path.display()))?;
+    if !fstat.file_type().is_file() || fstat.nlink() != 1 {
+        return Err(format!(
+            "{field} '{raw_path}' is not an unlinked-safe single-link regular file"
+        ));
+    }
+    if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+        return Err(format!(
+            "{field} '{}' changed identity between lstat and open",
+            canonical_path.display()
+        ));
+    }
+    const MAX_PINNED_SECRET_BYTES: u64 = 4 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    let mut limited = std::io::Read::take(&mut file, MAX_PINNED_SECRET_BYTES.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read '{}' for digest pinning: {e}", canonical_path.display()))?;
+    if bytes.len() as u64 > MAX_PINNED_SECRET_BYTES {
+        return Err(format!(
+            "{field} '{}' exceeds maximum secret file size",
+            canonical_path.display()
+        ));
+    }
+    let sha256 = sha256_hex(&bytes);
+    Ok(PinnedShredTarget {
+        canonical_path,
+        dev: fstat.dev(),
+        ino: fstat.ino(),
+        sha256,
+    })
+}
+
+/// Canonical allowlisted user-home roots permitted as AGY credential capture sources (#5).
+pub fn allowlisted_agy_credential_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(10);
+    let rels = [
+        Path::new(".gemini/antigravity"),
+        Path::new(".gemini/antigravity-cli"),
+        Path::new(".config/antigravity"),
+        Path::new("Library/Application Support/Antigravity"),
+        Path::new("Library/Application Support/antigravity"),
+    ];
+    for rel in rels {
+        roots.push(home.join(rel));
+    }
+    if let Ok(canon_home) = fs::canonicalize(home)
+        && canon_home != home
+    {
+        for rel in rels {
+            roots.push(canon_home.join(rel));
+        }
+    }
+    roots
+}
+
+/// Validate that `raw` resides strictly inside an allowlisted user-home AGY credential root with
+/// ZERO symlink components from `$HOME` down to the target file (#5).
+pub fn validate_agy_credential_source_path(
+    home: &Path,
+    field: &str,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if !is_safe_bootstrap_abs_path(trimmed) {
+        return Err(format!(
+            "{field} '{raw}' must be a safe absolute path without '..', quotes, shell metacharacters, or control characters"
+        ));
+    }
+    let candidate = PathBuf::from(trimmed);
+    let roots = allowlisted_agy_credential_roots(home);
+    let Some(matched_root) = roots
+        .iter()
+        .find(|root| candidate.starts_with(root) && candidate != **root)
+        .cloned()
+    else {
+        return Err(format!(
+            "{field} '{trimmed}' is outside the allowlisted user-home AGY credential directories \
+             ($HOME/.gemini/antigravity, $HOME/.gemini/antigravity-cli, $HOME/.config/antigravity, \
+             $HOME/Library/Application Support/Antigravity)"
+        ));
+    };
+
+    // Reject symlinks on every existing component from `$HOME` through `matched_root` down to leaf!
+    let walk_base = if candidate.starts_with(home) {
+        home.to_path_buf()
+    } else {
+        fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
+    };
+    let rel = candidate
+        .strip_prefix(&walk_base)
+        .map_err(|_| format!("{field} '{trimmed}' is not inside user HOME"))?;
+    let mut cur = walk_base.clone();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let is_leaf = idx + 1 == comps.len();
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "{field} refuses symlink component '{}' inside AGY credential path",
+                                cur.display()
+                            ));
+                        }
+                        if is_leaf {
+                            if !meta.file_type().is_file() {
+                                return Err(format!(
+                                    "{field} '{}' must be a regular file",
+                                    cur.display()
+                                ));
+                            }
+                        } else if !meta.file_type().is_dir() {
+                            return Err(format!(
+                                "{field} ancestor '{}' is not a directory",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "{field} cannot inspect component '{}': {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{field} '{trimmed}' contains invalid path component"
+                ));
+            }
+        }
+    }
+
+    // Also verify canonical parent confinement inside canonicalized root if parent exists on disk.
+    if let Some(parent) = candidate.parent()
+        && parent.exists()
+    {
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|e| format!("{field} parent '{}' canonicalize failed: {e}", parent.display()))?;
+        let canon_root = fs::canonicalize(&matched_root)
+            .map_err(|e| format!("{field} root '{}' canonicalize failed: {e}", matched_root.display()))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(format!(
+                "{field} '{trimmed}' resolves outside allowlisted AGY root '{}'",
+                matched_root.display()
+            ));
+        }
+        let file_name = candidate
+            .file_name()
+            .ok_or_else(|| format!("{field} '{trimmed}' missing filename"))?;
+        return Ok(canon_parent.join(file_name));
+    }
+
+    Ok(candidate)
+}
+
+/// Resolve and validate AGY OAuth token and user-scope source paths strictly inside allowlisted
+/// `$HOME` AGY credential directories (#5).
+pub fn resolve_agy_credential_sources(
+    home: &Path,
+    token_src_opt: Option<&str>,
+    scope_src_opt: Option<&str>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let default_token = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    let token_raw = match token_src_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => default_token.to_string_lossy().into_owned(),
+    };
+    let default_scope = {
+        let xdg = home
+            .join(".config")
+            .join("antigravity")
+            .join("credential-user-scope");
+        let mac_upper = home
+            .join("Library")
+            .join("Application Support")
+            .join("Antigravity")
+            .join("credential-user-scope");
+        let mac_lower = home
+            .join("Library")
+            .join("Application Support")
+            .join("antigravity")
+            .join("credential-user-scope");
+        if xdg.exists() {
+            xdg
+        } else if mac_upper.exists() {
+            mac_upper
+        } else if mac_lower.exists() {
+            mac_lower
+        } else {
+            xdg
+        }
+    };
+    let scope_raw = match scope_src_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => default_scope.to_string_lossy().into_owned(),
+    };
+    let token_path = validate_agy_credential_source_path(home, "agy_token_src", &token_raw)?;
+    let scope_path = validate_agy_credential_source_path(home, "agy_scope_src", &scope_raw)?;
+    Ok((token_path, scope_path))
+}
+
 fn is_safe_bootstrap_abs_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty()
@@ -613,6 +963,9 @@ fn validate_bootstrap_proposal_paths(operation: &str, payload: &Value) -> Result
         }
         "host.import_github_app" | "bootstrap.import_github_app" => &["pem_path"],
         "release.import_asc_key" | "bootstrap.import_asc_key" => &["p8_path"],
+        "host.configure_cli_auth" | "bootstrap.configure_cli_auth" => {
+            &["agy_token_src", "agy_scope_src"]
+        }
         _ => &[],
     };
     for &field in path_fields {
@@ -629,7 +982,387 @@ fn validate_bootstrap_proposal_paths(operation: &str, payload: &Value) -> Result
             }
         }
     }
+    if matches!(
+        operation,
+        "host.verify_softnet_and_temporal_pin"
+            | "bootstrap.verify_softnet_and_temporal_pin"
+            | "host.install_softnet_helper"
+    ) {
+        let softnet_raw = payload
+            .get("softnet_path")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_SOFTNET_PATH);
+        validate_allowlisted_softnet_path(softnet_raw)?;
+    }
+    if matches!(
+        operation,
+        "host.verify_github_ssh_signing_key" | "bootstrap.verify_github_ssh_signing_key"
+    ) && let Some(v) = payload.get("expected_public_key")
+        && !v.is_null()
+    {
+        return Err(
+            "caller-supplied expected_public_key is forbidden; verification always reads <state_dir>/ssh-signing.pub"
+                .into(),
+        );
+    }
     Ok(())
+}
+
+/// Compute a deterministic, server-authoritative preview `diff_text` directly from the validated
+/// structured bootstrap operation & payload (NEVER trusting agent-supplied `diff_text`) (#4/#5/#6).
+pub fn render_canonical_bootstrap_proposal_preview(
+    operation: &str,
+    payload: &Value,
+) -> Result<String, String> {
+    let scrubbed = scrub_json_value(payload);
+    match operation {
+        "host.import_github_app" | "bootstrap.import_github_app" => {
+            let owner = scrubbed
+                .get("owner")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let app_slug = scrubbed
+                .get("app_slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let app_id = scrubbed.get("app_id").and_then(Value::as_u64).unwrap_or(0);
+            let installation_id = scrubbed
+                .get("installation_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let pem_path = payload
+                .get("pem_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "host.import_github_app requires string 'pem_path'".to_string())?;
+            let delete_pem = payload
+                .get("delete_pem")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut diff = format!(
+                "+ [github.apps.{owner}]\n+ app_slug = \"{app_slug}\"\n+ app_id = {app_id}\n+ installation_id = {installation_id}\n+ pem_path = \"{}\"\n+ delete_pem = {delete_pem}\n",
+                pem_path.trim()
+            );
+            if delete_pem {
+                let pinned = compute_pinned_shred_target("pem_path", pem_path, ".pem")?;
+                diff.push_str(&format!("{}\n", format_shred_target_line(&pinned)));
+            }
+            Ok(diff)
+        }
+        "release.import_asc_key" | "bootstrap.import_asc_key" => {
+            let project_id = scrubbed
+                .get("project_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let key_id = scrubbed
+                .get("key_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let issuer_id = scrubbed
+                .get("issuer_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let asc_app_id = scrubbed
+                .get("asc_app_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let p8_path = payload
+                .get("p8_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "release.import_asc_key requires string 'p8_path'".to_string())?;
+            let shred_source = payload
+                .get("shred_source")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut diff = format!(
+                "+ import ASC ES256 key '{key_id}' (issuer '{issuer_id}', asc_app_id '{asc_app_id}') for project '{project_id}' into Keychain\n+ p8_path = \"{}\"\n+ shred_source = {shred_source}\n",
+                p8_path.trim()
+            );
+            if shred_source {
+                let pinned = compute_pinned_shred_target("p8_path", p8_path, ".p8")?;
+                diff.push_str(&format!("{}\n", format_shred_target_line(&pinned)));
+            }
+            Ok(diff)
+        }
+        "release.setup_signing_keychain" | "bootstrap.setup_signing_keychain" => {
+            let signing_user = scrubbed
+                .get("signing_user")
+                .and_then(Value::as_str)
+                .unwrap_or("tsf-signer")
+                .trim();
+            let signing_identity = scrubbed
+                .get("signing_identity")
+                .and_then(Value::as_str)
+                .unwrap_or("Apple Distribution")
+                .trim();
+            let team_id = scrubbed
+                .get("team_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let kc_path = scrubbed
+                .get("signing_keychain_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let mut diff = format!(
+                "+ verify signing identity '{signing_identity}' (team '{team_id}', signer '{signing_user}') at {kc_path}\n"
+            );
+            if let Some(p12) = payload
+                .get("temp_p12_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let pinned = compute_pinned_shred_target("temp_p12_path", p12, ".p12")?;
+                diff.push_str(&format!("{}\n", format_shred_target_line(&pinned)));
+            }
+            Ok(diff)
+        }
+        "host.configure_cli_auth" | "bootstrap.configure_cli_auth" => {
+            let skip = payload
+                .get("skip")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if skip {
+                return Ok("+ skip CLI provider auth (0-CLI deterministic mode)\n".to_string());
+            }
+            let providers: Vec<String> = payload
+                .get("providers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut diff = format!(
+                "+ configure CLI provider auth for {providers:?} (DBUS_SESSION_BUS_ADDRESS unset for agy)\n"
+            );
+            let includes_agy = providers.iter().any(|p| p == "agy");
+            let has_explicit_agy_src = payload
+                .get("agy_token_src")
+                .and_then(Value::as_str)
+                .is_some()
+                || payload
+                    .get("agy_scope_src")
+                    .and_then(Value::as_str)
+                    .is_some();
+            if includes_agy || has_explicit_agy_src {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "HOME unavailable for AGY credential path validation".to_string())?;
+                let (tok, scope) = resolve_agy_credential_sources(
+                    &home,
+                    payload.get("agy_token_src").and_then(Value::as_str),
+                    payload.get("agy_scope_src").and_then(Value::as_str),
+                )?;
+                diff.push_str(&format!("AGY_TOKEN_SRC: {}\n", tok.display()));
+                diff.push_str(&format!("AGY_SCOPE_SRC: {}\n", scope.display()));
+            }
+            Ok(diff)
+        }
+        "host.verify_softnet_and_temporal_pin"
+        | "bootstrap.verify_softnet_and_temporal_pin"
+        | "host.install_softnet_helper" => {
+            let softnet_raw = payload
+                .get("softnet_path")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_SOFTNET_PATH);
+            let validated = validate_allowlisted_softnet_path(softnet_raw)?;
+            let quoted = shell_single_quote(&validated.to_string_lossy())?;
+            let pin_temporal = payload
+                .get("pin_temporal")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Ok(format!(
+                "# Manual sudo command (run in Terminal if not yet set):\n# sudo chown root:wheel {quoted} && sudo chmod 4755 {quoted}\n+ verify softnet SUID root:wheel 4755 at {}\n+ pin_temporal={pin_temporal}\n",
+                validated.display()
+            ))
+        }
+        _ => {
+            let compact = serde_json::to_string(&scrubbed).unwrap_or_else(|_| "{}".to_string());
+            Ok(format!("+ {operation}\n+ payload = {compact}\n"))
+        }
+    }
+}
+
+/// Docker network label marking TSF-managed networks (#12).
+pub const TSF_MANAGED_LABEL_KEY: &str = "tsf.managed";
+
+/// Docker network label declaring the verified egress policy (`provider_only`) (#12).
+pub const TSF_EGRESS_POLICY_LABEL_KEY: &str = "tsf.egress_policy";
+
+/// Required label value for restricted Stage B3 bootstrap provider-only egress networks (#12).
+pub const TSF_EGRESS_POLICY_PROVIDER_ONLY: &str = "provider_only";
+
+/// Pure verifier evaluating `docker network inspect <name>` JSON output to confirm the network
+/// carries explicit TSF-managed `provider_only` egress policy metadata rather than being an
+/// unlabeled generic bridge that merely shares an allowed name (#12).
+pub fn evaluate_bootstrap_egress_network_inspect_json(
+    network_name: &str,
+    inspect_stdout: &str,
+) -> Result<(), String> {
+    let net = network_name.trim();
+    if !is_valid_bootstrap_egress_network(net) {
+        return Err(format!(
+            "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'), rejecting '{network_name}'"
+        ));
+    }
+    let parsed: Value = serde_json::from_str(inspect_stdout.trim()).map_err(|e| {
+        format!("failed to parse `docker network inspect {net}` JSON output: {e}")
+    })?;
+    let entry = if let Some(arr) = parsed.as_array() {
+        arr.first().ok_or_else(|| {
+            format!("`docker network inspect {net}` returned an empty JSON array")
+        })?
+    } else if parsed.is_object() {
+        &parsed
+    } else {
+        return Err(format!(
+            "`docker network inspect {net}` returned unexpected JSON shape"
+        ));
+    };
+
+    if let Some(actual_name) = entry.get("Name").and_then(Value::as_str)
+        && actual_name != net
+    {
+        return Err(format!(
+            "docker network inspect name mismatch: expected '{net}', got '{actual_name}'"
+        ));
+    }
+
+    let driver = entry
+        .get("Driver")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if driver.is_empty() || matches!(driver, "host" | "null" | "none") {
+        return Err(format!(
+            "bootstrap egress network '{net}' uses disallowed Docker network driver '{driver}'"
+        ));
+    }
+    let is_default_bridge = entry
+        .get("Options")
+        .and_then(Value::as_object)
+        .and_then(|opts| opts.get("com.docker.network.bridge.default_bridge"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if is_default_bridge {
+        return Err(format!(
+            "bootstrap egress network '{net}' cannot be Docker's default unrestricted bridge"
+        ));
+    }
+
+    let labels = entry.get("Labels").and_then(Value::as_object);
+    let managed_ok = labels
+        .and_then(|l| l.get(TSF_MANAGED_LABEL_KEY))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == "true");
+    let policy_ok = labels
+        .and_then(|l| l.get(TSF_EGRESS_POLICY_LABEL_KEY))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == TSF_EGRESS_POLICY_PROVIDER_ONLY);
+    if !managed_ok || !policy_ok {
+        return Err(format!(
+            "bootstrap egress network '{net}' is not a verified TSF provider-only egress network \
+             (missing required labels '{TSF_MANAGED_LABEL_KEY}=true' and \
+             '{TSF_EGRESS_POLICY_LABEL_KEY}={TSF_EGRESS_POLICY_PROVIDER_ONLY}'); \
+             refusing generic/unlabeled bridge"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Inspect `<network_name>` via `<docker_bin> network inspect` and verify it carries TSF-managed
+/// `provider_only` egress policy metadata (#12).
+pub fn verify_docker_bootstrap_egress_network(
+    docker_bin: &Path,
+    network_name: &str,
+) -> Result<(), String> {
+    let net = network_name.trim();
+    if !is_valid_bootstrap_egress_network(net) {
+        return Err(format!(
+            "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'), rejecting '{network_name}'"
+        ));
+    }
+    let out = std::process::Command::new(docker_bin)
+        .args(["network", "inspect", net])
+        .output()
+        .map_err(|e| format!("failed to run `{} network inspect {net}`: {e}", docker_bin.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "bootstrap egress network '{net}' is missing or could not be inspected (run Stage B1 host.verify_bootstrap_substrate to provision it): {}",
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    evaluate_bootstrap_egress_network_inspect_json(net, &stdout)
+}
+
+/// Verify (or provision if absent) the TSF-managed `provider_only` bootstrap egress network (#12).
+///
+/// - If `<network_name>` already exists and passes policy verification -> returns `Ok(false)`.
+/// - If `<network_name>` already exists WITHOUT the required TSF egress policy labels -> fails closed
+///   with `Err(...)` (NEVER silently trusts an unlabeled generic bridge!).
+/// - If `<network_name>` does not exist yet -> creates it with `tsf.managed=true`,
+///   `tsf.egress_policy=provider_only`, and `com.docker.network.bridge.enable_icc=false`, then
+///   re-verifies via `docker network inspect` and returns `Ok(true)`.
+pub fn ensure_docker_bootstrap_egress_network(
+    docker_bin: &Path,
+    network_name: &str,
+) -> Result<bool, String> {
+    let net = network_name.trim();
+    if !is_valid_bootstrap_egress_network(net) {
+        return Err(format!(
+            "invalid bootstrap egress_network '{network_name}'; expected '{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'"
+        ));
+    }
+    let inspect = std::process::Command::new(docker_bin)
+        .args(["network", "inspect", net])
+        .output()
+        .map_err(|e| format!("failed to run `{} network inspect {net}`: {e}", docker_bin.display()))?;
+    if inspect.status.success() {
+        let stdout = String::from_utf8_lossy(&inspect.stdout);
+        evaluate_bootstrap_egress_network_inspect_json(net, &stdout)?;
+        return Ok(false);
+    }
+
+    let create = std::process::Command::new(docker_bin)
+        .args([
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--opt",
+            "com.docker.network.bridge.enable_icc=false",
+            "--label",
+            &format!("{TSF_MANAGED_LABEL_KEY}=true"),
+            "--label",
+            &format!("{TSF_EGRESS_POLICY_LABEL_KEY}={TSF_EGRESS_POLICY_PROVIDER_ONLY}"),
+            net,
+        ])
+        .output()
+        .map_err(|e| format!("failed to create restricted bootstrap egress network '{net}': {e}"))?;
+    if !create.status.success() {
+        let stderr = String::from_utf8_lossy(&create.stderr);
+        return Err(format!(
+            "failed to create restricted bootstrap egress network '{net}': {}",
+            stderr.trim()
+        ));
+    }
+
+    verify_docker_bootstrap_egress_network(docker_bin, net)?;
+    Ok(true)
 }
 
 /// Return the container-visible vendor CLI state directory where `DisposableRunner` mounts the
@@ -4201,6 +4934,10 @@ pub trait SessionTurnExecutor: Send + Sync {
     }
 }
 
+/// Injectable policy verifier invoked before launching a Stage B3 `BootstrapContainer` (#12).
+pub type BootstrapEgressNetworkVerifier =
+    Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
+
 /// Configuration for [`DockerSessionContainerExecutor`].
 #[derive(Clone)]
 pub struct DockerSessionContainerConfig {
@@ -4208,6 +4945,7 @@ pub struct DockerSessionContainerConfig {
     pub bootstrap_image: String,
     pub runner_image: String,
     pub egress_network: Option<String>,
+    pub egress_network_verifier: Option<BootstrapEgressNetworkVerifier>,
     pub env_overrides: Vec<(String, String)>,
     pub state_dir: Option<PathBuf>,
     pub ledger: Option<Arc<Mutex<RunsLedger>>>,
@@ -4226,6 +4964,10 @@ impl std::fmt::Debug for DockerSessionContainerConfig {
             .field("bootstrap_image", &self.bootstrap_image)
             .field("runner_image", &self.runner_image)
             .field("egress_network", &self.egress_network)
+            .field(
+                "has_custom_egress_verifier",
+                &self.egress_network_verifier.is_some(),
+            )
             .field("env_overrides_count", &self.env_overrides.len())
             .field("state_dir", &self.state_dir)
             .field("ledger_attached", &self.ledger.is_some())
@@ -4261,6 +5003,7 @@ impl Default for DockerSessionContainerConfig {
             bootstrap_image,
             runner_image,
             egress_network,
+            egress_network_verifier: None,
             env_overrides: Vec::new(),
             state_dir: None,
             ledger: None,
@@ -4292,6 +5035,14 @@ impl DockerSessionContainerConfig {
 
     pub fn with_egress_network(mut self, network: impl Into<String>) -> Self {
         self.egress_network = Some(network.into());
+        self
+    }
+
+    pub fn with_egress_network_verifier(
+        mut self,
+        verifier: BootstrapEgressNetworkVerifier,
+    ) -> Self {
+        self.egress_network_verifier = Some(verifier);
         self
     }
 
@@ -4853,6 +5604,67 @@ impl Drop for EphemeralBootstrapEnvFile {
     }
 }
 
+/// Strictly read a regular non-symlink file inside `dir` using `O_NOFOLLOW` + `fstat`
+/// regular-file verification + bounded size cap (#5).
+fn read_confined_regular_file_nofollow(
+    dir: &Path,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, SessionRuntimeError> {
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "refusing confined read: '{}' is a symlink or non-directory",
+            dir.display()
+        )));
+    }
+    let path = dir.join(file_name);
+    let lstat = fs::symlink_metadata(&path)?;
+    if lstat.file_type().is_symlink() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "refusing to follow symlink credential file '{}'",
+            path.display()
+        )));
+    }
+    if !lstat.file_type().is_file() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "refusing to read non-regular credential file '{}'",
+            path.display()
+        )));
+    }
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                SessionRuntimeError::Executor(format!(
+                    "refusing to follow symlink credential file '{}' (O_NOFOLLOW)",
+                    path.display()
+                ))
+            } else {
+                SessionRuntimeError::Io(e)
+            }
+        })?;
+    let fstat = f.metadata()?;
+    if !fstat.file_type().is_file() || fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+        return Err(SessionRuntimeError::Executor(format!(
+            "credential file '{}' changed identity or is not a regular file",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(&mut f, (max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(SessionRuntimeError::Executor(format!(
+            "credential file '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 /// Stage ephemeral vendor home subdirs and factory-owned provider credentials (`<state_dir>/auth/...`)
 /// with `0600` permissions inside `home_dir` (wiped automatically when [`EphemeralTurnStagingDir`]
 /// drops). Never reads operator personal `~/.codex`, `~/.gemini`, or `~/.claude` directories, and
@@ -4900,22 +5712,60 @@ fn stage_provider_credentials_into_home(
             let _ = fs::set_permissions(&conv_dir, fs::Permissions::from_mode(0o700));
             let _ = fs::set_permissions(&xdg_dir, fs::Permissions::from_mode(0o700));
             if let Some(sd) = state_dir {
-                let auth_dir = sd.join("auth").join("agy-runner");
-                let tok = auth_dir.join("antigravity-oauth-token");
-                let scope = auth_dir.join("credential-user-scope");
-                if tok.is_file() && scope.is_file() {
-                    write_confined_file(
-                        home_dir,
-                        Path::new(".gemini/antigravity-cli/antigravity-oauth-token"),
-                        &fs::read(&tok)?,
-                        0o600,
-                    )?;
-                    write_confined_file(
-                        home_dir,
-                        Path::new(".config/antigravity/credential-user-scope"),
-                        &fs::read(&scope)?,
-                        0o600,
-                    )?;
+                let auth_parent = sd.join("auth");
+                let auth_dir = auth_parent.join("agy-runner");
+                // Security (#5): Reject symlinks at auth/, agy-runner/, or credential files;
+                // read strictly with O_NOFOLLOW + fstat regular-file check.
+                let auth_dir_exists = match fs::symlink_metadata(&auth_parent) {
+                    Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                        return Err(SessionRuntimeError::Executor(format!(
+                            "refusing AGY credential staging: '{}' is a symlink or non-directory",
+                            auth_parent.display()
+                        )));
+                    }
+                    Ok(_) => match fs::symlink_metadata(&auth_dir) {
+                        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                            return Err(SessionRuntimeError::Executor(format!(
+                                "refusing AGY credential staging: '{}' is a symlink or non-directory",
+                                auth_dir.display()
+                            )));
+                        }
+                        Ok(_) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(SessionRuntimeError::Io(e)),
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(SessionRuntimeError::Io(e)),
+                };
+                if auth_dir_exists {
+                    let tok = auth_dir.join("antigravity-oauth-token");
+                    let scope = auth_dir.join("credential-user-scope");
+                    let tok_meta = fs::symlink_metadata(&tok);
+                    let scope_meta = fs::symlink_metadata(&scope);
+                    let tok_present = !matches!(
+                        &tok_meta,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                    let scope_present = !matches!(
+                        &scope_meta,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                    if tok_present || scope_present {
+                        let tok_bytes = read_confined_regular_file_nofollow(&auth_dir, "antigravity-oauth-token", 1_048_576)?;
+                        let scope_bytes = read_confined_regular_file_nofollow(&auth_dir, "credential-user-scope", 1_048_576)?;
+                        write_confined_file(
+                            home_dir,
+                            Path::new(".gemini/antigravity-cli/antigravity-oauth-token"),
+                            &tok_bytes,
+                            0o600,
+                        )?;
+                        write_confined_file(
+                            home_dir,
+                            Path::new(".config/antigravity/credential-user-scope"),
+                            &scope_bytes,
+                            0o600,
+                        )?;
+                    }
                 }
             }
         }
@@ -5212,6 +6062,58 @@ impl SessionTurnExecutor for DockerSessionContainerExecutor {
             let yield_signal = TurnYieldSignal::new();
 
             if is_bootstrap {
+                // Validate digest-pinned bootstrap image before inspecting network or staging env.
+                let _ = resolve_bootstrap_container_image(
+                    Some(self.config.bootstrap_image.as_str()).filter(|s| !s.trim().is_empty()),
+                    self.config.state_dir.as_deref(),
+                )?;
+                // Spec #12: Verify the dedicated bootstrap egress network actually carries
+                // `tsf.managed=true` and `tsf.egress_policy=provider_only` before spawning!
+                let net = self
+                    .config
+                    .egress_network
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| is_valid_bootstrap_egress_network(s))
+                    .ok_or_else(|| {
+                        SessionRuntimeError::Executor(format!(
+                            "BootstrapContainer requires a dedicated restricted egress_network ('{DEFAULT_BOOTSTRAP_EGRESS_NETWORK}' or 'tsf-bootstrap-egress-<profile>'), rejecting {:?}",
+                            self.config.egress_network
+                        ))
+                    })?
+                    .to_string();
+                let docker_bin = self.config.docker_bin.clone();
+                let verifier = self.config.egress_network_verifier.clone();
+                let remaining_for_net =
+                    attempt_deadline.saturating_duration_since(Instant::now());
+                if remaining_for_net.is_zero() {
+                    return Ok(ExecuteTurnAttemptOutput {
+                        timed_out: true,
+                        ..Default::default()
+                    });
+                }
+                let verify_task = tokio::task::spawn_blocking(move || match verifier {
+                    Some(v) => v(&docker_bin, &net),
+                    None => verify_docker_bootstrap_egress_network(&docker_bin, &net),
+                });
+                match tokio::time::timeout(remaining_for_net, verify_task).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(reason))) => {
+                        return Err(SessionRuntimeError::Executor(reason));
+                    }
+                    Ok(Err(join_err)) => {
+                        return Err(SessionRuntimeError::Executor(format!(
+                            "bootstrap egress network verification task failed: {join_err}"
+                        )));
+                    }
+                    Err(_elapsed) => {
+                        return Ok(ExecuteTurnAttemptOutput {
+                            timed_out: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+
                 bootstrap_env_file = EphemeralBootstrapEnvFile::create_refreshless_if_present(
                     self.config.scratch_root.as_deref(),
                     self.config.state_dir.as_deref(),
